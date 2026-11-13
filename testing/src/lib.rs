@@ -32,6 +32,7 @@ pub mod headers;
 /// Time series fixtures for `InfluxDB` 2.x.
 pub mod influxdb;
 pub mod influxdb_v3;
+pub mod mqtt;
 /// PostgreSQL containers for polling and logical replication.
 pub mod postgres;
 /// `RabbitMQ` broker fixtures for source and sink tests.

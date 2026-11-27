@@ -1,0 +1,104 @@
+---
+title: SQLite Sink
+description: "Store Iggy messages in a local SQLite database."
+---
+
+The SQLite sink appends one row per Iggy message to a local database file. Use it for local analytics, debugging, or a queryable copy of messages on an edge host. A sink instance writes all of its configured subscriptions to one target table. Keep the stream, topic, partition, and offset columns enabled when you need to distinguish where rows came from.
+
+On the first run, the sink can create its table in a new or existing database. On later runs it reopens the table and appends to it. Keep the file on persistent storage. Separate connector hosts using their own local files produce separate archives.
+
+This sink stores message payloads and selected Iggy metadata. Use SQL views for derived columns and a separate ingestion or migration workflow for application tables. At-most-once delivery makes this sink unsuitable as the sole copy of a stream or for workloads that require lossless delivery or replay deduplication.
+
+## Configuration
+
+Follow the [sink configuration guide](/docs/connectors/sinks/sink#configuration) to set up the runtime and connect it to Iggy. Run the build from the root of an `apache/iggy-connectors` checkout that includes the SQLite sink.
+
+```bash
+cargo build --release -p iggy-connectors -p iggy_connector_sqlite_sink
+```
+
+Save the example below in the runtime's connector configuration directory. The repository copy is at `runtime/example_config/connectors/sqlite_sink.toml`. Adjust the stream and topic to match your Iggy instance.
+
+```toml
+type = "sink"
+key = "sqlite"
+enabled = true
+version = 0
+name = "SQLite sink"
+path = "target/release/libiggy_connector_sqlite_sink"
+
+[[streams]]
+stream = "user_events"
+topics = ["events"]
+schema = "json"
+consumer_group = "sqlite-sink"
+
+[plugin_config]
+database_path = "events.db"
+target_table = "iggy_messages"
+auto_create_db = true
+auto_create_table = true
+payload_format = "json"
+```
+
+The example assumes you start the runtime from the repository root. Relative database paths resolve from the runtime's working directory. Give the runtime write access to the database and the directory that holds it.
+
+### Plugin options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `database_path` | string | required | Path to a persistent SQLite file. Empty paths, `:memory:`, and `file:` URIs are rejected. |
+| `target_table` | string | required | One nonempty table identifier in the main database. Dots, quotes, and spaces are part of the name. NUL characters are rejected. |
+| `auto_create_db` | bool | `false` | Create the database file if it is missing. Requires `auto_create_table = true`. |
+| `auto_create_table` | bool | `false` | Create the table if it is missing. |
+| `journal_mode` | string | current database mode | Set `delete` or `wal`. |
+| `synchronous` | string | SQLite connection default | Set `normal`, `full`, or `extra`. |
+| `busy_timeout` | duration string | `"5s"` | SQLite wait per locking event. SQLite counts it in whole milliseconds, so the sink rounds smaller units down. The maximum is 2,147,483,647 milliseconds. `"0ms"` disables waiting. |
+| `include_metadata` | bool | `true` | Write the message offset, timestamp, stream, topic, and partition. |
+| `include_checksum` | bool | `true` | Write the checksum as a signed 64-bit integer with the same bits as the original checksum. |
+| `include_origin_timestamp` | bool | `true` | Write the original message timestamp. |
+| `payload_format` | string | `"blob"` | Store bytes as `blob`, validated UTF-8 as `text`, or validated JSON as `json`. |
+| `batch_size` | positive integer | `100` | Maximum messages per SQLite transaction. |
+| `verbose_logging` | bool | `false` | Log the per-call write count at info level instead of debug. |
+| `sql_logging` | bool | `false` | Log SQL statements. INSERT traces show placeholders for bound values. |
+
+The example enables file and table creation and selects JSON output. With both creation flags omitted, the database and table must already exist. With only `auto_create_table = true`, the database file must exist and the sink can create the table within it.
+
+Unknown plugin options fail configuration parsing. Use the lowercase values shown in the table.
+
+## Stored rows
+
+The sink stores the full 128-bit message ID as decimal `TEXT`. The `payload` column is `BLOB` with `payload_format = "blob"` and `TEXT` with `text` or `json`.
+
+Message headers are not stored.
+
+The stream's `schema` controls how the runtime decodes messages. The plugin's `payload_format` controls how SQLite stores the decoded payload. Set `schema = "raw"` and `payload_format = "blob"` to preserve the original bytes when no transform changes them. With `schema = "json"`, the runtime decodes the document and the sink serializes it again, so formatting such as whitespace can change.
+
+With all metadata flags enabled, the sink adds these nullable columns when it creates a table.
+
+| Columns | SQLite type | Controlled by |
+| ------- | ----------- | ------------- |
+| `iggy_offset`, `iggy_timestamp`, `iggy_partition_id` | `INTEGER` | `include_metadata` |
+| `iggy_stream`, `iggy_topic` | `TEXT` | `include_metadata` |
+| `iggy_checksum` | `INTEGER` | `include_checksum` |
+| `iggy_origin_timestamp` | `INTEGER` | `include_origin_timestamp` |
+
+Both timestamp columns store microseconds since the Unix epoch. The sink uses each message's offset and rejects offsets or timestamps outside SQLite's signed integer range.
+
+### Reopening or provisioning a table
+
+You can let the sink create the target or provision an ordinary table with the same columns yourself. The sink checks the names, declared types, and writability of the columns it writes at startup and after a schema change. Names and types are case-insensitive. Custom columns in the target table cause a schema mismatch, even if they have a default. For analytics, you can add indexes or define a view over the sink table with derived columns.
+
+If you disable metadata after creating the table, earlier rows keep their values and new rows get `NULL` in those columns. To allow omission, the metadata columns must have the types listed above, be writable and nullable, and have no explicit default or primary key. If you enable metadata for which the table has no columns, startup fails. Choose a new target table or migrate the existing table before restarting. The same applies when switching between `BLOB` and `TEXT` payload storage.
+
+## Batches and delivery
+
+The stream's `batch_length` limits an Iggy poll. The plugin's `batch_size` limits the number of messages in one SQLite transaction.
+
+A message that the sink cannot store is logged with its offset and skipped, and the other messages of its chunk are still written. Such a message has a payload that is not valid UTF-8 or JSON for the chosen `payload_format`, an offset or timestamp outside SQLite's integer range, or a row that SQLite rejects, for example for a constraint violation or an oversized value. If the table's conflict clause or a trigger rolls back the whole transaction instead of the rejected statement, the rest of that chunk is lost too.
+
+Any other failed write rolls back its chunk, and the sink still attempts the later chunks. This covers a locked, full, read-only or failing database, and a table whose schema no longer matches. The sink stops the call early only when a rollback fails, because the connection state is then unknown. It reports the last error after processing the call. Successful chunks stay committed. The runtime's processed-message counter excludes all rows from a call that reports an error, including rows from chunks that committed.
+
+SQLite applies `busy_timeout` per locking event, including at startup, so a locked database delays each chunk by up to that timeout before the chunk fails. The sink adds no retry of its own. A later chunk or call can write once the lock is released.
+
+The sink uses Iggy's at-most-once delivery mode and does not support at-least-once delivery. A connector configuration with `guarantee = "at_least_once"` in its `[delivery]` table fails at startup. The runtime stores consumer offsets as part of the read and records sink errors. A skipped message or a failed chunk can therefore leave gaps in the stored offsets. The generated table allows repeated IDs, so replaying messages can insert duplicate rows.

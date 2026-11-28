@@ -207,9 +207,10 @@ impl TableFilter {
     }
 }
 
-/// Reads LCRs until the batch is full, the stream is idle, or a row has an unsupported column.
-/// A batch that fills mid-transaction ends there: its `last_commit` stays at the previous commit, so
-/// acknowledging it never moves the processed low position into the open transaction.
+/// Reads LCRs until the batch is full, the time budget is spent, the stream is idle, or a row has an unsupported
+/// column. A batch that ends mid-transaction, whatever the reason, keeps its `last_commit` at the previous commit, so
+/// acknowledging it never moves the processed low position into the open transaction. Skipped records count against
+/// the time budget only, so a long excluded transaction cannot hold earlier commits back.
 pub fn drain_batch(
     stream: &mut dyn LcrStream,
     limits: Limits,
@@ -217,15 +218,11 @@ pub fn drain_batch(
 ) -> Result<Drained, StreamError> {
     let deadline = Instant::now() + limits.budget;
     let mut drained = Drained::default();
-    let mut transaction_open = false;
     let mut committed = 0;
-    while drained.changes.len() < limits.max_events
-        && (transaction_open || Instant::now() < deadline)
-    {
+    while drained.changes.len() < limits.max_events && Instant::now() < deadline {
         match stream.receive()? {
             Received::Idle => break,
             Received::Row(mut row) => {
-                transaction_open = true;
                 if !filter.allows(&row.table) {
                     continue;
                 }
@@ -240,13 +237,11 @@ pub fn drain_batch(
                 drained.changes.push(Change::Row(row));
             }
             Received::Commit { position } => {
-                transaction_open = false;
                 *stream.next_ordinal() = 0;
                 drained.last_commit = Some(position);
                 committed = drained.changes.len();
             }
             Received::Ddl(mut ddl) => {
-                transaction_open = true;
                 if !filter.allows(&ddl.table) || HARMLESS_DDL.contains(&ddl.command.as_str()) {
                     continue;
                 }
@@ -285,6 +280,7 @@ pub(crate) mod testing {
         script: VecDeque<Result<Received, StreamError>>,
         processed: ProcessedPositions,
         next_ordinal: u32,
+        receive_delay: Duration,
     }
 
     impl ScriptedStream {
@@ -294,13 +290,20 @@ pub(crate) mod testing {
                 script: script.into(),
                 processed: Arc::clone(&processed),
                 next_ordinal: 0,
+                receive_delay: Duration::ZERO,
             };
             (stream, processed)
+        }
+
+        pub fn with_receive_delay(mut self, delay: Duration) -> Self {
+            self.receive_delay = delay;
+            self
         }
     }
 
     impl LcrStream for ScriptedStream {
         fn receive(&mut self) -> Result<Received, StreamError> {
+            std::thread::sleep(self.receive_delay);
             self.script.pop_front().unwrap_or(Ok(Received::Idle))
         }
 
@@ -599,6 +602,26 @@ mod tests {
         assert_eq!(drained.changes.len(), 1);
         assert_eq!(drained.last_commit, Some(vec![7]));
         assert!(drained.blocked.is_some());
+    }
+
+    #[test]
+    fn given_long_excluded_transaction_when_budget_expires_should_yield_and_resume_next_drain() {
+        let mut script: Vec<_> = (0..20)
+            .map(|id| Ok(insert("OTHER.T", "1.1.1", id)))
+            .collect();
+        script.push(Ok(commit(9)));
+        let (stream, _) = ScriptedStream::new(script);
+        let mut stream = stream.with_receive_delay(Duration::from_millis(5));
+        let filter = TableFilter::new(&["APP.T".to_owned()]);
+        let short = Limits {
+            max_events: 100,
+            budget: Duration::from_millis(30),
+        };
+        let first = drain_batch(&mut stream, short, &filter).expect("first drain");
+        assert_eq!(first, Drained::default());
+        let second = drain_batch(&mut stream, short, &filter).expect("second drain");
+        let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
+        assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));
     }
 
     #[test]

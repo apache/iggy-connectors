@@ -61,7 +61,7 @@ pub struct OracleSource {
     state: Mutex<State>,
     staged: Mutex<Option<Staged>>,
     session: Mutex<Option<BoxedStream>>,
-    fatal: Mutex<Option<String>>,
+    fatal: Mutex<Option<Error>>,
     client: Option<Arc<Client>>,
     params: Option<Arc<ConnectParams>>,
 }
@@ -283,10 +283,20 @@ impl Source for OracleSource {
         if let Some(staged) = self.staged.lock().await.as_ref() {
             return Ok(staged.to_produced());
         }
-        if let Some(reason) = self.fatal.lock().await.clone() {
-            return Err(Error::SchemaMismatch(reason));
+        if let Some(error) = self.fatal.lock().await.clone() {
+            return Err(error);
         }
-        let session = self.take_session().await?;
+        let session = match self.take_session().await {
+            Ok(session) => session,
+            Err(error) => {
+                warn!(
+                    "{CONNECTOR_NAME} ID: {} could not attach and will stop after this empty batch is acknowledged: {error}",
+                    self.id
+                );
+                *self.fatal.lock().await = Some(error);
+                return Ok(produced(Vec::new(), None));
+            }
+        };
         let limits = Limits {
             max_events: settings.max_batch_events,
             budget: settings.poll_budget,
@@ -302,12 +312,12 @@ impl Source for OracleSource {
             Ok(drained) => {
                 *self.session.lock().await = session;
                 if let Some(blocked) = &drained.blocked {
-                    let reason = blocked.to_string();
+                    let error = Error::SchemaMismatch(blocked.to_string());
                     warn!(
-                        "{CONNECTOR_NAME} ID: {} will stop after this batch is acknowledged: {reason}",
+                        "{CONNECTOR_NAME} ID: {} will stop after this batch is acknowledged: {error}",
                         self.id
                     );
-                    *self.fatal.lock().await = Some(reason);
+                    *self.fatal.lock().await = Some(error);
                 }
                 if settings.verbose {
                     info!(
@@ -339,8 +349,8 @@ impl Source for OracleSource {
                         self.set_low_position(position).await;
                     }
                 }
-                if let Some(reason) = self.fatal.lock().await.clone() {
-                    return Err(Error::SchemaMismatch(reason));
+                if let Some(error) = self.fatal.lock().await.clone() {
+                    return Err(error);
                 }
             }
             SourceBatchResult::Nack => {
@@ -734,6 +744,20 @@ mod tests {
         assert!(matches!(stop, Error::SchemaMismatch(_)), "{stop:?}");
         let later = source.poll().await.expect_err("later polls keep failing");
         assert!(matches!(later, Error::SchemaMismatch(_)), "{later:?}");
+    }
+
+    #[tokio::test]
+    async fn given_attach_failure_when_polling_should_stop_the_source_on_ack() {
+        let source = OracleSource::new(1, test_config(), None);
+        let batch = source.poll().await.expect("an empty batch");
+        assert!(batch.messages.is_empty());
+        let stop = source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the ack stops the source");
+        assert!(matches!(stop, Error::InitError(_)), "{stop:?}");
+        let later = source.poll().await.expect_err("later polls keep failing");
+        assert_eq!(stop, later);
     }
 
     #[tokio::test]

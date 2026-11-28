@@ -21,9 +21,9 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Absent or empty forwards every table the outbound server captures.
 - `poll_interval`: pause before each poll. Defaults to `"100ms"`.
-- `poll_budget`: time a poll may spend collecting a batch when the stream is busy. Defaults to `"500ms"`. An idle receive blocks for 1 to 2 seconds regardless.
+- `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for 1 to 2 seconds regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
-- `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for a stale session (`ORA-26812`) or an unreachable database. Default `"5s"` and `5`.
+- `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for a stale session (`ORA-26812`) or an unreachable database. Default `"5s"` and `5`. When the attempts are used up, or the attach fails with any other error such as a wrong password, the connector stops instead of trying again on the next poll.
 - `verbose_logging`: log every batch.
 
 ```toml

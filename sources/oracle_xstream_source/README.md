@@ -23,7 +23,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `poll_interval`: pause before each poll. Defaults to `"100ms"`.
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for 1 to 2 seconds regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
-- `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for a stale session (`ORA-26812`) or an unreachable database. Default `"5s"` and `5`. When the attempts are used up, or the attach fails with any other error such as a wrong password, the connector stops instead of trying again on the next poll.
+- `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for a stale session (`ORA-26812`) or an unreachable database. Default `"5s"` and `5`. When the attempts are used up, or the attach fails with any other error such as a wrong password, the connector stops instead of trying again on the next poll. A receive that fails `max_reattach_attempts` times in a row stops it the same way.
 - `verbose_logging`: log every batch.
 
 ```toml
@@ -69,10 +69,12 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 ```
 
 - Headers `table` and `op` carry the table name and the operation (`insert`, `update`, `delete` or `ddl`).
+- Column values: `NUMBER` is a JSON number when it is an integer that fits 64 bits, or when its decimal text survives a round trip through a double, and otherwise a string with the exact decimal text, so a 38 digit value is never rounded.
+- Other column values: character columns are strings. `DATE` is an ISO 8601 string without fractions. `TIMESTAMP` has nine fraction digits, and `TIMESTAMP WITH TIME ZONE` also carries its offset. `RAW` is base64. `BINARY_FLOAT` and `BINARY_DOUBLE` are numbers, except `NaN` and infinities, which are strings. A NULL is `null`.
 - A DDL statement on a captured table never stops the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped. Everything else is forwarded in stream order as one message with `op` `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE` (add, modify, rename or drop column), `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`.
 - Row messages carry exactly the columns of their LCR, so apply a schema change to the target when its message arrives. Stopping on DDL is not offered because Oracle replays the DDL record after a restart.
 - Delivery is at least once. A batch is staged until the runtime acknowledges it. On acknowledgement the connector commits its checkpoint and tells Oracle the processed low position, which lets the database purge redo it no longer needs. On a negative acknowledgement the same batch is sent again from memory without detaching from the outbound server.
-- The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids.
+- The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids, also when `tables` has changed in between.
 - A batch that fills in the middle of a transaction ends there. Acknowledging it does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
 - If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the connector attaches once more without a position, so the outbound server picks its own start. Changes between the two positions are not replayed.
@@ -83,9 +85,9 @@ The checkpoint holds a version, the outbound server name, the opaque position of
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` (with and without time zone), `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops with an error that names the table and column.
-- The changes of the transaction that holds the row are not delivered, and they are replayed when the connector is started again after the column is removed or the table is excluded.
-- Rows of tables excluded by `tables` are skipped and never stop the connector.
+- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops with an error that names the table and column.
+- Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. Rows of tables excluded by `tables` are skipped and never stop the connector: list the tables you want without the offending one, then restart.
+- A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - Not tested: Standard Edition 2, RAC, Data Guard, managed cloud databases.
 

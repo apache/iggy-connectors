@@ -23,6 +23,7 @@ mod stream;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use iggy_common::{HeaderKey, HeaderValue};
@@ -30,7 +31,6 @@ use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source, source_connector,
 };
-use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
@@ -48,7 +48,9 @@ const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
 /// ORA codes that mean the database or the network is not reachable yet, so a later attempt can succeed.
-const TRANSIENT_ORA_CODES: [i32; 8] = [3113, 3114, 3135, 12170, 12514, 12537, 12541, 12571];
+const TRANSIENT_ORA_CODES: [i32; 11] = [
+    1033, 1034, 3113, 3114, 3135, 12170, 12514, 12528, 12537, 12541, 12571,
+];
 
 type BoxedStream = Box<dyn LcrStream>;
 
@@ -62,6 +64,7 @@ pub struct OracleSource {
     staged: Mutex<Option<Staged>>,
     session: Mutex<Option<BoxedStream>>,
     fatal: Mutex<Option<Error>>,
+    receive_failures: AtomicU32,
     client: Option<Arc<Client>>,
     params: Option<Arc<ConnectParams>>,
 }
@@ -76,8 +79,8 @@ impl std::fmt::Debug for OracleSource {
     }
 }
 
-/// A batch handed to the runtime and not yet acknowledged. Waits till a NACK can resend it
-/// before detaching from the outbound serve. This is used to restart the server's capture pipeline.
+/// A batch handed to the runtime and not yet acknowledged. It is kept so that a NACK can send the same batch again
+/// without detaching from the outbound server, which would restart the server's capture pipeline.
 struct Staged {
     messages: Vec<StagedMessage>,
     candidate: State,
@@ -111,6 +114,7 @@ impl OracleSource {
             staged: Mutex::new(None),
             session: Mutex::new(None),
             fatal: Mutex::new(None),
+            receive_failures: AtomicU32::new(0),
             client: None,
             params: None,
         }
@@ -232,7 +236,7 @@ impl OracleSource {
             Ok((session, Err(error))) => {
                 warn!(
                     "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
-                     the next attach replays from the previous one: {error}",
+                     Oracle keeps the redo until a later acknowledgement moves it: {error}",
                     self.id
                 );
                 drop_blocking(session).await;
@@ -262,7 +266,7 @@ impl Source for OracleSource {
         self.params = Some(Arc::new(ConnectParams {
             connect_string: self.config.connect_string.clone(),
             username: self.config.username.clone(),
-            password: self.config.password.expose_secret().to_owned(),
+            password: self.config.password.clone(),
             outbound_server: self.config.outbound_server.clone(),
         }));
         let session = self
@@ -311,6 +315,7 @@ impl Source for OracleSource {
         match outcome {
             Ok(drained) => {
                 *self.session.lock().await = session;
+                self.receive_failures.store(0, Ordering::Relaxed);
                 if let Some(blocked) = &drained.blocked {
                     let error = Error::SchemaMismatch(blocked.to_string());
                     warn!(
@@ -330,11 +335,18 @@ impl Source for OracleSource {
                 self.stage(drained).await
             }
             Err(error) => {
+                let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 warn!(
-                    "Receive failed for {CONNECTOR_NAME} ID: {}, will re-attach: {error}",
-                    self.id
+                    "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
+                    self.id, settings.max_reattach_attempts
                 );
-                Err(Error::Connection(error.to_string()))
+                let error = Error::Connection(error.to_string());
+                if failures >= settings.max_reattach_attempts {
+                    *self.fatal.lock().await = Some(error);
+                    return Ok(produced(Vec::new(), None));
+                }
+                sleep(settings.reattach_backoff).await;
+                Err(error)
             }
         }
     }
@@ -358,6 +370,11 @@ impl Source for OracleSource {
                     "Batch of {CONNECTOR_NAME} ID: {} was not delivered, it will be sent again",
                     self.id
                 );
+                let nothing_staged = self.staged.lock().await.is_none();
+                let fatal = self.fatal.lock().await.clone();
+                if let Some(error) = fatal.filter(|_| nothing_staged) {
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -401,16 +418,18 @@ fn to_produced_message(message: &StagedMessage) -> ProducedMessage {
     }
 }
 
+/// A header value is limited to 255 bytes, so a long `OWNER.TABLE` drops only its own header and the payload still
+/// names the table.
 fn headers(message: &StagedMessage) -> Option<BTreeMap<HeaderKey, HeaderValue>> {
-    let table = (
-        HeaderKey::try_from(HEADER_TABLE).ok()?,
-        HeaderValue::try_from(message.table.as_str()).ok()?,
-    );
-    let operation = (
-        HeaderKey::try_from(HEADER_OPERATION).ok()?,
-        HeaderValue::try_from(message.op).ok()?,
-    );
-    Some(BTreeMap::from([table, operation]))
+    let entries = [
+        (HEADER_TABLE, HeaderValue::try_from(message.table.as_str())),
+        (HEADER_OPERATION, HeaderValue::try_from(message.op)),
+    ];
+    let headers: BTreeMap<_, _> = entries
+        .into_iter()
+        .filter_map(|(name, value)| Some((HeaderKey::try_from(name).ok()?, value.ok()?)))
+        .collect();
+    (!headers.is_empty()).then_some(headers)
 }
 
 /// OCI calls block, so they run off the async threads.
@@ -447,8 +466,8 @@ mod tests {
             poll_interval: Some("1ms".to_owned()),
             poll_budget: Some("5s".to_owned()),
             max_batch_events: None,
-            reattach_backoff: None,
-            max_reattach_attempts: None,
+            reattach_backoff: Some("1ms".to_owned()),
+            max_reattach_attempts: Some(2),
             verbose_logging: None,
         }
     }
@@ -758,6 +777,46 @@ mod tests {
         assert!(matches!(stop, Error::InitError(_)), "{stop:?}");
         let later = source.poll().await.expect_err("later polls keep failing");
         assert_eq!(stop, later);
+    }
+
+    #[tokio::test]
+    async fn given_repeated_receive_failures_when_polling_should_stop_the_source_on_ack() {
+        let failure = || StreamError::Oci {
+            operation: "OCIXStreamOutLCRReceive",
+            code: 3113,
+            message: "end-of-file on communication channel".to_owned(),
+        };
+        let (source, _) = source_with(vec![Err(failure())]).await;
+        source.poll().await.expect_err("first failure is an error");
+        let (stream, _) = ScriptedStream::new(vec![Err(failure())]);
+        *source.session.lock().await = Some(Box::new(stream));
+        let batch = source.poll().await.expect("the limit is reached");
+        assert!(batch.messages.is_empty());
+        let stop = source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the ack stops the source");
+        assert!(matches!(stop, Error::Connection(_)), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn given_stop_without_staged_batch_when_nacked_should_stop_the_source() {
+        let source = OracleSource::new(1, test_config(), None);
+        source.poll().await.expect("an empty batch");
+        let stop = source.on_batch_result(SourceBatchResult::Nack).await;
+        assert!(stop.is_err(), "{stop:?}");
+    }
+
+    #[test]
+    fn given_table_name_over_the_header_limit_when_building_headers_should_keep_the_operation() {
+        let message = StagedMessage {
+            id: 1,
+            table: "A".repeat(300),
+            op: "insert",
+            payload: Vec::new(),
+        };
+        let headers = headers(&message).expect("the operation header");
+        assert_eq!(headers.len(), 1);
     }
 
     #[tokio::test]

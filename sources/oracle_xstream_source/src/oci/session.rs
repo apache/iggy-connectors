@@ -19,10 +19,12 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use secrecy::{ExposeSecret, SecretString};
+
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
-    DateTimeParts, SQLT_TIMESTAMP_TZ, decode_date, decode_scalar, format_timestamp,
-    is_datetime_descriptor,
+    DateTimeParts, SQLT_TIMESTAMP_LTZ, SQLT_TIMESTAMP_TZ, decode_date, decode_scalar,
+    format_timestamp, is_datetime_descriptor,
 };
 use crate::stream::{
     Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value,
@@ -67,7 +69,7 @@ const COMMAND_DELETE: &str = "DELETE";
 pub struct ConnectParams {
     pub connect_string: String,
     pub username: String,
-    pub password: String,
+    pub password: SecretString,
     pub outbound_server: String,
 }
 
@@ -207,8 +209,8 @@ impl Session {
             self.server_attached = true;
             self.set_service_attr(self.server, ATTR_SERVER, "OCIAttrSet server")?;
             for (kind, text) in [
-                (ATTR_USERNAME, &params.username),
-                (ATTR_PASSWORD, &params.password),
+                (ATTR_USERNAME, params.username.as_str()),
+                (ATTR_PASSWORD, params.password.expose_secret()),
             ] {
                 let rc = (client.attr_set)(
                     self.user,
@@ -438,6 +440,9 @@ impl Session {
         }
         let dtype = buffers.dtypes[index];
         let data = buffers.values[index];
+        if dtype == SQLT_TIMESTAMP_LTZ {
+            return Value::Unsupported;
+        }
         if is_datetime_descriptor(dtype) {
             return self.datetime_value(dtype, data);
         }
@@ -636,7 +641,10 @@ impl LcrStream for Session {
             COMMAND_INSERT | COMMAND_UPDATE | COMMAND_DELETE => self
                 .row_change(header, lcr, flags & MORE_ROW_DATA != 0)
                 .map(Received::Row),
-            other => Err(StreamError::Protocol(format!("row LCR command {other:?}"))),
+            other => Ok(Received::UnsupportedCommand {
+                table: format!("{}.{}", header.owner, header.object),
+                command: other.to_owned(),
+            }),
         }
     }
 

@@ -27,6 +27,7 @@ const DEFAULT_POLL_BUDGET: Duration = Duration::from_millis(500);
 const DEFAULT_REATTACH_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BATCH_EVENTS: usize = 1000;
 const DEFAULT_MAX_REATTACH_ATTEMPTS: u32 = 5;
+const SCHEMA_WILDCARD: &str = "*";
 /// Oracle's documented limit for an XStream server name.
 const MAX_SERVER_NAME_BYTES: usize = 30;
 
@@ -76,15 +77,24 @@ impl OracleSourceConfig {
         if max_batch_events == 0 {
             return Err(invalid("max_batch_events must be greater than zero"));
         }
+        if let Some(tables) = &self.tables {
+            tables
+                .iter()
+                .try_for_each(|entry| validate_table_entry(entry))?;
+        }
         let max_reattach_attempts = self
             .max_reattach_attempts
             .unwrap_or(DEFAULT_MAX_REATTACH_ATTEMPTS);
         if max_reattach_attempts == 0 {
             return Err(invalid("max_reattach_attempts must be greater than zero"));
         }
+        let poll_budget = duration(&self.poll_budget, "poll_budget", DEFAULT_POLL_BUDGET)?;
+        if poll_budget.is_zero() {
+            return Err(invalid("poll_budget must be greater than zero"));
+        }
         Ok(Settings {
             poll_interval: duration(&self.poll_interval, "poll_interval", DEFAULT_POLL_INTERVAL)?,
-            poll_budget: duration(&self.poll_budget, "poll_budget", DEFAULT_POLL_BUDGET)?,
+            poll_budget,
             max_batch_events,
             reattach_backoff: duration(
                 &self.reattach_backoff,
@@ -103,6 +113,24 @@ fn duration(raw: &Option<String>, name: &str, default: Duration) -> Result<Durat
         Some(text) => humantime::Duration::from_str(text)
             .map(Duration::from)
             .map_err(|error| invalid(&format!("{name} {text:?}: {error}"))),
+    }
+}
+
+/// An entry that matches no `OWNER.TABLE` would skip its rows silently while the checkpoint moves past them.
+fn validate_table_entry(entry: &str) -> Result<(), Error> {
+    let valid = entry == entry.trim()
+        && entry.split_once('.').is_some_and(|(owner, name)| {
+            !owner.is_empty()
+                && !owner.contains(SCHEMA_WILDCARD)
+                && !name.is_empty()
+                && (name == SCHEMA_WILDCARD || !name.contains(SCHEMA_WILDCARD))
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(&format!(
+            "tables entry {entry:?} must be OWNER.TABLE or OWNER.*"
+        )))
     }
 }
 
@@ -156,8 +184,22 @@ mod tests {
     }
 
     #[test]
+    fn given_malformed_table_entries_when_building_settings_should_reject_each() {
+        for entry in [
+            " APP.T", "APP.T ", ".T", "APP.", "*", "APP.T*", "AP*.T", "APP",
+        ] {
+            let mut config = config();
+            config.tables = Some(vec![entry.to_owned()]);
+            assert!(config.settings().is_err(), "{entry:?} must be rejected");
+        }
+        let mut config = config();
+        config.tables = Some(vec!["APP.T".to_owned(), "app.*".to_owned()]);
+        config.settings().expect("valid entries");
+    }
+
+    #[test]
     fn given_invalid_values_when_building_settings_should_name_the_field() {
-        let cases: [(&str, Mutation); 7] = [
+        let cases: [(&str, Mutation); 9] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
             ("username", |c| c.username.clear()),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
@@ -167,6 +209,8 @@ mod tests {
                 c.max_reattach_attempts = Some(0)
             }),
             ("poll_budget", |c| c.poll_budget = Some("soon".to_owned())),
+            ("poll_budget", |c| c.poll_budget = Some("0s".to_owned())),
+            ("tables", |c| c.tables = Some(vec!["ORDERS".to_owned()])),
         ];
         for (field, mutate) in cases {
             let mut config = config();

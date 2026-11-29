@@ -100,7 +100,8 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
         for message in &batch.messages {
             assert!(
                 !ids.contains(&message.id.expect("message id")),
-                "an acknowledged change was delivered again"
+                "an acknowledged change was delivered again: {}",
+                String::from_utf8_lossy(&message.payload)
             );
         }
         restarted

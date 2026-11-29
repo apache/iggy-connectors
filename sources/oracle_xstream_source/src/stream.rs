@@ -103,6 +103,11 @@ pub enum Received {
         position: Vec<u8>,
     },
     Ddl(DdlChange),
+    /// A row LCR whose command the connector does not decode, such as `LOB WRITE`.
+    UnsupportedCommand {
+        table: String,
+        command: String,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -115,7 +120,7 @@ pub enum StreamError {
         code: i32,
         message: String,
     },
-    #[error("unexpected LCR: {0}")]
+    #[error("protocol error: {0}")]
     Protocol(String),
 }
 
@@ -159,16 +164,17 @@ pub struct Drained {
     pub changes: Vec<Change>,
     /// Position of the last commit LCR seen. Rows after it belong to a transaction still in progress.
     pub last_commit: Option<Vec<u8>>,
-    /// Set when a forwarded row has a column the connector cannot decode. `changes` then ends at `last_commit`, so
-    /// the commits read before the row can still be delivered and acknowledged.
-    pub blocked: Option<UnsupportedColumn>,
+    /// Set when a forwarded row has a column or a command the connector cannot decode. `changes` then ends at
+    /// `last_commit`, so the commits read before the row can still be delivered and acknowledged.
+    pub blocked: Option<Unsupported>,
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
-#[error("unsupported column type in {table}.{column}")]
-pub struct UnsupportedColumn {
-    pub table: String,
-    pub column: String,
+pub enum Unsupported {
+    #[error("unsupported column type in {table}.{column}")]
+    Column { table: String, column: String },
+    #[error("unsupported row command {command} on {table}")]
+    Command { table: String, command: String },
 }
 
 /// DDL that changes neither the shape of a row nor which rows exist. Anything else, including statements not in
@@ -207,10 +213,14 @@ impl TableFilter {
     }
 }
 
-/// Reads LCRs until the batch is full, the time budget is spent, the stream is idle, or a row has an unsupported
-/// column. A batch that ends mid-transaction, whatever the reason, keeps its `last_commit` at the previous commit, so
-/// acknowledging it never moves the processed low position into the open transaction. Skipped records count against
-/// the time budget only, so a long excluded transaction cannot hold earlier commits back.
+/// Reads LCRs until the batch is full, the stream is idle, a row has an unsupported column, or the time budget is
+/// spent. The budget starts before the first receive, which can block, so it only ends a batch between transactions or
+/// while records are being skipped: forwarded rows of an open transaction are read through to their commit, and
+/// `max_events` bounds that. Skipped records do not count toward `max_events`, so the deadline is what stops a long
+/// excluded transaction from holding earlier commits back. A batch that ends mid-transaction keeps its `last_commit` at
+/// the previous commit, so acknowledging it never moves the processed low position into the open transaction. Every row and DDL record
+/// takes an ordinal, forwarded or not, so message ids do not change when `tables` changes between a delivery and its
+/// replay.
 pub fn drain_batch(
     stream: &mut dyn LcrStream,
     limits: Limits,
@@ -218,12 +228,22 @@ pub fn drain_batch(
 ) -> Result<Drained, StreamError> {
     let deadline = Instant::now() + limits.budget;
     let mut drained = Drained::default();
+    let mut transaction_open = false;
     let mut committed = 0;
-    while drained.changes.len() < limits.max_events && Instant::now() < deadline {
+    while drained.changes.len() < limits.max_events
+        && (transaction_open || Instant::now() < deadline)
+    {
         match stream.receive()? {
             Received::Idle => break,
             Received::Row(mut row) => {
+                transaction_open = true;
+                let ordinal = stream.next_ordinal();
+                row.ordinal = *ordinal;
+                *ordinal += 1;
                 if !filter.allows(&row.table) {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(unsupported) = unsupported_column(&row) {
@@ -231,23 +251,33 @@ pub fn drain_batch(
                     drained.blocked = Some(unsupported);
                     break;
                 }
-                let ordinal = stream.next_ordinal();
-                row.ordinal = *ordinal;
-                *ordinal += 1;
                 drained.changes.push(Change::Row(row));
             }
+            Received::UnsupportedCommand { table, command } => {
+                if !filter.allows(&table) {
+                    continue;
+                }
+                drained.changes.truncate(committed);
+                drained.blocked = Some(Unsupported::Command { table, command });
+                break;
+            }
             Received::Commit { position } => {
+                transaction_open = false;
                 *stream.next_ordinal() = 0;
                 drained.last_commit = Some(position);
                 committed = drained.changes.len();
             }
             Received::Ddl(mut ddl) => {
-                if !filter.allows(&ddl.table) || HARMLESS_DDL.contains(&ddl.command.as_str()) {
-                    continue;
-                }
+                transaction_open = true;
                 let ordinal = stream.next_ordinal();
                 ddl.ordinal = *ordinal;
                 *ordinal += 1;
+                if !filter.allows(&ddl.table) || HARMLESS_DDL.contains(&ddl.command.as_str()) {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    continue;
+                }
                 drained.changes.push(Change::Ddl(ddl));
             }
         }
@@ -255,12 +285,12 @@ pub fn drain_batch(
     Ok(drained)
 }
 
-fn unsupported_column(row: &RowChange) -> Option<UnsupportedColumn> {
+fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
     row.old
         .iter()
         .chain(&row.new)
         .find(|column| column.value == Value::Unsupported)
-        .map(|column| UnsupportedColumn {
+        .map(|column| Unsupported::Column {
             table: row.table.clone(),
             column: column.name.clone(),
         })
@@ -577,7 +607,7 @@ mod tests {
         let drained = drain(vec![row], 100, &TableFilter::default()).expect("drain");
         assert_eq!(
             drained.blocked,
-            Some(UnsupportedColumn {
+            Some(Unsupported::Column {
                 table: "APP.DOCS".to_owned(),
                 column: "BODY".to_owned(),
             })
@@ -622,6 +652,70 @@ mod tests {
         let second = drain_batch(&mut stream, short, &filter).expect("second drain");
         let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));
+    }
+
+    #[test]
+    fn given_filter_change_when_replaying_a_transaction_should_keep_ordinals() {
+        let script = || {
+            vec![
+                insert("APP.A", "1.1.1", 1),
+                insert("APP.B", "1.1.1", 2),
+                commit(5),
+            ]
+        };
+        let ordinal_of_b = |filter: &TableFilter| {
+            let drained = drain(script(), 100, filter).expect("drain");
+            drained
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    Change::Row(row) if row.table == "APP.B" => Some(row.ordinal),
+                    _ => None,
+                })
+                .expect("a row of APP.B")
+        };
+        let everything = TableFilter::default();
+        let only_b = TableFilter::new(&["APP.B".to_owned()]);
+        assert_eq!(ordinal_of_b(&everything), ordinal_of_b(&only_b));
+    }
+
+    #[test]
+    fn given_unsupported_command_when_draining_should_block_unless_the_table_is_excluded() {
+        let command = || Received::UnsupportedCommand {
+            table: "APP.DOCS".to_owned(),
+            command: "LOB WRITE".to_owned(),
+        };
+        let script = vec![insert("APP.T", "1.1.1", 1), commit(7), command()];
+        let drained = drain(script.clone(), 100, &TableFilter::default()).expect("drain");
+        assert_eq!(drained.changes.len(), 1);
+        assert_eq!(
+            drained.blocked,
+            Some(Unsupported::Command {
+                table: "APP.DOCS".to_owned(),
+                command: "LOB WRITE".to_owned(),
+            })
+        );
+        let only_t = TableFilter::new(&["APP.T".to_owned()]);
+        let drained = drain(script, 100, &only_t).expect("drain");
+        assert_eq!(drained.blocked, None);
+    }
+
+    #[test]
+    fn given_forwarded_transaction_when_budget_expires_should_read_through_the_commit() {
+        let script = vec![
+            insert("APP.T", "1.1.1", 1),
+            insert("APP.T", "1.1.1", 2),
+            commit(4),
+        ];
+        let (stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
+        let mut stream = stream.with_receive_delay(Duration::from_millis(20));
+        let short = Limits {
+            max_events: 100,
+            budget: Duration::from_millis(10),
+        };
+        let drained = drain_batch(&mut stream, short, &TableFilter::default()).expect("drain");
+        assert_eq!(drained.changes.len(), 2);
+        assert_eq!(drained.last_commit, Some(vec![4]));
     }
 
     #[test]

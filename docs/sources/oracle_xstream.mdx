@@ -66,8 +66,8 @@ tables = ["APP.ORDERS"]
 | `poll_interval` | string | `100ms` | Pause before each poll |
 | `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. An idle receive blocks for 1 to 2 seconds regardless |
 | `max_batch_events` | u32 | `1000` | Changes (rows and schema changes) per batch |
-| `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session (`ORA-26812`) or an unreachable database |
-| `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up, or on any other attach error such as a wrong password, the connector stops. A receive that fails this many times in a row stops it too |
+| `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
+| `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
 | `verbose_logging` | bool | `false` | Log every batch |
 
 ## Messages

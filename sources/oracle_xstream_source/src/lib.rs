@@ -47,11 +47,6 @@ source_connector!(OracleSource);
 const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
-/// ORA codes that mean the database or the network is not reachable yet, so a later attempt can succeed.
-const TRANSIENT_ORA_CODES: [i32; 11] = [
-    1033, 1034, 3113, 3114, 3135, 12170, 12514, 12528, 12537, 12541, 12571,
-];
-
 type BoxedStream = Box<dyn LcrStream>;
 
 pub struct OracleSource {
@@ -151,7 +146,9 @@ impl OracleSource {
     }
 
     /// A saved position below the server's processed low position is retried once from the server's own start.
-    /// Stale sessions and unreachable databases are retried with a backoff.
+    /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
+    /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
+    /// account.
     async fn connect(&self) -> Result<BoxedStream, Error> {
         let settings = self.settings()?;
         let (Some(client), Some(params)) = (&self.client, &self.params) else {
@@ -179,11 +176,7 @@ impl OracleSource {
                 position = None;
                 continue;
             }
-            let transient = error.is_stale_session()
-                || error
-                    .ora_code()
-                    .is_some_and(|code| TRANSIENT_ORA_CODES.contains(&code));
-            if transient && attempt < settings.max_reattach_attempts {
+            if !error.is_login_rejected() && attempt < settings.max_reattach_attempts {
                 warn!(
                     "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
                     self.id, settings.reattach_backoff

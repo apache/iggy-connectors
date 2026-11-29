@@ -24,6 +24,7 @@ pub mod influxdb;
 pub mod influxdb_v3;
 pub mod postgres;
 pub mod random_source_liveness;
+pub mod source_benchmark;
 
 use iggy_common::IggyTimestamp;
 use serde::{Deserialize, Serialize};

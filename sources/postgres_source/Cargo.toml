@@ -38,6 +38,7 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Placeholder feature for future CDC using Supabase's ETL framework
 cdc_pg_replicate = []
+benchmark = []
 
 [dependencies]
 async-trait = { workspace = true }
@@ -58,6 +59,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ctor = { workspace = true }
+criterion = { workspace = true }
 dtor = { workspace = true }
 iggy = { workspace = true }
 iggy_connector_sdk = { workspace = true, features = ["api"] }
@@ -67,6 +69,11 @@ reqwest = { workspace = true, features = ["http2", "json"] }
 rmp-serde = { workspace = true }
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "postgres_source"
+harness = false
+required-features = ["benchmark"]
 
 [lints]
 workspace = true

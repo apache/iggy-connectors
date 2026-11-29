@@ -31,6 +31,7 @@ integration = { workspace = true }
 reqwest = { workspace = true, features = ["http2", "json"] }
 reqwest-middleware = { workspace = true }
 reqwest-retry = { workspace = true }
+criterion = { workspace = true }
 rust-s3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

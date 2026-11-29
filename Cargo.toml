@@ -70,6 +70,7 @@ byte-unit = { version = "5.2.6", default-features = false, features = ["serde", 
 bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
+criterion = "0.5"
 # The apache/iggy crates at the core pin. scripts/bump-core-pin.sh moves the
 # pin, and scripts/ci/lib/core-pin.sh reads each entry as one line. The blank
 # line below ends the group, and `cargo sort --grouped` keeps it in place.

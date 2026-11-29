@@ -588,3 +588,22 @@ field = "data"
 
 **Option B - bypass the envelope** by configuring the source with `payload_column` and
 `payload_format = "json_direct"` to emit raw JSONB directly (see Payload Column Extraction above).
+
+## Benchmarking
+
+Run the conversion benchmarks from the repository root:
+
+```bash
+cargo bench -p iggy_connector_postgres_source --bench postgres_source
+```
+
+The benchmark uses pre-generated rows (flat, nested, wide, large values) and batch sizes 1K, 10K and 100K. It measures the connector's row-to-message conversion path, including JSON envelope construction, payload extraction and metadata; no live PostgreSQL or Iggy is needed. Criterion reports throughput, and the final output includes a markdown table with records/s, MB/s, p50 and p99 per batch.
+
+### Adding another source
+
+To add a source benchmark, create a bench file under `sources/<source>/benches/` that:
+- Generates `SourceRow` fixtures for the four shapes.
+- Calls the source's `benchmark::convert_row_to_produced_message` (enabled by the source's `benchmark` feature).
+- Uses `iggy_connector_testing::source_benchmark::bench_source_group` for reporting.
+
+Then add the `benchmark` feature, the `[[bench]]` target and the `criterion` dev-dependency to the source's `Cargo.toml`, following `postgres_source` as the example.

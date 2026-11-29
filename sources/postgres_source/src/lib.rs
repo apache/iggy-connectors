@@ -40,6 +40,9 @@ use uuid::Uuid;
 
 source_connector!(PostgresSource);
 
+#[cfg(feature = "benchmark")]
+pub mod benchmark;
+
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
 const ACK_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1471,39 +1474,15 @@ impl PostgresSource {
             )));
         }
 
-        let payload = if let Some(bytes) = extracted_payload {
-            bytes
-        } else {
-            let record = if config.include_metadata {
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(data),
-                    old_data: None,
-                }
-            } else {
-                let mut simple_record = serde_json::Map::new();
-                simple_record.insert("data".to_string(), serde_json::Value::Object(data));
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(simple_record),
-                    old_data: None,
-                }
-            };
-            serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?
-        };
-
-        let message = ProducedMessage {
-            id: Some(Uuid::new_v4().as_u128()),
-            headers: None,
-            checksum: None,
-            timestamp: Some(Utc::now().timestamp_millis() as u64),
-            origin_timestamp: Some(Utc::now().timestamp_millis() as u64),
-            payload,
-        };
+        let now = Utc::now();
+        let message = build_produced_message(
+            config.table,
+            data,
+            extracted_payload,
+            config.payload_format,
+            config.include_metadata,
+            now,
+        )?;
 
         Ok(ProcessedRow {
             message,
@@ -1547,6 +1526,49 @@ impl PostgresSource {
             }
         }
     }
+}
+
+fn build_produced_message(
+    table_name: &str,
+    data: serde_json::Map<String, serde_json::Value>,
+    extracted_payload: Option<Vec<u8>>,
+    payload_format: PayloadFormat,
+    include_metadata: bool,
+    now: DateTime<Utc>,
+) -> Result<ProducedMessage, Error> {
+    let payload = if let Some(bytes) = extracted_payload {
+        bytes
+    } else {
+        let record = if include_metadata {
+            DatabaseRecord {
+                table_name: table_name.to_string(),
+                operation_type: "SELECT".to_string(),
+                timestamp: now,
+                data: serde_json::Value::Object(data),
+                old_data: None,
+            }
+        } else {
+            let mut simple_record = serde_json::Map::new();
+            simple_record.insert("data".to_string(), serde_json::Value::Object(data));
+            DatabaseRecord {
+                table_name: table_name.to_string(),
+                operation_type: "SELECT".to_string(),
+                timestamp: now,
+                data: serde_json::Value::Object(simple_record),
+                old_data: None,
+            }
+        };
+        serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?
+    };
+
+    Ok(ProducedMessage {
+        id: Some(Uuid::new_v4().as_u128()),
+        headers: None,
+        checksum: None,
+        timestamp: Some(now.timestamp_millis() as u64),
+        origin_timestamp: Some(now.timestamp_millis() as u64),
+        payload,
+    })
 }
 
 fn extract_column_value(

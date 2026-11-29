@@ -54,7 +54,6 @@ pub struct OracleSource {
     config: OracleSourceConfig,
     settings: Result<Settings, Error>,
     filter: Arc<TableFilter>,
-    restored: Option<State>,
     state: Mutex<State>,
     staged: Mutex<Option<Staged>>,
     session: Mutex<Option<BoxedStream>>,
@@ -106,8 +105,7 @@ impl OracleSource {
             id,
             settings: config.settings(),
             filter: Arc::new(TableFilter::new(config.tables.as_deref().unwrap_or(&[]))),
-            state: Mutex::new(restored.clone().unwrap_or(fresh)),
-            restored,
+            state: Mutex::new(restored.unwrap_or(fresh)),
             config,
             staged: Mutex::new(None),
             session: Mutex::new(None),
@@ -123,20 +121,19 @@ impl OracleSource {
         self.settings.as_ref().map_err(Clone::clone)
     }
 
-    fn validate_restored_state(&self) -> Result<(), Error> {
-        let Some(restored) = &self.restored else {
-            return Ok(());
-        };
-        if restored.version != STATE_VERSION {
+    /// A fresh state always passes, so only a restored one can fail.
+    fn validate_state(&mut self) -> Result<(), Error> {
+        let state = self.state.get_mut();
+        if state.version != STATE_VERSION {
             return Err(Error::InitError(format!(
                 "saved state has version {}, this connector reads version {STATE_VERSION}",
-                restored.version
+                state.version
             )));
         }
-        if restored.server_name != self.config.outbound_server {
+        if state.server_name != self.config.outbound_server {
             return Err(Error::InitError(format!(
                 "saved state belongs to outbound server {}, but {} is configured",
-                restored.server_name, self.config.outbound_server
+                state.server_name, self.config.outbound_server
             )));
         }
         Ok(())
@@ -265,7 +262,7 @@ impl Staged {
 impl Source for OracleSource {
     async fn open(&mut self) -> Result<(), Error> {
         self.settings()?;
-        self.validate_restored_state()?;
+        self.validate_state()?;
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));

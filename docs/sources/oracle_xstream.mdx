@@ -42,6 +42,7 @@ plugin_config_format = "toml"
 stream = "oracle"
 topic = "changes"
 schema = "json"
+partition_id = 0
 batch_length = 1000
 linger_time = "5ms"
 
@@ -62,12 +63,13 @@ tables = ["APP.ORDERS"]
 | `password` | string | **required** | Secret. Not logged |
 | `outbound_server` | string | **required** | Outbound server name, at most 30 bytes |
 | `oci_library_path` | string | platform default | Path of `libclntsh` |
-| `tables` | list | all captured tables | `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later |
-| `poll_interval` | string | `100ms` | Pause before each poll |
+| `tables` | list | all captured tables | `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Names match without regard to case |
+| `poll_interval` | string | `100ms` | Pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once |
 | `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. An idle receive blocks for 1 to 2 seconds regardless |
-| `max_batch_events` | u32 | `1000` | Changes (rows and schema changes) per batch |
+| `max_batch_events` | usize | `1000` | Changes (rows and schema changes) per batch |
 | `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
 | `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
+| `allow_position_reset` | bool | `false` | When the saved position is below the outbound server's processed low position (`ORA-21560`), stop with an error. When `true`, attach from the server's own position instead, which skips every change in between |
 | `verbose_logging` | bool | `false` | Log every batch |
 
 ## Messages
@@ -100,8 +102,9 @@ Stopping on DDL is not offered, because Oracle replays the DDL record after a re
 - On a negative acknowledgement, the same batch is sent again from memory without detaching from the outbound server.
 - A batch that fills in the middle of a transaction ends there. Its acknowledgement does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
-- If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the connector attaches once more without a position and the outbound server picks its own start. Changes between the two positions are not replayed.
-- A checkpoint written for another outbound server or another version fails the connector at start. Undecodable state starts from the outbound server's own position.
+- If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the changes in between are no longer available. The connector stops, unless `allow_position_reset` is `true`: it then attaches without a position and the outbound server picks its own start. The changes in between are not replayed.
+- The runtime stops a source after 5 consecutive negative acknowledgements (the SDK default). Nothing is lost, because the position only moves on acknowledgement, so a restart replays the unacknowledged transactions.
+- A checkpoint written for another outbound server fails the connector at start, and so does one with the same layout and another version number. A checkpoint with a different layout cannot be decoded, so it counts as undecodable: the connector starts from the outbound server's own position, which replays everything after its processed low position.
 
 ## Limits
 

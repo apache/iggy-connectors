@@ -78,44 +78,57 @@ pub fn decode_number(raw: &[u8]) -> Option<String> {
         (false, Some((&NUMBER_NEGATIVE_TERMINATOR, without))) => without,
         _ => digit_bytes,
     };
-    let pairs: Vec<u32> = digit_bytes
+    if digit_bytes
         .iter()
-        .map(|&byte| {
-            let pair = if positive {
-                i32::from(byte) - NUMBER_POSITIVE_DIGIT_OFFSET
-            } else {
-                NUMBER_NEGATIVE_DIGIT_BASE - i32::from(byte)
-            };
-            u32::try_from(pair).ok().filter(|pair| *pair < 100)
-        })
-        .collect::<Option<_>>()?;
+        .any(|&byte| base100_pair(positive, byte).is_none())
+    {
+        return None;
+    }
+    let mut pairs = digit_bytes
+        .iter()
+        .map(|&byte| base100_pair(positive, byte).unwrap_or(0));
 
-    let mut integer = String::new();
-    let mut fraction = String::new();
+    let mut text = String::with_capacity(digit_bytes.len() * 2 + 3);
+    if !positive {
+        text.push('-');
+    }
     let integer_pairs = usize::try_from(exponent + 1).unwrap_or(0);
+    if integer_pairs == 0 {
+        text.push('0');
+    }
     for index in 0..integer_pairs {
-        let pair = pairs.get(index).copied().unwrap_or(0);
-        if index == 0 {
-            integer.push_str(&pair.to_string());
-        } else {
-            integer.push_str(&format!("{pair:02}"));
-        }
+        push_pair(&mut text, pairs.next().unwrap_or(0), index == 0);
     }
-    if exponent < 0 {
-        let leading_zero_pairs = usize::try_from(-exponent - 1).unwrap_or(0);
-        fraction.push_str(&"00".repeat(leading_zero_pairs));
+    let point = text.len();
+    text.push('.');
+    for _ in 0..usize::try_from(-exponent - 1).unwrap_or(0) {
+        text.push_str("00");
     }
-    for pair in pairs.iter().skip(integer_pairs) {
-        fraction.push_str(&format!("{pair:02}"));
+    for pair in pairs {
+        push_pair(&mut text, pair, false);
     }
-    let fraction = fraction.trim_end_matches('0');
-    let integer = if integer.is_empty() { "0" } else { &integer };
-    let sign = if positive { "" } else { "-" };
-    Some(if fraction.is_empty() {
-        format!("{sign}{integer}")
+    text.truncate(text.trim_end_matches('0').len());
+    if text.len() == point + 1 {
+        text.pop();
+    }
+    Some(text)
+}
+
+fn base100_pair(positive: bool, byte: u8) -> Option<u8> {
+    let pair = if positive {
+        i32::from(byte) - NUMBER_POSITIVE_DIGIT_OFFSET
     } else {
-        format!("{sign}{integer}.{fraction}")
-    })
+        NUMBER_NEGATIVE_DIGIT_BASE - i32::from(byte)
+    };
+    u8::try_from(pair).ok().filter(|pair| *pair < 100)
+}
+
+/// The leading pair of a number has no zero padding, every other pair has two digits.
+fn push_pair(text: &mut String, pair: u8, leading: bool) {
+    if !leading || pair >= 10 {
+        text.push(char::from(b'0' + pair / 10));
+    }
+    text.push(char::from(b'0' + pair % 10));
 }
 
 /// `OCIDate` and the `SQLT_ODT` column layout: i16 year, then month, day, hour, minute, second.

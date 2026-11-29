@@ -46,4 +46,5 @@ poll_budget = "500ms"
 max_batch_events = 1000
 reattach_backoff = "5s"
 max_reattach_attempts = 5
+# allow_position_reset = false   # true resumes from the server's position when the saved one is gone, skipping changes
 verbose_logging = false

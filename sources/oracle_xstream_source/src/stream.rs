@@ -105,7 +105,10 @@ pub enum Received {
         position: Vec<u8>,
     },
     Ddl(DdlChange),
-    /// A row LCR whose command the connector does not decode, such as `LOB WRITE`.
+    /// A row LCR, or an LCR with a command the connector does not decode, for a table that `receive` was told it
+    /// does not want. The columns were not read.
+    Skipped,
+    /// An LCR with a command the connector does not decode, such as `LOB WRITE`, for a wanted table.
     UnsupportedCommand {
         table: String,
         command: String,
@@ -146,7 +149,9 @@ impl StreamError {
 
 /// The seam between the connector and OCI, so tests can replace the database.
 pub trait LcrStream: Send {
-    fn receive(&mut self) -> Result<Received, StreamError>;
+    /// `wanted` takes `OWNER.TABLE`. A row for an unwanted table comes back as [`Received::Skipped`] before its
+    /// columns are decoded, because decoding is most of the cost of a row.
+    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
     /// Ordinal of the next change in the transaction being read. It lives with the attachment, not with a batch:
     /// a batch can end mid-transaction, and a new attach replays that transaction from its start.
@@ -236,19 +241,18 @@ pub fn drain_batch(
     while drained.changes.len() < limits.max_events
         && (transaction_open || Instant::now() < deadline)
     {
-        match stream.receive()? {
+        match stream.receive(&|table| filter.allows(table))? {
             Received::Idle => break,
+            Received::Skipped => {
+                transaction_open = true;
+                take_ordinal(stream);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
             Received::Row(mut row) => {
                 transaction_open = true;
-                let ordinal = stream.next_ordinal();
-                row.ordinal = *ordinal;
-                *ordinal += 1;
-                if !filter.allows(&row.table) {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    continue;
-                }
+                row.ordinal = take_ordinal(stream);
                 if let Some(unsupported) = unsupported_column(&row) {
                     drained.changes.truncate(committed);
                     drained.blocked = Some(unsupported);
@@ -257,9 +261,6 @@ pub fn drain_batch(
                 drained.changes.push(Change::Row(row));
             }
             Received::UnsupportedCommand { table, command } => {
-                if !filter.allows(&table) {
-                    continue;
-                }
                 drained.changes.truncate(committed);
                 drained.blocked = Some(Unsupported::Command { table, command });
                 break;
@@ -272,9 +273,7 @@ pub fn drain_batch(
             }
             Received::Ddl(mut ddl) => {
                 transaction_open = true;
-                let ordinal = stream.next_ordinal();
-                ddl.ordinal = *ordinal;
-                *ordinal += 1;
+                ddl.ordinal = take_ordinal(stream);
                 if !filter.allows(&ddl.table) || HARMLESS_DDL.contains(&ddl.command.as_str()) {
                     if Instant::now() >= deadline {
                         break;
@@ -286,6 +285,13 @@ pub fn drain_batch(
         }
     }
     Ok(drained)
+}
+
+fn take_ordinal(stream: &mut dyn LcrStream) -> u32 {
+    let ordinal = stream.next_ordinal();
+    let taken = *ordinal;
+    *ordinal += 1;
+    taken
 }
 
 fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
@@ -302,6 +308,7 @@ fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -314,6 +321,7 @@ pub(crate) mod testing {
         processed: ProcessedPositions,
         next_ordinal: u32,
         receive_delay: Duration,
+        detached: Arc<AtomicBool>,
     }
 
     impl ScriptedStream {
@@ -324,8 +332,13 @@ pub(crate) mod testing {
                 processed: Arc::clone(&processed),
                 next_ordinal: 0,
                 receive_delay: Duration::ZERO,
+                detached: Arc::default(),
             };
             (stream, processed)
+        }
+
+        pub fn detached(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.detached)
         }
 
         pub fn with_receive_delay(mut self, delay: Duration) -> Self {
@@ -335,9 +348,15 @@ pub(crate) mod testing {
     }
 
     impl LcrStream for ScriptedStream {
-        fn receive(&mut self) -> Result<Received, StreamError> {
+        fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
             std::thread::sleep(self.receive_delay);
-            self.script.pop_front().unwrap_or(Ok(Received::Idle))
+            match self.script.pop_front().unwrap_or(Ok(Received::Idle)) {
+                Ok(Received::Row(row)) if !wanted(&row.table) => Ok(Received::Skipped),
+                Ok(Received::UnsupportedCommand { table, .. }) if !wanted(&table) => {
+                    Ok(Received::Skipped)
+                }
+                received => received,
+            }
         }
 
         fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError> {
@@ -350,6 +369,7 @@ pub(crate) mod testing {
         }
 
         fn detach(&mut self) -> Result<(), StreamError> {
+            self.detached.store(true, Ordering::SeqCst);
             Ok(())
         }
     }

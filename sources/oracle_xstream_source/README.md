@@ -19,13 +19,13 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
-- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Absent or empty forwards every table the outbound server captures.
-- `poll_interval`: pause before each poll. Defaults to `"100ms"`.
+- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Names match without regard to case. Absent or empty forwards every table the outbound server captures.
+- `poll_interval`: pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once. Defaults to `"100ms"`.
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for 1 to 2 seconds regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it the same way.
-- `verbose_logging`: log every batch.
+- `allow_position_reset`: defaults to `false`. When the saved position is below the outbound server's processed low position (`ORA-21560`), the connector stops with an error. Set it to `true` to attach from the server's own position instead, which skips every change in between.
 
 ```toml
 [plugin_config]
@@ -78,11 +78,12 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 - The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids, also when `tables` has changed in between.
 - A batch that fills in the middle of a transaction ends there. Acknowledging it does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
-- If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the connector attaches once more without a position, so the outbound server picks its own start. Changes between the two positions are not replayed.
+- If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the changes in between are no longer available. The connector stops, unless `allow_position_reset` is `true`: it then attaches without a position, the outbound server picks its own start, and the changes in between are not replayed.
+- The runtime stops a source after 5 consecutive negative acknowledgements (the SDK default). Nothing is lost, because the position only moves on acknowledgement, so a restart replays the unacknowledged transactions.
 
 ## State
 
-The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit and a counter. A checkpoint written for another outbound server or another version fails `open`. Undecodable state starts from the outbound server's own position.
+The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit and a counter. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint with a different layout cannot be decoded, so it counts as undecodable: the connector starts from the outbound server's own position, which replays everything after its processed low position.
 
 ## Limits
 

@@ -17,8 +17,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use iggy_connector_sdk::Error;
-use serde_json::{Map, Number, Value as Json, json};
+use serde_json::{Map, Number, Value as Json};
 
 use crate::stream::{Change, Column, DdlChange, Operation, RowChange, Value};
 
@@ -45,83 +44,83 @@ pub fn message_id(transaction_id: &str, ordinal: u32) -> u128 {
     u128::from_be_bytes(id)
 }
 
-pub fn build_message(change: &Change) -> Result<StagedMessage, Error> {
+pub fn build_message(change: Change) -> StagedMessage {
     match change {
         Change::Row(row) => build_row_message(row),
         Change::Ddl(ddl) => build_ddl_message(ddl),
     }
 }
 
-fn build_row_message(row: &RowChange) -> Result<StagedMessage, Error> {
-    let before = match row.operation {
-        Operation::Insert => Json::Null,
-        Operation::Update | Operation::Delete => columns_to_json(&row.old),
+fn build_row_message(row: RowChange) -> StagedMessage {
+    let id = message_id(&row.transaction_id, row.ordinal);
+    let op = row.operation.as_str();
+    let (before, after) = match row.operation {
+        Operation::Insert => (Json::Null, columns_to_json(row.new)),
+        Operation::Update => (columns_to_json(row.old), columns_to_json(row.new)),
+        Operation::Delete => (columns_to_json(row.old), Json::Null),
     };
-    let after = match row.operation {
-        Operation::Delete => Json::Null,
-        Operation::Insert | Operation::Update => columns_to_json(&row.new),
-    };
-    let event = json!({
-        "table": row.table,
-        "op": row.operation.as_str(),
-        "position": hex::encode_upper(&row.position),
-        "xid": row.transaction_id,
-        "source_time": row.source_time,
-        "before": before,
-        "after": after,
-    });
-    staged(
-        message_id(&row.transaction_id, row.ordinal),
-        &row.table,
-        row.operation.as_str(),
-        &event,
-    )
+    let table = row.table.clone();
+    let mut event = Map::new();
+    event.insert("table".to_owned(), Json::String(row.table));
+    event.insert("op".to_owned(), Json::String(op.to_owned()));
+    event.insert(
+        "position".to_owned(),
+        Json::String(hex::encode_upper(&row.position)),
+    );
+    event.insert("xid".to_owned(), Json::String(row.transaction_id));
+    event.insert("source_time".to_owned(), source_time(row.source_time));
+    event.insert("before".to_owned(), before);
+    event.insert("after".to_owned(), after);
+    staged(id, table, op, event)
 }
 
 /// Shares the transaction's ordinals with the rows, so a consumer sees the new shape exactly where it applies.
-fn build_ddl_message(ddl: &DdlChange) -> Result<StagedMessage, Error> {
-    let event = json!({
-        "table": ddl.table,
-        "op": OP_DDL,
-        "command": ddl.command,
-        "statement": ddl.statement,
-        "position": hex::encode_upper(&ddl.position),
-        "xid": ddl.transaction_id,
-        "source_time": ddl.source_time,
-    });
-    staged(
-        message_id(&ddl.transaction_id, ddl.ordinal),
-        &ddl.table,
-        OP_DDL,
-        &event,
+fn build_ddl_message(ddl: DdlChange) -> StagedMessage {
+    let id = message_id(&ddl.transaction_id, ddl.ordinal);
+    let table = ddl.table.clone();
+    let mut event = Map::new();
+    event.insert("table".to_owned(), Json::String(ddl.table));
+    event.insert("op".to_owned(), Json::String(OP_DDL.to_owned()));
+    event.insert("command".to_owned(), Json::String(ddl.command));
+    event.insert("statement".to_owned(), Json::String(ddl.statement));
+    event.insert(
+        "position".to_owned(),
+        Json::String(hex::encode_upper(&ddl.position)),
+    );
+    event.insert("xid".to_owned(), Json::String(ddl.transaction_id));
+    event.insert("source_time".to_owned(), source_time(ddl.source_time));
+    staged(id, table, OP_DDL, event)
+}
+
+fn source_time(time: Option<String>) -> Json {
+    time.map_or(Json::Null, Json::String)
+}
+
+/// A JSON value always serializes, so building the payload cannot fail.
+fn staged(id: u128, table: String, op: &'static str, event: Map<String, Json>) -> StagedMessage {
+    StagedMessage {
+        id,
+        table,
+        op,
+        payload: Json::Object(event).to_string().into_bytes(),
+    }
+}
+
+fn columns_to_json(columns: Vec<Column>) -> Json {
+    Json::Object(
+        columns
+            .into_iter()
+            .map(|column| (column.name, value_to_json(column.value)))
+            .collect(),
     )
 }
 
-fn staged(id: u128, table: &str, op: &'static str, event: &Json) -> Result<StagedMessage, Error> {
-    let payload = serde_json::to_vec(event)
-        .map_err(|error| Error::Serialization(format!("event serialize: {error}")))?;
-    Ok(StagedMessage {
-        id,
-        table: table.to_owned(),
-        op,
-        payload,
-    })
-}
-
-fn columns_to_json(columns: &[Column]) -> Json {
-    let map: Map<String, Json> = columns
-        .iter()
-        .map(|column| (column.name.clone(), value_to_json(&column.value)))
-        .collect();
-    Json::Object(map)
-}
-
-fn value_to_json(value: &Value) -> Json {
+fn value_to_json(value: Value) -> Json {
     match value {
         Value::Null | Value::Unsupported => Json::Null,
-        Value::Text(text) | Value::Timestamp(text) => Json::String(text.clone()),
+        Value::Text(text) | Value::Timestamp(text) => Json::String(text),
         Value::Number(text) => number_to_json(text),
-        Value::Float(number) => Number::from_f64(*number)
+        Value::Float(number) => Number::from_f64(number)
             .map(Json::Number)
             .unwrap_or_else(|| Json::String(number.to_string())),
         Value::Binary(bytes) => Json::String(STANDARD.encode(bytes)),
@@ -129,15 +128,15 @@ fn value_to_json(value: &Value) -> Json {
 }
 
 /// A JSON number only when it round-trips exactly, so a 38 digit `NUMBER` is not silently rounded.
-fn number_to_json(text: &str) -> Json {
+fn number_to_json(text: String) -> Json {
     if let Ok(integer) = text.parse::<i64>() {
         return Json::Number(integer.into());
     }
     match text.parse::<f64>() {
-        Ok(number) if number.to_string() == text => Number::from_f64(number)
-            .map(Json::Number)
-            .unwrap_or_else(|| Json::String(text.to_owned())),
-        _ => Json::String(text.to_owned()),
+        Ok(number) if number.to_string() == text => {
+            Number::from_f64(number).map_or(Json::String(text), Json::Number)
+        }
+        _ => Json::String(text),
     }
 }
 
@@ -145,6 +144,7 @@ fn number_to_json(text: &str) -> Json {
 mod tests {
     use super::*;
     use crate::stream::testing::column;
+    use serde_json::json;
 
     fn update_row() -> RowChange {
         RowChange {
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn given_update_row_when_building_should_carry_before_after_and_position() {
-        let message = build_message(&Change::Row(update_row())).expect("message");
+        let message = build_message(Change::Row(update_row()));
         let event: Json = serde_json::from_slice(&message.payload).expect("json");
         assert_eq!(event["table"], "APP.ORDERS");
         assert_eq!(event["op"], "update");
@@ -190,21 +190,13 @@ mod tests {
     fn given_insert_and_delete_when_building_should_leave_the_missing_side_null() {
         let mut row = update_row();
         row.operation = Operation::Insert;
-        let insert: Json = serde_json::from_slice(
-            &build_message(&Change::Row(row.clone()))
-                .expect("message")
-                .payload,
-        )
-        .expect("json");
+        let insert: Json =
+            serde_json::from_slice(&build_message(Change::Row(row.clone())).payload).expect("json");
         assert!(insert["before"].is_null());
         assert!(!insert["after"].is_null());
         row.operation = Operation::Delete;
-        let delete: Json = serde_json::from_slice(
-            &build_message(&Change::Row(row.clone()))
-                .expect("message")
-                .payload,
-        )
-        .expect("json");
+        let delete: Json =
+            serde_json::from_slice(&build_message(Change::Row(row.clone())).payload).expect("json");
         assert!(delete["after"].is_null());
         assert!(!delete["before"].is_null());
     }
@@ -220,7 +212,7 @@ mod tests {
             source_time: None,
             ordinal: 0,
         };
-        let message = build_message(&Change::Ddl(ddl)).expect("message");
+        let message = build_message(Change::Ddl(ddl));
         let event: Json = serde_json::from_slice(&message.payload).expect("json");
         assert_eq!(event["op"], "ddl");
         assert_eq!(event["command"], "ALTER TABLE");
@@ -236,16 +228,16 @@ mod tests {
 
     #[test]
     fn given_oracle_numbers_when_converting_should_never_round() {
-        assert_eq!(number_to_json("42"), json!(42));
-        assert_eq!(number_to_json("-7"), json!(-7));
-        assert_eq!(number_to_json("12.5"), json!(12.5));
-        assert_eq!(number_to_json("0.1"), json!(0.1));
+        assert_eq!(number_to_json("42".to_owned()), json!(42));
+        assert_eq!(number_to_json("-7".to_owned()), json!(-7));
+        assert_eq!(number_to_json("12.5".to_owned()), json!(12.5));
+        assert_eq!(number_to_json("0.1".to_owned()), json!(0.1));
         assert_eq!(
-            number_to_json("123456789012345678901234567890"),
+            number_to_json("123456789012345678901234567890".to_owned()),
             json!("123456789012345678901234567890")
         );
         assert_eq!(
-            number_to_json("0.1234567890123456789"),
+            number_to_json("0.1234567890123456789".to_owned()),
             json!("0.1234567890123456789")
         );
     }
@@ -253,11 +245,11 @@ mod tests {
     #[test]
     fn given_binary_and_float_when_converting_should_use_base64_and_number() {
         assert_eq!(
-            value_to_json(&Value::Binary(vec![0xde, 0xad, 0xbe, 0xef])),
+            value_to_json(Value::Binary(vec![0xde, 0xad, 0xbe, 0xef])),
             json!("3q2+7w==")
         );
-        assert_eq!(value_to_json(&Value::Float(1.5)), json!(1.5));
-        assert_eq!(value_to_json(&Value::Float(f64::NAN)), json!("NaN"));
-        assert_eq!(value_to_json(&Value::Null), Json::Null);
+        assert_eq!(value_to_json(Value::Float(1.5)), json!(1.5));
+        assert_eq!(value_to_json(Value::Float(f64::NAN)), json!("NaN"));
+        assert_eq!(value_to_json(Value::Null), Json::Null);
     }
 }

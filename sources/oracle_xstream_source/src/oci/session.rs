@@ -548,6 +548,7 @@ impl Session {
 
     fn row_change(
         &mut self,
+        table: String,
         header: Header,
         lcr: Handle,
         more_row_data: bool,
@@ -583,7 +584,7 @@ impl Session {
             }
         }
         Ok(RowChange {
-            table: format!("{}.{}", header.owner, header.object),
+            table,
             operation,
             transaction_id: header.transaction_id,
             position: header.position,
@@ -596,7 +597,7 @@ impl Session {
 }
 
 impl LcrStream for Session {
-    fn receive(&mut self) -> Result<Received, StreamError> {
+    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
         let mut lcr: Handle = null_mut();
         let (mut lcr_type, mut flags) = (0u8, 0u64);
         let mut fetch_position = [0u8; POSITION_CAPACITY];
@@ -634,17 +635,33 @@ impl LcrStream for Session {
                 ordinal: 0,
             }));
         }
+        let more_row_data = flags & MORE_ROW_DATA != 0;
         match header.command.as_str() {
             COMMAND_COMMIT => Ok(Received::Commit {
                 position: header.position,
             }),
-            COMMAND_INSERT | COMMAND_UPDATE | COMMAND_DELETE => self
-                .row_change(header, lcr, flags & MORE_ROW_DATA != 0)
-                .map(Received::Row),
-            other => Ok(Received::UnsupportedCommand {
-                table: format!("{}.{}", header.owner, header.object),
-                command: other.to_owned(),
-            }),
+            COMMAND_INSERT | COMMAND_UPDATE | COMMAND_DELETE => {
+                let table = format!("{}.{}", header.owner, header.object);
+                if !wanted(&table) {
+                    // Pending chunks must be received before the next LCR, wanted or not.
+                    if more_row_data {
+                        self.drain_chunks()?;
+                    }
+                    return Ok(Received::Skipped);
+                }
+                self.row_change(table, header, lcr, more_row_data)
+                    .map(Received::Row)
+            }
+            other => {
+                let table = format!("{}.{}", header.owner, header.object);
+                if !wanted(&table) {
+                    return Ok(Received::Skipped);
+                }
+                Ok(Received::UnsupportedCommand {
+                    table,
+                    command: other.to_owned(),
+                })
+            }
         }
     }
 
@@ -669,7 +686,7 @@ impl LcrStream for Session {
     fn detach(&mut self) -> Result<(), StreamError> {
         let deadline = Instant::now() + DETACH_DRAIN_TIMEOUT;
         loop {
-            if matches!(self.receive(), Ok(Received::Idle) | Err(_)) {
+            if matches!(self.receive(&|_| false), Ok(Received::Idle) | Err(_)) {
                 break;
             }
             if Instant::now() >= deadline {

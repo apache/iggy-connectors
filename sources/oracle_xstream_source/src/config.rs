@@ -46,6 +46,9 @@ pub struct OracleSourceConfig {
     pub max_batch_events: Option<usize>,
     pub reattach_backoff: Option<String>,
     pub max_reattach_attempts: Option<u32>,
+    /// Resume from the server's own position when the saved position is below its processed low position. That
+    /// skips every change in between, so it is off by default and the connector stops instead.
+    pub allow_position_reset: Option<bool>,
     pub verbose_logging: Option<bool>,
 }
 
@@ -56,6 +59,7 @@ pub struct Settings {
     pub max_batch_events: usize,
     pub reattach_backoff: Duration,
     pub max_reattach_attempts: u32,
+    pub allow_position_reset: bool,
     pub verbose: bool,
 }
 
@@ -102,6 +106,7 @@ impl OracleSourceConfig {
                 DEFAULT_REATTACH_BACKOFF,
             )?,
             max_reattach_attempts,
+            allow_position_reset: self.allow_position_reset.unwrap_or(false),
             verbose: self.verbose_logging.unwrap_or(false),
         })
     }
@@ -157,6 +162,7 @@ mod tests {
             max_batch_events: None,
             reattach_backoff: None,
             max_reattach_attempts: None,
+            allow_position_reset: None,
             verbose_logging: None,
         }
     }
@@ -171,6 +177,7 @@ mod tests {
             DEFAULT_MAX_REATTACH_ATTEMPTS
         );
         assert!(!settings.verbose);
+        assert!(!settings.allow_position_reset);
     }
 
     #[test]

@@ -1,0 +1,922 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use async_trait::async_trait;
+use iggy_common::{HeaderKey, HeaderValue};
+use iggy_connector_sdk::{
+    ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
+    source::SourceBatchResult, source_connector,
+};
+use redis::AsyncCommands;
+use redis::{
+    Client, ErrorKind, ValueType,
+    aio::{ConnectionManager, ConnectionManagerConfig},
+    from_redis_value_ref,
+    streams::{StreamId, StreamReadOptions, StreamReadReply},
+};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+use std::time::Duration;
+use tokio::{sync::Mutex, time::sleep};
+use tracing::{info, warn};
+
+source_connector!(RedisSource);
+
+const CONNECTOR_NAME: &str = "Redis source";
+
+const DEFAULT_BLOCK_TIME: Duration = Duration::from_secs(1);
+const RESPONSE_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+const DEFAULT_BATCH_SIZE: usize = 100;
+const START_ID: &str = "0";
+const STREAM_HEADER: &str = "redis.stream";
+const ENTRY_ID_HEADER: &str = "redis.entry_id";
+const MAX_HEADER_VALUE_LENGTH: usize = 255;
+
+static STREAM_HEADER_KEY: std::sync::LazyLock<HeaderKey> = std::sync::LazyLock::new(|| {
+    HeaderKey::try_from(STREAM_HEADER).expect("Redis stream header key is valid")
+});
+static ENTRY_ID_HEADER_KEY: std::sync::LazyLock<HeaderKey> = std::sync::LazyLock::new(|| {
+    HeaderKey::try_from(ENTRY_ID_HEADER).expect("Redis entry ID header key is valid")
+});
+
+#[derive(Debug, Deserialize)]
+pub struct RedisSourceConfig {
+    connection_string: SecretString,
+    stream_name: String,
+    block_time: Option<String>,
+    batch_size: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct RedisSource {
+    id: u32,
+    config: RedisSourceConfig,
+    connection: Option<ConnectionManager>,
+    last_id: Mutex<String>,
+    // Moved into last_id only on Ack, which the runtime sends after the batch
+    // and its state are saved.
+    pending_last_id: Mutex<Option<String>>,
+    settings: Settings,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    stream_name: String,
+    last_id: String,
+}
+
+impl RedisSource {
+    fn new(id: u32, config: RedisSourceConfig, state: Option<ConnectorState>) -> Self {
+        let last_id = Self::restore_last_id(id, &config.stream_name, state);
+
+        Self {
+            id,
+            config,
+            connection: None,
+            last_id: Mutex::new(last_id),
+            pending_last_id: Mutex::new(None),
+            settings: Settings::default(),
+        }
+    }
+
+    fn restore_last_id(id: u32, stream_name: &str, state: Option<ConnectorState>) -> String {
+        match state {
+            None => START_ID.to_string(),
+            Some(state) => match state.deserialize::<State>(CONNECTOR_NAME, id) {
+                None => START_ID.to_string(),
+                Some(saved) if saved.stream_name != stream_name => {
+                    warn!(
+                        "{CONNECTOR_NAME} connector with ID: {id}. Saved state is for stream {}, not {}, starting from 0",
+                        saved.stream_name, stream_name
+                    );
+                    START_ID.to_string()
+                }
+                Some(saved) => {
+                    // An ID that XREAD rejects would make every poll fail.
+                    if saved.last_id.parse::<EntryId>().is_ok() {
+                        info!(
+                            "{CONNECTOR_NAME} connector with ID: {id}. Restored last ID: {} for stream {}",
+                            saved.last_id, saved.stream_name
+                        );
+                        saved.last_id
+                    } else {
+                        warn!(
+                            "{CONNECTOR_NAME} connector with ID: {id}. Saved last ID {} is not a Redis entry ID, starting from 0",
+                            saved.last_id
+                        );
+                        START_ID.to_string()
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Source for RedisSource {
+    async fn open(&mut self) -> Result<(), Error> {
+        self.settings = Settings::try_from(&self.config)?;
+
+        let mut connection = self.connect().await?;
+        self.validate_stream_key(&mut connection).await?;
+
+        self.connection = Some(connection);
+        info!(
+            "{CONNECTOR_NAME} connector with ID: {} opened. Stream: {}, block time: {:?}, batch size: {}",
+            self.id, self.settings.stream_name, self.settings.block_time, self.settings.batch_size
+        );
+        Ok(())
+    }
+
+    async fn poll(&self) -> Result<ProducedMessages, Error> {
+        let mut batch = ProducedMessages {
+            schema: Schema::Json,
+            messages: vec![],
+            state: None,
+        };
+
+        let last_id = self.last_id.lock().await.clone();
+
+        let reply = match self.read_entries(&last_id).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                // XREAD BLOCK paces empty polls, but errors such as WRONGTYPE
+                // return at once and the SDK calls poll() again with no pause.
+                sleep(self.settings.block_time).await;
+                return Err(error);
+            }
+        };
+        let Some(stream) = reply.keys.first() else {
+            return Ok(batch);
+        };
+        let Some(last_entry) = stream.ids.last() else {
+            return Ok(batch);
+        };
+
+        let stream_header = HeaderValue::try_from(stream.key.as_str()).map_err(|error| {
+            Error::Serialization(format!(
+                "{STREAM_HEADER} header for stream {}: {error}",
+                stream.key
+            ))
+        })?;
+
+        batch.messages.reserve(stream.ids.len());
+        for entry in &stream.ids {
+            if let Some(message) = self.entry_to_message(&stream_header, entry)? {
+                batch.messages.push(message);
+            }
+        }
+
+        let pending_state = State {
+            stream_name: self.settings.stream_name.clone(),
+            last_id: last_entry.id.clone(),
+        };
+
+        let pending_state = ConnectorState::serialize(&pending_state, CONNECTOR_NAME, self.id)
+            .ok_or_else(|| {
+                Error::Serialization("Failed to serialize Redis source state".to_string())
+            })?;
+
+        batch.state = Some(pending_state);
+        *self.pending_last_id.lock().await = Some(last_entry.id.clone());
+
+        Ok(batch)
+    }
+
+    async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
+        let pending_last_id = self.pending_last_id.lock().await.take();
+        if result == SourceBatchResult::Ack
+            && let Some(pending_last_id) = pending_last_id
+        {
+            *self.last_id.lock().await = pending_last_id;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), Error> {
+        self.connection = None;
+        info!(
+            "{CONNECTOR_NAME} connector with ID: {} closed. Stream: {}, last ID: {}",
+            self.id,
+            self.settings.stream_name,
+            self.last_id.get_mut()
+        );
+        Ok(())
+    }
+}
+
+impl RedisSource {
+    async fn connect(&self) -> Result<ConnectionManager, Error> {
+        let client = Client::open(self.config.connection_string.expose_secret())
+            .map_err(|error| Error::InvalidConfigValue(format!("connection_string: {error}")))?;
+
+        // Longer than block_time, or a healthy XREAD with nothing new would time out.
+        let connection_config = ConnectionManagerConfig::new()
+            .set_response_timeout(Some(self.settings.block_time + RESPONSE_TIMEOUT_MARGIN));
+        ConnectionManager::new_with_config(client, connection_config)
+            .await
+            .map_err(|error| Error::Connection(format!("Failed to connect to Redis: {error}")))
+    }
+
+    async fn validate_stream_key(&self, connection: &mut ConnectionManager) -> Result<(), Error> {
+        let key_type: ValueType = connection
+            .key_type(&self.settings.stream_name)
+            .await
+            .map_err(|error| {
+                Error::Connection(format!(
+                    "Failed to check the type of Redis key {}: {error}",
+                    self.settings.stream_name
+                ))
+            })?;
+        match key_type {
+            ValueType::Stream => {}
+            ValueType::None => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {}. Stream {} does not exist yet, waiting for the first XADD",
+                    self.id, self.settings.stream_name
+                );
+            }
+
+            other => {
+                return Err(Error::InvalidConfigValue(format!(
+                    "stream_name: Redis key {} holds a {other:?}, not a stream",
+                    self.settings.stream_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_entries(&self, last_id: &str) -> Result<StreamReadReply, Error> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Err(Error::Connection(
+                "poll() called without a Redis connection, open() did not succeed".to_string(),
+            ));
+        };
+
+        // Cheap: clones share one connection. XREAD needs &mut, poll() only has &self.
+        let mut connection = connection.clone();
+
+        let block_ms = usize::try_from(self.settings.block_time.as_millis()).unwrap_or(usize::MAX);
+        let read_options = StreamReadOptions::default()
+            .block(block_ms)
+            .count(self.settings.batch_size);
+
+        connection
+            .xread_options(&[&self.settings.stream_name], &[last_id], &read_options)
+            .await
+            .map_err(|error| match error.kind() {
+                // A parse error embeds the whole reply, field values included
+                ErrorKind::Parse => Error::Connection(
+                    "Failed to read from Redis stream: the reply could not be parsed".to_string(),
+                ),
+                _ => Error::Connection(format!("Failed to read from Redis stream: {error}")),
+            })
+    }
+
+    fn entry_to_message(
+        &self,
+        stream_header: &HeaderValue,
+        entry: &StreamId,
+    ) -> Result<Option<ProducedMessage>, Error> {
+        let mut fields = HashMap::with_capacity(entry.map.len());
+
+        for (field, value) in &entry.map {
+            let text: String = match from_redis_value_ref(value) {
+                Ok(text) => text,
+                Err(error) => {
+                    warn!(
+                        "{CONNECTOR_NAME} connector with ID: {}. Skipped entry {} in stream {}: field {field} is not valid UTF-8 ({error})",
+                        self.id, entry.id, self.settings.stream_name
+                    );
+                    return Ok(None);
+                }
+            };
+
+            fields.insert(field, text);
+        }
+
+        let payload = simd_json::to_vec(&fields)
+            .map_err(|error| Error::Serialization(format!("entry {}: {error}", entry.id)))?;
+
+        let message_id = match entry.id.parse::<EntryId>() {
+            Ok(entry_id) => u128::from(entry_id),
+            Err(error) => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {}. Skipped entry {} in stream {}: not a Redis entry ID ({error})",
+                    self.id, entry.id, self.settings.stream_name
+                );
+                return Ok(None);
+            }
+        };
+        let entry_id_header = match HeaderValue::try_from(entry.id.as_str()) {
+            Ok(entry_id_header) => entry_id_header,
+            Err(error) => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {}. Skipped entry {} in stream {}: {ENTRY_ID_HEADER} header ({error})",
+                    self.id, entry.id, self.settings.stream_name
+                );
+                return Ok(None);
+            }
+        };
+        let headers = BTreeMap::from([
+            (STREAM_HEADER_KEY.clone(), stream_header.clone()),
+            (ENTRY_ID_HEADER_KEY.clone(), entry_id_header),
+        ]);
+
+        Ok(Some(ProducedMessage {
+            id: Some(message_id),
+            checksum: None,
+            timestamp: None,
+            origin_timestamp: None,
+            headers: Some(headers),
+            payload,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Settings {
+    stream_name: String,
+    block_time: Duration,
+    batch_size: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            stream_name: String::new(),
+            block_time: DEFAULT_BLOCK_TIME,
+            batch_size: DEFAULT_BATCH_SIZE,
+        }
+    }
+}
+
+impl TryFrom<&RedisSourceConfig> for Settings {
+    type Error = Error;
+
+    fn try_from(config: &RedisSourceConfig) -> Result<Self, Self::Error> {
+        if config.stream_name.is_empty() {
+            return Err(Error::InvalidConfigValue(
+                "stream_name: must not be empty".to_string(),
+            ));
+        }
+        // The name becomes a header value, and a header that fails to build
+        // would fail every batch.
+        if config.stream_name.len() > MAX_HEADER_VALUE_LENGTH {
+            return Err(Error::InvalidConfigValue(format!(
+                "stream_name: must be at most {MAX_HEADER_VALUE_LENGTH} bytes, got {}",
+                config.stream_name.len()
+            )));
+        }
+
+        let block_time = match config.block_time.as_deref() {
+            None => DEFAULT_BLOCK_TIME,
+            Some(block_time_text) => {
+                let block_time = *humantime::Duration::from_str(block_time_text)
+                    .map_err(|error| Error::InvalidConfigValue(format!("block_time: {error}")))?;
+                // XREAD BLOCK 0 waits forever.
+                if block_time.as_millis() == 0 {
+                    return Err(Error::InvalidConfigValue(format!(
+                        "block_time: {block_time_text} is below 1ms"
+                    )));
+                }
+                block_time
+            }
+        };
+
+        let batch_size = config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
+        // XREAD COUNT 0 means no limit.
+        if batch_size == 0 {
+            return Err(Error::InvalidConfigValue(
+                "batch_size: must be greater than zero".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            stream_name: config.stream_name.clone(),
+            block_time,
+            batch_size,
+        })
+    }
+}
+
+// A Redis stream entry ID, `<milliseconds>-<sequence>` or `<milliseconds>`.
+struct EntryId {
+    milliseconds: u64,
+    sequence: u64,
+}
+
+impl FromStr for EntryId {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(entry_id: &str) -> Result<Self, Self::Err> {
+        let (milliseconds, sequence) = match entry_id.split_once('-') {
+            Some((milliseconds, sequence)) => (milliseconds.parse()?, sequence.parse()?),
+            None => (entry_id.parse()?, 0),
+        };
+        Ok(Self {
+            milliseconds,
+            sequence,
+        })
+    }
+}
+
+// Both halves fit exactly, so the same entry always gets the same message ID,
+// in Redis order.
+impl From<EntryId> for u128 {
+    fn from(entry_id: EntryId) -> Self {
+        (u128::from(entry_id.milliseconds) << 64) | u128::from(entry_id.sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redis::Value;
+
+    // The production config with nothing optional set. Tests change only the
+    // field they are about.
+    fn test_config() -> RedisSourceConfig {
+        RedisSourceConfig {
+            connection_string: SecretString::from("redis://127.0.0.1:6379"),
+            stream_name: "orders".to_string(),
+            block_time: None,
+            batch_size: None,
+        }
+    }
+
+    // A stream entry built by hand, as redis-rs would parse it from XREAD.
+    fn test_entry(id: &str, fields: &[(&str, &[u8])]) -> StreamId {
+        StreamId {
+            id: id.to_string(),
+            map: fields
+                .iter()
+                .map(|(field, value)| (field.to_string(), Value::BulkString(value.to_vec())))
+                .collect(),
+            milliseconds_elapsed_from_delivery: None,
+            delivered_count: None,
+        }
+    }
+
+    fn header_text<'a>(message: &'a ProducedMessage, key: &HeaderKey) -> &'a str {
+        message
+            .headers
+            .as_ref()
+            .expect("message should have headers")
+            .get(key)
+            .expect("header should be present")
+            .as_str()
+            .expect("header should be a string")
+    }
+
+    // The four canonical source state tests, then the other restore cases.
+
+    #[test]
+    fn given_persisted_state_should_restore_last_id() {
+        let state = State {
+            stream_name: "orders".to_string(),
+            last_id: "1795271805964-0".to_string(),
+        };
+        let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
+        let source = RedisSource::new(1, test_config(), Some(ConnectorState(serialized)));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert_eq!(*source.last_id.lock().await, "1795271805964-0");
+        });
+    }
+
+    #[test]
+    fn given_no_state_should_start_fresh() {
+        let source = RedisSource::new(1, test_config(), None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert_eq!(*source.last_id.lock().await, START_ID);
+            assert!(source.pending_last_id.lock().await.is_none());
+        });
+    }
+
+    // Starting fresh is right here, not refusing to open: the state is only a
+    // cursor, so losing it means reading the stream again from "0". That
+    // costs duplicates, which at-least-once delivery already allows.
+    #[test]
+    fn given_invalid_state_should_start_fresh() {
+        let invalid = ConnectorState(b"not valid msgpack".to_vec());
+        let source = RedisSource::new(1, test_config(), Some(invalid));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert_eq!(*source.last_id.lock().await, START_ID);
+        });
+    }
+
+    #[test]
+    fn state_should_be_serializable_and_deserializable() {
+        let original = State {
+            stream_name: "orders".to_string(),
+            last_id: "1795271805964-3".to_string(),
+        };
+        let bytes = rmp_serde::to_vec(&original).expect("Failed to serialize state");
+        let restored: State = rmp_serde::from_slice(&bytes).expect("Failed to deserialize state");
+        assert_eq!(original.stream_name, restored.stream_name);
+        assert_eq!(original.last_id, restored.last_id);
+    }
+
+    // The saved ID is a position in another stream, so using it could skip
+    // entries.
+    #[test]
+    fn given_state_for_another_stream_should_start_fresh() {
+        let state = State {
+            stream_name: "payments".to_string(),
+            last_id: "1795271805964-0".to_string(),
+        };
+        let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
+        let last_id = RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+        assert_eq!(last_id, START_ID);
+    }
+
+    // An ID that XREAD rejects would make every poll fail.
+    #[test]
+    fn given_state_with_invalid_last_id_should_start_fresh() {
+        for last_id in ["hello", "12-abc", "-1", ""] {
+            let state = State {
+                stream_name: "orders".to_string(),
+                last_id: last_id.to_string(),
+            };
+            let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
+            let restored =
+                RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+            assert_eq!(restored, START_ID, "last_id {last_id:?}");
+        }
+    }
+
+    // XREAD also accepts the milliseconds alone, like the "0" a fresh start
+    // uses.
+    #[test]
+    fn given_state_with_milliseconds_only_should_restore_it() {
+        let state = State {
+            stream_name: "orders".to_string(),
+            last_id: "1795271805964".to_string(),
+        };
+        let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
+        let last_id = RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+        assert_eq!(last_id, "1795271805964");
+    }
+
+    // Through ConnectorState::serialize, the same path poll() uses, so a change
+    // to the SDK's state format shows up here.
+    #[test]
+    fn given_state_in_poll_format_should_restore_last_id() {
+        let state = State {
+            stream_name: "orders".to_string(),
+            last_id: "1795271805964-0".to_string(),
+        };
+        let connector_state =
+            ConnectorState::serialize(&state, CONNECTOR_NAME, 1).expect("state should serialize");
+        let source = RedisSource::new(1, test_config(), Some(connector_state));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert_eq!(*source.last_id.lock().await, "1795271805964-0");
+            assert!(source.pending_last_id.lock().await.is_none());
+        });
+    }
+
+    // on_batch_result: the pending ID becomes `last_id` only on Ack.
+
+    #[test]
+    fn given_ack_should_commit_pending_last_id() {
+        let source = RedisSource::new(1, test_config(), None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            *source.pending_last_id.lock().await = Some("1795271805964-0".to_string());
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("on_batch_result should succeed");
+
+            assert_eq!(*source.last_id.lock().await, "1795271805964-0");
+            assert!(source.pending_last_id.lock().await.is_none());
+        });
+    }
+
+    // A Nack means the batch did not reach Iggy, so the next poll() must read
+    // the same entries again from the unchanged `last_id`.
+    #[test]
+    fn given_nack_should_keep_last_id_and_drop_pending() {
+        let source = RedisSource::new(1, test_config(), None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            *source.pending_last_id.lock().await = Some("1795271805964-0".to_string());
+            source
+                .on_batch_result(SourceBatchResult::Nack)
+                .await
+                .expect("on_batch_result should succeed");
+
+            assert_eq!(*source.last_id.lock().await, START_ID);
+            assert!(source.pending_last_id.lock().await.is_none());
+        });
+    }
+
+    // An empty batch leaves nothing pending. Its Ack must leave `last_id` alone.
+    #[test]
+    fn given_ack_without_pending_should_keep_last_id() {
+        let source = RedisSource::new(1, test_config(), None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            *source.last_id.lock().await = "1795271805964-0".to_string();
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("on_batch_result should succeed");
+
+            assert_eq!(*source.last_id.lock().await, "1795271805964-0");
+        });
+    }
+
+    // Settings: the config checks and defaults. No Redis needed.
+
+    #[test]
+    fn given_no_optional_fields_should_use_defaults() {
+        let settings = Settings::try_from(&test_config()).expect("defaults should be valid");
+        assert_eq!(settings.stream_name, "orders");
+        assert_eq!(settings.block_time, Duration::from_secs(1));
+        assert_eq!(settings.batch_size, 100);
+    }
+
+    #[test]
+    fn given_block_time_and_batch_size_should_use_them() {
+        let config = RedisSourceConfig {
+            block_time: Some("250ms".to_string()),
+            batch_size: Some(7),
+            ..test_config()
+        };
+        let settings = Settings::try_from(&config).expect("config should be valid");
+        assert_eq!(settings.block_time, Duration::from_millis(250));
+        assert_eq!(settings.batch_size, 7);
+    }
+
+    #[test]
+    fn given_empty_stream_name_should_reject_config() {
+        let config = RedisSourceConfig {
+            stream_name: String::new(),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // 255 bytes is the most a string header value can hold, so it is the
+    // longest stream name that still fits `redis.stream`.
+    #[test]
+    fn given_stream_name_of_255_bytes_should_accept_config() {
+        let config = RedisSourceConfig {
+            stream_name: "s".repeat(MAX_HEADER_VALUE_LENGTH),
+            ..test_config()
+        };
+        assert!(Settings::try_from(&config).is_ok());
+    }
+
+    #[test]
+    fn given_stream_name_over_255_bytes_should_reject_config() {
+        let config = RedisSourceConfig {
+            stream_name: "s".repeat(MAX_HEADER_VALUE_LENGTH + 1),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    #[test]
+    fn given_unparsable_block_time_should_reject_config() {
+        let config = RedisSourceConfig {
+            block_time: Some("soon".to_string()),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // BLOCK 0 means "wait forever", so a zero block time must not pass.
+    #[test]
+    fn given_zero_block_time_should_reject_config() {
+        let config = RedisSourceConfig {
+            block_time: Some("0s".to_string()),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // 500 µs rounds down to 0 ms, which is BLOCK 0 again.
+    #[test]
+    fn given_sub_millisecond_block_time_should_reject_config() {
+        let config = RedisSourceConfig {
+            block_time: Some("500us".to_string()),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // COUNT 0 means no limit, so a zero batch size must not pass.
+    #[test]
+    fn given_zero_batch_size_should_reject_config() {
+        let config = RedisSourceConfig {
+            batch_size: Some(0),
+            ..test_config()
+        };
+        let result = Settings::try_from(&config);
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // The placeholder new() stores before open(). A zero block time there
+    // would be BLOCK 0 if it were ever read.
+    #[test]
+    fn given_default_settings_should_not_block_forever() {
+        let settings = Settings::default();
+        assert_eq!(settings.block_time, DEFAULT_BLOCK_TIME);
+        assert_eq!(settings.batch_size, DEFAULT_BATCH_SIZE);
+    }
+
+    // open() checks the config before any network call, so these fail
+    // without a Redis server.
+
+    // A password in the URL must not appear in Debug output, for example in a
+    // log line or a panic message.
+    #[test]
+    fn given_password_in_connection_string_should_not_show_it_in_debug_output() {
+        let config = RedisSourceConfig {
+            connection_string: SecretString::from("redis://user:secret-password@127.0.0.1:6379"),
+            ..test_config()
+        };
+        let source = RedisSource::new(1, config, None);
+        assert!(!format!("{source:?}").contains("secret-password"));
+    }
+
+    #[test]
+    fn given_malformed_connection_string_when_opening_should_reject_config() {
+        let config = RedisSourceConfig {
+            connection_string: SecretString::from("not-a-url"),
+            ..test_config()
+        };
+        let mut source = RedisSource::new(1, config, None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(source.open());
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+        assert!(source.connection.is_none());
+    }
+
+    // Nothing listens on port 1, so reaching the network would give a
+    // Connection error instead.
+    #[test]
+    fn given_invalid_settings_when_opening_should_reject_before_connecting() {
+        let config = RedisSourceConfig {
+            connection_string: SecretString::from("redis://127.0.0.1:1"),
+            stream_name: String::new(),
+            ..test_config()
+        };
+        let mut source = RedisSource::new(1, config, None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(source.open());
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+        assert!(source.connection.is_none());
+    }
+
+    // entry_to_message: one stream entry as one message.
+
+    #[test]
+    fn given_entry_should_build_json_payload_from_fields() {
+        let source = RedisSource::new(1, test_config(), None);
+        let stream_header = HeaderValue::try_from("orders").expect("valid header value");
+        let entry = test_entry("1795271805964-0", &[("item", b"book"), ("qty", b"1")]);
+
+        let message = source
+            .entry_to_message(&stream_header, &entry)
+            .expect("entry should convert")
+            .expect("entry should not be skipped");
+
+        let mut payload = message.payload.clone();
+        let fields: HashMap<String, String> =
+            simd_json::from_slice(&mut payload).expect("payload should be JSON");
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields["item"], "book");
+        // A string, not the number 1: values are never typed by guessing.
+        assert_eq!(fields["qty"], "1");
+    }
+
+    #[test]
+    fn given_entry_should_set_stream_and_entry_id_headers() {
+        let source = RedisSource::new(1, test_config(), None);
+        let stream_header = HeaderValue::try_from("orders").expect("valid header value");
+        let entry = test_entry("1795271805964-0", &[("item", b"book")]);
+
+        let message = source
+            .entry_to_message(&stream_header, &entry)
+            .expect("entry should convert")
+            .expect("entry should not be skipped");
+
+        assert_eq!(header_text(&message, &STREAM_HEADER_KEY), "orders");
+        assert_eq!(
+            header_text(&message, &ENTRY_ID_HEADER_KEY),
+            "1795271805964-0"
+        );
+        assert_eq!(message.headers.as_ref().map(BTreeMap::len), Some(2));
+    }
+
+    // A message read again after a Nack keeps its ID, so a consumer can drop
+    // the duplicate.
+    #[test]
+    fn given_entry_should_set_message_id_from_entry_id() {
+        let source = RedisSource::new(1, test_config(), None);
+        let stream_header = HeaderValue::try_from("orders").expect("valid header value");
+        let entry = test_entry("1795271805964-3", &[("item", b"book")]);
+
+        let message = source
+            .entry_to_message(&stream_header, &entry)
+            .expect("entry should convert")
+            .expect("entry should not be skipped");
+
+        assert_eq!(message.id, Some((1_795_271_805_964_u128 << 64) | 3));
+    }
+
+    // EntryId: the parser shared by restore_last_id and entry_to_message.
+
+    #[test]
+    fn given_entry_id_should_put_milliseconds_in_upper_half_and_sequence_in_lower() {
+        let entry_id: EntryId = "1795271896222-1".parse().expect("valid entry ID");
+        let message_id = u128::from(entry_id);
+        assert_eq!(message_id >> 64, 1_795_271_896_222);
+        assert_eq!(message_id & u128::from(u64::MAX), 1);
+    }
+
+    #[test]
+    fn given_milliseconds_only_entry_id_should_use_sequence_zero() {
+        let entry_id: EntryId = "1795271896222".parse().expect("valid entry ID");
+        assert_eq!(u128::from(entry_id), 1_795_271_896_222_u128 << 64);
+    }
+
+    #[test]
+    fn given_later_entry_id_should_give_larger_message_id() {
+        let ordered = [
+            "0-1",
+            "1795271896222-0",
+            "1795271896222-1",
+            "1795271896223-0",
+        ];
+        let message_ids: Vec<u128> = ordered
+            .iter()
+            .map(|entry_id| u128::from(entry_id.parse::<EntryId>().expect("valid entry ID")))
+            .collect();
+        assert!(message_ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(message_ids[0], 1);
+    }
+
+    #[test]
+    fn given_invalid_entry_id_should_not_parse() {
+        for entry_id in ["hello", "12-abc", "-1", "", "1-2-3"] {
+            assert!(
+                entry_id.parse::<EntryId>().is_err(),
+                "entry ID {entry_id:?}"
+            );
+        }
+    }
+
+    // A value that is not UTF-8 skips the entry (Ok(None)) instead of failing
+    // the batch, which would repeat on every poll.
+    #[test]
+    fn given_non_utf8_value_should_skip_entry() {
+        let source = RedisSource::new(1, test_config(), None);
+        let stream_header = HeaderValue::try_from("orders").expect("valid header value");
+        let entry = test_entry(
+            "1795271805964-0",
+            &[("item", b"book"), ("blob", &[0xff, 0xfe])],
+        );
+
+        let result = source.entry_to_message(&stream_header, &entry);
+        assert!(matches!(result, Ok(None)));
+    }
+}

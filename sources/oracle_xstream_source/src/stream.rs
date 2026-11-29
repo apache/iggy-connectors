@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-pub const ORA_STALE_SESSION: i32 = 26812;
+/// Invalid credentials, a locked or expired account, and a missing CREATE SESSION privilege. Retrying these cannot
+/// succeed and can lock the account.
+const ORA_REJECTED_LOGIN: [i32; 4] = [1017, 1045, 28000, 28001];
 pub const ORA_POSITION_BELOW_LOW_POSITION: i32 = 21560;
 
 /// One decoded column value, owned so that no OCI memory escapes the `oci` module.
@@ -132,8 +134,9 @@ impl StreamError {
         }
     }
 
-    pub fn is_stale_session(&self) -> bool {
-        self.ora_code() == Some(ORA_STALE_SESSION)
+    pub fn is_login_rejected(&self) -> bool {
+        self.ora_code()
+            .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
     }
 
     pub fn is_position_below_low_position(&self) -> bool {
@@ -737,14 +740,19 @@ mod tests {
     }
 
     #[test]
-    fn given_ora_codes_when_classifying_should_flag_stale_and_old_position() {
+    fn given_ora_codes_when_classifying_should_flag_rejected_logins_and_old_position() {
         let oci = |code| StreamError::Oci {
             operation: "attach",
             code,
             message: String::new(),
         };
-        assert!(oci(ORA_STALE_SESSION).is_stale_session());
+        for code in [1017, 1045, 28000, 28001] {
+            assert!(oci(code).is_login_rejected(), "ORA-{code}");
+        }
+        for code in [1033, 1034, 12528, 26804, 26812, 26947] {
+            assert!(!oci(code).is_login_rejected(), "ORA-{code}");
+        }
         assert!(oci(ORA_POSITION_BELOW_LOW_POSITION).is_position_below_low_position());
-        assert!(!StreamError::Library("x".to_owned()).is_stale_session());
+        assert!(!StreamError::Library("x".to_owned()).is_login_rejected());
     }
 }

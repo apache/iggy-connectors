@@ -85,6 +85,10 @@ impl PostgresContainer {
     pub async fn start() -> Result<Self, TestBinaryError> {
         let container = GenericImage::new(POSTGRES_IMAGE, POSTGRES_TAG)
             .with_exposed_port(POSTGRES_PORT.tcp())
+            // The temporary initialization server is ready before the final TCP server.
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
             .with_wait_for(WaitFor::message_on_stdout(
                 "database system is ready to accept connections",
             ))

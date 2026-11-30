@@ -25,7 +25,8 @@ use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
 use iggy_common::Identifier;
 use iggy_common::MessageClient;
-use iggy_connector_sdk::api::SinkInfoResponse;
+use iggy_connector_redshift_sink::RedshiftSink;
+use iggy_connector_sdk::{Error, Sink, api::SinkInfoResponse};
 use iggy_connector_testing::{TestMessage, create_test_messages};
 use integration::harness::{TestFixture, seeds};
 use integration::iggy_harness;
@@ -110,6 +111,44 @@ async fn given_namesake_in_other_schema_when_mock_catalog_queried_should_return_
     .expect("Missing-schema lookup failed");
     assert!(missing.is_empty());
     mock.close().await;
+}
+
+#[tokio::test]
+async fn given_no_current_schema_when_opening_without_target_schema_should_fail() {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    // The mock opens its backend connection later, so it inherits this search path.
+    sqlx::query("ALTER ROLE postgres SET search_path TO nonexistent_schema")
+        .execute(&postgres)
+        .await
+        .expect("Failed to configure an empty schema search path");
+    let config = serde_json::from_value(serde_json::json!({
+        "connection_string": fixture.redshift_connection_string(),
+        "target_table": "messages",
+        "aws_access_key_id": "test-access-key",
+        "aws_secret_access_key": "test-secret-key",
+        "aws_iam_role": "arn:aws:iam::0123456789012:role/iggyRole",
+        "s3_bucket": "iggystaging",
+        "s3_prefix": "iggy/messages",
+        "s3_endpoint": fixture.floci_endpoint,
+        "aws_region": "us-east-1"
+    }))
+    .expect("Failed to deserialize sink configuration");
+    let mut sink = RedshiftSink::new(1, config);
+
+    let result = sink.open().await;
+    sink.close().await.expect("Failed to close sink");
+
+    assert!(matches!(
+        result,
+        Err(Error::InitError(message))
+            if message == "No current schema is available, set target_schema"
+    ));
 }
 
 async fn assert_identifier_ingestion<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>(

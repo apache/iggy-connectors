@@ -1262,6 +1262,16 @@ mod tests {
     }
 
     #[test]
+    fn given_valid_target_schema_when_validating_config_should_accept_it() {
+        for schema in ["public", "Data Schema", "Events'O\"Brien"] {
+            let mut config = test_config(false, false, false);
+            config.target_schema = Some(schema.to_string());
+
+            assert!(config.validate().is_ok(), "Rejected valid schema: {schema}");
+        }
+    }
+
+    #[test]
     fn given_empty_s3_bucket_should_error() {
         let mut config = test_config(false, false, false);
         config.s3_bucket = String::new();
@@ -1612,6 +1622,24 @@ mod tests {
             sink.qualified_table("events"),
             Err(Error::InitError(_))
         ));
+    }
+
+    #[test]
+    fn given_invalid_schema_or_table_when_qualifying_table_should_error() {
+        for (schema, table) in [
+            ("", "events"),
+            ("data\0schema", "events"),
+            ("public", ""),
+            ("public", "events\0table"),
+        ] {
+            let mut sink = RedshiftSink::new(1, test_config(false, false, false));
+            sink.schema = Some(schema.to_string());
+
+            assert!(matches!(
+                sink.qualified_table(table),
+                Err(Error::InitError(_))
+            ));
+        }
     }
 
     #[test]

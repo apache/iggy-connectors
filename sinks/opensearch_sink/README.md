@@ -46,8 +46,12 @@ verbose_logging = false
   only a direct top-level key is looked up. The value must be a string,
   number, or boolean; must not be empty or exceed 512 bytes (OpenSearch's
   `_id` limit). When absent from a message (or unconfigured), the connector
-  falls back to a generated, deterministic `_id`. See
-  [Behavior](#behavior) below for what each mode buys you.
+  falls back to a generated, deterministic `_id`. `"_id"` itself is allowed
+  and is removed from the indexed body (see [Document ID](#document-id)).
+  Other OpenSearch metadata fields (`_index`, `_routing`, `_source`,
+  `_seq_no`, `_version`, `_primary_term`, `_ignored`, `_field_names`) fail
+  config validation. See [Behavior](#behavior) below for what each mode buys
+  you.
 - `create_index_if_not_exists`: Create the index during `open()` when
   missing. Defaults to `true`. When `false` and the index does not exist,
   `open()` fails.
@@ -144,6 +148,20 @@ Operators choosing this field are responsible for its uniqueness. Within one
 batch the last message for an `_id` wins and earlier ones are not sent, so a
 per-item retry can never overwrite a newer copy with an older one. Superseded
 copies are counted in neither `documents_indexed` nor the errors counter.
+
+OpenSearch rejects a document whose body has a top-level metadata field such
+as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
+MongoDB- or CDC-shaped JSON, can set `document_id_field = "_id"`: the value
+becomes the document `_id` and the key is removed from the indexed body, so
+nothing is lost. A numeric `_id` is stored as its string form. A MongoDB
+extended JSON `_id` such as `{"$oid": "..."}` is an object, so it is rejected
+like any other non-scalar ID value.
+
+Any other top-level metadata field is sent unchanged, and OpenSearch rejects
+that document permanently while the rest of the batch still indexes. To drop
+such a field before it reaches the sink, use the `delete_fields` transform.
+It only acts on `json`-schema payloads, so JSON that arrives on a `raw` or
+`text` stream has to be switched to the `json` schema first.
 
 ### Metadata
 

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::fixtures::{OpenSearchOps, OpenSearchSinkFixture};
+use crate::fixtures::{OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture};
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
@@ -445,4 +445,116 @@ async fn given_keys_that_stringify_alike_when_sink_consumes_should_index_both(
     let headers = &documents["hits"]["hits"][0]["_source"]["iggy_headers"];
     assert_eq!(headers["1"]["data"], "from-string-key");
     assert_eq!(headers["~int32:1"]["data"], "from-integer-key");
+}
+
+// OpenSearch rejects metadata fields such as `_id` in a document body. The
+// sink leaves such a payload unchanged when `_id` is not the configured
+// `document_id_field`, so that document fails on its own and the rest of the
+// batch still indexes.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_payload_with_top_level_id_when_id_is_not_the_id_field_should_reject_only_that_document(
+    harness: &TestHarness,
+    fixture: OpenSearchSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+
+    // The rejected document goes first, so its bulk outcome is settled by the
+    // time its sibling becomes searchable.
+    let mut messages = [
+        serde_json::json!({ "order_id": "M-1", "_id": "mongo-1" }),
+        serde_json::json!({ "order_id": "M-2" }),
+    ]
+    .into_iter()
+    .zip(1u128..)
+    .map(|(payload, message_id)| {
+        IggyMessage::builder()
+            .id(message_id)
+            .payload(Bytes::from(
+                serde_json::to_vec(&payload).expect("serialize"),
+            ))
+            .build()
+            .expect("build message")
+    })
+    .collect::<Vec<_>>();
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("send messages");
+
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the sibling document should be indexed");
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let order_ids: Vec<&str> = documents["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .filter_map(|hit| hit["_source"]["order_id"].as_str())
+        .collect();
+    assert_eq!(order_ids, ["M-2"]);
+}
+
+// MongoDB- or CDC-shaped payloads carry their own `_id`. With it configured as
+// `document_id_field`, the value becomes the document `_id` and leaves the
+// body, which OpenSearch would otherwise reject.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_id_as_document_id_field_when_sink_consumes_should_index_under_that_id(
+    harness: &TestHarness,
+    fixture: OpenSearchIdFieldSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+
+    let mut messages = vec![
+        IggyMessage::builder()
+            .id(1)
+            .payload(Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "_id": "mongo-1", "name": "Alice" }))
+                    .expect("serialize"),
+            ))
+            .build()
+            .expect("build message"),
+    ];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("send message");
+
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the document should be indexed");
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let hit = &documents["hits"]["hits"][0];
+    assert_eq!(hit["_id"], "mongo-1");
+    assert_eq!(hit["_source"]["name"], "Alice");
+    assert!(hit["_source"].get("_id").is_none());
 }

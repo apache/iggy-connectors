@@ -94,6 +94,15 @@ The checkpoint holds a version, the outbound server name, the opaque position of
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - Not tested: Standard Edition 2, RAC, Data Guard, managed cloud databases.
 
+## Performance
+
+Measured on Oracle 19c Enterprise in Docker on the same host as the connector, with small rows of about 10 columns. Your numbers will differ.
+
+- The time from a commit to the message is a few seconds, 3.6 to 4.7 seconds in the measurement. Oracle's capture process sets it. The connector returns the batch about a millisecond after it reads the commit.
+- A poll with no changes lasts about 2 seconds, the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
+- The connector itself handled about 170,000 rows per second in batches of 1000 rows, so Oracle's capture speed is the limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
+- Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
+
 ## Tests
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle. `tests/smoke.rs` runs against a real outbound server and is ignored by default:
@@ -103,3 +112,5 @@ ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORA
 ORACLE_XSTREAM_SERVER=IGGY_XOUT ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so \
 cargo test -p iggy_connector_oracle_xstream_source --test smoke -- --ignored
 ```
+
+`tests/scenarios.rs` holds five more tests against a real database: a transaction split across batches, a restart in the middle of one, a large excluded transaction, an unsupported column and a saved position below the low position. Each test needs an outbound server of its own and SQL run in another session while it waits. The SQL is in the doc comment of the test, and `SCENARIO_ROWS` and `SCENARIO_TABLE` give the row count and the kept table.

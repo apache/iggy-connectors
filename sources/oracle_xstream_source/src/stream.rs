@@ -769,6 +769,25 @@ mod tests {
     }
 
     #[test]
+    fn given_lower_case_table_name_when_filtering_should_match_without_regard_to_case() {
+        let filter = TableFilter::new(&["APP.ORDERS".to_owned(), "sales.*".to_owned()]);
+        assert!(filter.allows("app.orders"));
+        assert!(filter.allows("APP.ORDERS"));
+        assert!(filter.allows("Sales.Invoices"));
+        assert!(!filter.allows("app.customers"));
+    }
+
+    #[test]
+    fn given_ddl_when_deciding_should_forward_only_wanted_tables_and_meaningful_commands() {
+        let wanted = |table: &str| table == "APP.ORDERS";
+        assert!(forwards_ddl(&wanted, "APP.ORDERS", "ALTER TABLE"));
+        assert!(!forwards_ddl(&wanted, "APP.OTHER", "ALTER TABLE"));
+        for harmless in HARMLESS_DDL {
+            assert!(!forwards_ddl(&wanted, "APP.ORDERS", harmless));
+        }
+    }
+
+    #[test]
     fn given_ora_codes_when_classifying_should_flag_rejected_logins_and_old_position() {
         let oci = |code| StreamError::Oci {
             operation: "attach",

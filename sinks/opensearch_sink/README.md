@@ -82,7 +82,13 @@ verbose_logging = false
   transient retries, shared by both bulk requests and `open()`-time requests
   (see `max_open_retries` below). Defaults to `500ms` / `5s`. If configured
   with `retry_delay > max_retry_delay`, the values are swapped and a warning
-  is logged.
+  is logged. A `Retry-After` header (in seconds) on a 429 bulk response
+  replaces the computed backoff, but is still capped at `max_retry_delay`.
+  Other statuses, 503 included, ignore the header. A cluster that asks for a
+  longer wait than `max_retry_delay` is retried early, and with the defaults a
+  `Retry-After: 30` uses up all retries in about 15s. Raise
+  `max_retry_delay`, `max_retries`, or both, to cover the rate-limit windows
+  you expect.
 - `max_open_retries`: Maximum transient retries for each `open()`-time
   request: the cluster health check, the index existence check, and index
   creation. Defaults to `5`. Paced by the same `retry_delay` /

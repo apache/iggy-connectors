@@ -24,7 +24,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for about 2 seconds on Oracle 19c, which Oracle decides, regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
-- A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it the same way.
+- A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
 - `verbose_logging`: log every batch.
 - `allow_position_reset`: defaults to `false`. When the saved position is below the outbound server's processed low position (`ORA-21560`), the connector stops with an error. Set it to `true` to attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it, so a restart before then resets again, from the same server position.
 
@@ -112,6 +112,7 @@ Measured on Oracle 19c Enterprise in Docker on the same host as the connector, w
 ```bash
 ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
 ORACLE_XSTREAM_SERVER=IGGY_XOUT ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so \
+ORACLE_XSTREAM_EXPECT_ROWS=1 \
 cargo test -p iggy_connector_oracle_xstream_source --test smoke -- --ignored
 ```
 

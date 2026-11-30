@@ -351,7 +351,22 @@ impl Source for OracleSource {
                         drained.last_commit.is_some()
                     );
                 }
-                let batch = self.stage(drained).await?;
+                let batch = match self.stage(drained).await {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        // The rows are drained and cannot be sent. Dropping the session makes the next attach replay
+                        // them from the saved position, and the stop keeps a later Ack from moving past them.
+                        warn!(
+                            "{CONNECTOR_NAME} ID: {} could not stage a batch and will stop after this empty batch is acknowledged: {error}",
+                            self.id
+                        );
+                        if let Some(session) = self.session.lock().await.take() {
+                            drop_blocking(session).await;
+                        }
+                        self.fatal.lock().await.get_or_insert(error);
+                        return Ok(produced(Vec::new(), None));
+                    }
+                };
                 if batch.state.is_none() {
                     sleep(settings.poll_interval).await;
                 }

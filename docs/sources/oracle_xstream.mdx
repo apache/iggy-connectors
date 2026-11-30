@@ -90,7 +90,7 @@ The connector produces one Iggy message per row change, in Oracle commit order w
 
 The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids, also when `tables` has changed in between. Row messages carry exactly the columns of their change record. Apply a schema change to the target when its message arrives.
 
-Each message carries the headers `table` (`OWNER.TABLE`) and `op`. A header value is limited to 255 bytes, so a table name that long loses only its header, and the payload still names the table.
+A header value is limited to 255 bytes, so a table name that long loses only its header, and the payload still names the table.
 
 ## Schema changes
 

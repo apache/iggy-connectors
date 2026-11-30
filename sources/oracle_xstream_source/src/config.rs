@@ -19,7 +19,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use iggy_connector_sdk::Error;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -70,6 +70,9 @@ impl OracleSourceConfig {
         }
         if self.username.trim().is_empty() {
             return Err(invalid("username must not be empty"));
+        }
+        if self.password.expose_secret().is_empty() {
+            return Err(invalid("password must not be empty"));
         }
         let server_bytes = self.outbound_server.len();
         if server_bytes == 0 || server_bytes > MAX_SERVER_NAME_BYTES {
@@ -206,9 +209,12 @@ mod tests {
 
     #[test]
     fn given_invalid_values_when_building_settings_should_name_the_field() {
-        let cases: [(&str, Mutation); 9] = [
+        let cases: [(&str, Mutation); 10] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
             ("username", |c| c.username.clear()),
+            ("password", |c| {
+                c.password = SecretString::from(String::new())
+            }),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
             ("outbound_server", |c| c.outbound_server.clear()),
             ("max_batch_events", |c| c.max_batch_events = Some(0)),

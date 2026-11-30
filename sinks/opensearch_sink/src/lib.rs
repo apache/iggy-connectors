@@ -1678,9 +1678,25 @@ mod tests {
     use iggy_connector_testing::headers::{header_case_map, header_cases};
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use tracing::{Level, Subscriber};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
+    use tracing_subscriber::registry::Registry;
     use wiremock::matchers::{body_bytes, body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Counts the warnings logged under its subscriber.
+    struct Warnings(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 
     fn topic_metadata() -> TopicMetadata {
         TopicMetadata {
@@ -2449,51 +2465,36 @@ mod tests {
         let mut config = base_config();
         config.document_id_field = Some("order_id".to_string());
         let sink = sink_with_config(config);
-
-        assert!(
-            !sink
-                .missing_document_id_field_warned
-                .load(Ordering::Relaxed)
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
         );
 
-        sink.prepare_document(
-            &topic_metadata(),
-            &messages_metadata(),
-            message(Payload::Json(simd_json::json!({ "name": "Alice" }))),
-        )
-        .expect("prepare document");
+        for name in ["Alice", "Bob", "Carol"] {
+            sink.prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": name }))),
+            )
+            .expect("prepare document");
+        }
 
-        assert!(
-            sink.missing_document_id_field_warned
-                .load(Ordering::Relaxed)
-        );
-
-        // A second occurrence must not panic or otherwise misbehave now that
-        // the flag is already set - it just stays silent.
-        sink.prepare_document(
-            &topic_metadata(),
-            &messages_metadata(),
-            message(Payload::Json(simd_json::json!({ "name": "Bob" }))),
-        )
-        .expect("prepare document");
-
-        assert!(
-            sink.missing_document_id_field_warned
-                .load(Ordering::Relaxed)
-        );
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn given_repeated_invalid_records_should_warn_only_once() {
         let sink = sink_with_config(base_config());
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
 
-        assert!(!sink.invalid_record_warned.load(Ordering::Relaxed));
+        for _ in 0..3 {
+            sink.log_invalid_record("unsupported payload");
+        }
 
-        sink.log_invalid_record("unsupported payload");
-        assert!(sink.invalid_record_warned.load(Ordering::Relaxed));
-
-        sink.log_invalid_record("unsupported payload");
-        assert!(sink.invalid_record_warned.load(Ordering::Relaxed));
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
     }
 
     #[test]

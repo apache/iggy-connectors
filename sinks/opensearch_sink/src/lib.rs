@@ -77,6 +77,10 @@ const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
 /// `_bulk` call with an `action_request_validation_exception` rather than the
 /// one item: a single oversized ID would cost every document in its chunk.
 const MAX_DOCUMENT_ID_BYTES: usize = 512;
+const MAX_INDEX_NAME_BYTES: usize = 255;
+const FORBIDDEN_INDEX_NAME_CHARS: [char; 12] =
+    ['\\', '/', '*', '?', '"', '<', '>', '|', ' ', ',', '#', ':'];
+const FORBIDDEN_INDEX_NAME_PREFIXES: [char; 3] = ['_', '-', '+'];
 
 // Connector-owned rather than exposing `opensearch::params::Refresh` directly:
 // keeps this config's wire format under this connector's own control instead
@@ -295,6 +299,7 @@ impl OpenSearchSink {
             ));
         }
 
+        validate_index_name(&self.config.index)?;
         self.index_creation_body()?;
 
         match (&self.config.username, &self.config.password) {
@@ -1485,6 +1490,29 @@ fn is_index_already_exists_error(body: &str) -> bool {
         == Some(INDEX_ALREADY_EXISTS_ERROR)
 }
 
+/// Mirrors OpenSearch's own index name rules. The existence check is a HEAD
+/// that resolves wildcards and comma lists, so `logs-*` or `a,b` passes it
+/// whenever matching indices exist, `open()` succeeds, and only every `_bulk`
+/// item is then rejected with `invalid_index_name_exception`.
+fn validate_index_name(index: &str) -> Result<(), Error> {
+    let reason = if index.len() > MAX_INDEX_NAME_BYTES {
+        format!("exceeds the {MAX_INDEX_NAME_BYTES} byte limit")
+    } else if index == "." || index == ".." {
+        "cannot be '.' or '..'".to_string()
+    } else if index.starts_with(FORBIDDEN_INDEX_NAME_PREFIXES) {
+        format!("cannot start with any of {FORBIDDEN_INDEX_NAME_PREFIXES:?}")
+    } else if index.contains(FORBIDDEN_INDEX_NAME_CHARS) {
+        format!("cannot contain any of {FORBIDDEN_INDEX_NAME_CHARS:?}")
+    } else if index.to_lowercase() != index {
+        "must be lowercase".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidConfigValue(format!(
+        "OpenSearch index '{index}' {reason}"
+    )))
+}
+
 fn trimmed_non_empty(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
@@ -1792,6 +1820,64 @@ mod tests {
             .expect_err("blank index should be rejected");
 
         assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_invalid_index_name_should_fail_validation() {
+        let too_long = "a".repeat(MAX_INDEX_NAME_BYTES + 1);
+        let invalid = [
+            "logs-*",
+            "orders,payments",
+            "Orders",
+            "_orders",
+            "-orders",
+            "+orders",
+            ".",
+            "..",
+            "orders/2026",
+            "orders?",
+            "orders#1",
+            "orders:1",
+            "orders 1",
+            "<orders-{now/d}>",
+            too_long.as_str(),
+        ];
+
+        for index in invalid {
+            let mut config = base_config();
+            config.index = index.to_string();
+
+            let error = sink_with_config(config)
+                .validate_config()
+                .expect_err(&format!("index '{index}' should be rejected"));
+
+            assert!(
+                matches!(error, Error::InvalidConfigValue(_)),
+                "index '{index}' gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_valid_index_name_should_pass_validation() {
+        let longest = "a".repeat(MAX_INDEX_NAME_BYTES);
+        let valid = [
+            "orders",
+            "orders-2026.11",
+            "orders_v2",
+            ".orders",
+            "zamówienia",
+            longest.as_str(),
+        ];
+
+        for index in valid {
+            let mut config = base_config();
+            config.index = index.to_string();
+
+            sink_with_config(config)
+                .validate_config()
+                .unwrap_or_else(|error| panic!("index '{index}' should be accepted: {error:?}"));
+        }
     }
 
     #[test]

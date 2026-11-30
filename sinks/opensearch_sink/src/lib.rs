@@ -81,6 +81,20 @@ const MAX_INDEX_NAME_BYTES: usize = 255;
 const FORBIDDEN_INDEX_NAME_CHARS: [char; 12] =
     ['\\', '/', '*', '?', '"', '<', '>', '|', ' ', ',', '#', ':'];
 const FORBIDDEN_INDEX_NAME_PREFIXES: [char; 3] = ['_', '-', '+'];
+const ID_METADATA_FIELD: &str = "_id";
+// OpenSearch rejects each of these in a document body, and unlike `_id` the
+// sink has nowhere to put the value, so as `document_id_field` every document
+// that carries one would fail.
+const METADATA_FIELDS_INVALID_AS_DOCUMENT_ID: [&str; 8] = [
+    "_index",
+    "_routing",
+    "_source",
+    "_seq_no",
+    "_version",
+    "_primary_term",
+    "_ignored",
+    "_field_names",
+];
 
 // Connector-owned rather than exposing `opensearch::params::Refresh` directly:
 // keeps this config's wire format under this connector's own control instead
@@ -300,6 +314,13 @@ impl OpenSearchSink {
         }
 
         validate_index_name(&self.config.index)?;
+        if let Some(field) = self.config.document_id_field.as_deref()
+            && METADATA_FIELDS_INVALID_AS_DOCUMENT_ID.contains(&field)
+        {
+            return Err(Error::InvalidConfigValue(format!(
+                "OpenSearch document_id_field '{field}' is a metadata field that OpenSearch rejects in a document"
+            )));
+        }
         self.index_creation_body()?;
 
         match (&self.config.username, &self.config.password) {
@@ -539,7 +560,14 @@ impl OpenSearchSink {
         };
 
         let id = match self.document_id_from_field(&document)? {
-            Some(id) => id,
+            Some(id) => {
+                // OpenSearch rejects `_id` in the body, and its value lives on
+                // as the document `_id`, so nothing is lost.
+                if self.config.document_id_field.as_deref() == Some(ID_METADATA_FIELD) {
+                    document.remove(ID_METADATA_FIELD);
+                }
+                id
+            }
             None => generated_document_id(
                 topic_metadata,
                 messages_metadata,
@@ -2304,6 +2332,116 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
+    }
+
+    #[test]
+    fn given_id_as_document_id_field_should_use_value_and_remove_it_from_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": "mongo-1", "name": "Alice" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "mongo-1");
+        assert!(prepared.document.get("_id").is_none());
+        assert_eq!(prepared.document["name"], "Alice");
+    }
+
+    #[test]
+    fn given_numeric_id_as_document_id_field_should_stringify_and_remove_it_from_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": 42, "name": "Alice" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "42");
+        assert!(prepared.document.get("_id").is_none());
+    }
+
+    #[test]
+    fn given_id_as_document_id_field_missing_should_fall_back_and_keep_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        config.include_metadata = Some(false);
+        let sink = sink_with_config(config);
+        let message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        let expected_id = expected_generated_id(&message);
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, expected_id);
+        assert_eq!(prepared.document, serde_json::json!({ "name": "Alice" }));
+    }
+
+    #[test]
+    fn given_payload_id_with_another_document_id_field_should_keep_id_in_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": "mongo-1", "order_id": "A-1" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "A-1");
+        assert_eq!(prepared.document["_id"], "mongo-1");
+        assert_eq!(prepared.document["order_id"], "A-1");
+    }
+
+    #[test]
+    fn given_metadata_field_as_document_id_field_should_fail_validation() {
+        for field in METADATA_FIELDS_INVALID_AS_DOCUMENT_ID {
+            let mut config = base_config();
+            config.document_id_field = Some(field.to_string());
+
+            let error = sink_with_config(config)
+                .validate_config()
+                .expect_err(&format!("document_id_field '{field}' should be rejected"));
+
+            assert!(
+                matches!(error, Error::InvalidConfigValue(_)),
+                "document_id_field '{field}' gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_id_or_underscore_user_field_as_document_id_field_should_pass_validation() {
+        for field in ["_id", "_key"] {
+            let mut config = base_config();
+            config.document_id_field = Some(field.to_string());
+
+            sink_with_config(config)
+                .validate_config()
+                .unwrap_or_else(|error| {
+                    panic!("document_id_field '{field}' should be accepted: {error:?}")
+                });
+        }
     }
 
     #[test]

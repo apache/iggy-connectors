@@ -21,4 +21,4 @@ mod sink;
 
 pub use container::OpenSearchOps;
 pub use failure::OpenSearchFailureFixture;
-pub use sink::OpenSearchSinkFixture;
+pub use sink::{OpenSearchIdFieldSinkFixture, OpenSearchSinkFixture};

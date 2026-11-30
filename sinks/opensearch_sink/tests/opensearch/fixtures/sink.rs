@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::info;
@@ -157,5 +158,34 @@ impl TestFixture for OpenSearchSinkFixture {
                 "libiggy_connector_opensearch_sink".to_string(),
             ),
         ])
+    }
+}
+
+/// The default sink fixture with `document_id_field = "_id"`, the setup for
+/// MongoDB- or CDC-shaped payloads that already carry their own `_id`.
+pub struct OpenSearchIdFieldSinkFixture {
+    inner: OpenSearchSinkFixture,
+}
+
+impl Deref for OpenSearchIdFieldSinkFixture {
+    type Target = OpenSearchSinkFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for OpenSearchIdFieldSinkFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            inner: OpenSearchSinkFixture::setup().await?,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.insert(ENV_SINK_DOCUMENT_ID_FIELD.to_string(), "_id".to_string());
+        envs
     }
 }

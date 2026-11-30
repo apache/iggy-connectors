@@ -352,7 +352,7 @@ impl Source for OracleSource {
                     );
                 }
                 let batch = self.stage(drained).await?;
-                if batch.messages.is_empty() {
+                if batch.state.is_none() {
                     sleep(settings.poll_interval).await;
                 }
                 Ok(batch)
@@ -851,6 +851,22 @@ mod tests {
             .expect("a batch with rows is returned without waiting")
             .expect("batch");
         assert_eq!(batch.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn given_commit_only_batch_when_polling_should_not_sleep_the_poll_interval() {
+        let mut config = test_config();
+        config.poll_interval = Some("30s".to_owned());
+        config.tables = Some(vec!["APP.KEPT".to_owned()]);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![Ok(insert("APP.OTHER", "1.1.1", 1)), Ok(commit(7))];
+        *source.session.lock().await = Some(Box::new(ScriptedStream::new(script).0));
+        let batch = tokio::time::timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("a batch that carries state is returned without waiting")
+            .expect("batch");
+        assert!(batch.messages.is_empty());
+        assert!(batch.state.is_some());
     }
 
     #[tokio::test]

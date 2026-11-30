@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -190,6 +191,12 @@ pub enum Unsupported {
 const HARMLESS_DDL: [&str; 3] = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"];
 const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
 
+/// Whether a DDL record is forwarded: its table is wanted and it is not one of the harmless statements. `receive` asks
+/// this before it reads the statement text.
+pub fn forwards_ddl(wanted: &dyn Fn(&str) -> bool, table: &str, command: &str) -> bool {
+    wanted(table) && !HARMLESS_DDL.contains(&command)
+}
+
 /// `OWNER.TABLE` entries, plus `OWNER.*` entries that also cover tables created later. An empty filter allows all.
 #[derive(Debug, Default)]
 pub struct TableFilter {
@@ -213,8 +220,13 @@ impl TableFilter {
         if self.tables.is_empty() && self.schemas.is_empty() {
             return true;
         }
-        let table = table.to_uppercase();
-        self.tables.contains(&table)
+        // Oracle reports unquoted names in upper case, so the common case needs no new string.
+        let table = if table.chars().any(char::is_lowercase) {
+            Cow::Owned(table.to_uppercase())
+        } else {
+            Cow::Borrowed(table)
+        };
+        self.tables.contains(table.as_ref())
             || table
                 .split_once('.')
                 .is_some_and(|(owner, _)| self.schemas.contains(owner))
@@ -274,12 +286,6 @@ pub fn drain_batch(
             Received::Ddl(mut ddl) => {
                 transaction_open = true;
                 ddl.ordinal = take_ordinal(stream);
-                if !filter.allows(&ddl.table) || HARMLESS_DDL.contains(&ddl.command.as_str()) {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    continue;
-                }
                 drained.changes.push(Change::Ddl(ddl));
             }
         }
@@ -353,6 +359,9 @@ pub(crate) mod testing {
             match self.script.pop_front().unwrap_or(Ok(Received::Idle)) {
                 Ok(Received::Row(row)) if !wanted(&row.table) => Ok(Received::Skipped),
                 Ok(Received::UnsupportedCommand { table, .. }) if !wanted(&table) => {
+                    Ok(Received::Skipped)
+                }
+                Ok(Received::Ddl(ddl)) if !forwards_ddl(wanted, &ddl.table, &ddl.command) => {
                     Ok(Received::Skipped)
                 }
                 received => received,

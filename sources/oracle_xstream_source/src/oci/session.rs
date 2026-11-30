@@ -27,7 +27,7 @@ use super::value::{
     format_timestamp, is_datetime_descriptor,
 };
 use crate::stream::{
-    Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value,
+    Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
 };
 
 const OCI_SUCCESS: Sword = 0;
@@ -625,8 +625,12 @@ impl LcrStream for Session {
         }
         let header = self.read_header(lcr)?;
         if lcr_type == LCR_XDDL {
+            let table = format!("{}.{}", header.owner, header.object);
+            if !forwards_ddl(wanted, &table, &header.command) {
+                return Ok(Received::Skipped);
+            }
             return Ok(Received::Ddl(DdlChange {
-                table: format!("{}.{}", header.owner, header.object),
+                table,
                 command: header.command,
                 statement: self.read_ddl_statement(lcr)?,
                 transaction_id: header.transaction_id,
@@ -654,6 +658,10 @@ impl LcrStream for Session {
             }
             other => {
                 let table = format!("{}.{}", header.owner, header.object);
+                // Pending chunks must be received before the next LCR, whatever the command.
+                if more_row_data {
+                    self.drain_chunks()?;
+                }
                 if !wanted(&table) {
                     return Ok(Received::Skipped);
                 }
@@ -768,8 +776,12 @@ impl TextOut {
     /// # Safety
     /// Same contract as [`TextOut::bytes`].
     unsafe fn text(self) -> String {
+        if self.pointer.is_null() || self.length == 0 {
+            return String::new();
+        }
         // SAFETY: guaranteed by the caller.
-        String::from_utf8_lossy(&unsafe { self.bytes() }).into_owned()
+        let raw = unsafe { std::slice::from_raw_parts(self.pointer, usize::from(self.length)) };
+        String::from_utf8_lossy(raw).into_owned()
     }
 }
 

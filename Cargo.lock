@@ -5878,6 +5878,7 @@ dependencies = [
  "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wiremock",

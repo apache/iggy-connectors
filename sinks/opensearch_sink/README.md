@@ -30,7 +30,12 @@ verbose_logging = false
   fragments are ignored. Must not embed credentials
   (`https://user:pass@host`); use `username`/`password` instead, or `open()`
   fails config validation.
-- `index`: Target index name.
+- `index`: Target index name. It must be one concrete index or alias name
+  that follows OpenSearch's naming rules: lowercase, at most 255 bytes, not
+  `.` or `..`, no leading `_`, `-` or `+`, and none of
+  `\ / * ? " < > | , # :` or a space. Wildcards, comma lists and date math
+  expressions fail config validation, since `_bulk` rejects every document
+  sent to them.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
   set together, or neither; setting only one fails config validation.
   `password` is a `SecretString` and is never logged. AWS SigV4 (for

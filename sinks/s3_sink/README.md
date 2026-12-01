@@ -165,7 +165,8 @@ secret_access_key = "..."
 
 The runtime auto-commits while polling, logs/counts a failed plugin callback, and continues without replaying that batch. A successful callback may only mean that messages were buffered; processed counts do not establish S3 delivery. A crash loses unflushed buffers.
 
-The sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds. Other HTTP statuses stop that upload. `Retry-After` is not parsed. The S3 library also retries transport errors once internally and has a 60-second request timeout, so `max_attempts` counts outer `PutObject` calls, not individual network requests or a total time budget.
+The sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds. Other HTTP statuses stop that upload.
+An integer-seconds `Retry-After` on a retried status can lengthen the delay past that cap, up to one hour, but never shortens it. A stop or shutdown waits for an in-flight retry, including that wait, so a throttled backend can delay it by up to an hour per remaining attempt. The S3 library also retries transport errors once internally and has a 60-second request timeout, so `max_attempts` counts outer `PutObject` calls, not individual network requests or a total time budget.
 
 ## Known Limitations
 

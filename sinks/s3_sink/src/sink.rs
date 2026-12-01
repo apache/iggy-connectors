@@ -20,7 +20,9 @@ use crate::formatter;
 use crate::path::{PathContext, render_s3_key};
 use crate::{BufferKey, S3Sink};
 use async_trait::async_trait;
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_backoff};
+use iggy_connector_sdk::retry::{
+    RetryPolicy, parse_retry_after, retry_after_delay, retry_async, retry_backoff,
+};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
 use s3::error::S3Error;
 use std::sync::Arc;
@@ -28,6 +30,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const RETRY_AFTER_HEADER: &str = "retry-after";
 const PROBE_KEY: &str = ".iggy-sink-probe";
 const PROBE_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -408,7 +411,8 @@ impl S3Sink {
         let mut attempt = 0u32;
 
         loop {
-            match bucket.put_object(s3_key, data).await {
+            let mut retry_after = None;
+            let failure = match bucket.put_object(s3_key, data).await {
                 Ok(response) => {
                     let status = response.status_code();
                     if (200..300).contains(&status) {
@@ -427,10 +431,12 @@ impl S3Sink {
                             "S3 PutObject returned status {status} after {attempt} attempts for key '{s3_key}'"
                         )));
                     }
-                    warn!(
-                        "S3 sink ID: {} PutObject status {status} (attempt {attempt}/{max_attempts}). Retrying...",
-                        self.id
-                    );
+                    // rust-s3 lowercases header names when it copies them.
+                    retry_after = response
+                        .headers()
+                        .get(RETRY_AFTER_HEADER)
+                        .and_then(|value| parse_retry_after(value));
+                    format!("status {status}")
                 }
                 Err(e) => {
                     attempt += 1;
@@ -439,13 +445,15 @@ impl S3Sink {
                             "S3 PutObject failed after {attempt} attempts for key '{s3_key}': {e}"
                         )));
                     }
-                    warn!(
-                        "S3 sink ID: {} PutObject error (attempt {attempt}/{max_attempts}): {e}. Retrying...",
-                        self.id
-                    );
+                    format!("error: {e}")
                 }
-            }
-            let delay = retry_backoff(base_delay, attempt, MAX_BACKOFF);
+            };
+            let delay =
+                retry_after_delay(retry_after, retry_backoff(base_delay, attempt, MAX_BACKOFF));
+            warn!(
+                "S3 sink ID: {} PutObject {failure} (attempt {attempt}/{max_attempts}). Retrying in {delay:?}...",
+                self.id
+            );
             tokio::time::sleep(delay).await;
         }
     }
@@ -945,6 +953,52 @@ mod tests {
                     assert!(result.is_ok(), "status {status}: {result:?}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn given_retry_after_past_the_backoff_when_uploading_should_wait_the_requested_delay() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            mock_write_probe(&server, "data/.iggy-sink-probe").await;
+            Mock::given(method("PUT"))
+                .and(path("/test-bucket/data/message.bin"))
+                .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path("/test-bucket/data/message.bin"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let config = S3SinkConfig {
+                endpoint: Some(server.uri()),
+                access_key_id: Some("test-access-key".into()),
+                secret_access_key: Some("test-secret-key".into()),
+                max_attempts: Some(2),
+                retry_delay: Some("1ms".to_string()),
+                ..test_config()
+            };
+            let mut sink = S3Sink::new(1, config);
+            sink.open()
+                .await
+                .expect("Sink should initialize before uploading");
+            let bucket = sink.bucket.as_ref().expect("S3 client should be available");
+
+            let started = std::time::Instant::now();
+            let result = sink
+                .upload_with_retry(bucket, "data/message.bin", b"payload")
+                .await;
+
+            assert!(result.is_ok(), "{result:?}");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_secs(1),
+                "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+            );
         });
     }
 

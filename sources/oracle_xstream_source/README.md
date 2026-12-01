@@ -47,12 +47,14 @@ ALTER SYSTEM SET streams_pool_size = 300M;
 EXEC DBMS_XSTREAM_AUTH.GRANT_ADMIN_PRIVILEGE(grantee => 'C##XSTRMADMIN', privilege_type => 'CAPTURE', grant_select_privileges => TRUE, container => 'ALL');
 -- as C##XSTRMADMIN, with no long transaction open: CREATE_OUTBOUND waits for them
 BEGIN
-  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => 'IGGY_XOUT', source_database => 'PDB1', schema_names => 'APP');
+  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => 'IGGY_XOUT', source_database => 'PDB1', schema_names => 'APP', include_ddl => TRUE);
 END;
 /
 ```
 
 The database must be in `ARCHIVELOG` mode, and the captured tables need supplemental logging (`ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` for full before images on updates). A schema rule is required for new tables to be captured: a table rule misses `CREATE TABLE` of new tables and stops following a renamed table.
+
+`include_ddl => TRUE` creates the DDL rule that the `ddl` messages below depend on. On the 19.3 database we tested, the rule also exists when the argument is left out, but set it anyway so that the setup does not depend on the default. To check, run `SELECT rule_type FROM dba_xstream_rules WHERE streams_name = 'IGGY_XOUT'`: both `DML` and `DDL` must appear.
 
 ## Delivery
 

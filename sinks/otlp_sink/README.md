@@ -20,7 +20,7 @@ A message is dropped and logged when it does not decode, when it holds no resour
 | `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
-| `max_retry_delay` | `10s` | Upper bound on one backoff. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
+| `max_retry_delay` | `10s` | Upper bound on one computed backoff. When `retry_delay` is larger, every backoff is `max_retry_delay`. A `Retry-After` header can lengthen the wait past it. |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request, below the 4 MiB limit most receivers use. Messages are packed whole into requests, so a single message larger than this is sent on its own. |
 | `verbose_logging` | `false` | Log each batch at `info` with the running counters, instead of at `debug`. |
 
@@ -47,6 +47,7 @@ authorization = "Bearer <YOUR_TOKEN_HERE>"
 ## Delivery
 
 The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for the failures the OTLP/HTTP specification calls retryable: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
+When a retried response carries an integer-seconds `Retry-After` header, the sink waits at least that long, up to one hour, even past `max_retry_delay`. A shorter value keeps the computed backoff.
 
 Every other status, such as `400`, `401` or `413`, is permanent and is not retried. Redirects are not followed, so a `3xx` answer is permanent too. A request is encoded once, so every retry sends the same bytes.
 
@@ -56,9 +57,8 @@ The sink does not support the runtime's [at-least-once delivery](../../runtime/R
 
 Some limits of this approach:
 
-- The sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
-- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. A connector stop waits for it.
+- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. A connector stop waits for it, and a `Retry-After` can stretch each wait to an hour.
 - A permanent failure has no such wait. A status such as `401` or `404` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.

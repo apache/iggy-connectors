@@ -22,7 +22,7 @@ mod logs;
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
 use exporter::{ExportError, ExporterSettings, HttpExporter};
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{RetryPolicy, retry_async_with_retry_after};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
@@ -384,10 +384,11 @@ impl OtlpSink {
 
         let mut attempts = 0u32;
         let started = Instant::now();
-        let result = retry_async(
+        let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
             ExportError::is_retryable,
+            ExportError::retry_after,
             || {
                 attempts += 1;
                 exporter.export(body.clone())
@@ -842,6 +843,44 @@ mod tests {
         );
         let bodies: Vec<_> = received.iter().map(|request| &request.body).collect();
         assert_eq!(bodies, [&refused, &accepted]);
+    }
+
+    #[test]
+    fn given_retry_after_past_max_retry_delay_should_wait_the_requested_delay() {
+        let request = request_with_body("throttled");
+
+        let elapsed = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let mut config = test_config();
+                config.endpoint = server.uri();
+                config.max_retries = Some(2);
+                config.retry_delay = Some("1ms".to_owned());
+                config.max_retry_delay = Some("5ms".to_owned());
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let started = Instant::now();
+                sink.consume(&topic(), raw_metadata(), vec![raw_message(request.clone())])
+                    .await
+                    .expect("the retry should succeed");
+                started.elapsed()
+            });
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+        );
     }
 
     #[test]

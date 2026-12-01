@@ -21,6 +21,7 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::requested_retry_after;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
 use prost::Message;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -38,26 +39,42 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
 pub(crate) enum ExportError {
-    Transient(String),
+    /// `retry_after` is the delay the response's `Retry-After` asked for, which
+    /// the OTLP/HTTP specification says a client must honor on 429 and 503.
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Permanent(String),
 }
 
 impl ExportError {
     /// Whether another attempt can succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transient(_))
+        matches!(self, Self::Transient { .. })
+    }
+
+    /// The delay the failed response asked for in `Retry-After`, if any.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Transient { retry_after, .. } => *retry_after,
+            Self::Permanent(_) => None,
+        }
     }
 
     /// Classify an HTTP status the way the OTLP/HTTP specification does: only 429, 502, 503
     /// and 504 are retryable, every other 4xx or 5xx must not be retried.
-    fn from_http_status(status: StatusCode, body: &[u8]) -> Self {
+    fn from_http_status(status: StatusCode, retry_after: Option<Duration>, body: &[u8]) -> Self {
         let excerpt = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]);
         let message = format!("HTTP {status}: {excerpt}");
         match status {
             StatusCode::TOO_MANY_REQUESTS
             | StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Self::Transient(message),
+            | StatusCode::GATEWAY_TIMEOUT => Self::Transient {
+                message,
+                retry_after,
+            },
             _ => Self::Permanent(message),
         }
     }
@@ -68,7 +85,10 @@ impl ExportError {
         if permanent {
             Self::Permanent(message)
         } else {
-            Self::Transient(message)
+            Self::Transient {
+                message,
+                retry_after: None,
+            }
         }
     }
 
@@ -83,7 +103,7 @@ impl ExportError {
 
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Transient(message) | Self::Permanent(message)) = self;
+        let (Self::Transient { message, .. } | Self::Permanent(message)) = self;
         f.write_str(message)
     }
 }
@@ -92,7 +112,7 @@ impl From<ExportError> for Error {
     fn from(error: ExportError) -> Self {
         match error {
             ExportError::Permanent(message) => Error::PermanentHttpError(message),
-            ExportError::Transient(message) => Error::CannotStoreData(message),
+            ExportError::Transient { message, .. } => Error::CannotStoreData(message),
         }
     }
 }
@@ -170,8 +190,10 @@ impl HttpExporter {
 
         let status = response.status();
         if !status.is_success() {
+            let retry_after = requested_retry_after(response.headers());
             return Err(ExportError::from_http_status(
                 status,
+                retry_after,
                 &error_excerpt(response).await,
             ));
         }
@@ -304,7 +326,7 @@ mod tests {
     fn given_retryable_http_statuses_should_be_transient() {
         for status in [429, 502, 503, 504] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            assert!(ExportError::from_http_status(status, b"").is_retryable());
+            assert!(ExportError::from_http_status(status, None, b"").is_retryable());
         }
     }
 
@@ -312,7 +334,7 @@ mod tests {
     fn given_other_http_errors_should_be_permanent() {
         for status in [400, 401, 403, 404, 413, 500, 501] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            let error = ExportError::from_http_status(status, b"bad request");
+            let error = ExportError::from_http_status(status, None, b"bad request");
             assert!(!error.is_retryable(), "{status} should not be retried");
             assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
@@ -320,14 +342,14 @@ mod tests {
 
     #[test]
     fn given_transient_error_should_map_to_retryable_sdk_error() {
-        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, b"");
+        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, None, b"");
         assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
     }
 
     #[test]
     fn given_long_error_body_should_be_truncated_in_message() {
         let body = vec![b'x'; MAX_ERROR_BODY_BYTES * 4];
-        let error = ExportError::from_http_status(StatusCode::BAD_REQUEST, &body);
+        let error = ExportError::from_http_status(StatusCode::BAD_REQUEST, None, &body);
         assert!(error.to_string().len() < MAX_ERROR_BODY_BYTES + 64);
     }
 

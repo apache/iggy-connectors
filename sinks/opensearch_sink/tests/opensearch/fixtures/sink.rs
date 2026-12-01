@@ -53,6 +53,11 @@ const ENV_SINK_STREAMS_1_SCHEMA: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS
 const ENV_SINK_STREAMS_1_CONSUMER_GROUP: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_1_CONSUMER_GROUP";
 const ENV_SINK_PATH: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PATH";
+const ENV_SINK_DELIVERY_GUARANTEE: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_GUARANTEE";
+const ENV_SINK_DELIVERY_RETRY_INITIAL_BACKOFF: &str =
+    "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_RETRY_INITIAL_BACKOFF";
+const ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF: &str =
+    "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_RETRY_MAX_BACKOFF";
 
 const SINK_INDEX_PREFIX: &str = "iggy_messages";
 const POLL_ATTEMPTS: usize = 100;
@@ -186,6 +191,47 @@ impl TestFixture for OpenSearchIdFieldSinkFixture {
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let mut envs = self.inner.connectors_runtime_envs();
         envs.insert(ENV_SINK_DOCUMENT_ID_FIELD.to_string(), "_id".to_string());
+        envs
+    }
+}
+
+/// The default sink fixture, delivering at least once.
+pub struct OpenSearchAtLeastOnceSinkFixture {
+    inner: OpenSearchSinkFixture,
+}
+
+impl Deref for OpenSearchAtLeastOnceSinkFixture {
+    type Target = OpenSearchSinkFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for OpenSearchAtLeastOnceSinkFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            inner: OpenSearchSinkFixture::setup().await?,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.extend([
+            (
+                ENV_SINK_DELIVERY_GUARANTEE.to_string(),
+                "at_least_once".to_string(),
+            ),
+            (
+                ENV_SINK_DELIVERY_RETRY_INITIAL_BACKOFF.to_string(),
+                "100ms".to_string(),
+            ),
+            (
+                ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF.to_string(),
+                "300ms".to_string(),
+            ),
+        ]);
         envs
     }
 }

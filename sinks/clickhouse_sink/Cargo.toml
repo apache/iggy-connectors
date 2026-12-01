@@ -57,6 +57,7 @@ serial_test = { workspace = true }
 testcontainers-modules = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 toml = { workspace = true }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

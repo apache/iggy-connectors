@@ -28,6 +28,7 @@
 use crate::schema::{Column, parse_type};
 use bytes::Bytes;
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::{requested_retry_after, retry_after_delay};
 use rand::RngExt;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -209,6 +210,7 @@ impl ClickHouseClient {
                         return Ok(());
                     }
 
+                    let retry_after = requested_retry_after(response.headers());
                     let body_text = response.text().await.unwrap_or_default();
 
                     if is_retryable_status(status) {
@@ -221,10 +223,12 @@ impl ClickHouseClient {
                                 "HTTP {status}: {body_text}"
                             )));
                         }
+                        let backoff = jittered_backoff(retry_delay, attempts);
+                        let delay = retry_after_delay(retry_after, backoff);
                         warn!(
-                            "Retryable HTTP {status} on attempt {attempts}/{max_retries}: {body_text}"
+                            "Retryable HTTP {status} on attempt {attempts}/{max_retries}: {body_text}. Retrying in {delay:?}"
                         );
-                        tokio::time::sleep(jittered_backoff(retry_delay, attempts)).await;
+                        tokio::time::sleep(delay).await;
                     } else {
                         // Non-retryable 4xx data error. PermanentHttpError keeps
                         // the runtime circuit breaker from tripping on bad data.
@@ -373,6 +377,44 @@ fn urlencoded(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn given_retry_after_past_the_backoff_when_inserting_should_wait_the_requested_delay() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = ClickHouseClient::new(
+            server.uri(),
+            "db".to_string(),
+            "tbl".to_string(),
+            "JSONEachRow".to_string(),
+            "default",
+            "",
+            Duration::from_secs(5),
+        )
+        .expect("client should build");
+
+        let started = std::time::Instant::now();
+        client
+            .insert(b"{}".to_vec(), 2, Duration::from_millis(1))
+            .await
+            .expect("the retry should succeed");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+        );
+    }
 
     #[test]
     fn escape_single_quote_plain() {

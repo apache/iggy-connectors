@@ -17,6 +17,7 @@
 
 mod fixtures;
 mod opensearch_sink;
+mod opensearch_sink_delivery;
 mod opensearch_sink_failures;
 mod proto_text;
 

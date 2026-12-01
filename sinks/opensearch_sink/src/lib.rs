@@ -182,6 +182,9 @@ pub struct OpenSearchSink {
     missing_document_id_field_warned: AtomicBool,
     // A stream with an unsupported schema would otherwise warn at the message rate.
     invalid_record_warned: AtomicBool,
+    // When set, a failed chunk ends the call, since the runtime redelivers the
+    // batch.
+    at_least_once: bool,
 }
 
 // `OpenSearch` derives `Debug` down through its `Transport`, and
@@ -202,6 +205,7 @@ impl std::fmt::Debug for OpenSearchSink {
                 &self.missing_document_id_field_warned,
             )
             .field("invalid_record_warned", &self.invalid_record_warned)
+            .field("at_least_once", &self.at_least_once)
             .finish()
     }
 }
@@ -306,6 +310,7 @@ impl OpenSearchSink {
             errors_count: AtomicU64::new(0),
             missing_document_id_field_warned: AtomicBool::new(false),
             invalid_record_warned: AtomicBool::new(false),
+            at_least_once: false,
         }
     }
 
@@ -587,6 +592,7 @@ impl OpenSearchSink {
 
         Ok(PreparedDocument {
             id,
+            offset: message.offset,
             document: Value::Object(document),
         })
     }
@@ -670,22 +676,25 @@ impl OpenSearchSink {
             );
         }
         let mut indexed = 0;
-        // The runtime commits the offset regardless of this error, so returning
-        // early would drop the remaining chunks for good. The first failure is
-        // kept, not the last, matching `BulkOutcome::merge`: it's the one an
-        // operator can act on if later chunks fail differently (e.g. a
-        // permanent mapping conflict followed by a transient timeout).
+        let mut failed_offsets = Vec::new();
+        // At most once, stopping early would lose the remaining chunks, and the
+        // first error is kept as the one to act on. At least once, the runtime
+        // redelivers the batch, so the loop stops at the first failed chunk.
         let mut first_error: Option<Error> = None;
 
         for chunk in documents.chunks(self.config.batch_size) {
             match self.index_chunk(client, chunk).await {
                 Ok(outcome) => {
                     indexed += outcome.indexed;
-                    if let Some(error) = outcome.into_error(&self.config.index) {
+                    if let Some(error) = outcome.error(&self.config.index) {
                         first_error = first_error.take().or(Some(error));
                     }
+                    failed_offsets.extend(outcome.failed_offsets);
                 }
-                Err(error) => first_error = first_error.take().or(Some(error)),
+                Err(error) => {
+                    failed_offsets.extend(chunk.iter().map(|document| document.offset));
+                    first_error = first_error.take().or(Some(error));
+                }
             }
             debug!(
                 "OpenSearch sink with ID: {} indexed {}/{} documents",
@@ -693,12 +702,16 @@ impl OpenSearchSink {
                 indexed,
                 documents.len()
             );
+            if self.at_least_once && first_error.is_some() {
+                break;
+            }
         }
 
         match first_error {
             Some(error) => Err(PartialIndexError {
                 indexed,
-                failed: documents.len() - indexed,
+                not_attempted: documents.len() - indexed - failed_offsets.len(),
+                failed_offsets,
                 error,
             }),
             None => Ok(indexed),
@@ -749,7 +762,7 @@ impl OpenSearchSink {
                             // yet accepted) is failed by this non-transient status.
                             outcome.merge(BulkOutcome {
                                 indexed: 0,
-                                failed: pending.len(),
+                                failed_offsets: offsets_of(&pending),
                                 transient: false,
                                 first_failure: Some(error.to_string()),
                             });
@@ -771,7 +784,7 @@ impl OpenSearchSink {
                                         .collect();
 
                                     if retry_set.is_empty() || retries >= self.config.max_retries {
-                                        outcome.merge(attempt.into_outcome());
+                                        outcome.merge(attempt.into_outcome(&pending));
                                         return Ok(outcome);
                                     }
 
@@ -779,7 +792,11 @@ impl OpenSearchSink {
                                     // is settled by a later attempt.
                                     outcome.merge(BulkOutcome {
                                         indexed: attempt.indexed,
-                                        failed: attempt.permanent_failed,
+                                        failed_offsets: attempt
+                                            .permanent
+                                            .iter()
+                                            .map(|&position| pending[position].offset)
+                                            .collect(),
                                         transient: false,
                                         first_failure: attempt.first_permanent_failure,
                                     });
@@ -820,7 +837,7 @@ impl OpenSearchSink {
                         let error = map_client_error("bulk request", error);
                         outcome.merge(BulkOutcome {
                             indexed: 0,
-                            failed: pending.len(),
+                            failed_offsets: offsets_of(&pending),
                             transient: false,
                             first_failure: Some(error.to_string()),
                         });
@@ -836,7 +853,7 @@ impl OpenSearchSink {
             if retries >= self.config.max_retries {
                 outcome.merge(BulkOutcome {
                     indexed: 0,
-                    failed: pending.len(),
+                    failed_offsets: offsets_of(&pending),
                     transient: true,
                     first_failure: Some(format!(
                         "OpenSearch bulk request failed after {} retries ({failure})",
@@ -980,56 +997,85 @@ impl Sink for OpenSearchSink {
 
         let messages_count = messages.len();
         let mut documents = Vec::with_capacity(messages_count);
-        let mut invalid_records = 0usize;
+        let mut lost_offsets = Vec::new();
         let mut first_invalid = None;
         for message in messages {
+            let offset = message.offset;
             // One message failing preparation must not discard the documents
             // already built from earlier messages in this batch.
             match self.prepare_document(topic_metadata, &messages_metadata, message) {
                 Ok(document) => documents.push(document),
                 Err(error) => {
-                    invalid_records += 1;
+                    lost_offsets.push(offset);
                     self.log_invalid_record(&error.to_string());
                     first_invalid.get_or_insert(error);
                 }
             }
         }
+        let invalid_records = lost_offsets.len();
         if invalid_records > 0 {
             self.errors_count
                 .fetch_add(invalid_records as u64, Ordering::Relaxed);
         }
+        // Kept for the log line, since a bulk error replaces it as the result.
+        let first_invalid_reason = first_invalid.as_ref().map(ToString::to_string);
 
-        // Returned only after the valid records are indexed, so the runtime's
-        // /stats errors counter sees the drops without costing their siblings.
-        if documents.is_empty() {
-            return first_invalid.map_or(Ok(()), Err);
+        // Invalid records are reported after the valid ones are indexed, so the
+        // drops reach /stats without costing their siblings.
+        let mut indexed = 0;
+        let mut not_attempted = 0;
+        let mut result = first_invalid.map_or(Ok(()), Err);
+        if !documents.is_empty() {
+            match self.index_documents(client, documents).await {
+                Ok(count) => {
+                    indexed = count;
+                    log_progress!(
+                        "OpenSearch sink connector ID: {}: indexed {} of {} messages into index '{}'",
+                        self.id,
+                        indexed,
+                        messages_count,
+                        self.config.index
+                    );
+                }
+                Err(partial) => {
+                    indexed = partial.indexed;
+                    not_attempted = partial.not_attempted;
+                    self.errors_count
+                        .fetch_add(partial.failed_offsets.len() as u64, Ordering::Relaxed);
+                    lost_offsets.extend(partial.failed_offsets);
+                    result = Err(partial.error);
+                }
+            }
+            self.documents_indexed
+                .fetch_add(indexed as u64, Ordering::Relaxed);
         }
 
-        match self.index_documents(client, documents).await {
-            Ok(indexed) => {
-                self.documents_indexed
-                    .fetch_add(indexed as u64, Ordering::Relaxed);
-                log_progress!(
-                    "OpenSearch sink connector ID: {}: indexed {} of {} messages into index '{}'",
-                    self.id,
-                    indexed,
-                    messages_count,
-                    self.config.index
-                );
-                first_invalid.map_or(Ok(()), Err)
-            }
-            Err(partial) => {
-                self.documents_indexed
-                    .fetch_add(partial.indexed as u64, Ordering::Relaxed);
-                self.errors_count
-                    .fetch_add(partial.failed as u64, Ordering::Relaxed);
-                error!(
-                    "Failed to index OpenSearch sink batch for connector ID: {}, index: {}, indexed: {}, failed: {}, error: {}",
-                    self.id, self.config.index, partial.indexed, partial.failed, partial.error
-                );
-                Err(partial.error)
-            }
+        if let Err(error) = &result {
+            lost_offsets.sort_unstable();
+            error!(
+                "Failed to index OpenSearch sink batch for connector ID: {}, index: {}, stream: {}, topic: {}, partition: {}, indexed: {}, failed: {} at offsets [{}], not attempted: {}, error: {}{}",
+                self.id,
+                self.config.index,
+                topic_metadata.stream,
+                topic_metadata.topic,
+                messages_metadata.partition_id,
+                indexed,
+                lost_offsets.len(),
+                OffsetRanges(&lost_offsets),
+                not_attempted,
+                error,
+                InvalidRecordsNote {
+                    count: invalid_records,
+                    first_reason: first_invalid_reason.as_deref(),
+                }
+            );
         }
+        result
+    }
+
+    fn enable_at_least_once(&mut self) -> Result<(), Error> {
+        self.at_least_once = true;
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<(), Error> {
@@ -1050,13 +1096,16 @@ impl Sink for OpenSearchSink {
 #[derive(Debug)]
 struct PreparedDocument {
     id: String,
+    offset: u64,
     document: Value,
 }
 
 #[derive(Debug)]
 struct PartialIndexError {
     indexed: usize,
-    failed: usize,
+    failed_offsets: Vec<u64>,
+    /// Left unsent after an at-least-once failure, to be redelivered.
+    not_attempted: usize,
     error: Error,
 }
 
@@ -1065,27 +1114,32 @@ struct PartialIndexError {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BulkOutcome {
     indexed: usize,
-    failed: usize,
+    failed_offsets: Vec<u64>,
     transient: bool,
     first_failure: Option<String>,
 }
 
 impl BulkOutcome {
-    /// Folds one attempt's totals in. The first failure seen across every
-    /// attempt for the chunk is the one reported.
+    /// Folds one attempt's totals in. The first failure is reported, except
+    /// that a transient reason replaces a permanent one.
     fn merge(&mut self, other: BulkOutcome) {
         self.indexed += other.indexed;
-        self.failed += other.failed;
+        self.failed_offsets.extend(other.failed_offsets);
+        // A transient outcome is retried, so its reason must be transient too.
+        self.first_failure = if other.transient && !self.transient {
+            other.first_failure.or(self.first_failure.take())
+        } else {
+            self.first_failure.take().or(other.first_failure)
+        };
         self.transient |= other.transient;
-        self.first_failure = self.first_failure.take().or(other.first_failure);
     }
 
-    fn into_error(self, index: &str) -> Option<Error> {
-        let failure = self.first_failure?;
+    fn error(&self, index: &str) -> Option<Error> {
+        let failure = self.first_failure.as_deref()?;
+        let failed = self.failed_offsets.len();
         let message = format!(
-            "OpenSearch bulk indexing into '{index}' failed for {} of {} documents: {failure}",
-            self.failed,
-            self.failed + self.indexed
+            "OpenSearch bulk indexing into '{index}' failed for {failed} of {} documents: {failure}",
+            failed + self.indexed
         );
         Some(if self.transient {
             Error::HttpRequestFailed(message)
@@ -1096,12 +1150,12 @@ impl BulkOutcome {
 }
 
 /// Per-item breakdown of a single `_bulk` call. OpenSearch answers 200 with a
-/// per-item list echoed back in request order, so `retryable` holds positions
-/// into the slice that was sent.
+/// per-item list in request order, so `permanent` and `retryable` hold
+/// positions into the slice that was sent.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BulkAttempt {
     indexed: usize,
-    permanent_failed: usize,
+    permanent: Vec<usize>,
     first_permanent_failure: Option<String>,
     retryable: Vec<usize>,
     first_retryable_failure: Option<String>,
@@ -1110,16 +1164,72 @@ struct BulkAttempt {
 impl BulkAttempt {
     /// Collapses one attempt into the aggregate shape, counting every
     /// still-retryable item as failed. This is what a caller out of retries
-    /// reports.
-    fn into_outcome(self) -> BulkOutcome {
+    /// reports. `sent` is the slice the positions point into.
+    fn into_outcome(self, sent: &[&PreparedDocument]) -> BulkOutcome {
         BulkOutcome {
             indexed: self.indexed,
-            failed: self.permanent_failed + self.retryable.len(),
+            failed_offsets: self
+                .permanent
+                .iter()
+                .chain(&self.retryable)
+                .map(|&position| sent[position].offset)
+                .collect(),
             transient: !self.retryable.is_empty(),
             first_failure: self
-                .first_permanent_failure
-                .or(self.first_retryable_failure),
+                .first_retryable_failure
+                .or(self.first_permanent_failure),
         }
+    }
+}
+
+/// Log-line tail naming the records the sink could not index at all. Empty
+/// when there are none.
+struct InvalidRecordsNote<'a> {
+    count: usize,
+    first_reason: Option<&'a str>,
+}
+
+impl std::fmt::Display for InvalidRecordsNote<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.first_reason {
+            Some(reason) if self.count > 0 => write!(
+                f,
+                ", invalid records: {}, first invalid record: {reason}",
+                self.count
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn offsets_of(documents: &[&PreparedDocument]) -> Vec<u64> {
+    documents.iter().map(|document| document.offset).collect()
+}
+
+/// Sorted offsets shown as ranges, such as `10-19, 25`, to keep one log line
+/// per failed batch.
+struct OffsetRanges<'a>(&'a [u64]);
+
+impl std::fmt::Display for OffsetRanges<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut offsets = self.0.iter().copied().peekable();
+        let mut first = true;
+        while let Some(start) = offsets.next() {
+            let mut end = start;
+            while offsets.next_if(|&next| next == end + 1).is_some() {
+                end += 1;
+            }
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            if start == end {
+                write!(f, "{start}")?;
+            } else {
+                write!(f, "{start}-{end}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1303,7 +1413,7 @@ fn parse_bulk_response(
             continue;
         }
 
-        attempt.permanent_failed += 1;
+        attempt.permanent.push(position);
         attempt.first_permanent_failure.get_or_insert_with(failure);
     }
 
@@ -1677,8 +1787,9 @@ mod tests {
     use iggy_connector_testing::headers::{header_case_map, header_cases};
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
     use tracing::{Level, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
@@ -1693,6 +1804,29 @@ mod tests {
         fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
             if *event.metadata().level() == Level::WARN {
                 self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Keeps the message of every error logged under its subscriber.
+    struct ErrorMessages(Arc<Mutex<Vec<String>>>);
+
+    struct MessageField<'a>(&'a mut String);
+
+    impl Visit for MessageField<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for ErrorMessages {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            if *event.metadata().level() == Level::ERROR {
+                let mut message = String::new();
+                event.record(&mut MessageField(&mut message));
+                self.0.lock().expect("error log lock").push(message);
             }
         }
     }
@@ -2636,6 +2770,22 @@ mod tests {
     // The bulk-response fixtures below are verbatim captures from OpenSearch
     // 3.8.0; the shapes are measured, not assumed.
 
+    impl BulkAttempt {
+        /// Resolves positions against documents whose offset is their position.
+        fn into_outcome_at_offsets(self) -> BulkOutcome {
+            let count = self.indexed + self.permanent.len() + self.retryable.len();
+            let documents: Vec<PreparedDocument> = (0..count as u64)
+                .map(|offset| PreparedDocument {
+                    id: offset.to_string(),
+                    offset,
+                    document: json!({}),
+                })
+                .collect();
+            let sent: Vec<&PreparedDocument> = documents.iter().collect();
+            self.into_outcome(&sent)
+        }
+    }
+
     // Adapts existing `json!` fixtures to the typed `BulkResponseBody`.
     fn parsed(response: &Value, expected: usize) -> Result<BulkAttempt, BulkResponseError> {
         let body: BulkResponseBody =
@@ -2660,13 +2810,18 @@ mod tests {
             attempt,
             BulkAttempt {
                 indexed: 2,
-                permanent_failed: 0,
+                permanent: Vec::new(),
                 first_permanent_failure: None,
                 retryable: Vec::new(),
                 first_retryable_failure: None,
             }
         );
-        assert!(attempt.into_outcome().into_error("iggy_probe").is_none());
+        assert!(
+            attempt
+                .into_outcome_at_offsets()
+                .error("iggy_probe")
+                .is_none()
+        );
     }
 
     // Unlike the `errors: false` response in the test above, this forces the
@@ -2710,7 +2865,7 @@ mod tests {
         let attempt = parsed(&response, 2).expect("well-formed response");
 
         assert_eq!(attempt.indexed, 1);
-        assert_eq!(attempt.permanent_failed, 1);
+        assert_eq!(attempt.permanent.len(), 1);
         assert!(attempt.retryable.is_empty());
         assert!(
             attempt
@@ -2732,8 +2887,8 @@ mod tests {
 
         let error = parsed(&response, 1)
             .expect("well-formed response")
-            .into_outcome()
-            .into_error("iggy_probe")
+            .into_outcome_at_offsets()
+            .error("iggy_probe")
             .expect("failed items should produce an error");
 
         assert!(matches!(error, Error::PermanentHttpError(_)));
@@ -2750,8 +2905,8 @@ mod tests {
 
         let error = parsed(&response, 1)
             .expect("well-formed response")
-            .into_outcome()
-            .into_error("iggy_probe")
+            .into_outcome_at_offsets()
+            .error("iggy_probe")
             .expect("failed items should produce an error");
 
         assert!(matches!(error, Error::HttpRequestFailed(_)));
@@ -2769,29 +2924,37 @@ mod tests {
 
         let outcome = parsed(&response, 2)
             .expect("well-formed response")
-            .into_outcome();
+            .into_outcome_at_offsets();
 
-        assert_eq!(outcome.failed, 2);
+        assert_eq!(outcome.failed_offsets.len(), 2);
         assert!(outcome.transient);
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("primary shard unavailable")),
+            "a transient outcome should give a transient reason: {:?}",
+            outcome.first_failure
+        );
         assert!(matches!(
-            outcome.into_error("iggy_probe"),
+            outcome.error("iggy_probe"),
             Some(Error::HttpRequestFailed(_))
         ));
     }
 
     #[test]
-    fn given_merged_outcomes_should_accumulate_totals_and_keep_first_failure() {
+    fn given_merged_outcomes_of_one_class_should_accumulate_totals_and_keep_first_failure() {
         let mut outcome = BulkOutcome {
             indexed: 2,
-            failed: 1,
+            failed_offsets: vec![1],
             transient: false,
             first_failure: Some("first".to_string()),
         };
 
         outcome.merge(BulkOutcome {
             indexed: 3,
-            failed: 4,
-            transient: true,
+            failed_offsets: vec![2, 3, 4, 5],
+            transient: false,
             first_failure: Some("second".to_string()),
         });
 
@@ -2799,11 +2962,31 @@ mod tests {
             outcome,
             BulkOutcome {
                 indexed: 5,
-                failed: 5,
-                transient: true,
+                failed_offsets: vec![1, 2, 3, 4, 5],
+                transient: false,
                 first_failure: Some("first".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn given_permanent_then_transient_outcome_when_merged_should_report_the_transient_reason() {
+        let mut outcome = BulkOutcome {
+            indexed: 0,
+            failed_offsets: vec![1],
+            transient: false,
+            first_failure: Some("mapping conflict".to_string()),
+        };
+
+        outcome.merge(BulkOutcome {
+            indexed: 0,
+            failed_offsets: vec![2],
+            transient: true,
+            first_failure: Some("queue full".to_string()),
+        });
+
+        assert!(outcome.transient);
+        assert_eq!(outcome.first_failure.as_deref(), Some("queue full"));
     }
 
     #[test]
@@ -2812,7 +2995,7 @@ mod tests {
 
         outcome.merge(BulkOutcome {
             indexed: 1,
-            failed: 1,
+            failed_offsets: vec![7],
             transient: false,
             first_failure: Some("only".to_string()),
         });
@@ -2820,7 +3003,7 @@ mod tests {
 
         assert_eq!(outcome.first_failure.as_deref(), Some("only"));
         assert_eq!(outcome.indexed, 1);
-        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 1);
     }
 
     #[test]
@@ -2921,7 +3104,7 @@ mod tests {
         let attempt = parsed(&response, 1).expect("well-formed response");
 
         assert_eq!(attempt.indexed, 0);
-        assert_eq!(attempt.permanent_failed, 0);
+        assert_eq!(attempt.permanent.len(), 0);
         assert_eq!(attempt.retryable, vec![0]);
     }
 
@@ -2940,7 +3123,7 @@ mod tests {
         let attempt = parsed(&response, 4).expect("well-formed response");
 
         assert_eq!(attempt.indexed, 1);
-        assert_eq!(attempt.permanent_failed, 1);
+        assert_eq!(attempt.permanent.len(), 1);
         assert_eq!(attempt.retryable, vec![1, 3]);
     }
 
@@ -2964,6 +3147,7 @@ mod tests {
     fn prepared(id: &str) -> PreparedDocument {
         PreparedDocument {
             id: id.to_string(),
+            offset: 0,
             document: json!({ "id": id }),
         }
     }
@@ -2971,6 +3155,7 @@ mod tests {
     fn versioned(id: &str, version: u32) -> PreparedDocument {
         PreparedDocument {
             id: id.to_string(),
+            offset: 0,
             document: json!({ "id": id, "version": version }),
         }
     }
@@ -3069,7 +3254,7 @@ mod tests {
             .expect_err("a rejected newest copy should fail the batch");
 
         assert_eq!(partial.indexed, 0);
-        assert_eq!(partial.failed, 1);
+        assert_eq!(partial.failed_offsets.len(), 1);
     }
 
     #[test]
@@ -3077,6 +3262,7 @@ mod tests {
         let index = "iggy_probe";
         let document = PreparedDocument {
             id: "a\"b\\c\nd".to_string(),
+            offset: 0,
             document: json!({ "value": 1 }),
         };
 
@@ -3253,6 +3439,110 @@ mod tests {
         assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
     }
 
+    // The bulk error becomes the result, so the log line must carry the
+    // invalid record's reason itself.
+    #[tokio::test]
+    async fn given_invalid_record_and_rejected_document_should_log_both_offsets_and_reasons() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Invalid offsets are collected before bulk ones, so these arrive as
+        // [7, 5] and only the sort makes the log read in order.
+        let rejected = ConsumedMessage {
+            offset: 5,
+            ..message(Payload::Text("hello".to_string()))
+        };
+        let invalid = ConsumedMessage {
+            offset: 7,
+            ..message(Payload::Avro(vec![1, 2, 3]))
+        };
+        let error = sink
+            .consume(
+                &topic_metadata(),
+                messages_metadata(),
+                vec![rejected, invalid],
+            )
+            .await
+            .expect_err("both drops should surface as an error");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 2);
+        let errors = errors.lock().expect("error log lock");
+        let line = errors
+            .iter()
+            .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .expect("the failed batch should be logged");
+        assert!(line.contains("failed: 2 at offsets [5, 7]"), "{line}");
+        assert!(line.contains("bad field"), "{line}");
+        assert!(line.contains("invalid records: 1"), "{line}");
+        assert!(line.contains("Unsupported payload format"), "{line}");
+    }
+
+    // Unsent documents are redelivered, so they are logged but not counted as
+    // errors.
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_should_log_the_rest_as_not_attempted() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        sink.client = Some(mock_client(&sink));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        // One request only: a second would mean the early break is gone.
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = [10, 11]
+            .into_iter()
+            .map(|offset| ConsumedMessage {
+                offset,
+                ..message(Payload::Text("hello".to_string()))
+            })
+            .collect();
+        let error = sink
+            .consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+        let errors = errors.lock().expect("error log lock");
+        let line = errors
+            .iter()
+            .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .expect("the failed batch should be logged");
+        assert!(line.contains("failed: 1 at offsets [10]"), "{line}");
+        assert!(line.contains("not attempted: 1"), "{line}");
+    }
+
     #[tokio::test]
     async fn given_only_invalid_records_should_skip_bulk_and_return_invalid_record() {
         let server = MockServer::start().await;
@@ -3404,7 +3694,90 @@ mod tests {
             .expect("bulk retry should eventually succeed");
 
         assert_eq!(outcome.indexed, 2);
-        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    // The permanent half is settled before the retry, so its offsets must be
+    // recorded then, not when the retry finishes.
+    #[tokio::test]
+    async fn given_permanent_and_transient_items_should_retry_transient_and_report_permanent_offset()
+     {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 40), at_offset("b", 41), at_offset("c", 42)];
+        let full_body = build_bulk_body(
+            &sink.config.index,
+            &[&documents[0], &documents[1], &documents[2]],
+        )
+        .expect("build initial body");
+        let retry_body =
+            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build retry body");
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                    { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } },
+                    { "index": { "_id": "c", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "b", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("the retry should settle the transient item");
+
+        assert_eq!(outcome.indexed, 2);
+        assert_eq!(outcome.failed_offsets, [40]);
+        assert!(!outcome.transient);
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("bad field")),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
+    #[tokio::test]
+    async fn given_unreachable_cluster_should_report_every_offset_as_failed() {
+        let mut config = fast_retry_config(1);
+        config.url = "http://127.0.0.1:1".to_string();
+        config.max_retries = Some(0);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![at_offset("a", 50), at_offset("b", 51)];
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a refused connection should surface an error");
+
+        assert!(
+            matches!(error.error, Error::HttpRequestFailed(_)),
+            "a refused connection is transient: {:?}",
+            error.error
+        );
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets, [50, 51]);
     }
 
     #[tokio::test]
@@ -3444,7 +3817,7 @@ mod tests {
             .expect("resending the identical body should eventually succeed");
 
         assert_eq!(outcome.indexed, 2);
-        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 0);
     }
 
     #[tokio::test]
@@ -3560,7 +3933,7 @@ mod tests {
             .expect("exhausted retries should report Ok with a transient failure, not Err");
 
         assert_eq!(outcome.indexed, 0);
-        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 1);
         assert!(outcome.transient);
     }
 
@@ -3586,10 +3959,10 @@ mod tests {
             .expect("a permanent bulk status is reported through the outcome, not Err");
 
         assert_eq!(outcome.indexed, 0);
-        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 1);
         assert!(!outcome.transient);
         let error = outcome
-            .into_error(&sink.config.index)
+            .error(&sink.config.index)
             .expect("a failed outcome must produce an error");
         assert!(matches!(error, Error::PermanentHttpError(_)));
     }
@@ -3639,7 +4012,7 @@ mod tests {
             outcome.indexed, 1,
             "document `a` from the first attempt must still count as indexed"
         );
-        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 1);
         assert!(!outcome.transient);
     }
 
@@ -3675,7 +4048,7 @@ mod tests {
             .expect("an unparsable 200 body should be retried, not hard-failed");
 
         assert_eq!(outcome.indexed, 1);
-        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 0);
     }
 
     // A missing `items` array must never be read as zero failures: a chunk
@@ -3713,7 +4086,7 @@ mod tests {
             .expect("a response missing `items` should be retried, not silently dropped");
 
         assert_eq!(outcome.indexed, 1);
-        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 0);
     }
 
     #[tokio::test]
@@ -3829,7 +4202,8 @@ mod tests {
             error.indexed, 3,
             "documents from the two chunks after the failing one must still be indexed"
         );
-        assert_eq!(error.failed, 2);
+        assert_eq!(error.failed_offsets.len(), 2);
+        assert_eq!(error.not_attempted, 0);
     }
 
     // Regression test: index_documents must report the first chunk's failure,
@@ -3879,7 +4253,176 @@ mod tests {
             error.error
         );
         assert_eq!(error.indexed, 0);
-        assert_eq!(error.failed, 4);
+        assert_eq!(error.failed_offsets.len(), 4);
+    }
+
+    fn at_offset(id: &str, offset: u64) -> PreparedDocument {
+        PreparedDocument {
+            offset,
+            ..prepared(id)
+        }
+    }
+
+    // At least once, later chunks would only be indexed twice.
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_should_not_send_later_chunks() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(2);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 10), ("b", 11), ("c", 12), ("d", 13)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+        let chunk1_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
+            .expect("build chunk 1 body");
+        let chunk2_body = build_bulk_body(&sink.config.index, &[&documents[2], &documents[3]])
+            .expect("build chunk 2 body");
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets, [10, 11]);
+        assert_eq!(error.not_attempted, 2);
+    }
+
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_transiently_should_stop_and_report_transient() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 30), ("b", 31)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+        let chunk1_body =
+            build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build chunk 1 body");
+        let chunk2_body =
+            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build chunk 2 body");
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert!(
+            matches!(error.error, Error::HttpRequestFailed(_)),
+            "a transient failure should stay transient: {:?}",
+            error.error
+        );
+        assert_eq!(error.failed_offsets, [30]);
+        assert_eq!(error.not_attempted, 1);
+    }
+
+    #[tokio::test]
+    async fn given_rejected_items_should_report_their_offsets() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 20), ("b", 21), ("c", 22)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                    { "index": { "_id": "c", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a rejected item should surface an error");
+
+        assert_eq!(error.indexed, 2);
+        assert_eq!(error.failed_offsets, [21]);
+        assert_eq!(error.not_attempted, 0);
+    }
+
+    #[test]
+    fn given_offsets_should_display_consecutive_runs_as_ranges() {
+        let cases: [(&[u64], &str); 5] = [
+            (&[], ""),
+            (&[5], "5"),
+            (&[3, 4], "3-4"),
+            (&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 25], "10-19, 25"),
+            (&[1, 3, 4, 7], "1, 3-4, 7"),
+        ];
+
+        for (offsets, expected) in cases {
+            assert_eq!(OffsetRanges(offsets).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn given_invalid_records_should_name_them_only_when_there_are_some() {
+        let none = InvalidRecordsNote {
+            count: 0,
+            first_reason: None,
+        };
+        let some = InvalidRecordsNote {
+            count: 2,
+            first_reason: Some("unsupported payload"),
+        };
+
+        assert_eq!(none.to_string(), "");
+        assert_eq!(
+            some.to_string(),
+            ", invalid records: 2, first invalid record: unsupported payload"
+        );
     }
 
     fn header_templates() -> Vec<Value> {

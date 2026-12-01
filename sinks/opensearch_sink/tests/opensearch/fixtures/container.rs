@@ -235,4 +235,37 @@ pub trait OpenSearchOps: Sync {
                 })
         }
     }
+
+    /// Turns `index.blocks.write` on or off: while on, every write gets a 403.
+    fn set_write_block(
+        &self,
+        index_name: &str,
+        blocked: bool,
+    ) -> impl std::future::Future<Output = Result<(), TestBinaryError>> + Send {
+        async move {
+            let url = format!("{}/{}/_settings", self.container().base_url, index_name);
+            let settings = serde_json::json!({ "index.blocks.write": blocked });
+
+            let response = self
+                .http_client()
+                .put(&url)
+                .json(&settings)
+                .send()
+                .await
+                .map_err(|e| TestBinaryError::InvalidState {
+                    message: format!("Failed to update OpenSearch index settings: {e}"),
+                })?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(TestBinaryError::InvalidState {
+                    message: format!(
+                        "Failed to update OpenSearch index settings: status={status}, body={body}"
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
 }

@@ -123,8 +123,11 @@ transform on a stream. If the text is a JSON document it is indexed like
 `Payload::Avro` are unsupported: such a record is dropped with a warning, the
 rest of the batch is still indexed, and `consume()` then returns
 `InvalidRecordValue` so the drop reaches the runtime's `/stats` `errors`
-counter. The runtime has already committed the consumer offset, so the dropped
-record is not redelivered. There is no dead-letter queue for these drops.
+counter. At most once, the runtime has already committed the consumer offset,
+so the dropped record is not redelivered. At least once, the call fails
+permanently and stops the delivery of that topic (see [Delivery
+Semantics](#delivery-semantics)). There is no dead-letter queue for these
+drops.
 
 The sink acts on the payload variant it receives after decoding and
 transforms, not on the stream's configured schema. A stream with a `json`
@@ -144,7 +147,8 @@ modes make replaying the same message idempotent rather than duplicating it:
 the generated ID is stable for a given stream, topic, partition, offset, and
 message ID, and the natural-key ID is stable for a given `document_id_field`
 value. The natural-key path is covered end to end against a live server by
-`connectors::opensearch::opensearch_sink` in the integration suite, which
+`given_json_messages_when_sink_consumes_should_index_documents_and_upsert_by_natural_key`
+in the `opensearch` integration test target, which
 resends a payload under an existing `order_id` at a different Iggy offset and
 asserts the document count is unchanged.
 
@@ -228,15 +232,17 @@ Two hazards remain, both inherent to using header keys as field names:
 
 - A header key containing a `.` is read as a path. A key `a.b` alongside a key
   `a` produces `object mapping for [iggy_headers.a] tried to parse field [a] as
-  object, but found a concrete value`, and the second document is dropped.
+  object, but found a concrete value`, and the second document fails.
 - Header key cardinality is unbounded, but an index has a
   `index.mapping.total_fields.limit` (1000 by default). Past that limit,
-  documents introducing a new header key fail with `illegal_argument_exception`
-  and are dropped. Set `include_metadata = false`, or raise the limit through
-  `index_mapping`, if messages carry high-cardinality header keys.
+  documents introducing a new header key fail with
+  `illegal_argument_exception`. Set `include_metadata = false`, or raise the
+  limit through `index_mapping`, if messages carry high-cardinality header
+  keys.
 
-Both are permanent per-item failures, so they are subject to the visibility
-caveat in [Delivery Semantics](#delivery-semantics).
+Both are permanent per-item failures: at most once the document is lost, and
+at least once the delivery of its topic stops at it (see [Delivery
+Semantics](#delivery-semantics)).
 
 **The timestamp fields do not share a unit.** `iggy_timestamp` and
 `iggy_origin_timestamp` come from the Iggy message header and are
@@ -247,29 +253,60 @@ one from another without converting first is off by a factor of 1000.
 
 ## Delivery Semantics
 
-**A batch that fails at `open()` time is visible.** A missing index with
-`create_index_if_not_exists = false`, a persistently unreachable cluster,
-and similar setup failures correctly flip the connector to
-`ConnectorStatus::Error`, reported via the runtime's `/sinks` endpoint.
+The sink supports both of the runtime's sink delivery guarantees (see the
+[runtime README](../../runtime/README.md#sink-delivery-guarantees)).
 
-**A batch that fails at `consume()` time does not change the connector's
-status.** This is how the shared connectors runtime invokes every sink's
-`consume()` over FFI: a non-zero status increments the sink's `errors`
-counter in `/stats`, once per failed run, but `ConnectorStatus` stays
-`Running`, `last_error` stays empty, and the runtime does not hold back or
-redeliver the failed batch. Verified against a live server: a batch containing
-a real OpenSearch `mapper_parsing_exception` was classified and logged by this
-connector as a `PermanentHttpError`, the `/stats` error counter rose, and the
-connector continued consuming and indexing later messages normally.
-**Operators should alert on the `/stats` `errors` counter and read this
-connector's own `tracing` output (`error!` at target
-`iggy_connector_opensearch_sink`) for the cause.**
+**A failure at `open()` time is visible in both modes.** A missing index with
+`create_index_if_not_exists = false`, a persistently unreachable cluster, and
+similar setup failures flip the connector to `ConnectorStatus::Error`,
+reported via the runtime's `/sinks` endpoint.
 
-Records the sink cannot index at all, such as an unsupported payload or an
-unusable `document_id_field` value, are reported the same way. The valid
-records in that run are still indexed, but the run counts as one error and none
-of its messages count as processed, because `consume()` returns a single
-status for the whole run.
+**At most once (the default), a failed batch is lost.** A failed `consume()`
+increments the sink's `errors` counter in `/stats`, once per failed call, but
+`ConnectorStatus` stays `Running`, `last_error` stays empty, and the runtime
+does not redeliver the batch. Verified against a live server: a batch with a
+real OpenSearch `mapper_parsing_exception` was logged as a
+`PermanentHttpError`, the `/stats` error counter rose, and the connector kept
+indexing later messages. Operators should alert on the `/stats` `errors`
+counter.
+
+**At least once (`[delivery] guarantee = "at_least_once"`), no message is
+skipped.** OpenSearch acknowledges a bulk write once it is in the translog,
+which with the default `index.translog.durability = request` is fsynced first.
+The sink writes inside `consume()` and fails the call whenever any document of
+it was not indexed, and after the first failed chunk it sends nothing more of
+that call, since the runtime hands the batch over again from its first
+message. Document IDs are deterministic, so a redelivered document overwrites
+itself instead of duplicating.
+
+- A transient failure (HTTP 429 or 5xx, a timeout, a refused connection, an
+  unreadable response) that outlasts `max_retries` is retried by the runtime, until the cause
+  clears or, when `retry_max_attempts` is set, until the attempts run out,
+  which stops the delivery of that topic. A call with both a transient and a
+  permanent failure counts as transient, so it is retried until the transient
+  cause clears and then stops at the permanent one.
+- A permanent failure stops the delivery of that topic at that batch, while
+  the sink's other topics keep delivering: a mapping conflict, an
+  index with `index.blocks.write` set, a reserved field such as `_id` in the
+  body, a record the sink cannot index at all, or any other whole-request
+  status, such as 401, 403, 408 or 413. Fix the cause and restart the sink, or
+  move the consumer offset past the document as the runtime README describes.
+- The runtime's `/stats` `errors` counter rises once per failed call. The
+  sink's own counters, which its close-time log line reports, count documents:
+  every redelivery indexes and counts the batch's documents again, so they
+  grow with retries even though nothing is lost.
+
+**Every failed call names its lost or rejected documents.** The sink logs one
+`error!` at target `iggy_connector_opensearch_sink` with the stream, topic,
+partition and the offsets of the documents it did not index, as ranges such
+as `offsets [10-19, 25]`. It gives the error the call returned and, when the
+call also dropped records the sink cannot index, their count and the first
+one's reason. At most once, these are the offsets to replay. At least once,
+they are the documents that failed, and the runtime hands the whole batch over
+again from its first unflushed message: at once after a transient failure, or
+after a restart once a permanent one is fixed. Documents left unsent after an
+at-least-once failure are not indexed either, and the line gives only their
+count, as "not attempted", since that redelivery covers them.
 
 Within a single `consume()` call, a `_bulk` request can return HTTP 200 while
 individual documents fail. This connector parses the per-item `items[]`
@@ -281,7 +318,7 @@ their own, under the same `max_retries` and backoff bounds that govern a
 whole-request failure, so a `429` from a saturated indexing queue does not
 cost those documents. Permanent item failures are never resent. Anything
 still failing once retries are exhausted is reported as a failed document for
-the batch, subject to the visibility caveat above. The close-time
-`documents_indexed` counter counts successful bulk index operations, not
-distinct documents: replaying the same batch twice counts twice even though
-the document count in OpenSearch does not change.
+the batch, with the consequences described above for each delivery guarantee.
+The close-time `documents_indexed` counter counts successful bulk index
+operations, not distinct documents: replaying the same batch twice counts
+twice even though the document count in OpenSearch does not change.

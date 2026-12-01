@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_async_with_retry_after};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::client::{AppendOutcome, BigQueryClient};
@@ -167,7 +167,8 @@ impl BigQuerySink {
     async fn try_open(&mut self) -> Result<(), Error> {
         self.config.validate()?;
         let timeout_duration = self.settings.timeout;
-        timeout(timeout_duration, self.try_open_inner())
+        let deadline = Instant::now() + timeout_duration;
+        timeout(timeout_duration, self.try_open_inner(deadline))
             .await
             .map_err(|_| {
                 Error::InitError(format!(
@@ -176,16 +177,35 @@ impl BigQuerySink {
             })?
     }
 
-    async fn try_open_inner(&mut self) -> Result<(), Error> {
+    async fn try_open_inner(&mut self, deadline: Instant) -> Result<(), Error> {
         let mut client = BigQueryClient::connect(self.id, &self.config, &self.settings).await?;
         let policy = self.retry_policy();
 
         let context = format!("BigQuery sink ID: {} tables.get", self.id);
-        let body = retry_async(policy, &context, TableError::is_retryable, || {
-            client.fetch_table()
-        })
+        // A `Retry-After` that cannot fit before the open deadline would only
+        // end in a timeout that hides the server's answer, so stop with it.
+        let fits_before_deadline = |error: &TableError| {
+            error
+                .retry_after()
+                .is_none_or(|wait| Instant::now() + wait < deadline)
+        };
+        let body = retry_async_with_retry_after(
+            policy,
+            &context,
+            |error: &TableError| error.is_retryable() && fits_before_deadline(error),
+            TableError::retry_after,
+            || client.fetch_table(),
+        )
         .await
-        .map_err(|failure| Error::InitError(format!("cannot read the table schema: {failure}")))?;
+        .map_err(|failure| {
+            let error = &failure.error;
+            match error.retry_after() {
+                Some(wait) if error.is_retryable() && !failure.exhausted => Error::InitError(format!(
+                    "cannot read the table schema: {error}. The server asked to retry in {wait:?}, past the startup timeout"
+                )),
+                _ => Error::InitError(format!("cannot read the table schema: {failure}")),
+            }
+        })?;
 
         let columns = parse_table_schema(&body).map_err(|e| Error::InitError(e.to_string()))?;
         let layout = TableLayout::build(columns, &self.settings)

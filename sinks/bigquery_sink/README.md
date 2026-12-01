@@ -55,7 +55,7 @@ include_metadata = true
 | `max_request_bytes` | usize | `8388608` | Upper bound for one `AppendRows` request, clamped to 64 KiB..9 MiB |
 | `max_retries` | u32 | `3` | Total attempts per call, including the first |
 | `retry_delay` | string | `"1s"` | Base retry delay |
-| `max_retry_delay` | string | `"30s"` | Upper bound for one retry delay |
+| `max_retry_delay` | string | `"30s"` | Upper bound for one computed retry delay. A `Retry-After` on `tables.get` can lengthen it, within `timeout` |
 | `timeout` | string | `"30s"` | Overall startup timeout and deadline for each `tables.get`, write-stream setup and `AppendRows` operation |
 | `verbose_logging` | bool | `false` | Log each batch at info level instead of debug |
 | `emulator_endpoint` | string | none | REST endpoint override for local fakes and emulators. Must be set with `emulator_grpc_endpoint`; no credentials are used |
@@ -151,7 +151,7 @@ UTF-8 is written with replacement characters.
 
 - `UNAVAILABLE`, `UNKNOWN`, `CANCELLED`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `RESOURCE_EXHAUSTED` and `UNAUTHENTICATED` are retried up to `max_retries` attempts in total. This covers connection resets and transient token refresh failures; the configured timeout keeps permanently invalid credentials bounded.
 - Every other gRPC error, including `INVALID_ARGUMENT` and `PERMISSION_DENIED`, fails the request without a retry.
-- `tables.get` retries HTTP 429, 5xx and transport errors. A 403 or 404 fails `open()` immediately.
+- `tables.get` retries HTTP 429, 5xx and transport errors. An integer-seconds `Retry-After` on a retried status can lengthen the delay past `max_retry_delay`, up to one hour, but `timeout` still bounds the whole `open()`. A requested wait that cannot fit before that deadline fails `open()` at once with the HTTP error. A 403 or 404 fails `open()` immediately.
 
 ### Bad rows
 

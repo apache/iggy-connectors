@@ -64,7 +64,7 @@ NUMERIC and BIGNUMERIC values must fit the declared precision and scale without 
 
 ## Batching and failures
 
-`max_request_bytes` defaults to 8 MiB and is clamped from 64 KiB through 9 MiB. The sink splits batches to stay below the API request limit. `max_retries` defaults to three total attempts, including the first. Retry delay starts at one second and is capped at 30 seconds. Each request and startup operation has a 30-second default timeout.
+`max_request_bytes` defaults to 8 MiB and is clamped from 64 KiB through 9 MiB. The sink splits batches to stay below the API request limit. `max_retries` defaults to three total attempts, including the first. Retry delay starts at one second and the computed delay is capped at 30 seconds. During startup, an integer-seconds `Retry-After` on a retried `tables.get` response can lengthen that delay, but the startup `timeout` still bounds the whole open. Each request and startup operation has a 30-second default timeout.
 
 A row that cannot be encoded or accepted is logged and dropped while other rows can proceed. Transient request failures retry with jittered exponential backoff. The `_default` stream does not provide exactly-once append semantics. A lost response can lead to duplicate rows.
 

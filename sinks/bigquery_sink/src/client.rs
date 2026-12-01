@@ -35,6 +35,7 @@ use gcloud_bigquery::storage_write::AppendRowsRequestBuilder;
 use gcloud_bigquery::storage_write::stream::default::DefaultStream;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_response::Response;
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::requested_retry_after;
 use reqwest::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
 use token_source::{TokenSource, TokenSourceProvider};
@@ -216,6 +217,7 @@ impl BigQueryClient {
             .await
             .map_err(|e| TableError::Transport(e.to_string()))?;
         let status = response.status();
+        let retry_after = requested_retry_after(response.headers());
         let body = response
             .bytes()
             .await
@@ -224,6 +226,7 @@ impl BigQueryClient {
             return Err(TableError::Http {
                 status: status.as_u16(),
                 body: error_message(&body),
+                retry_after,
             });
         }
         Ok(body.to_vec())

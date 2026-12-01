@@ -21,6 +21,7 @@
 //! schema, missing permission) cannot succeed and only delays the error.
 
 use std::fmt;
+use std::time::Duration;
 
 use gcloud_gax::grpc::{Code, Status};
 use iggy_connector_sdk::Error;
@@ -41,7 +42,11 @@ pub(crate) enum AppendError {
 /// A `tables.get` call that did not return a usable schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TableError {
-    Http { status: u16, body: String },
+    Http {
+        status: u16,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     Transport(String),
     Token(String),
 }
@@ -63,6 +68,14 @@ impl TableError {
         match self {
             TableError::Http { status, .. } => *status == 429 || *status >= 500,
             TableError::Transport(_) | TableError::Token(_) => true,
+        }
+    }
+
+    /// The delay the failed response asked for in `Retry-After`, if any.
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        match self {
+            TableError::Http { retry_after, .. } => *retry_after,
+            TableError::Transport(_) | TableError::Token(_) => None,
         }
     }
 }
@@ -116,7 +129,7 @@ impl fmt::Display for AppendError {
 impl fmt::Display for TableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TableError::Http { status, body } => {
+            TableError::Http { status, body, .. } => {
                 write!(f, "tables.get returned HTTP {status}: {body}")
             }
             TableError::Transport(reason) => write!(f, "tables.get failed: {reason}"),
@@ -199,6 +212,7 @@ mod tests {
         let http = |status| TableError::Http {
             status,
             body: String::new(),
+            retry_after: None,
         };
         assert!(http(429).is_retryable());
         assert!(http(503).is_retryable());

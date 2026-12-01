@@ -31,7 +31,8 @@ use arrow::array::RecordBatch;
 use arrow::ipc::reader::StreamReader;
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::get;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_request::Rows;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_response::{
@@ -85,6 +86,7 @@ pub struct ReceivedAppend {
 struct TableResponse {
     status: u16,
     body: String,
+    retry_after: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -155,11 +157,22 @@ impl FakeBigQuery {
             table.push_back(TableResponse {
                 status: *status,
                 body: (*body).to_owned(),
+                retry_after: None,
             });
         }
         if let Some(last) = last {
             table.push_back(last);
         }
+    }
+
+    /// Answer the next `tables.get` with `status` and a `Retry-After` header.
+    pub fn table_response_with_retry_after(&self, status: u16, retry_after: &'static str) {
+        let mut table = self.state.table.lock().unwrap();
+        table.push_front(TableResponse {
+            status,
+            body: String::new(),
+            retry_after: Some(retry_after),
+        });
     }
 
     pub fn fail_get_write_stream(&self, code: Code) {
@@ -201,11 +214,12 @@ impl TableResponse {
         TableResponse {
             status: 200,
             body: format!(r#"{{"schema":{{"fields":[{fields}]}}}}"#),
+            retry_after: None,
         }
     }
 }
 
-async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, String) {
+async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, HeaderMap, String) {
     *state.table_calls.lock().unwrap() += 1;
     let mut table = state.table.lock().unwrap();
     let response = if table.len() > 1 {
@@ -215,10 +229,16 @@ async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, String)
         TableResponse {
             status: only.status,
             body: only.body.clone(),
+            retry_after: only.retry_after,
         }
     };
+    let mut headers = HeaderMap::new();
+    if let Some(retry_after) = response.retry_after {
+        headers.insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+    }
     (
         StatusCode::from_u16(response.status).unwrap(),
+        headers,
         response.body,
     )
 }

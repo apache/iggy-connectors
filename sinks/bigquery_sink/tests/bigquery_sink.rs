@@ -461,6 +461,46 @@ async fn given_table_lookup_unavailable_once_should_retry_and_open() {
 }
 
 #[tokio::test]
+async fn given_table_lookup_with_retry_after_should_wait_the_requested_delay() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_with_retry_after(503, "1");
+    let mut config = config(&fake, "");
+    // `timeout` bounds the whole open, which must outlast the requested delay.
+    config.timeout = Some("5s".into());
+    let mut sink = BigQuerySink::new(1, config);
+
+    let started = std::time::Instant::now();
+    sink.open().await.expect("second tables.get succeeds");
+
+    assert_eq!(fake.table_calls(), 2);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_secs(1),
+        "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_table_lookup_with_retry_after_past_the_timeout_should_fail_open_with_the_http_error()
+{
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_with_retry_after(503, "60");
+    let mut sink = BigQuerySink::new(1, config(&fake, ""));
+
+    let error = sink
+        .open()
+        .await
+        .expect_err("a 60s Retry-After cannot fit in a 500ms startup timeout");
+
+    assert_eq!(fake.table_calls(), 1);
+    let message = error.to_string();
+    assert!(
+        message.contains("HTTP 503") && !message.contains("timed out"),
+        "the error must carry the server's answer, got: {message}"
+    );
+}
+
+#[tokio::test]
 async fn given_write_stream_permission_denied_should_fail_open() {
     let fake = FakeBigQuery::start(EVENTS_TABLE).await;
     fake.fail_get_write_stream(Code::PermissionDenied);

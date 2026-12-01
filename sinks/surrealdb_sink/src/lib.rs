@@ -20,7 +20,9 @@ use base64::Engine;
 use base64::engine::general_purpose;
 use bytes::Bytes;
 use iggy_connector_sdk::convert::owned_value_into_serde_json;
-use iggy_connector_sdk::retry::{parse_duration, retry_backoff};
+use iggy_connector_sdk::retry::{
+    parse_duration, requested_retry_after, retry_after_delay, retry_backoff,
+};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, HeaderName, MessagesMetadata, Payload, Sink, TopicMetadata,
     sink_connector,
@@ -178,16 +180,29 @@ struct SurrealSqlStatement {
 #[derive(Debug)]
 enum SurrealDbRequestError {
     Request(reqwest::Error),
-    HttpStatus { status: StatusCode, body: String },
+    HttpStatus {
+        status: StatusCode,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     Query(String),
     Decode(String),
+}
+
+impl SurrealDbRequestError {
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            SurrealDbRequestError::HttpStatus { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SurrealDbRequestError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SurrealDbRequestError::Request(error) => write!(formatter, "{error}"),
-            SurrealDbRequestError::HttpStatus { status, body } => {
+            SurrealDbRequestError::HttpStatus { status, body, .. } => {
                 write!(formatter, "HTTP status {status}: {body}")
             }
             SurrealDbRequestError::Query(message) | SurrealDbRequestError::Decode(message) => {
@@ -541,13 +556,18 @@ impl SurrealDbSink {
             .await
             .map_err(SurrealDbRequestError::Request)?;
         let status = response.status();
+        let retry_after = requested_retry_after(response.headers());
         let body = response
             .text()
             .await
             .map_err(SurrealDbRequestError::Request)?;
 
         if !status.is_success() {
-            return Err(SurrealDbRequestError::HttpStatus { status, body });
+            return Err(SurrealDbRequestError::HttpStatus {
+                status,
+                body,
+                retry_after,
+            });
         }
 
         let statements: Vec<SurrealSqlStatement> = serde_json::from_str(&body).map_err(|e| {
@@ -781,7 +801,8 @@ impl SurrealDbSink {
                         }
                     }
 
-                    let delay = retry_backoff(self.retry_delay, attempts, self.max_retry_delay);
+                    let backoff = retry_backoff(self.retry_delay, attempts, self.max_retry_delay);
+                    let delay = retry_after_delay(error.retry_after(), backoff);
                     warn!(
                         "Transient SurrealDB write error for connector ID: {} (attempt {attempts}/{}): {error}. Retrying in {:?}.",
                         self.id, self.max_retries, delay
@@ -1939,10 +1960,88 @@ mod tests {
         let error = SurrealDbRequestError::HttpStatus {
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: "retry later".to_string(),
+            retry_after: None,
         };
 
         assert!(is_transient_error(&error));
         assert!(is_timeout_or_service_error(&error));
+    }
+
+    #[tokio::test]
+    async fn given_retry_after_on_service_error_should_record_requested_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server should bind");
+        let endpoint = listener
+            .local_addr()
+            .expect("test server should expose local address")
+            .to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request should connect");
+            read_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .expect("response should be written");
+        });
+        let mut config = test_config();
+        config.endpoint = endpoint;
+        let sink = SurrealDbSink::new(1, config);
+        let client = sink.connect().expect("client should build");
+
+        let error = sink
+            .execute_sql(&client, "SELECT 1")
+            .await
+            .expect_err("a 503 must fail the request");
+
+        assert!(is_transient_error(&error));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn given_retry_after_past_max_retry_delay_when_inserting_should_wait_the_requested_delay()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server should bind");
+        let endpoint = listener
+            .local_addr()
+            .expect("test server should expose local address")
+            .to_string();
+        tokio::spawn(async move {
+            let responses: [&[u8]; 2] = [
+                b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 29\r\nconnection: close\r\n\r\n[{\"status\":\"OK\",\"result\":[]}]",
+            ];
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("request should connect");
+                read_http_request(&mut stream).await;
+                stream
+                    .write_all(response)
+                    .await
+                    .expect("response should be written");
+            }
+        });
+        let mut config = test_config();
+        config.endpoint = endpoint;
+        config.max_retries = Some(2);
+        config.retry_delay = Some("1ms".to_string());
+        config.max_retry_delay = Some("5ms".to_string());
+        let sink = SurrealDbSink::new(1, config);
+        *sink.client.lock().await = Some(sink.connect().expect("client should build"));
+
+        let started = std::time::Instant::now();
+        let outcome = sink.insert_records_with_retry(vec![json!({"id": 1})]).await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.inserted_count, 1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1966,6 +2065,7 @@ mod tests {
         let error = SurrealDbRequestError::HttpStatus {
             status: StatusCode::BAD_REQUEST,
             body: "service unavailable timeout".to_string(),
+            retry_after: None,
         };
 
         assert!(!is_transient_error(&error));

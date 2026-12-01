@@ -88,7 +88,7 @@ verbose_logging = false
 | `query_timeout` | `30s` | Timeout per HTTP request, not a total retry/reconnect budget. |
 | `max_retries` | `3` | Total attempts for transient write failures. Values below `1` are raised to `1`. |
 | `retry_delay` | `100ms` | Base retry delay. |
-| `max_retry_delay` | `5s` | Capped exponential retry delay. |
+| `max_retry_delay` | `5s` | Capped exponential retry delay. A server's `Retry-After` can lengthen it, up to one hour. |
 | `verbose_logging` | `false` | Emits per-batch success logs at `info`. |
 
 Namespace, database and table names must start with an ASCII letter or underscore
@@ -167,7 +167,10 @@ rolled back when another chunk fails.
 
 The sink retries transaction-conflict errors, connection/timeouts and HTTP 408,
 429, 500, 502, 503 and 504, using capped exponential backoff with jitter.
-`Retry-After` is not used. Connection errors trigger reconnection and repeat
+An integer-seconds `Retry-After` on a retried HTTP status can lengthen the delay
+past `max_retry_delay`, up to one hour, but never shortens it. A stop or
+shutdown waits for an in-flight retry, including that wait, so a throttled
+backend can delay it by up to an hour per remaining attempt. Connection errors trigger reconnection and repeat
 sign-in, health and optional DDL; failed reconnection stops that chunk.
 Deterministic `INSERT IGNORE` IDs preserve existing records but provide no
 end-to-end at-least-once delivery guarantee.

@@ -133,7 +133,7 @@ pub struct HttpSource {
     /// Held rather than acted on in `new` so `open` can fail with it. The
     /// error itself rather than its text: wrapping the text in a second
     /// `InitError` printed the prefix twice, which nobody saw while the
-    /// message went nowhere, and `open` logs it now.
+    /// message went nowhere, and the SDK logs it now.
     restore_error: Option<Error>,
 }
 
@@ -781,8 +781,8 @@ impl HttpSourceConfig {
             // that timestamp; the endpoint answers 404 on its own path instead.
             //
             // Prefix only in the message, so the operator fixes the endpoint
-            // while keeping the id. `open` logs this; `last_error` carries
-            // only that initialization failed.
+            // while keeping the id. The SDK logs this when `open` returns it;
+            // `last_error` carries only that initialization failed.
             if let Err(reason) = admit_endpoint(
                 endpoint.auth_type,
                 &endpoint.auth_secret,
@@ -805,7 +805,7 @@ impl HttpSource {
     pub fn new(id: u32, config: HttpSourceConfig, state: Option<ConnectorState>) -> Self {
         // Clamped rather than rejected: `new` cannot fail, and an unchecked
         // value reaches crossfire before `open` runs. `validate` still rejects
-        // it, so the operator learns from the refusal `open` logs rather than
+        // it, so the operator learns from the refusal the SDK logs rather than
         // from an abort.
         let buffer_capacity = config.buffer_capacity.clamp(1, BUFFER_CAPACITY_LIMIT);
         if buffer_capacity != config.buffer_capacity {

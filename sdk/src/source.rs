@@ -262,9 +262,14 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
                 return -1;
             };
 
-            let Ok(config) = serde_json::from_str(config_str) else {
-                error!("Failed to parse configuration for source connector with ID: {id}");
-                return -1;
+            let config = match serde_json::from_str::<C>(config_str) {
+                Ok(config) => config,
+                Err(error) => {
+                    error!(
+                        "Failed to parse configuration for source connector with ID: {id}. {error}"
+                    );
+                    return -1;
+                }
             };
 
             let state = if state_ptr.is_null() {

@@ -24,6 +24,7 @@ use iggy_connector_sdk::{
     ConnectorState, ConsumedMessage, Error, MessagesMetadata, ProducedMessages, Sink, Source,
     TopicMetadata,
 };
+use serde::Deserialize;
 use std::sync::Mutex;
 
 const WARN: u8 = 3;
@@ -203,5 +204,58 @@ fn given_a_source_whose_open_fails_when_opening_should_forward_the_reason() {
     assert!(
         has_error(&events, "source endpoint refused the connection", 8),
         "the reason should reach the runtime at error level: {events:?}"
+    );
+}
+
+/// A configuration that `{}` cannot satisfy, like a plugin's with a required field.
+#[derive(Deserialize)]
+struct RequiredConfig {
+    #[allow(dead_code)]
+    connection_string: String,
+}
+
+#[test]
+fn given_a_sink_whose_configuration_does_not_parse_when_opening_should_forward_the_reason() {
+    let mut container = SinkContainer::<FailingSink>::new(9);
+    let config = b"{}";
+    let status = unsafe {
+        container.open(
+            9,
+            config.as_ptr(),
+            config.len(),
+            record_event,
+            |_, _: RequiredConfig| FailingSink,
+        )
+    };
+
+    assert_ne!(status, 0, "the sink should fail to open");
+    let events = forwarded_events();
+    assert!(
+        has_error(&events, "missing field `connection_string`", 9),
+        "the parse error should reach the runtime at error level: {events:?}"
+    );
+}
+
+#[test]
+fn given_a_source_whose_configuration_does_not_parse_when_opening_should_forward_the_reason() {
+    let mut container = SourceContainer::<FailingSource>::new(10);
+    let config = b"{}";
+    let status = unsafe {
+        container.open(
+            10,
+            config.as_ptr(),
+            config.len(),
+            std::ptr::null(),
+            0,
+            record_event,
+            |_, _: RequiredConfig, _: Option<ConnectorState>| FailingSource,
+        )
+    };
+
+    assert_ne!(status, 0, "the source should fail to open");
+    let events = forwarded_events();
+    assert!(
+        has_error(&events, "missing field `connection_string`", 10),
+        "the parse error should reach the runtime at error level: {events:?}"
     );
 }

@@ -108,6 +108,11 @@ pub enum Received {
     /// A row LCR, or an LCR with a command the connector does not decode, for a table that `receive` was told it
     /// does not want. The columns were not read.
     Skipped,
+    /// An LCR from another database than the one of the first LCR of the attachment. Its columns were not read.
+    OtherDatabase {
+        first: String,
+        other: String,
+    },
     /// An LCR with a command the connector does not decode, such as `LOB WRITE`, for a wanted table.
     UnsupportedCommand {
         table: String,
@@ -169,8 +174,9 @@ pub struct Drained {
     pub changes: Vec<Change>,
     /// Position of the last commit LCR seen. Rows after it belong to a transaction still in progress.
     pub last_commit: Option<Vec<u8>>,
-    /// Set when a forwarded row has a column or a command the connector cannot decode. `changes` then ends at
-    /// `last_commit`, so the commits read before the row can still be delivered and acknowledged.
+    /// Set when a forwarded row has a column or a command the connector cannot decode, or when an LCR comes from
+    /// another database. `changes` then ends at `last_commit`, so the commits read before it can still be delivered
+    /// and acknowledged.
     pub blocked: Option<Unsupported>,
 }
 
@@ -180,6 +186,10 @@ pub enum Unsupported {
     Column { table: String, column: String },
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },
+    #[error(
+        "changes of more than one source database ({first} and {other}), capture one PDB per outbound server"
+    )]
+    Database { first: String, other: String },
 }
 
 /// DDL that changes neither the shape of a row nor which rows exist. Anything else, including statements not in
@@ -267,6 +277,11 @@ pub fn drain_batch(
             Received::UnsupportedCommand { table, command } => {
                 drained.changes.truncate(committed);
                 drained.blocked = Some(Unsupported::Command { table, command });
+                break;
+            }
+            Received::OtherDatabase { first, other } => {
+                drained.changes.truncate(committed);
+                drained.blocked = Some(Unsupported::Database { first, other });
                 break;
             }
             Received::Commit { position } => {
@@ -584,6 +599,30 @@ mod tests {
         assert_eq!(drained.changes.len(), 1);
         assert_eq!(drained.last_commit, Some(vec![7]));
         assert!(drained.blocked.is_some());
+    }
+
+    #[test]
+    fn given_row_of_another_database_when_draining_should_keep_only_the_committed_changes() {
+        let script = vec![
+            insert("APP.T", "1.1.1", 1),
+            commit(7),
+            insert("APP.T", "2.2.2", 2),
+            Received::OtherDatabase {
+                first: "PDB1".to_owned(),
+                other: "PDB2".to_owned(),
+            },
+            insert("APP.T", "2.2.2", 3),
+        ];
+        let drained = drain(script, 100, &TableFilter::default()).expect("drain");
+        assert_eq!(drained.changes.len(), 1);
+        assert_eq!(drained.last_commit, Some(vec![7]));
+        assert_eq!(
+            drained.blocked,
+            Some(Unsupported::Database {
+                first: "PDB1".to_owned(),
+                other: "PDB2".to_owned()
+            })
+        );
     }
 
     #[test]

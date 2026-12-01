@@ -88,6 +88,8 @@ pub struct Session {
     server_attached: bool,
     session_begun: bool,
     buffers: ColumnBuffers,
+    /// Database named by the first LCR of this attachment. An empty name means that no LCR was read yet.
+    source_database: String,
 }
 
 // SAFETY: the handles are plain OCI pointers with no thread affinity when the environment is created with
@@ -123,7 +125,8 @@ impl ColumnBuffers {
 }
 
 struct Header {
-    source_database: String,
+    /// The database of this LCR, when it differs from the one of the first LCR.
+    other_database: Option<String>,
     command: String,
     owner: String,
     object: String,
@@ -150,6 +153,7 @@ impl Session {
             server_attached: false,
             session_begun: false,
             buffers: ColumnBuffers::new(),
+            source_database: String::new(),
         };
         session.open(params, position)?;
         Ok(session)
@@ -337,7 +341,7 @@ impl Session {
         Ok(unsafe { text_long(statement, statement_len) })
     }
 
-    fn read_header(&self, lcr: Handle) -> Result<Header, StreamError> {
+    fn read_header(&mut self, lcr: Handle) -> Result<Header, StreamError> {
         let mut slots = [TextOut::default(); 7];
         let [
             source_db,
@@ -383,7 +387,7 @@ impl Session {
         // SAFETY: each (pointer, length) pair was just filled in by OCILCRHeaderGet.
         unsafe {
             Ok(Header {
-                source_database: source_db.text(),
+                other_database: self.note_database(source_db.slice()),
                 command: command.text(),
                 owner: owner.text(),
                 object: object.text(),
@@ -391,6 +395,19 @@ impl Session {
                 position: position.bytes(),
                 source_time: decode_date(&date),
             })
+        }
+    }
+
+    /// Remembers the database of the first LCR and returns the name of any other one. Comparing bytes keeps the
+    /// common case free of allocations.
+    fn note_database(&mut self, name: &[u8]) -> Option<String> {
+        if self.source_database.is_empty() {
+            self.source_database = String::from_utf8_lossy(name).into_owned();
+            None
+        } else if self.source_database.as_bytes() != name {
+            Some(String::from_utf8_lossy(name).into_owned())
+        } else {
+            None
         }
     }
 
@@ -589,7 +606,7 @@ impl Session {
         }
         Ok(RowChange {
             table,
-            source_database: header.source_database,
+            source_database: self.source_database.clone(),
             operation,
             transaction_id: header.transaction_id,
             position: header.position,
@@ -627,7 +644,17 @@ impl LcrStream for Session {
             }
             self.check(rc, "OCIXStreamOutLCRReceive")?;
         }
-        let header = self.read_header(lcr)?;
+        let mut header = self.read_header(lcr)?;
+        if let Some(other) = header.other_database.take() {
+            // Pending chunks must be received before the next LCR, whatever the command.
+            if flags & MORE_ROW_DATA != 0 {
+                self.drain_chunks()?;
+            }
+            return Ok(Received::OtherDatabase {
+                first: self.source_database.clone(),
+                other,
+            });
+        }
         if lcr_type == LCR_XDDL {
             let table = format!("{}.{}", header.owner, header.object);
             if !forwards_ddl(wanted, &table, &header.command) {
@@ -635,7 +662,7 @@ impl LcrStream for Session {
             }
             return Ok(Received::Ddl(DdlChange {
                 table,
-                source_database: header.source_database,
+                source_database: self.source_database.clone(),
                 command: header.command,
                 statement: self.read_ddl_statement(lcr)?,
                 transaction_id: header.transaction_id,
@@ -764,24 +791,28 @@ impl TextOut {
     }
 
     /// # Safety
-    /// `pointer` must be null or point at `length` readable bytes.
-    unsafe fn bytes(self) -> Vec<u8> {
+    /// `pointer` must be null or point at `length` readable bytes, which stay valid and unchanged while the slice is
+    /// used.
+    unsafe fn slice<'a>(self) -> &'a [u8] {
         if self.pointer.is_null() || self.length == 0 {
-            return Vec::new();
+            return &[];
         }
         // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts(self.pointer, usize::from(self.length)) }.to_vec()
+        unsafe { std::slice::from_raw_parts(self.pointer, usize::from(self.length)) }
     }
 
     /// # Safety
-    /// Same contract as [`TextOut::bytes`].
-    unsafe fn text(self) -> String {
-        if self.pointer.is_null() || self.length == 0 {
-            return String::new();
-        }
+    /// Same contract as [`TextOut::slice`].
+    unsafe fn bytes(self) -> Vec<u8> {
         // SAFETY: guaranteed by the caller.
-        let raw = unsafe { std::slice::from_raw_parts(self.pointer, usize::from(self.length)) };
-        String::from_utf8_lossy(raw).into_owned()
+        unsafe { self.slice() }.to_vec()
+    }
+
+    /// # Safety
+    /// Same contract as [`TextOut::slice`].
+    unsafe fn text(self) -> String {
+        // SAFETY: guaranteed by the caller.
+        String::from_utf8_lossy(unsafe { self.slice() }).into_owned()
     }
 }
 

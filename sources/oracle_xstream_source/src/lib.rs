@@ -786,6 +786,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_second_source_database_when_polling_should_deliver_earlier_commits_then_stop_on_ack()
+     {
+        let (source, processed) = source_with(vec![
+            Ok(insert("APP.T", "1.1.1", 1)),
+            Ok(commit(1)),
+            Ok(Received::OtherDatabase {
+                first: "PDB1".to_owned(),
+                other: "PDB2".to_owned(),
+            }),
+        ])
+        .await;
+        let batch = source
+            .poll()
+            .await
+            .expect("the committed prefix is delivered");
+        assert_eq!(batch.messages.len(), 1);
+        let stop = source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the ack stops the source");
+        assert!(
+            matches!(&stop, Error::SchemaMismatch(reason) if reason.contains("PDB1") && reason.contains("PDB2")),
+            "{stop:?}"
+        );
+        assert_eq!(*processed.lock().expect("lock"), vec![vec![1u8]]);
+    }
+
+    #[tokio::test]
     async fn given_unsupported_type_without_earlier_commit_when_acknowledging_should_stop() {
         let mut row = insert("APP.T", "1.1.1", 1);
         if let Received::Row(change) = &mut row {

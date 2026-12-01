@@ -52,7 +52,7 @@ include_headers = false
 | `payload_column`          | `payload` | Destination column name in `raw` mode                                                                   |
 | `include_metadata`        | `true`    | Populate the six Iggy metadata columns listed below                                                     |
 | `include_headers`         | `false`   | Populate `iggy_headers`, independently of `include_metadata`                                            |
-| `batch_size`              | `100`     | Maximum rows per append request (`1..=200000`)                                                          |
+| `batch_size`              | `100`     | Maximum rows per append request (`1..=200000`); larger batches lose more valid rows per bad row         |
 | `max_request_bytes`       | `8388608` | Maximum uncompressed NDJSON request size in bytes (`1..=8388608`); oversized rows are rejected locally  |
 | `max_concurrent_requests` | `1`       | Concurrent append requests per batch (`>= 1`); values above `1` allow out-of-order request completion   |
 | `max_retries`             | `3`       | Total attempts per request including the first, clamped to `1..=3`                                      |
@@ -92,9 +92,14 @@ When `include_metadata = true`, the target table must include these six writable
 
 When `include_headers = true`, the table also requires a writable `iggy_headers` column of type `object` or `any`. Header keys follow the SDK header naming convention, text and typed values are stored as strings, binary or non-UTF-8 values are encoded as `{"data":"<base64>","iggy_header_encoding":"base64"}`, and absent headers are written as an empty object.
 
-Example of creating the target ScopeDB table for `mapped` mode (with metadata and headers enabled) via the ScopeDB Catalog API:
+The example below creates a new target ScopeDB table for `mapped` mode (with metadata and headers enabled) via the ScopeDB Catalog API. `PUT` replaces the entire table definition and clears omitted fields or columns; to update an existing table, `GET` the same URL first and apply the modified full definition (optionally setting `If-Match` to the returned `ETag`).
+
+The `scopedb`, `public`, and `events` path segments (and JSON `"name"`) must match the connector's `database`, `schema`, and `table` settings, or startup fails when fetching the table from the catalog:
 
 ```bash
+export SCOPEDB_ENDPOINT="https://<workspace-endpoint>"
+export SCOPEDB_API_KEY="<api-key>"
+
 curl -X PUT "$SCOPEDB_ENDPOINT/v1/catalog/databases/scopedb/schemas/public/tables/events" \
   -H "Authorization: Bearer $SCOPEDB_API_KEY" \
   -H "Content-Type: application/json" \
@@ -116,10 +121,12 @@ curl -X PUT "$SCOPEDB_ENDPOINT/v1/catalog/databases/scopedb/schemas/public/table
 
 ## Delivery and Failure Handling
 
-The ScopeDB sink uses the runtime's default `at_most_once` delivery mode, which commits consumer group offsets on poll before ScopeDB persists the batch. A failed batch is logged and not automatically redelivered, and a crash after offset commit can lose unpersisted messages. Configuring the runtime's `at_least_once` delivery mode fails startup. Preserve the Iggy metadata columns when downstream reconciliation or deduplication is needed.
+The ScopeDB sink uses the runtime's default `at_most_once` delivery guarantee, which commits consumer group offsets on poll before ScopeDB persists the batch. A failed batch is logged and not automatically redelivered, and a crash after offset commit can lose unpersisted messages. Setting `[delivery]` with `guarantee = "at_least_once"` fails startup. Keep `include_metadata = true` and deduplicate or reconcile downstream by `(iggy_stream, iggy_topic, iggy_partition_id, iggy_offset)`.
 
 Each `consume()` call waits for all split requests and retries to settle without buffering rows across calls. By default, only validated HTTP `429` admission refusals are retried with bounded exponential backoff and `Retry-After`. HTTP `5xx` responses, lost responses, and invalid success counts have ambiguous outcomes and are not replayed unless `retry_ambiguous = true`. Client-side write timeouts are never replayed automatically.
 
-A batch split across multiple requests can partially succeed. When an error response supplies complete, atomic structured row errors, the connector drops the invalid rows and resubmits the remaining rows from that request once without replaying successful sibling requests. Every locally rejected, failed, or unconfirmed row is logged with its stream, topic, partition, and offset. There is no dead-letter queue.
+A batch split across multiple requests can partially succeed, and local encoding or size validation drops invalid rows individually before sending. When ScopeDB rejects a row during ingest, modern ScopeDB reports a whole-request error without per-row indexes, failing that entire append request (up to `batch_size` rows, default `100`). Under `at_most_once` delivery, valid sibling rows in that request are not redelivered, so a larger `batch_size` increases loss per bad row.
+
+Only when an older server response supplies complete, atomic structured row errors does the connector drop the indexed invalid rows and resubmit the remaining rows from that request once without replaying successful sibling requests. Every locally rejected, failed, or unconfirmed row is logged with its stream, topic, partition, and offset. There is no dead-letter queue.
 
 For full implementation details, header encoding rules, row-error recovery, and live verification steps, see the [ScopeDB sink README](https://github.com/apache/iggy-connectors/blob/master/sinks/scopedb_sink/README.md).

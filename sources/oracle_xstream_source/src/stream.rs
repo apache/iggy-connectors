@@ -67,28 +67,27 @@ impl Operation {
 pub struct RowChange {
     /// `OWNER.TABLE`
     pub table: String,
+    /// The database (a PDB in a container database) that wrote the change.
+    pub source_database: String,
     pub operation: Operation,
     pub transaction_id: String,
     pub position: Vec<u8>,
     pub source_time: Option<String>,
     pub old: Vec<Column>,
     pub new: Vec<Column>,
-    /// Row number inside its transaction, assigned by [`drain_batch`].
-    pub ordinal: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DdlChange {
     /// `OWNER.OBJECT`
     pub table: String,
+    pub source_database: String,
     /// Oracle's command name, for example `ALTER TABLE`.
     pub command: String,
     pub statement: String,
     pub transaction_id: String,
     pub position: Vec<u8>,
     pub source_time: Option<String>,
-    /// Number inside its transaction, shared with the row changes and assigned by [`drain_batch`].
-    pub ordinal: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,9 +153,6 @@ pub trait LcrStream: Send {
     /// columns are decoded, because decoding is most of the cost of a row.
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
-    /// Ordinal of the next change in the transaction being read. It lives with the attachment, not with a batch:
-    /// a batch can end mid-transaction, and a new attach replays that transaction from its start.
-    fn next_ordinal(&mut self) -> &mut u32;
     /// Receives until the stream is idle, then detaches. A receive that last returned an LCR is still
     /// active, and Oracle refuses to detach it (ORA-03127).
     fn detach(&mut self) -> Result<(), StreamError>;
@@ -238,9 +234,7 @@ impl TableFilter {
 /// while records are being skipped: forwarded rows of an open transaction are read through to their commit, and
 /// `max_events` bounds that. Skipped records do not count toward `max_events`, so the deadline is what stops a long
 /// excluded transaction from holding earlier commits back. A batch that ends mid-transaction keeps its `last_commit` at
-/// the previous commit, so acknowledging it never moves the processed low position into the open transaction. Every row and DDL record
-/// takes an ordinal, forwarded or not, so message ids do not change when `tables` changes between a delivery and its
-/// replay.
+/// the previous commit, so acknowledging it never moves the processed low position into the open transaction.
 pub fn drain_batch(
     stream: &mut dyn LcrStream,
     limits: Limits,
@@ -257,14 +251,12 @@ pub fn drain_batch(
             Received::Idle => break,
             Received::Skipped => {
                 transaction_open = true;
-                take_ordinal(stream);
                 if Instant::now() >= deadline {
                     break;
                 }
             }
-            Received::Row(mut row) => {
+            Received::Row(row) => {
                 transaction_open = true;
-                row.ordinal = take_ordinal(stream);
                 if let Some(unsupported) = unsupported_column(&row) {
                     drained.changes.truncate(committed);
                     drained.blocked = Some(unsupported);
@@ -279,25 +271,16 @@ pub fn drain_batch(
             }
             Received::Commit { position } => {
                 transaction_open = false;
-                *stream.next_ordinal() = 0;
                 drained.last_commit = Some(position);
                 committed = drained.changes.len();
             }
-            Received::Ddl(mut ddl) => {
+            Received::Ddl(ddl) => {
                 transaction_open = true;
-                ddl.ordinal = take_ordinal(stream);
                 drained.changes.push(Change::Ddl(ddl));
             }
         }
     }
     Ok(drained)
-}
-
-fn take_ordinal(stream: &mut dyn LcrStream) -> u32 {
-    let ordinal = stream.next_ordinal();
-    let taken = *ordinal;
-    *ordinal += 1;
-    taken
 }
 
 fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
@@ -319,13 +302,14 @@ pub(crate) mod testing {
 
     use super::*;
 
+    pub const TEST_DATABASE: &str = "PDB1";
+
     pub type ProcessedPositions = Arc<Mutex<Vec<Vec<u8>>>>;
 
     /// Plays back a fixed list of receives, then reports idle forever.
     pub struct ScriptedStream {
         script: VecDeque<Result<Received, StreamError>>,
         processed: ProcessedPositions,
-        next_ordinal: u32,
         receive_delay: Duration,
         detached: Arc<AtomicBool>,
     }
@@ -336,7 +320,6 @@ pub(crate) mod testing {
             let stream = Self {
                 script: script.into(),
                 processed: Arc::clone(&processed),
-                next_ordinal: 0,
                 receive_delay: Duration::ZERO,
                 detached: Arc::default(),
             };
@@ -373,10 +356,6 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        fn next_ordinal(&mut self) -> &mut u32 {
-            &mut self.next_ordinal
-        }
-
         fn detach(&mut self) -> Result<(), StreamError> {
             self.detached.store(true, Ordering::SeqCst);
             Ok(())
@@ -393,25 +372,25 @@ pub(crate) mod testing {
     pub fn insert(table: &str, transaction_id: &str, id: i64) -> Received {
         Received::Row(RowChange {
             table: table.to_owned(),
+            source_database: TEST_DATABASE.to_owned(),
             operation: Operation::Insert,
             transaction_id: transaction_id.to_owned(),
             position: vec![9, id as u8],
             source_time: Some("2026-11-25T10:11:12".to_owned()),
             old: Vec::new(),
             new: vec![column("ID", Value::Number(id.to_string()))],
-            ordinal: 0,
         })
     }
 
     pub fn ddl(table: &str, command: &str, transaction_id: &str) -> Received {
         Received::Ddl(DdlChange {
             table: table.to_owned(),
+            source_database: TEST_DATABASE.to_owned(),
             command: command.to_owned(),
             statement: format!("{command} {table}"),
             transaction_id: transaction_id.to_owned(),
             position: vec![8],
             source_time: Some("2026-11-25T10:11:12".to_owned()),
-            ordinal: 0,
         })
     }
 
@@ -443,65 +422,6 @@ mod tests {
     ) -> Result<Drained, StreamError> {
         let (mut stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
         drain_batch(&mut stream, limits(max_events), filter)
-    }
-
-    #[test]
-    fn given_two_transactions_when_draining_should_restart_ordinals() {
-        let drained = drain(
-            vec![
-                insert("APP.T", "1.1.1", 1),
-                insert("APP.T", "1.1.1", 2),
-                commit(1),
-                insert("APP.T", "2.2.2", 3),
-                commit(2),
-            ],
-            100,
-            &TableFilter::default(),
-        )
-        .expect("drain");
-        let ordinals: Vec<u32> = drained
-            .changes
-            .iter()
-            .map(|change| match change {
-                Change::Row(row) => row.ordinal,
-                Change::Ddl(ddl) => ddl.ordinal,
-            })
-            .collect();
-        assert_eq!(ordinals, vec![0, 1, 0]);
-        assert_eq!(drained.last_commit, Some(vec![2]));
-    }
-
-    #[test]
-    fn given_transaction_split_across_batches_when_draining_should_keep_ordinals_unique() {
-        let (mut stream, _) = ScriptedStream::new(
-            vec![
-                insert("APP.T", "1.1.1", 1),
-                insert("APP.T", "1.1.1", 2),
-                insert("APP.T", "1.1.1", 3),
-                commit(1),
-            ]
-            .into_iter()
-            .map(Ok)
-            .collect(),
-        );
-        let filter = TableFilter::default();
-        let first = drain_batch(&mut stream, limits(2), &filter).expect("first batch");
-        let second = drain_batch(&mut stream, limits(2), &filter).expect("second batch");
-        let keys: Vec<(String, u32)> = first
-            .changes
-            .iter()
-            .chain(&second.changes)
-            .map(|change| match change {
-                Change::Row(row) => (row.transaction_id.clone(), row.ordinal),
-                Change::Ddl(ddl) => (ddl.transaction_id.clone(), ddl.ordinal),
-            })
-            .collect();
-        let unique: HashSet<&(String, u32)> = keys.iter().collect();
-        assert_eq!(
-            unique.len(),
-            keys.len(),
-            "duplicate (xid, ordinal): {keys:?}"
-        );
     }
 
     #[test]
@@ -684,31 +604,6 @@ mod tests {
         let second = drain_batch(&mut stream, short, &filter).expect("second drain");
         let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));
-    }
-
-    #[test]
-    fn given_filter_change_when_replaying_a_transaction_should_keep_ordinals() {
-        let script = || {
-            vec![
-                insert("APP.A", "1.1.1", 1),
-                insert("APP.B", "1.1.1", 2),
-                commit(5),
-            ]
-        };
-        let ordinal_of_b = |filter: &TableFilter| {
-            let drained = drain(script(), 100, filter).expect("drain");
-            drained
-                .changes
-                .iter()
-                .find_map(|change| match change {
-                    Change::Row(row) if row.table == "APP.B" => Some(row.ordinal),
-                    _ => None,
-                })
-                .expect("a row of APP.B")
-        };
-        let everything = TableFilter::default();
-        let only_b = TableFilter::new(&["APP.B".to_owned()]);
-        assert_eq!(ordinal_of_b(&everything), ordinal_of_b(&only_b));
     }
 
     #[test]

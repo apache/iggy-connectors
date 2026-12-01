@@ -63,6 +63,7 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 ```json
 {
   "table": "APP.ORDERS",
+  "source_database": "PDB1",
   "op": "update",
   "position": "00000000001934F7...",
   "xid": "10.25.831",
@@ -72,13 +73,13 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 }
 ```
 
-- Headers `table` and `op` carry the table name and the operation (`insert`, `update`, `delete` or `ddl`).
+- Headers `table` and `op` carry the table name and the operation (`insert`, `update`, `delete` or `ddl`). `source_database` names the database that wrote the change. The `table` header and the `tables` filter do not carry it, so capture one PDB per outbound server.
 - Column values: `NUMBER` is a JSON number when it is an integer that fits 64 bits, or when its decimal text survives a round trip through a double, and otherwise a string with the exact decimal text, so a 38 digit value is never rounded.
 - Other column values: character columns are strings. `DATE` is an ISO 8601 string without fractions. `TIMESTAMP` has nine fraction digits, and `TIMESTAMP WITH TIME ZONE` also carries its offset. `RAW` is base64. `BINARY_FLOAT` and `BINARY_DOUBLE` are numbers, except `NaN` and infinities, which are strings. A NULL is `null`.
 - A DDL statement on a captured table never stops the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped. Everything else is forwarded in stream order as one message with `op` `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE` (add, modify, rename or drop column), `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`.
 - Row messages carry exactly the columns of their LCR, so apply a schema change to the target when its message arrives. Stopping on DDL is not offered because Oracle replays the DDL record after a restart.
 - Delivery is at least once. A batch is staged until the runtime acknowledges it. On acknowledgement the connector commits its checkpoint and tells Oracle the processed low position, which lets the database purge redo it no longer needs. On a negative acknowledgement the same batch is sent again from memory without detaching from the outbound server.
-- The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids, also when `tables` has changed in between.
+- The message id is derived from the position of the change, which Oracle makes unique per change and keeps identical on every replay. A replay carries the same ids, also when `tables` or the outbound rules have changed in between.
 - Each message carries the headers `table` (`OWNER.TABLE`) and `op`. A header value is limited to 255 bytes, so a table name that long loses only its header, and the payload still names the table.
 - A batch that fills in the middle of a transaction ends there. Acknowledging it does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
@@ -118,4 +119,4 @@ ORACLE_XSTREAM_EXPECT_ROWS=1 \
 cargo test -p iggy_connector_oracle_xstream_source --test smoke -- --ignored
 ```
 
-`tests/scenarios.rs` holds five more tests against a real database: a transaction split across batches, a restart in the middle of one, a large excluded transaction, an unsupported column and a saved position below the low position. Each test needs an outbound server of its own and SQL run in another session while it waits. The SQL is in the doc comment of the test, and `SCENARIO_ROWS` and `SCENARIO_TABLE` give the row count and the kept table.
+`tests/scenarios.rs` holds six more tests against a real database: a transaction split across batches, a restart in the middle of one, a large excluded transaction, an unsupported column, a saved position below the low position and national character columns. Each test needs an outbound server of its own and SQL run in another session while it waits. The SQL is in the doc comment of the test, and `SCENARIO_ROWS` and `SCENARIO_TABLE` give the row count and the kept table.

@@ -51,6 +51,7 @@ const LCR_XDDL: u8 = 4;
 const COLUMN_VALUE_OLD: u16 = 0;
 const COLUMN_VALUE_NEW: u16 = 1;
 const MORE_ROW_DATA: u64 = 1;
+const COLUMN_AL16UTF16: u64 = 0x10;
 /// Oracle character set id of AL32UTF8. Passing it to `OCIEnvNlsCreate` makes the client independent of `NLS_LANG`.
 const CHARSET_AL32UTF8: u16 = 873;
 const POSITION_CAPACITY: usize = 256;
@@ -87,7 +88,6 @@ pub struct Session {
     server_attached: bool,
     session_begun: bool,
     buffers: ColumnBuffers,
-    next_ordinal: u32,
 }
 
 // SAFETY: the handles are plain OCI pointers with no thread affinity when the environment is created with
@@ -123,6 +123,7 @@ impl ColumnBuffers {
 }
 
 struct Header {
+    source_database: String,
     command: String,
     owner: String,
     object: String,
@@ -149,7 +150,6 @@ impl Session {
             server_attached: false,
             session_begun: false,
             buffers: ColumnBuffers::new(),
-            next_ordinal: 0,
         };
         session.open(params, position)?;
         Ok(session)
@@ -383,6 +383,7 @@ impl Session {
         // SAFETY: each (pointer, length) pair was just filled in by OCILCRHeaderGet.
         unsafe {
             Ok(Header {
+                source_database: source_db.text(),
                 command: command.text(),
                 owner: owner.text(),
                 object: object.text(),
@@ -440,7 +441,10 @@ impl Session {
         }
         let dtype = buffers.dtypes[index];
         let data = buffers.values[index];
-        if dtype == SQLT_TIMESTAMP_LTZ {
+        // The environment asks OCI for AL32UTF8 text, and national columns (NCHAR, NVARCHAR2) arrive converted with
+        // this flag clear, as measured on 19c with an AL16UTF16 national character set. Text that kept the flag
+        // would decode as garbage, so it stops the connector instead.
+        if dtype == SQLT_TIMESTAMP_LTZ || buffers.flags[index] & COLUMN_AL16UTF16 != 0 {
             return Value::Unsupported;
         }
         if is_datetime_descriptor(dtype) {
@@ -585,13 +589,13 @@ impl Session {
         }
         Ok(RowChange {
             table,
+            source_database: header.source_database,
             operation,
             transaction_id: header.transaction_id,
             position: header.position,
             source_time: header.source_time,
             old,
             new,
-            ordinal: 0,
         })
     }
 }
@@ -631,12 +635,12 @@ impl LcrStream for Session {
             }
             return Ok(Received::Ddl(DdlChange {
                 table,
+                source_database: header.source_database,
                 command: header.command,
                 statement: self.read_ddl_statement(lcr)?,
                 transaction_id: header.transaction_id,
                 position: header.position,
                 source_time: header.source_time,
-                ordinal: 0,
             }));
         }
         let more_row_data = flags & MORE_ROW_DATA != 0;
@@ -685,10 +689,6 @@ impl LcrStream for Session {
             )
         };
         self.check(rc, "OCIXStreamOutProcessedLWMSet")
-    }
-
-    fn next_ordinal(&mut self) -> &mut u32 {
-        &mut self.next_ordinal
     }
 
     fn detach(&mut self) -> Result<(), StreamError> {

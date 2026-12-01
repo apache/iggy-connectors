@@ -34,13 +34,11 @@ pub struct StagedMessage {
     pub payload: Vec<u8>,
 }
 
-/// Identical on every replay of a transaction: both inputs are fixed by the transaction's content.
-pub fn message_id(transaction_id: &str, ordinal: u32) -> u128 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(transaction_id.as_bytes());
-    hasher.update(&ordinal.to_be_bytes());
+/// Oracle gives every LCR a position that is unique and identical on every replay (measured on 19c), so the id does
+/// not depend on which LCRs the outbound rules or the `tables` filter let through.
+pub fn message_id(position: &[u8]) -> u128 {
     let mut id = [0u8; MESSAGE_ID_BYTES];
-    id.copy_from_slice(&hasher.finalize().as_bytes()[..MESSAGE_ID_BYTES]);
+    id.copy_from_slice(&blake3::hash(position).as_bytes()[..MESSAGE_ID_BYTES]);
     u128::from_be_bytes(id)
 }
 
@@ -52,7 +50,7 @@ pub fn build_message(change: Change) -> StagedMessage {
 }
 
 fn build_row_message(row: RowChange) -> StagedMessage {
-    let id = message_id(&row.transaction_id, row.ordinal);
+    let id = message_id(&row.position);
     let op = row.operation.as_str();
     let (before, after) = match row.operation {
         Operation::Insert => (Json::Null, columns_to_json(row.new)),
@@ -62,6 +60,10 @@ fn build_row_message(row: RowChange) -> StagedMessage {
     let table = row.table.clone();
     let mut event = Map::new();
     event.insert("table".to_owned(), Json::String(row.table));
+    event.insert(
+        "source_database".to_owned(),
+        Json::String(row.source_database),
+    );
     event.insert("op".to_owned(), Json::String(op.to_owned()));
     event.insert(
         "position".to_owned(),
@@ -74,12 +76,15 @@ fn build_row_message(row: RowChange) -> StagedMessage {
     staged(id, table, op, event)
 }
 
-/// Shares the transaction's ordinals with the rows, so a consumer sees the new shape exactly where it applies.
 fn build_ddl_message(ddl: DdlChange) -> StagedMessage {
-    let id = message_id(&ddl.transaction_id, ddl.ordinal);
+    let id = message_id(&ddl.position);
     let table = ddl.table.clone();
     let mut event = Map::new();
     event.insert("table".to_owned(), Json::String(ddl.table));
+    event.insert(
+        "source_database".to_owned(),
+        Json::String(ddl.source_database),
+    );
     event.insert("op".to_owned(), Json::String(OP_DDL.to_owned()));
     event.insert("command".to_owned(), Json::String(ddl.command));
     event.insert("statement".to_owned(), Json::String(ddl.statement));
@@ -149,6 +154,7 @@ mod tests {
     fn update_row() -> RowChange {
         RowChange {
             table: "APP.ORDERS".to_owned(),
+            source_database: "PDB1".to_owned(),
             operation: Operation::Update,
             transaction_id: "10.25.831".to_owned(),
             position: vec![0xab, 0xcd],
@@ -161,15 +167,13 @@ mod tests {
                 column("ID", Value::Number("7".to_owned())),
                 column("STATUS", Value::Text("SHIPPED".to_owned())),
             ],
-            ordinal: 3,
         }
     }
 
     #[test]
-    fn given_same_transaction_and_ordinal_when_hashing_should_return_the_same_id() {
-        assert_eq!(message_id("10.25.831", 3), message_id("10.25.831", 3));
-        assert_ne!(message_id("10.25.831", 3), message_id("10.25.831", 4));
-        assert_ne!(message_id("10.25.831", 3), message_id("10.25.832", 3));
+    fn given_positions_when_hashing_should_return_one_id_per_position() {
+        assert_eq!(message_id(&[0xab, 0xcd]), message_id(&[0xab, 0xcd]));
+        assert_ne!(message_id(&[0xab, 0xcd]), message_id(&[0xab, 0xce]));
     }
 
     #[test]
@@ -179,11 +183,12 @@ mod tests {
         assert_eq!(event["table"], "APP.ORDERS");
         assert_eq!(event["op"], "update");
         assert_eq!(event["position"], "ABCD");
+        assert_eq!(event["source_database"], "PDB1");
         assert_eq!(event["xid"], "10.25.831");
         assert_eq!(event["before"]["STATUS"], "NEW");
         assert_eq!(event["after"]["STATUS"], "SHIPPED");
         assert_eq!(event["after"]["ID"], 7);
-        assert_eq!(message.id, message_id("10.25.831", 3));
+        assert_eq!(message.id, message_id(&[0xab, 0xcd]));
     }
 
     #[test]
@@ -205,12 +210,12 @@ mod tests {
     fn given_ddl_when_building_should_carry_the_statement_and_a_stable_id() {
         let ddl = DdlChange {
             table: "APP.ORDERS".to_owned(),
+            source_database: "PDB1".to_owned(),
             command: "ALTER TABLE".to_owned(),
             statement: "ALTER TABLE APP.ORDERS ADD (NOTE VARCHAR2(20))".to_owned(),
             transaction_id: "11.2.9".to_owned(),
             position: vec![0x01, 0xff],
             source_time: None,
-            ordinal: 0,
         };
         let message = build_message(Change::Ddl(ddl));
         let event: Json = serde_json::from_slice(&message.payload).expect("json");
@@ -223,7 +228,8 @@ mod tests {
         assert_eq!(event["position"], "01FF");
         assert!(event.get("before").is_none());
         assert_eq!(message.op, OP_DDL);
-        assert_eq!(message.id, message_id("11.2.9", 0));
+        assert_eq!(message.id, message_id(&[0x01, 0xff]));
+        assert_eq!(event["source_database"], "PDB1");
     }
 
     #[test]

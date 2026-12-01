@@ -80,6 +80,7 @@ The connector produces one Iggy message per row change, in Oracle commit order w
 ```json
 {
   "table": "APP.ORDERS",
+  "source_database": "PDB1",
   "op": "update",
   "position": "00000000001934F7...",
   "xid": "10.25.831",
@@ -89,7 +90,9 @@ The connector produces one Iggy message per row change, in Oracle commit order w
 }
 ```
 
-The message id is derived from the transaction id and the number of the change inside the transaction. The number keeps counting when a large transaction spans several batches, and a replay carries the same ids, also when `tables` has changed in between. Row messages carry exactly the columns of their change record. Apply a schema change to the target when its message arrives.
+The message id is derived from the position of the change, which Oracle makes unique per change and keeps identical on every replay. A replay carries the same ids, also when `tables` or the outbound rules have changed in between. Row messages carry exactly the columns of their change record. Apply a schema change to the target when its message arrives.
+
+`source_database` names the database that wrote the change. The `table` header and the `tables` filter do not carry it, so capture one PDB per outbound server.
 
 A header value is limited to 255 bytes, so a table name that long loses only its header, and the payload still names the table.
 

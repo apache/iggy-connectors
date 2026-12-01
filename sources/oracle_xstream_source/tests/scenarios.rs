@@ -20,7 +20,7 @@
 //! alone, and SQL run in another session while the test waits. The SQL and the settings each test needs are in its
 //! doc comment. Connection settings are the `ORACLE_XSTREAM_*` variables of the smoke test.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
 const SPLIT_BATCH_EVENTS: usize = 100;
+/// Polls in a row that return nothing, which show that the stream has no more records to read.
+const QUIET_POLLS: u32 = 2;
 /// A poll that only skips rows must end near its budget, never after the whole excluded transaction.
 const LONGEST_SKIPPING_POLL: Duration = Duration::from_secs(8);
 
@@ -77,6 +79,19 @@ async fn acknowledge(source: &OracleSource) {
         .expect("acknowledgement");
 }
 
+/// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
+/// transaction. Polling until the stream is quiet makes the test independent of the row count.
+async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
+    let mut quiet = 0;
+    while quiet < QUIET_POLLS {
+        let batch = source.poll().await.expect("poll");
+        let nothing = batch.messages.is_empty() && batch.state.is_none();
+        quiet = if nothing { quiet + 1 } else { 0 };
+        *state = batch.state.or(state.take());
+        acknowledge(source).await;
+    }
+}
+
 /// One transaction of `SCENARIO_ROWS` rows with a numeric `ID` column, for example 350 rows inserted by a PL/SQL
 /// loop and committed once, into a table the outbound server captures.
 ///
@@ -105,6 +120,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
         acknowledge(&source).await;
     }
     assert_eq!(ids.len(), expected);
+    settle(&source, &mut state).await;
     assert!(batches > 1, "the transaction was not split across batches");
     assert!(
         rows.windows(2).all(|pair| pair[0] < pair[1]),
@@ -139,33 +155,41 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
     let expected = expected_rows();
     let mut source = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), None);
     source.open().await.expect("open");
-    let mut first_ids = Vec::new();
+    let mut first = Vec::new();
     let mut state = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while first_ids.is_empty() && Instant::now() < deadline {
+    while first.is_empty() && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
-        first_ids.extend(batch.messages.iter().filter_map(|message| message.id));
+        for message in &batch.messages {
+            first.push((row_id(&message.payload), message.id.expect("message id")));
+        }
         state = batch.state.or(state);
         acknowledge(&source).await;
     }
-    assert!(!first_ids.is_empty(), "no batch arrived");
+    assert!(!first.is_empty(), "no batch arrived");
     source.close().await.expect("close");
 
     let mut restarted = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), state);
     restarted.open().await.expect("reopen");
-    let (mut second_ids, mut rows) = (Vec::new(), HashSet::new());
+    let mut second: HashMap<i64, u128> = HashMap::new();
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while rows.len() < expected && Instant::now() < deadline {
+    while second.len() < expected && Instant::now() < deadline {
         let batch = restarted.poll().await.expect("poll");
         for message in &batch.messages {
-            second_ids.push(message.id.expect("message id"));
-            rows.insert(row_id(&message.payload));
+            second.insert(row_id(&message.payload), message.id.expect("message id"));
         }
         acknowledge(&restarted).await;
     }
-    assert_eq!(rows.len(), expected, "rows missing after the restart");
-    let all: HashSet<u128> = first_ids.iter().chain(&second_ids).copied().collect();
-    assert_eq!(all.len(), expected, "a replayed row got a different id");
+    assert_eq!(second.len(), expected, "rows missing after the restart");
+    for (row, id) in &first {
+        assert_eq!(
+            second.get(row),
+            Some(id),
+            "row {row} came back with another id"
+        );
+    }
+    let distinct: HashSet<&u128> = second.values().collect();
+    assert_eq!(distinct.len(), expected, "two rows share an id");
     restarted.close().await.expect("close");
 }
 
@@ -261,4 +285,31 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
         .await
         .expect("open with allow_position_reset");
     allowed.close().await.expect("close");
+}
+
+/// SQL: insert one row into a table with `NVARCHAR2`, `NCHAR` and `VARCHAR2` columns, for example
+/// `INSERT INTO app.names VALUES (1, UNISTR('h\00e9llo \2603 \65e5\672c'), UNISTR('\00e9\00e8\65e5'), UNISTR('na\00efve'))`,
+/// on a database whose national character set is AL16UTF16.
+///
+/// The text of the national columns must arrive as readable UTF-8, with `NCHAR` padded to its length.
+#[tokio::test]
+#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+async fn given_national_character_columns_when_polling_should_deliver_readable_text() {
+    let mut source = OracleSource::new(1, config(None, None), None);
+    source.open().await.expect("open");
+    let mut after = None;
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while after.is_none() && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        if let Some(message) = batch.messages.first() {
+            let event: Value = serde_json::from_slice(&message.payload).expect("json payload");
+            after = Some(event["after"].clone());
+        }
+        acknowledge(&source).await;
+    }
+    source.close().await.expect("close");
+    let after = after.expect("the row never arrived");
+    assert_eq!(after["NV"], "héllo ☃ 日本");
+    assert_eq!(after["NC"], "éè日     ");
+    assert_eq!(after["V"], "naïve");
 }

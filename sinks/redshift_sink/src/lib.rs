@@ -362,6 +362,7 @@ impl RedshiftSink {
         schema: &str,
         table: &str,
     ) -> Result<BTreeMap<String, String>, Error> {
+        let qualified_table = format!("{}.{}", quote_identifier(schema)?, quote_identifier(table)?);
         let rows = sqlx::query(
             "SELECT column_name AS \"column\", data_type AS \"type\" \
              FROM svv_columns \
@@ -372,12 +373,12 @@ impl RedshiftSink {
         .fetch_all(pool)
         .await
         .map_err(|e| {
-            Error::InitError(format!("Failed to read schema for '{schema}.{table}': {e}"))
+            Error::InitError(format!("Failed to read schema for {qualified_table}: {e}"))
         })?;
 
         if rows.is_empty() {
             return Err(Error::InitError(format!(
-                "Table '{schema}.{table}' was not found or has no visible columns"
+                "Table {qualified_table} was not found or has no visible columns"
             )));
         }
 
@@ -1246,19 +1247,36 @@ mod tests {
     }
 
     #[test]
-    fn given_whitespace_only_target_schema_should_error() {
-        let mut config = test_config(false, false, false);
-        config.target_schema = Some(" \t\n".to_string());
+    fn given_null_in_schema_or_table_when_validating_config_should_error() {
+        for schema_field in [true, false] {
+            let mut config = test_config(false, false, false);
+            let field = if schema_field {
+                config.target_schema = Some("data\0schema".to_string());
+                "target_schema"
+            } else {
+                config.target_table = "events\0table".to_string();
+                "target_table"
+            };
 
-        assert!(config.validate().is_err());
+            assert!(matches!(
+                config.validate(),
+                Err(Error::InvalidConfigValue(message))
+                    if message.contains(field) && message.contains("null characters")
+            ));
+        }
     }
 
     #[test]
-    fn given_target_schema_with_surrounding_whitespace_should_error() {
-        let mut config = test_config(false, false, false);
-        config.target_schema = Some(" public".to_string());
+    fn given_whitespace_in_names_when_validating_config_should_preserve_it() {
+        for name in [" leading", "trailing ", " internal space ", "   "] {
+            let mut config = test_config(false, false, false);
+            config.target_schema = Some(name.to_string());
+            config.target_table = name.to_string();
 
-        assert!(config.validate().is_err());
+            assert!(config.validate().is_ok());
+            assert_eq!(config.target_schema.as_deref(), Some(name));
+            assert_eq!(config.target_table, name);
+        }
     }
 
     #[test]

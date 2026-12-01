@@ -79,7 +79,10 @@ archive = true
 
 `target_table` is a single table name, not a schema-qualified SQL expression.
 Set `target_schema` separately to place both target and staging tables in an
-existing schema. When omitted, the connector uses the current schema.
+existing schema. When omitted, the connector uses `current_schema()` at startup.
+If no current schema exists, set `target_schema` explicitly. Both names reject
+empty strings and NUL characters. Both preserve spaces, including leading and
+trailing spaces. Supply raw names without SQL quotation marks.
 Names follow Redshift's `enable_case_sensitive_identifier` setting: ASCII
 letters fold to lowercase by default, including inside quoted identifiers.
 
@@ -142,7 +145,7 @@ Confirms warehouse connectivity. No dialect differences.
 ## 2. Staging/target table creation
 
 ```sql
-CREATE TABLE IF NOT EXISTS {table_name} (
+CREATE TABLE IF NOT EXISTS "{schema_name}"."{table_name}" (
     id VARCHAR(40),
     iggy_offset VARCHAR(20),
     iggy_timestamp VARCHAR(20),
@@ -152,12 +155,11 @@ CREATE TABLE IF NOT EXISTS {table_name} (
     iggy_checksum VARCHAR,
     iggy_origin_timestamp VARCHAR(20),
     payload {payload_type},
-    created_at TIMESTAMPTZ DEFAULT GETDATE()
+    created_at VARCHAR
 );
 ```
 
-- Staging table name = `staging_` + `{table_name}`.
-- **pgwire test substitution:** `GETDATE()` → `NOW()`.
+- Staging table = `"{schema_name}"."staging_{table_name}"`. Escape embedded double quotes in each identifier.
 - **pgwire test substitution:** `VARBYTE(16777216)` → `BYTEA`. This affects the `column` when we have `VARBYTE` as the type.
 - **pgwire test substitution:** `VARCHAR(MAX)` → `VARCHAR(65535)`. This affects the `column` when we have `VARCHAR` as the type.
 - `iggy_offset`, `iggy_timestamp`, and `iggy_origin_timestamp` are u64 values in Iggy but are stored as `VARCHAR` rather than `BIGINT`. `BIGINT` is signed and tops out below `u64::MAX`, so a `VARCHAR` column sidesteps the overflow risk on the upper half of the u64 range without pulling in `DECIMAL`'s added precision/rounding handling.
@@ -184,12 +186,14 @@ WHERE table_schema = $1 AND table_name = $2;
 Substitution: `svv_columns` → `information_schema.columns`. The schema and table
 names remain bound parameters in both environments.
 
+The following examples use the resolved schema `public` and table `iggy_messages`.
+
 ## 4. S3 → staging load
 
 **Redshift:**
 
 ```sql
-COPY "staging_iggy_messages" (id, iggy_offset, iggy_timestamp, iggy_stream, iggy_topic, iggy_partition_id, iggy_checksum, iggy_origin_timestamp, payload, created_at) FROM 's3://iggystaging/iggy/messages/019ff3d5-a06f-7921-b084-0c67cabfefed.parquet'
+COPY "public"."staging_iggy_messages" (id, iggy_offset, iggy_timestamp, iggy_stream, iggy_topic, iggy_partition_id, iggy_checksum, iggy_origin_timestamp, payload, created_at) FROM 's3://iggystaging/iggy/messages/019ff3d5-a06f-7921-b084-0c67cabfefed.parquet'
 CREDENTIALS 'aws_iam_role=arn:aws:iam::0123456789012:role/iggyRole'
 FORMAT AS PARQUET;
 ```
@@ -197,7 +201,7 @@ FORMAT AS PARQUET;
 **pgwire test equivalent:**
 
 ```sql
-COPY {staging_table} ({columns})
+COPY "{schema_name}"."{staging_table}" ({columns})
 FROM STDIN BINARY
 ```
 
@@ -206,11 +210,11 @@ In integration tests, the mock uses the `s3_path` to fetch objects from Floci wi
 ## 5. Staging → target insert (idempotent upsert)
 
 ```sql
-INSERT INTO "iggy_messages" (id, iggy_offset, iggy_timestamp, iggy_stream, iggy_topic, iggy_partition_id, iggy_checksum, iggy_origin_timestamp, payload, created_at)
+INSERT INTO "public"."iggy_messages" (id, iggy_offset, iggy_timestamp, iggy_stream, iggy_topic, iggy_partition_id, iggy_checksum, iggy_origin_timestamp, payload, created_at)
 SELECT s.id, s.iggy_offset, s.iggy_timestamp, s.iggy_stream, s.iggy_topic, s.iggy_partition_id, s.iggy_checksum, s.iggy_origin_timestamp, s.payload, s.created_at
-FROM (SELECT sm.*, ROW_NUMBER() OVER (PARTITION BY sm.id ORDER BY sm.created_at) AS rn FROM "staging_iggy_messages" sm) s
+FROM (SELECT sm.*, ROW_NUMBER() OVER (PARTITION BY sm.id ORDER BY sm.created_at) AS rn FROM "public"."staging_iggy_messages" sm) s
 WHERE s.rn = 1
-AND NOT EXISTS (SELECT 1 FROM "iggy_messages" t WHERE t.id = s.id);
+AND NOT EXISTS (SELECT 1 FROM "public"."iggy_messages" t WHERE t.id = s.id);
 ```
 
 Uniqueness enforced on `id` — no update branch by design. No dialect differences.
@@ -218,7 +222,7 @@ Uniqueness enforced on `id` — no update branch by design. No dialect differenc
 ## 6. Staging table reset
 
 ```sql
-TRUNCATE staging_target_table;
+TRUNCATE "public"."staging_iggy_messages";
 ```
 
 Clears staging ahead of the next load cycle. No dialect differences.

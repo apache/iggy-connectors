@@ -18,6 +18,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
+use iggy_connector_redshift_sink::RedshiftSink;
 use integration::harness::{TestBinaryError, TestFixture};
 use s3::Bucket;
 use sqlx::{Pool, Postgres};
@@ -52,6 +53,27 @@ pub struct RedshiftSinkFixture {
 }
 
 impl RedshiftSinkFixture {
+    pub fn create_sink(&self, schema: Option<&str>, table: &str) -> RedshiftSink {
+        let config = serde_json::from_value(serde_json::json!({
+            "connection_string": self.redshift_connection_string(),
+            "target_schema": schema,
+            "target_table": table,
+            "include_metadata": false,
+            "include_checksum": false,
+            "include_origin_timestamp": false,
+            "payload_format": "text",
+            "aws_access_key_id": ACCESS_KEY,
+            "aws_secret_access_key": SECRET_KEY,
+            "aws_iam_role": AWS_IAM_ROLE,
+            "s3_bucket": STAGING_BUCKET,
+            "s3_prefix": STAGING_PREFIX,
+            "s3_endpoint": self.floci_endpoint,
+            "aws_region": STAGING_REGION
+        }))
+        .expect("Failed to deserialize sink configuration");
+        RedshiftSink::new(1, config)
+    }
+
     pub fn redshift_connection_string(&self) -> &str {
         &self.redshift.connection_string
     }
@@ -390,20 +412,6 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool> TestFixture
                 fixture_type: "RedshiftSinkIdentifierFixture".to_string(),
                 message: error.to_string(),
             })?;
-        // An incompatible namesake must not supply columns to the sink's lookup.
-        if EXPLICIT_SCHEMA {
-            let decoy_sql = format!(
-                "CREATE TABLE public.\"{}\" (decoy INTEGER)",
-                fixture.table_name().replace('"', "\"\""),
-            );
-            sqlx::query(sqlx::AssertSqlSafe(decoy_sql))
-                .execute(&pool)
-                .await
-                .map_err(|error| TestBinaryError::FixtureSetup {
-                    fixture_type: "RedshiftSinkIdentifierFixture".to_string(),
-                    message: error.to_string(),
-                })?;
-        }
         Ok(fixture)
     }
 

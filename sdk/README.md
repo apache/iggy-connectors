@@ -111,6 +111,8 @@ The module documentation in `sdk/src/headers.rs` has the full naming table.
 
 `HttpRetryMiddleware` reads a server's `Retry-After` header on every status it retries, which is 429 and any 5xx. The header can lengthen the computed backoff but never shorten it, so a zero or a short value keeps the backoff. `max_delay` bounds only the computed backoff. The header has its own one-hour ceiling, and a value past it is drawn from the jitter window just below it. Only the integer-seconds form is read, so an HTTP-date or unparsable value falls back to the computed backoff.
 
+A connector that retries in its own loop applies the same rule with `requested_retry_after`, which reads the header, and `retry_after_delay`, which turns it into the wait from the backoff the loop would otherwise sleep for. It applies the one-hour ceiling itself, so the header is never capped at the connector's `max_delay`. A connector on `retry_async` uses `retry_async_with_retry_after` instead, with a function that returns the delay its error recorded.
+
 Two symbols were removed and one field changed meaning, each in a way that breaks out-of-tree plugins, so those plugins must be rebuilt against the current source:
 
 | Removed | Replacement |

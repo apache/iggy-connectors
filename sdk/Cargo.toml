@@ -17,7 +17,7 @@
 
 [package]
 name = "iggy_connector_sdk"
-version = "0.6.0"
+version = "0.6.1-edge.1"
 description = "SDK for writing sink and source plugins for the Apache Iggy connectors runtime"
 edition = "2024"
 rust-version = "1.95"

@@ -47,7 +47,7 @@ sdk/src/
 ├── api.rs              ConnectorStatus, ConnectorStats (feature = "api").
 ├── convert.rs          owned_value_into_serde_json / owned_value_to_serde_json (simd_json ⇄ serde_json bridge).
 ├── log.rs              CallbackLayer for tracing across FFI.
-├── retry.rs            retry_async + RetryPolicy, CircuitBreaker, HttpRetryMiddleware.
+├── retry.rs            retry_async + RetryPolicy, CircuitBreaker, HttpRetryMiddleware, Retry-After helpers.
 ├── decoders/           One per schema: json, raw, text, proto, flatbuffer, avro.
 ├── encoders/           Mirror of decoders.
 └── transforms/         add_fields, delete_fields, update_fields, filter_fields,
@@ -155,6 +155,7 @@ Plugin authors call this on every consumed message. The implementation in `lib.r
 - `retry_async(policy, context, should_retry, op)`: the retry loop for anything failing as `Err`. Owns attempt counting, backoff and the per-retry log; returns `RetryFailure { error, attempts, exhausted }` so callers write their own terminal log.
 - `retry_backoff(base, retry, max)`: backoff only, for a loop that computes its own delay. `retry` is 1-based. `exponential_backoff` is the 0-based primitive underneath and applies no jitter, so call it directly only when the delay must be exact (`source.rs::nack_retry_delay`, whose tests assert exact values).
 - `HttpRetryMiddleware`: integrates with `reqwest-middleware`. Retries 429 + 5xx + network errors. Honors `Retry-After` on 429 and 5xx as a floor over the computed backoff, capped at a one-hour `MAX_RETRY_AFTER`, not `max_delay`.
+- A connector with its own HTTP retry loop must honor `Retry-After` the same way: `requested_retry_after(headers)`, then `retry_after_delay(requested, backoff)`, which applies the one-hour ceiling itself. Never cap the header at `max_delay`. On `retry_async`, record the header in the error and switch to `retry_async_with_retry_after`.
 - `max_retries` = **total attempts** including the first try, not extra retries. Document if you change this convention. `meilisearch_sink` is the standing exception: its `max_retries` / `max_open_retries` count retries *after* the first, as its README states.
 - New helpers must take `Duration` (not `u64 millis`) on the public API. Internal computation uses `humantime` parsing of `String`.
 

@@ -107,7 +107,7 @@ iceberg-catalog-rest = "0.11.0"
 iceberg-storage-opendal = "0.11.0"
 iggy = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", version = "0.12.0" }
 iggy_common = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", version = "0.12.0" }
-iggy_connector_sdk = { path = "sdk", version = "0.6.0" }
+iggy_connector_sdk = { path = "sdk", version = "0.6.1-edge.1" }
 iggy_connector_testing = { path = "testing" }
 integration = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", default-features = false }
 lapin = "4.12.3"

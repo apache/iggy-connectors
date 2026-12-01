@@ -57,6 +57,8 @@ Sinks can keep in-memory state, but the runtime does not persist it. Their consu
 
 The `retry` module ships helpers for connectors talking to flaky external systems: a `CircuitBreaker`, an `HttpRetryMiddleware` for `reqwest`-based clients, and a `build_retry_client` factory that wraps a reqwest client with the retry middleware (the circuit breaker is wired separately).
 
+A connector that retries in its own loop uses `retry_async`, or `retry_async_with_retry_after` when its errors carry a server's `Retry-After`. A loop written by hand reads the header with `requested_retry_after` and turns it into the wait with `retry_after_delay`. Every path follows the middleware's rule: an integer-seconds `Retry-After` can lengthen the computed backoff past `max_delay`, up to one hour, but never shortens it.
+
 ## Transforms
 
 Last but not least, the different `transforms` are available, to transform (add, update, delete etc.) the particular fields of the data being processed via external configuration. It's as simple as adding a new transform to the `transforms` section of the particular connector configuration file:

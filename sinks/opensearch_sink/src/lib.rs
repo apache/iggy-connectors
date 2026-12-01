@@ -22,7 +22,10 @@ use iggy_common::{IggyTimestamp, calculate_256};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, JsonHeaders, MessagesMetadata, Payload, Sink, TopicMetadata,
     convert::owned_value_into_serde_json,
-    retry::{is_transient_status, parse_duration, parse_retry_after, retry_backoff},
+    retry::{
+        RetryPolicy, is_transient_status, parse_duration, parse_retry_after, retry_async,
+        retry_backoff,
+    },
     sink_connector,
 };
 use opensearch::{
@@ -370,32 +373,28 @@ impl OpenSearchSink {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
-        let mut retries = 0u32;
-
-        loop {
-            let failure = match call().await {
-                Ok(value) => return Ok(value),
-                Err(error) if is_transient_error(&error) => error.to_string(),
-                Err(error) => return Err(error),
-            };
-
-            if retries >= self.config.max_open_retries {
-                return Err(Error::InitError(format!(
-                    "OpenSearch {operation} failed after {} retries ({failure})",
-                    self.config.max_open_retries
-                )));
+        let policy = RetryPolicy {
+            max_attempts: self.config.max_open_retries.saturating_add(1),
+            base_delay: self.config.retry_delay,
+            max_delay: self.config.max_retry_delay,
+        };
+        retry_async(
+            policy,
+            &format!("OpenSearch sink connector ID: {}: {operation}", self.id),
+            is_transient_error,
+            call,
+        )
+        .await
+        .map_err(|failure| {
+            if failure.exhausted {
+                Error::InitError(format!(
+                    "OpenSearch {operation} failed after {} retries ({})",
+                    self.config.max_open_retries, failure.error
+                ))
+            } else {
+                failure.into_error()
             }
-
-            retries += 1;
-            self.sleep_before_retry(
-                operation,
-                retries,
-                self.config.max_open_retries,
-                &failure,
-                None,
-            )
-            .await;
-        }
+        })
     }
 
     async fn check_connectivity(&self, client: &OpenSearch) -> Result<(), Error> {
@@ -3147,9 +3146,61 @@ mod tests {
             .await
             .expect_err("exhausted retries should fail");
 
-        assert!(matches!(error, Error::InitError(_)));
+        let Error::InitError(message) = error else {
+            panic!("expected InitError, got {error:?}");
+        };
+        assert!(
+            message.contains("health check") && message.contains("after 2 retries"),
+            "the error should name the operation and the retries: {message}"
+        );
         // The initial attempt plus max_open_retries retries.
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn given_zero_open_retries_should_try_once_and_report_init_error() {
+        let sink = sink_with_config(fast_retry_config(0));
+        let attempts = AtomicU32::new(0);
+
+        let error = sink
+            .retry_on_open("health check", || async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+            })
+            .await
+            .expect_err("a transient failure with no retries left should fail");
+
+        assert!(matches!(error, Error::InitError(_)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    // Paused time makes the sleeps exact: the first retry waits about
+    // retry_delay and the second about twice that, each within the ±20%
+    // jitter window and never above max_retry_delay.
+    #[tokio::test(start_paused = true)]
+    async fn given_transient_open_failures_should_wait_the_configured_backoff() {
+        let mut config = base_config();
+        config.max_open_retries = Some(2);
+        config.retry_delay = Some("100ms".to_string());
+        config.max_retry_delay = Some("150ms".to_string());
+        let sink = sink_with_config(config);
+        let attempts = AtomicU32::new(0);
+
+        let start = tokio::time::Instant::now();
+        sink.retry_on_open("health check", || async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+        })
+        .await
+        .expect_err("exhausted retries should fail");
+        let waited = start.elapsed();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        // 80..=120ms for the first retry, then 2 x 100ms capped at 150ms.
+        assert!(
+            waited >= Duration::from_millis(80 + 120) && waited <= Duration::from_millis(120 + 150),
+            "expected backoff from retry_delay and max_retry_delay, waited {waited:?}"
+        );
     }
 
     // The invocation counter is bumped before the client is looked up, so a

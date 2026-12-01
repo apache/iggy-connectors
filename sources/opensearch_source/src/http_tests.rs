@@ -432,6 +432,97 @@ async fn given_stalled_response_when_poll_should_time_out_and_fail() {
 }
 
 #[tokio::test]
+async fn given_retry_after_on_throttled_search_when_poll_should_wait_the_requested_delay() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/test_documents/_search",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "1")],
+                                String::new(),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            search_response(vec![search_hit(
+                                "a",
+                                "2024-01-01T00:00:00Z",
+                                json!({}),
+                            )])
+                            .to_string(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route("/test_documents", head(|| async { StatusCode::OK }));
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.max_retries = Some(2);
+    let mut source = OpenSearchSource::new(1, config, None);
+    source.open().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let produced = source.poll().await.expect("retry should recover the poll");
+
+    assert_eq!(produced.messages.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_secs(1),
+        "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_retry_after_on_throttled_index_check_when_open_should_keep_the_computed_backoff() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/test_documents",
+        head({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::RETRY_AFTER, "30")],
+                        );
+                    }
+                    (StatusCode::OK, [(axum::http::header::RETRY_AFTER, "0")])
+                }
+            }
+        }),
+    );
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.max_open_retries = Some(2);
+    let mut source = OpenSearchSource::new(1, config, None);
+
+    let started = std::time::Instant::now();
+    source
+        .open()
+        .await
+        .expect("the retried check should succeed");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "open() must not wait out Retry-After: 30, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn given_stalled_first_response_when_poll_should_retry_and_succeed() {
     let calls = Arc::new(AtomicUsize::new(0));
     let app = mock_router(StatusCode::OK, {

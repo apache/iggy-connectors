@@ -174,8 +174,11 @@ message `id` downstream, or bound the rescan with a time-window `query`.
 ## Failures and retries
 
 Network errors, HTTP `429` and `5xx` are retried with exponential backoff and
-jitter. Other `4xx` responses and unparsable search responses fail at once. A
-`Retry-After` header is ignored: the delay is always computed locally.
+jitter. Other `4xx` responses and unparsable search responses fail at once. An
+integer-seconds `Retry-After` on a retried search status can lengthen the delay
+past `retry_max_delay`, up to one hour, but never shortens it. The checks in
+`open()` ignore `Retry-After` and keep `open_retry_max_delay`, so a throttled
+cluster cannot hold up runtime startup.
 
 Searches are sent with `allow_partial_search_results=false`, and a response that
 reports `timed_out` or failed shards is rejected before the state changes. A

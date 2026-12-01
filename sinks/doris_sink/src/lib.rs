@@ -19,7 +19,9 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
 use humantime::Duration as HumanDuration;
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{
+    MAX_RETRY_AFTER, RetryPolicy, requested_retry_after, retry_async_with_retry_after,
+};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Schema, Sink, TopicMetadata, sink_connector,
 };
@@ -29,6 +31,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use simd_json::{OwnedValue, StaticNode};
 use std::borrow::Cow;
+use std::fmt;
 use std::io::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
@@ -75,6 +78,10 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 // Higher values are still honored, but warn because the retry loop runs inside
 // an uncancellable consume() call and can substantially delay graceful shutdown.
 const MAX_RETRIES_WARNING_THRESHOLD: u32 = 10;
+// Doris 4.0.3's default `streaming_label_keep_max_second`. Each retry can wait
+// up to `MAX_RETRY_AFTER` when the FE sends `Retry-After`, so a budget whose
+// waits add up past this can re-load a batch whose label Doris has forgotten.
+const DEFAULT_LABEL_RETENTION: Duration = Duration::from_secs(12 * 60 * 60);
 const DEFAULT_RETRY_DELAY: &str = "200ms";
 const DEFAULT_MAX_RETRY_DELAY: &str = "5s";
 // Doris CSV framing. Control-char separators keep field/row boundaries
@@ -257,7 +264,7 @@ impl DorisSink {
         connected: &Connected,
         label: &str,
         body: Bytes,
-    ) -> Result<StreamLoadResponse, Error> {
+    ) -> Result<StreamLoadResponse, StreamLoadFailure> {
         // `base_url` is the redirect-validation baseline (original FE scheme/host)
         // and the parsed first-hop target.
         let mut url = connected.base_url.clone();
@@ -315,7 +322,8 @@ impl DorisSink {
                     return Err(Error::PermanentHttpError(format!(
                         "Doris sink ID {} exceeded max redirects ({MAX_REDIRECTS})",
                         self.id
-                    )));
+                    ))
+                    .into());
                 }
                 let Some(location) = response
                     .headers()
@@ -327,7 +335,8 @@ impl DorisSink {
                     return Err(Error::PermanentHttpError(format!(
                         "Doris sink ID {} got {status} with no Location header",
                         self.id
-                    )));
+                    ))
+                    .into());
                 };
                 // Doris always emits an *absolute* Location (the BE endpoint).
                 // A relative one is outside that contract; resolving it against
@@ -346,6 +355,7 @@ impl DorisSink {
             }
 
             let is_success = status.is_success();
+            let retry_after = requested_retry_after(response.headers());
             let response_text = match response.text().await {
                 Ok(text) => text,
                 Err(e) if is_success => {
@@ -363,7 +373,8 @@ impl DorisSink {
                     return Err(Error::CannotStoreData(format!(
                         "Doris sink ID {} could not read 2xx Stream Load response body: {e}",
                         self.id
-                    )));
+                    ))
+                    .into());
                 }
                 Err(e) => {
                     // Non-2xx with an unreadable body: log it, then fall back to
@@ -389,16 +400,17 @@ impl DorisSink {
                 warn!("{msg}");
                 // 408/429 are 4xx but transient, so include them in the bounded
                 // in-request retry path.
-                return Err(match status {
+                let error = match status {
                     StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
                         Error::CannotStoreData(msg)
                     }
                     s if s.is_server_error() => Error::CannotStoreData(msg),
                     _ => Error::PermanentHttpError(msg),
-                });
+                };
+                return Err(StreamLoadFailure { error, retry_after });
             }
 
-            return parse_stream_load_response(&response_text);
+            return Ok(parse_stream_load_response(&response_text)?);
         }
     }
 
@@ -425,14 +437,20 @@ impl DorisSink {
         };
         let context = format!("Doris sink ID {} Stream Load (label={label})", self.id);
 
-        retry_async(policy, &context, is_transient_error, || {
-            let body = body.clone();
-            async move {
-                let response = self.send_stream_load(connected, label, body).await?;
-                classify_status(self.id, &response)?;
-                Ok(response)
-            }
-        })
+        retry_async_with_retry_after(
+            policy,
+            &context,
+            |failure: &StreamLoadFailure| is_transient_error(&failure.error),
+            |failure| failure.retry_after,
+            || {
+                let body = body.clone();
+                async move {
+                    let response = self.send_stream_load(connected, label, body).await?;
+                    classify_status(self.id, &response)?;
+                    Ok(response)
+                }
+            },
+        )
         .await
         .map_err(|failure| {
             // The only place the attempt count and the reason survive:
@@ -441,8 +459,31 @@ impl DorisSink {
                 "Doris sink ID {} Stream Load (label={label}) {failure}",
                 self.id
             );
-            failure.into_error()
+            failure.into_error().error
         })
+    }
+}
+
+/// A failed Stream Load attempt, with the delay the response's `Retry-After`
+/// asked for so the retry loop can wait at least that long.
+#[derive(Debug)]
+struct StreamLoadFailure {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
+impl From<Error> for StreamLoadFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+impl fmt::Display for StreamLoadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
     }
 }
 
@@ -626,6 +667,10 @@ fn effective_max_retries(configured: Option<u32>) -> u32 {
 
 fn should_warn_for_retry_count(max_retries: u32) -> bool {
     max_retries > MAX_RETRIES_WARNING_THRESHOLD
+}
+
+fn retry_waits_can_outlast_label_retention(max_retries: u32) -> bool {
+    MAX_RETRY_AFTER.saturating_mul(max_retries.saturating_sub(1)) > DEFAULT_LABEL_RETENTION
 }
 
 /// The leading positional column names from a Doris `columns` header: bare names
@@ -1029,6 +1074,12 @@ impl Sink for DorisSink {
                 self.id
             );
         }
+        if retry_waits_can_outlast_label_retention(max_retries) {
+            warn!(
+                "Doris sink ID {} configured max_retries={max_retries}; with Retry-After waits of up to {MAX_RETRY_AFTER:?} each, a retry can outlast Doris's default {DEFAULT_LABEL_RETENTION:?} label retention and load the batch twice",
+                self.id
+            );
+        }
         // `retry_backoff` already caps at the max, but a base above the cap
         // is a config mistake worth surfacing rather than silently flattening.
         let (retry_delay, max_retry_delay) = if retry_delay > max_retry_delay {
@@ -1221,6 +1272,8 @@ impl Sink for DorisSink {
 mod tests {
     use super::*;
     use iggy_connector_sdk::Payload;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn make_config() -> DorisSinkConfig {
         DorisSinkConfig {
@@ -1436,6 +1489,15 @@ mod tests {
         assert_eq!(effective_batch_size(Some(0)), 1);
         assert_eq!(effective_batch_size(None), DEFAULT_BATCH_SIZE as usize);
         assert_eq!(effective_batch_size(Some(500)), 500);
+    }
+
+    #[test]
+    fn label_retention_warning_starts_when_retry_waits_can_pass_twelve_hours() {
+        assert!(!retry_waits_can_outlast_label_retention(
+            DEFAULT_MAX_RETRIES
+        ));
+        assert!(!retry_waits_can_outlast_label_retention(13));
+        assert!(retry_waits_can_outlast_label_retention(14));
     }
 
     #[test]
@@ -1960,7 +2022,13 @@ mod tests {
             .await;
 
         assert!(
-            matches!(&result, Err(Error::PermanentHttpError(_))),
+            matches!(
+                &result,
+                Err(StreamLoadFailure {
+                    error: Error::PermanentHttpError(_),
+                    ..
+                })
+            ),
             "expected PermanentHttpError on redirect loop, got {result:?}",
         );
     }
@@ -1992,7 +2060,13 @@ mod tests {
             .await;
 
         assert!(
-            matches!(&result, Err(Error::PermanentHttpError(_))),
+            matches!(
+                &result,
+                Err(StreamLoadFailure {
+                    error: Error::PermanentHttpError(_),
+                    ..
+                })
+            ),
             "expected PermanentHttpError on missing Location, got {result:?}",
         );
     }
@@ -2025,7 +2099,13 @@ mod tests {
             .await;
 
         assert!(
-            matches!(&result, Err(Error::PermanentHttpError(_))),
+            matches!(
+                &result,
+                Err(StreamLoadFailure {
+                    error: Error::PermanentHttpError(_),
+                    ..
+                })
+            ),
             "expected PermanentHttpError on relative Location, got {result:?}",
         );
     }
@@ -2297,6 +2377,39 @@ mod tests {
         assert!(
             matches!(&result, Err(Error::CannotStoreData(_))),
             "expected CannotStoreData after exhausting retries, got {result:?}",
+        );
+    }
+
+    /// A `Retry-After` on a transient failure outranks `max_retry_delay`, which
+    /// bounds only the computed backoff.
+    #[tokio::test]
+    async fn transient_failure_waits_for_retry_after() {
+        let server = MockServer::start().await;
+        let mut cfg = make_config();
+        cfg.fe_url = server.uri();
+        cfg.max_retries = Some(2);
+        cfg.retry_delay = Some("1ms".into());
+        cfg.max_retry_delay = Some("5ms".into());
+
+        Mock::given(method("PUT"))
+            .and(path("/api/test_db/test_tbl/_stream_load"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut sink = DorisSink::new(1, cfg);
+        sink.open().await.expect("open should succeed");
+        let started = std::time::Instant::now();
+        let result = sink
+            .load_batch("iggy-test-label", Bytes::from_static(b"[{\"a\":1}]"))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(matches!(&result, Err(Error::CannotStoreData(_))));
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}",
         );
     }
 

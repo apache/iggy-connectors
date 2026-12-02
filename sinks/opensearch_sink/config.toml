@@ -33,6 +33,10 @@ consumer_group = "opensearch_sink"
 [plugin_config]
 url = "http://localhost:9200"
 index = "iggy_messages"
+# username = "admin"
+# password = "..."
+# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # ignored for http://
+# document_id_field = "order_id"
 create_index_if_not_exists = true
 include_metadata = true
 batch_size = 1000
@@ -44,3 +48,7 @@ retry_delay = "500ms"
 max_retry_delay = "5s"
 max_open_retries = 5
 verbose_logging = false
+
+# [delivery]
+# Store offsets only after OpenSearch acknowledged the documents.
+# guarantee = "at_least_once"

@@ -15,6 +15,7 @@ index = "iggy_messages"
 create_index_if_not_exists = true
 include_metadata = true
 batch_size = 1000
+max_bulk_bytes = 5242880
 timeout = "30s"
 refresh = "false"
 max_retries = 3
@@ -67,6 +68,16 @@ verbose_logging = false
   Defaults to `true`.
 - `batch_size`: Maximum documents per OpenSearch `_bulk` request. Defaults
   to `1000`.
+- `max_bulk_bytes`: Maximum size in bytes of one `_bulk` request body.
+  Defaults to `5242880` (5 MiB). A request closes at whichever of
+  `batch_size` and `max_bulk_bytes` it reaches first, and a document larger
+  than the limit is sent on its own. The size counts an `_id` before JSON
+  escaping, so ids with quotes or control characters can take a request a
+  little over the limit. OpenSearch rejects a body over its
+  `http.max_content_length` (100 MiB by default, 10 MiB on some managed
+  clusters) with a 413, which fails every document of the request
+  permanently, so keep the limit below the cluster's. A single document
+  larger than the cluster's limit fails on its own whatever this is set to.
 - `timeout`: Per-request timeout as a humantime string, for example `30s`. Values under 1s are raised to 1s.
   Defaults to `30s`. Applies to every request the connector makes, including
   reading the response body.
@@ -280,16 +291,17 @@ message. Document IDs are deterministic, so a redelivered document overwrites
 itself instead of duplicating.
 
 - A transient failure (HTTP 429 or 5xx, a timeout, a refused connection, an
-  unreadable response) that outlasts `max_retries` is retried by the runtime, until the cause
-  clears or, when `retry_max_attempts` is set, until the attempts run out,
-  which stops the delivery of that topic. A call with both a transient and a
-  permanent failure counts as transient, so it is retried until the transient
-  cause clears and then stops at the permanent one.
+  unreadable response) that outlasts `max_retries` is retried by the runtime,
+  until the cause clears or, when `retry_max_attempts` is set, until the
+  attempts run out, which stops the delivery of that topic. A call with both
+  a transient and a permanent failure counts as transient, so it is retried
+  until the transient cause clears and then stops at the permanent one.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the
   body, a record the sink cannot index at all, or any other whole-request
-  status, such as 401, 403, 408 or 413. Fix the cause and restart the sink, or
+  status, such as 401, 403, 408 or 413 (see `max_bulk_bytes`).
+  Fix the cause and restart the sink, or
   move the consumer offset past the document as the runtime README describes.
 - The runtime's `/stats` `errors` counter rises once per failed call. The
   sink's own counters, which its close-time log line reports, count documents:

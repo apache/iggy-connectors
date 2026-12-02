@@ -31,6 +31,7 @@ use iggy_connector_sdk::{
 use opensearch::{
     OpenSearch,
     auth::Credentials,
+    cert::{Certificate, CertificateValidation},
     cluster::ClusterHealthParts,
     http::{
         Method, StatusCode,
@@ -171,6 +172,7 @@ pub struct OpenSearchSinkConfig {
     pub max_retry_delay: Option<String>,
     pub max_open_retries: Option<u32>,
     pub verbose_logging: Option<bool>,
+    pub tls_ca_cert_path: Option<String>,
 }
 
 pub struct OpenSearchSink {
@@ -231,6 +233,7 @@ struct ResolvedOpenSearchSinkConfig {
     max_retry_delay: Duration,
     max_open_retries: u32,
     verbose_logging: bool,
+    tls_ca_cert_path: Option<String>,
 }
 
 // `derive(Debug)` would print `url` verbatim; `open()` isn't what redacts it.
@@ -257,6 +260,7 @@ impl std::fmt::Debug for ResolvedOpenSearchSinkConfig {
             .field("max_retry_delay", &self.max_retry_delay)
             .field("max_open_retries", &self.max_open_retries)
             .field("verbose_logging", &self.verbose_logging)
+            .field("tls_ca_cert_path", &self.tls_ca_cert_path)
             .finish()
     }
 }
@@ -304,6 +308,7 @@ impl ResolvedOpenSearchSinkConfig {
             max_retry_delay,
             max_open_retries: config.max_open_retries.unwrap_or(DEFAULT_MAX_OPEN_RETRIES),
             verbose_logging: config.verbose_logging.unwrap_or(false),
+            tls_ca_cert_path: trimmed_non_empty(config.tls_ca_cert_path),
         }
     }
 }
@@ -351,9 +356,31 @@ impl OpenSearchSink {
         }
     }
 
+    /// Reads `tls_ca_cert_path` once at `open()`, so a wrong path or a file
+    /// without a PEM certificate fails the connector before any request.
+    async fn load_ca_certificate(&self) -> Result<Option<Certificate>, Error> {
+        let Some(path) = self.config.tls_ca_cert_path.as_deref() else {
+            return Ok(None);
+        };
+        let pem = tokio::fs::read(path).await.map_err(|error| {
+            Error::InvalidConfigValue(format!(
+                "Cannot read OpenSearch tls_ca_cert_path '{path}': {error}"
+            ))
+        })?;
+        Certificate::from_pem(&pem).map(Some).map_err(|error| {
+            Error::InvalidConfigValue(format!(
+                "OpenSearch tls_ca_cert_path '{path}' holds no usable PEM certificate: {error}"
+            ))
+        })
+    }
+
     /// Takes the normalized URL rather than normalizing again, so
     /// `normalize_url`'s warnings are emitted once per `open()`.
-    fn create_client(&self, normalized_url: &str) -> Result<OpenSearch, Error> {
+    fn create_client(
+        &self,
+        normalized_url: &str,
+        ca_certificate: Option<Certificate>,
+    ) -> Result<OpenSearch, Error> {
         warn_if_credentials_use_insecure_http(
             self.id,
             &self.config.url,
@@ -363,6 +390,7 @@ impl OpenSearchSink {
 
         let url = Url::parse(normalized_url)
             .map_err(|error| Error::Connection(format!("Invalid OpenSearch URL: {error}")))?;
+        let plain_http = url.scheme() == "http";
         // The transport defaults to no timeout at all, and unlike the per-call
         // `tokio::time::timeout` guards this also covers reading response bodies.
         let mut builder =
@@ -373,10 +401,34 @@ impl OpenSearchSink {
                 password.expose_secret().to_owned(),
             ));
         }
+        if let Some(certificate) = ca_certificate {
+            if plain_http {
+                warn!(
+                    "OpenSearch sink connector ID: {}: tls_ca_cert_path is set but the URL uses http://, so the certificate is never used.",
+                    self.id
+                );
+            }
+            // Trusts the CA and still checks the hostname, so a private CA does
+            // not weaken verification the way accepting any certificate would.
+            builder = builder.cert_validation(CertificateValidation::Full(certificate));
+        }
 
-        let transport = builder.build().map_err(|error| {
-            Error::Connection(format!("Failed to build OpenSearch transport: {error}"))
-        })?;
+        // A CA certificate's body is only parsed here, after load checked its
+        // PEM markers, so a damaged one surfaces as a build error and is
+        // reported as config.
+        let transport =
+            builder
+                .build()
+                .map_err(|error| match self.config.tls_ca_cert_path.as_deref() {
+                    Some(path) => Error::InvalidConfigValue(format!(
+                        "OpenSearch TLS setup with tls_ca_cert_path '{path}' failed: {}",
+                        ErrorChain(&error)
+                    )),
+                    None => Error::Connection(format!(
+                        "Failed to build OpenSearch transport: {}",
+                        ErrorChain(&error)
+                    )),
+                })?;
         Ok(OpenSearch::new(transport))
     }
 
@@ -867,7 +919,7 @@ impl OpenSearchSink {
                         });
                         return Ok(outcome);
                     }
-                    error.to_string()
+                    ErrorChain(&error).to_string()
                 }
                 Err(_) => format!("timed out after {:?}", self.config.timeout),
             };
@@ -971,7 +1023,8 @@ impl Sink for OpenSearchSink {
             self.id, normalized_url, self.config.index
         );
 
-        let client = self.create_client(&normalized_url)?;
+        let ca_certificate = self.load_ca_certificate().await?;
+        let client = self.create_client(&normalized_url, ca_certificate)?;
         self.check_connectivity(&client).await?;
         self.ensure_index_exists(&client).await?;
         self.client = Some(client);
@@ -1663,10 +1716,34 @@ fn is_transient_client_error(error: &opensearch::Error) -> bool {
 }
 
 fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
+    let message = format!("OpenSearch {operation} failed: {}", ErrorChain(&error));
     if is_transient_client_error(&error) {
-        Error::HttpRequestFailed(format!("OpenSearch {operation} failed: {error}"))
+        Error::HttpRequestFailed(message)
     } else {
-        Error::PermanentHttpError(format!("OpenSearch {operation} failed: {error}"))
+        Error::PermanentHttpError(message)
+    }
+}
+
+/// An error followed by each of its causes. A client error's own text names
+/// only the failed request, so its causes are what name a refused connection
+/// or a rejected certificate. A wrapper that prints its cause as its own text,
+/// as `opensearch::Error` does, is written once.
+struct ErrorChain<'a>(&'a dyn std::error::Error);
+
+impl std::fmt::Display for ErrorChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut written = self.0.to_string();
+        f.write_str(&written)?;
+        let mut cause = self.0.source();
+        while let Some(error) = cause {
+            let text = error.to_string();
+            if text != written {
+                write!(f, ": {text}")?;
+            }
+            written = text;
+            cause = error.source();
+        }
+        Ok(())
     }
 }
 
@@ -1857,6 +1934,9 @@ fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use axum::routing::{get, head};
+    use axum_server::tls_rustls::RustlsConfig;
     use iggy_common::{HeaderKey, HeaderValue};
     use iggy_connector_sdk::Schema;
     use iggy_connector_sdk::headers::DATA_ENCODING_UTF8;
@@ -1870,6 +1950,7 @@ mod tests {
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
     use tracing_subscriber::registry::Registry;
+    use uuid::Uuid;
     use wiremock::matchers::{body_bytes, body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2060,6 +2141,246 @@ mod tests {
         config.batch_size = Some(0);
 
         assert_eq!(sink_with_config(config).config.batch_size, 1);
+    }
+
+    fn repo_ca_certificate_path() -> String {
+        format!(
+            "{}/../../certs/iggy_ca_cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn sink_with_ca_path(path: &str) -> OpenSearchSink {
+        let mut config = base_config();
+        config.tls_ca_cert_path = Some(path.to_string());
+        sink_with_config(config)
+    }
+
+    #[tokio::test]
+    async fn given_no_tls_ca_cert_path_should_load_no_certificate() {
+        let sink = sink_with_config(base_config());
+
+        let certificate = sink.load_ca_certificate().await.expect("nothing to load");
+
+        assert!(certificate.is_none());
+    }
+
+    #[tokio::test]
+    async fn given_blank_tls_ca_cert_path_should_be_ignored() {
+        let sink = sink_with_ca_path("   ");
+
+        assert!(sink.config.tls_ca_cert_path.is_none());
+        assert!(
+            sink.load_ca_certificate()
+                .await
+                .expect("nothing to load")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_missing_tls_ca_cert_file_should_fail_with_config_error() {
+        let sink = sink_with_ca_path("/nonexistent/iggy/ca.pem");
+
+        let Err(Error::InvalidConfigValue(message)) = sink.load_ca_certificate().await else {
+            panic!("a missing file should fail with InvalidConfigValue");
+        };
+        assert!(message.contains("/nonexistent/iggy/ca.pem"), "{message}");
+    }
+
+    /// A file under the temp dir, removed on drop even if the test panics.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn with_contents(contents: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("iggy-ca-{}.pem", Uuid::new_v4()));
+            std::fs::write(&path, contents).expect("write test file");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 temp path")
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn given_tls_ca_cert_file_without_certificate_should_fail_with_config_error() {
+        let file = TempFile::with_contents("not a certificate");
+        let sink = sink_with_ca_path(file.path());
+
+        let result = sink.load_ca_certificate().await;
+
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // PEM markers pass the load-time scan, and the body is only parsed when
+    // the client is built.
+    #[tokio::test]
+    async fn given_damaged_certificate_between_pem_markers_should_fail_with_config_error() {
+        let file = TempFile::with_contents(
+            "-----BEGIN CERTIFICATE-----\nnot base64 at all\n-----END CERTIFICATE-----\n",
+        );
+        let mut config = base_config();
+        config.url = "https://localhost:9200".to_string();
+        config.tls_ca_cert_path = Some(file.path().to_string());
+        let sink = sink_with_config(config);
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the PEM markers pass the load-time scan");
+
+        let Err(Error::InvalidConfigValue(message)) =
+            sink.create_client(&normalized, certificate).map(drop)
+        else {
+            panic!("a damaged certificate should fail as a config error");
+        };
+        assert!(message.contains(file.path()), "{message}");
+    }
+
+    #[tokio::test]
+    async fn given_valid_tls_ca_cert_should_build_a_client_trusting_it() {
+        let mut config = base_config();
+        config.url = "https://localhost:9200".to_string();
+        config.tls_ca_cert_path = Some(repo_ca_certificate_path());
+        let sink = sink_with_config(config);
+
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the repository CA is valid PEM");
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+
+        sink.create_client(&normalized, certificate)
+            .expect("a client trusting the CA should build");
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
+    }
+
+    // A CA only matters for https, so with http it is a misconfiguration.
+    #[tokio::test]
+    async fn given_tls_ca_cert_with_http_url_should_warn() {
+        let sink = sink_with_ca_path(&repo_ca_certificate_path());
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the repository CA is valid PEM");
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+
+        sink.create_client(&normalized, certificate)
+            .expect("the client should still build");
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
+
+    /// Serves `/_cluster/health` over TLS with the repository's `localhost`
+    /// certificate, signed by `certs/iggy_ca_cert.pem`, and returns the port.
+    async fn serve_tls_cluster_health() -> u16 {
+        let certs = format!("{}/../../certs", env!("CARGO_MANIFEST_DIR"));
+        let tls = RustlsConfig::from_pem_file(
+            format!("{certs}/iggy_cert.pem"),
+            format!("{certs}/iggy_key.pem"),
+        )
+        .await
+        .expect("load the repository TLS certificate");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let port = listener.local_addr().expect("local address").port();
+        let app = Router::new()
+            .route(
+                "/_cluster/health",
+                get(|| async { axum::Json(json!({ "status": "green" })) }),
+            )
+            .route("/{index}", head(|| async { StatusCode::OK }));
+        let server = axum_server::from_tcp_rustls(listener, tls).expect("start the TLS server");
+        tokio::spawn(async move { server.serve(app.into_make_service()).await });
+        port
+    }
+
+    /// Opens a sink against the TLS server, so the CA travels the real
+    /// `open()` path.
+    async fn open_over_tls(url: String, ca_cert_path: Option<String>) -> Result<(), Error> {
+        let mut config = fast_retry_config(0);
+        config.url = url;
+        config.tls_ca_cert_path = ca_cert_path;
+        sink_with_config(config).open().await
+    }
+
+    fn assert_tls_rejection(result: Result<(), Error>, reason: &str) {
+        let message = result
+            .expect_err("the TLS connection should be rejected")
+            .to_string();
+        assert!(
+            message.to_lowercase().replace(' ', "").contains(reason),
+            "expected a {reason} certificate error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the macOS verifier rejects TLS server certificates valid for over 825 days, and certs/iggy_cert.pem is"
+    )]
+    async fn given_tls_ca_cert_should_trust_a_cluster_it_signed() {
+        let port = serve_tls_cluster_health().await;
+
+        open_over_tls(
+            format!("https://localhost:{port}"),
+            Some(repo_ca_certificate_path()),
+        )
+        .await
+        .expect("the CA should make the cluster trusted");
+    }
+
+    #[tokio::test]
+    async fn given_no_tls_ca_cert_should_reject_a_privately_signed_cluster() {
+        // Needs system CA roots on the runner: with none, the verifier fails to
+        // build before it can reject the issuer.
+        let port = serve_tls_cluster_health().await;
+
+        let result = open_over_tls(format!("https://localhost:{port}"), None).await;
+
+        // On macOS the repository certificate's validity period is rejected
+        // before its issuer is checked.
+        let reason = if cfg!(target_os = "macos") {
+            "certificate"
+        } else {
+            "unknownissuer"
+        };
+        assert_tls_rejection(result, reason);
+    }
+
+    // The certificate names only `localhost`, so the hostname check has to
+    // reject the same server reached by IP address.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the macOS verifier rejects TLS server certificates valid for over 825 days, and certs/iggy_cert.pem is"
+    )]
+    async fn given_tls_ca_cert_should_still_verify_the_hostname() {
+        let port = serve_tls_cluster_health().await;
+
+        let result = open_over_tls(
+            format!("https://127.0.0.1:{port}"),
+            Some(repo_ca_certificate_path()),
+        )
+        .await;
+
+        assert_tls_rejection(result, "notvalidforname");
     }
 
     #[test]
@@ -3673,7 +3994,7 @@ mod tests {
 
     fn mock_client(sink: &OpenSearchSink) -> OpenSearch {
         let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
-        sink.create_client(&normalized).expect("build client")
+        sink.create_client(&normalized, None).expect("build client")
     }
 
     fn mock_bulk_sink(server: &MockServer, max_retries: u32) -> OpenSearchSink {
@@ -3874,6 +4195,16 @@ mod tests {
         );
         assert_eq!(error.indexed, 0);
         assert_eq!(error.failed_offsets, [50, 51]);
+        let message = error.error.to_string();
+        assert!(
+            message.to_lowercase().contains("refused"),
+            "the cause should name the refused connection: {message}"
+        );
+        assert_eq!(
+            message.matches("error sending request").count(),
+            1,
+            "the request text should appear once: {message}"
+        );
     }
 
     #[tokio::test]
@@ -4704,6 +5035,60 @@ mod tests {
         let error = map_status_error("index creation", StatusCode::PAYLOAD_TOO_LARGE, "");
 
         assert!(!error.to_string().contains("max_bulk_bytes"), "{error}");
+    }
+
+    #[derive(Debug)]
+    struct TestError {
+        text: &'static str,
+        cause: Option<Box<TestError>>,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.text)
+        }
+    }
+
+    impl std::error::Error for TestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.cause
+                .as_deref()
+                .map(|cause| cause as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    fn test_error(texts: &[&'static str]) -> TestError {
+        let (first, rest) = texts.split_first().expect("at least one error");
+        TestError {
+            text: first,
+            cause: (!rest.is_empty()).then(|| Box::new(test_error(rest))),
+        }
+    }
+
+    #[test]
+    fn given_error_with_causes_should_write_each_after_a_colon() {
+        let error = test_error(&["request failed", "connect", "connection refused"]);
+
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "request failed: connect: connection refused"
+        );
+    }
+
+    // `opensearch::Error` prints its inner error as its own text and also
+    // returns it as the source.
+    #[test]
+    fn given_wrapper_printing_its_cause_should_write_that_text_once() {
+        let error = test_error(&[
+            "error sending request",
+            "error sending request",
+            "connection refused",
+        ]);
+
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "error sending request: connection refused"
+        );
     }
 
     #[test]

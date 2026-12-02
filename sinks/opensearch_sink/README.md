@@ -11,7 +11,7 @@ url = "https://opensearch.example.com:9200"
 index = "iggy_messages"
 # username = "admin"
 # password = "..."
-# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # https:// URLs only
+# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # ignored for http://
 # document_id_field = "order_id"
 create_index_if_not_exists = true
 include_metadata = true
@@ -26,12 +26,17 @@ max_open_retries = 5
 verbose_logging = false
 ```
 
+Text values other than `password` are trimmed, since spaces in a password
+can be real, and a blank optional value, `password` included, counts as
+unset.
+
 - `url`: OpenSearch base URL. A path is kept and used as the base every
   request is joined onto, so OpenSearch behind a reverse-proxy subpath
   (`https://proxy.example.com/opensearch`) works. Query strings and
-  fragments are ignored. Must not embed credentials
-  (`https://user:pass@host`); use `username`/`password` instead, or `open()`
-  fails config validation.
+  fragments are ignored. A URL without a scheme is treated as `http://`, and
+  any scheme other than `http` or `https` fails `open()`. It must not embed
+  credentials (`https://user:pass@host`). Use `username` and `password`
+  instead, or `open()` fails config validation.
 - `index`: Target index name. It must be one concrete index or alias name
   that follows OpenSearch's naming rules: lowercase, at most 255 bytes, not
   `.` or `..`, no leading `_`, `-` or `+`, and none of
@@ -39,10 +44,10 @@ verbose_logging = false
   expressions fail config validation, since `_bulk` rejects every document
   sent to them.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
-  set together, or neither; setting only one fails config validation.
+  set together, or neither, and setting only one fails config validation.
   `password` is a `SecretString` and is never logged. AWS SigV4 (for
-  AWS-managed OpenSearch / OpenSearch Serverless) is not supported; basic
-  auth only.
+  AWS-managed OpenSearch / OpenSearch Serverless) is not supported, only
+  basic auth.
 - `tls_ca_cert_path`: Optional path to a PEM file with one or more CA
   certificates to trust for an `https://` URL, in addition to the system's
   trusted CAs, for a cluster signed by a private CA. The hostname is still
@@ -53,14 +58,18 @@ verbose_logging = false
   rejected even when its CA is trusted.
   The file is read once at `open()`, which fails with a config error if it
   is missing or holds no valid certificate, even when the URL is `http://`.
-  A rotated CA takes effect when the connector restarts. There is no option
-  to accept any certificate.
+  With an `http://` URL the certificate is never used, and `open()` logs a
+  warning saying so. A rotated CA takes effect when the connector restarts.
+  There is no option to accept any certificate.
 - `document_id_field`: Optional top-level payload field supplying the
-  document `_id`. Nested paths (for example `"order.id"`) are not supported;
-  only a direct top-level key is looked up. The value must be a string,
-  number, or boolean; must not be empty or exceed 512 bytes (OpenSearch's
-  `_id` limit). When absent from a message (or unconfigured), the connector
-  falls back to a generated, deterministic `_id`. `"_id"` itself is allowed
+  document `_id`. Only a direct top-level key is looked up, so nested paths
+  (for example `"order.id"`) are not supported. The value must be a string,
+  number, or boolean, not empty, and at most 512 bytes (OpenSearch's `_id`
+  limit). When the field is absent from a message (or unconfigured), the
+  connector falls back to a generated, deterministic `_id`. A field that is
+  present but `null`, an array, an object, empty or too long does not fall
+  back: the record is dropped as described in [Dropped
+  records](#dropped-records). `"_id"` itself is allowed
   and is removed from the indexed body (see [Document ID](#document-id)).
   Other OpenSearch metadata fields (`_index`, `_routing`, `_source`,
   `_seq_no`, `_version`, `_primary_term`, `_ignored`, `_field_names`) fail
@@ -70,7 +79,10 @@ verbose_logging = false
   missing. Defaults to `true`. When `false` and the index does not exist,
   `open()` fails.
 - `index_mapping`: Optional OpenSearch index mapping body, applied when the
-  index is created. For example:
+  index is created. With `include_metadata = true` the sink adds its header
+  templates to it, so it must be a table, and its `mappings` and
+  `mappings.dynamic_templates`, when present, must be a table and an array,
+  or `open()` fails config validation. For example:
 
   ```toml
   [plugin_config.index_mapping.mappings.properties.count]
@@ -80,9 +92,10 @@ verbose_logging = false
 - `include_metadata`: Add `iggy_*` provenance fields to each document.
   Defaults to `true`.
 - `batch_size`: Maximum documents per OpenSearch `_bulk` request. Defaults
-  to `1000`.
+  to `1000`. A value of `0` is raised to `1`.
 - `max_bulk_bytes`: Maximum size in bytes of one `_bulk` request body.
-  Defaults to `5242880` (5 MiB). A request closes at whichever of
+  Defaults to `5242880` (5 MiB), and a value of `0` is raised to `1`. A
+  request closes at whichever of
   `batch_size` and `max_bulk_bytes` it reaches first, and a document larger
   than the limit is sent on its own. The size counts an `_id` before JSON
   escaping, so ids with quotes or control characters can take a request a
@@ -91,38 +104,44 @@ verbose_logging = false
   clusters) with a 413, which fails every document of the request
   permanently, so keep the limit below the cluster's. A single document
   larger than the cluster's limit fails on its own whatever this is set to.
-- `timeout`: Per-request timeout as a humantime string, for example `30s`. Values under 1s are raised to 1s.
-  Defaults to `30s`. Applies to every request the connector makes, including
-  reading the response body.
+- `timeout`: Per-request timeout as a humantime string, for example `30s`.
+  Defaults to `30s`, and values under 1s are raised to 1s. Applies to every
+  request the connector makes, including reading the response body. A value
+  that does not parse logs a warning and becomes `1s`, not the default, and
+  the same holds for `retry_delay` and `max_retry_delay`.
 - `refresh`: OpenSearch bulk `refresh` parameter: `"false"` (default),
   `"true"`, or `"wait_for"`. Booleans are accepted for `true` and `false`, so
-  an environment override such as `..._REFRESH=true` works. `"wait_for"` blocks the bulk response until the
-  write is visible to search, but only at the *next* scheduled OpenSearch
-  refresh cycle (default interval ~1s), not immediately. Do not assume a
-  fixed short delay is enough to observe a write via `_search` afterward.
+  an environment override such as `..._REFRESH=true` works. `"wait_for"`
+  blocks the bulk response until the write is visible to search, but only at
+  the *next* scheduled OpenSearch refresh cycle (default interval ~1s), not
+  immediately. Do not assume a fixed short delay is enough to observe a write
+  via `_search` afterward.
 - `max_retries`: Maximum transient retries for a bulk request after the
-  initial attempt. Defaults to `3`.
+  initial attempt, so `3` (the default) allows up to 4 attempts. The
+  OpenSearch source and the Elasticsearch sink count total attempts in their
+  `max_retries` instead.
 - `retry_delay` / `max_retry_delay`: Exponential backoff bounds for
   transient retries, shared by both bulk requests and `open()`-time requests
   (see `max_open_retries` below). Defaults to `500ms` / `5s`. If configured
   with `retry_delay > max_retry_delay`, the values are swapped and a warning
   is logged. A `Retry-After` header (in seconds) on a 429 bulk response
-  replaces the computed backoff, but is still capped at `max_retry_delay`.
+  replaces the computed backoff, but is still capped at `max_retry_delay`, so
+  `Retry-After: 0` retries at once.
   Other statuses, 503 included, ignore the header. A cluster that asks for a
   longer wait than `max_retry_delay` is retried early, and with the defaults a
   `Retry-After: 30` uses up all retries in about 15s. Raise
   `max_retry_delay`, `max_retries`, or both, to cover the rate-limit windows
   you expect.
 - `max_open_retries`: Maximum transient retries for each `open()`-time
-  request: the cluster health check, the index existence check, and index
-  creation. Defaults to `5`. Paced by the same `retry_delay` /
-  `max_retry_delay` backoff bounds used for bulk requests. A permanent
-  failure (for example a rejected index mapping) is not retried and fails
-  `open()` immediately.
+  request after its first attempt: the cluster health check, the index
+  existence check, and index creation. Defaults to `5`. Paced by the same
+  `retry_delay` / `max_retry_delay` backoff bounds used for bulk requests. A
+  permanent failure (for example a rejected index mapping) is not retried and
+  fails `open()` immediately.
 - `verbose_logging`: Log per-batch receive and index counts at `info` instead
   of `debug`. Defaults to `false`.
 
-## Required privileges
+## Required Privileges
 
 With the security plugin enabled, the configured user needs
 `cluster_composite_ops` (for `_bulk`) at cluster scope, plus `crud`,
@@ -136,22 +155,32 @@ credentials authenticated, so the connector logs a warning and continues. A
 
 ## Behavior
 
-`Payload::Json` object values are indexed as documents; non-object JSON
+`Payload::Json` object values are indexed as documents. Non-object JSON
 (arrays, scalars) is wrapped under a `value` field, since OpenSearch
 documents must be objects. `Payload::Raw` bytes are parsed as JSON when
 possible, otherwise indexed as `{data: <base64>, data_type: "raw",
 data_encoding: "base64"}`. `Payload::Text` is indexed as `{text, data_type:
 "text"}`. `Payload::Proto` holds text, for example from a `proto_convert`
 transform on a stream. If the text is a JSON document it is indexed like
-`Payload::Json`, otherwise like `Payload::Text`. `Payload::FlatBuffer` and
-`Payload::Avro` are unsupported: such a record is dropped with a warning, the
-rest of the batch is still indexed, and `consume()` then returns
-`InvalidRecordValue` so the drop reaches the runtime's `/stats` `errors`
-counter. At most once, the runtime has already committed the consumer offset,
-so the dropped record is not redelivered. At least once, the call fails
-permanently and stops the delivery of that topic (see [Delivery
-Semantics](#delivery-semantics)). There is no dead-letter queue for these
-drops.
+`Payload::Json`, otherwise like `Payload::Text`.
+
+### Dropped Records
+
+Two kinds of record cannot be indexed at all and are dropped:
+
+- a `Payload::FlatBuffer` or `Payload::Avro` record, which the sink does not
+  support
+- a record whose `document_id_field` value is `null`, an array, an object
+  (such as a MongoDB `{"$oid": "..."}`), empty, or over 512 bytes
+
+The rest of the batch is still indexed, and `consume()` then returns
+`InvalidRecordValue`, so the call counts as failed in the runtime's `/stats`
+`errors`. The first drop is logged as a warning and later ones at `debug`,
+and the failed call's `error!` line lists every dropped offset (see [Delivery
+Semantics](#delivery-semantics)). At most once, the runtime has already
+committed the consumer offset, so a dropped record is not redelivered. At
+least once, the call fails permanently and stops the delivery of that topic.
+There is no dead-letter queue for these drops.
 
 The sink acts on the payload variant it receives after decoding and
 transforms, not on the stream's configured schema. A stream with a `json`
@@ -164,32 +193,28 @@ When `document_id_field` names a field present in the payload, that value
 (stringified) becomes the document `_id`. Otherwise the connector generates
 a deterministic `_id` by hashing the exact Iggy stream, topic, partition,
 offset, and message ID (blake3, hex-encoded), prefixed `iggy_`. Hashing keeps
-the ID a fixed length regardless of how long the stream and topic names are;
-encoding them verbatim could otherwise exceed OpenSearch's 512-byte `_id`
-limit for long names. Because bulk `index` upserts on a repeated `_id`, both
-modes make replaying the same message idempotent rather than duplicating it:
+the ID a fixed length regardless of how long the stream and topic names are,
+where encoding them verbatim could exceed OpenSearch's 512-byte `_id` limit.
+Because bulk `index` upserts on a repeated `_id`, both modes make replaying
+the same message idempotent rather than duplicating it:
 the generated ID is stable for a given stream, topic, partition, offset, and
 message ID, and the natural-key ID is stable for a given `document_id_field`
-value. The natural-key path is covered end to end against a live server by
-`given_json_messages_when_sink_consumes_should_index_documents_and_upsert_by_natural_key`
-in the `opensearch` integration test target, which
-resends a payload under an existing `order_id` at a different Iggy offset and
-asserts the document count is unchanged.
+value.
 
 If a user-provided `document_id_field` value collides across otherwise
 distinct messages, those messages will collapse into a single document.
 Operators choosing this field are responsible for its uniqueness. Within one
 batch the last message for an `_id` wins and earlier ones are not sent, so a
 per-item retry can never overwrite a newer copy with an older one. Superseded
-copies are counted in neither `documents_indexed` nor the errors counter.
+copies count neither as indexed nor as errors.
 
 OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
 MongoDB- or CDC-shaped JSON, can set `document_id_field = "_id"`: the value
 becomes the document `_id` and the key is removed from the indexed body, so
 nothing is lost. A numeric `_id` is stored as its string form. A MongoDB
-extended JSON `_id` such as `{"$oid": "..."}` is an object, so it is rejected
-like any other non-scalar ID value.
+extended JSON `_id` such as `{"$oid": "..."}` is an object, so the record is
+dropped (see [Dropped records](#dropped-records)).
 
 Any other top-level metadata field is sent unchanged, and OpenSearch rejects
 that document permanently while the rest of the batch still indexes. To drop
@@ -270,7 +295,7 @@ Semantics](#delivery-semantics)).
 
 **The timestamp fields do not share a unit.** `iggy_timestamp` and
 `iggy_origin_timestamp` come from the Iggy message header and are
-**microseconds** since the Unix epoch; `iggy_ingested_at` is stamped by this
+**microseconds** since the Unix epoch. `iggy_ingested_at` is stamped by this
 connector and is **milliseconds**, matching the `elasticsearch_sink` and
 `meilisearch_sink` convention. All three are indexed as `long`, so subtracting
 one from another without converting first is off by a factor of 1000.
@@ -283,16 +308,15 @@ The sink supports both of the runtime's sink delivery guarantees (see the
 **A failure at `open()` time is visible in both modes.** A missing index with
 `create_index_if_not_exists = false`, a persistently unreachable cluster, and
 similar setup failures flip the connector to `ConnectorStatus::Error`,
-reported via the runtime's `/sinks` endpoint.
+reported via the runtime's `/sinks` endpoint. When the open-time retries run
+out, its `last_error` reads `OpenSearch <operation> failed after <N> retries
+(<cause>)`.
 
 **At most once (the default), a failed batch is lost.** A failed `consume()`
-increments the sink's `errors` counter in `/stats`, once per failed call, but
-`ConnectorStatus` stays `Running`, `last_error` stays empty, and the runtime
-does not redeliver the batch. Verified against a live server: a batch with a
-real OpenSearch `mapper_parsing_exception` was logged as a
-`PermanentHttpError`, the `/stats` error counter rose, and the connector kept
-indexing later messages. Operators should alert on the `/stats` `errors`
-counter.
+counts in `/stats` `errors`, but `ConnectorStatus` stays `Running`,
+`last_error` stays empty, the runtime does not redeliver the batch, and the
+connector keeps indexing later messages. Operators should alert on the
+`/stats` `errors` counter.
 
 **At least once (`[delivery] guarantee = "at_least_once"`), no message is
 skipped.** OpenSearch acknowledges a bulk write once it is in the translog,
@@ -300,26 +324,23 @@ which with the default `index.translog.durability = request` is fsynced first.
 The sink writes inside `consume()` and fails the call whenever any document of
 it was not indexed, and after the first failed chunk it sends nothing more of
 that call, since the runtime hands the batch over again from its first
-message. Document IDs are deterministic, so a redelivered document overwrites
-itself instead of duplicating.
+unflushed message. Document IDs are deterministic, so a redelivered document
+overwrites itself instead of duplicating.
 
-- A transient failure (HTTP 429 or 5xx, a timeout, a refused connection, an
-  unreadable response) that outlasts `max_retries` is retried by the runtime,
-  until the cause clears or, when `retry_max_attempts` is set, until the
-  attempts run out, which stops the delivery of that topic. A call with both
-  a transient and a permanent failure counts as transient, so it is retried
-  until the transient cause clears and then stops at the permanent one.
+- A transient failure (HTTP 429 or 5xx, a client-side `timeout`, a refused
+  connection, an unreadable response) that outlasts `max_retries` is retried
+  by the runtime, until the cause clears or, when `retry_max_attempts` is
+  set, until the attempts run out, which stops the delivery of that topic. A
+  call with both a transient and a permanent failure counts as transient, so
+  it is retried until the transient cause clears and then stops at the
+  permanent one.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the
   body, a record the sink cannot index at all, or any other whole-request
-  status, such as 401, 403, 408 or 413 (see `max_bulk_bytes`).
-  Fix the cause and restart the sink, or
-  move the consumer offset past the document as the runtime README describes.
-- The runtime's `/stats` `errors` counter rises once per failed call. The
-  sink's own counters, which its close-time log line reports, count documents:
-  every redelivery indexes and counts the batch's documents again, so they
-  grow with retries even though nothing is lost.
+  status, such as 401, 403, an HTTP 408 or 413 (see `max_bulk_bytes`). Fix
+  the cause and restart the sink, or move the consumer offset past the
+  document as the runtime README describes.
 
 **Every failed call names its lost or rejected documents.** The sink logs one
 `error!` at target `iggy_connector_opensearch_sink` with the stream, topic,
@@ -344,6 +365,9 @@ whole-request failure, so a `429` from a saturated indexing queue does not
 cost those documents. Permanent item failures are never resent. Anything
 still failing once retries are exhausted is reported as a failed document for
 the batch, with the consequences described above for each delivery guarantee.
-The close-time `documents_indexed` counter counts successful bulk index
-operations, not distinct documents: replaying the same batch twice counts
-twice even though the document count in OpenSearch does not change.
+
+**Counters.** The runtime's `/stats` `errors` rises once per failed call. The
+sink's own `documents_indexed` and `errors`, reported in its close-time log
+line, count documents and bulk operations, not distinct documents: a
+redelivered or replayed batch is indexed and counted again, so both grow with
+retries even though the document count in OpenSearch does not change.

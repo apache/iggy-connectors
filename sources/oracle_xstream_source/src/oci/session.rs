@@ -46,6 +46,7 @@ const ATTR_SERVER: u32 = 6;
 const ATTR_SESSION: u32 = 7;
 const ATTR_USERNAME: u32 = 22;
 const ATTR_PASSWORD: u32 = 23;
+const ATTR_CALL_TIMEOUT: u32 = 531;
 const CRED_RDBMS: u32 = 1;
 const LCR_XDDL: u8 = 4;
 const COLUMN_VALUE_OLD: u16 = 0;
@@ -60,6 +61,10 @@ const ERROR_MESSAGE_CAPACITY: usize = 1024;
 const MAX_COLUMNS: usize = 1000;
 const OCI_DATE_BUFFER: usize = 16;
 const DETACH_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time one OCI call waits for the database. Without it a receive on a connection that died without a reset
+/// blocks until the host's TCP timeouts end it. An idle receive returns after about 2 seconds, so 10 seconds is no
+/// limit on a healthy one (measured on 19c).
+const CALL_TIMEOUT_MS: u32 = 10_000;
 
 const COMMAND_COMMIT: &str = "COMMIT";
 const COMMAND_INSERT: &str = "INSERT";
@@ -238,6 +243,18 @@ impl Session {
             )?;
             self.session_begun = true;
             self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")?;
+            let mut call_timeout = CALL_TIMEOUT_MS;
+            self.check(
+                (client.attr_set)(
+                    self.service,
+                    HTYPE_SVCCTX,
+                    (&raw mut call_timeout).cast(),
+                    0,
+                    ATTR_CALL_TIMEOUT,
+                    self.error,
+                ),
+                "OCIAttrSet call timeout",
+            )?;
             let name = params.outbound_server.as_bytes();
             let (position_ptr, position_len) = match position {
                 Some(bytes) => (bytes.as_ptr(), bytes.len() as u16),

@@ -24,6 +24,7 @@ mod stream;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use iggy_common::{HeaderKey, HeaderValue};
@@ -32,7 +33,7 @@ use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source, source_connector,
 };
 use tokio::sync::{Mutex, oneshot};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 pub use config::OracleSourceConfig;
@@ -47,6 +48,9 @@ source_connector!(OracleSource);
 const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
+/// A receive blocked on a dead connection never ends, so `close` stops waiting for it after this long. The limit is
+/// above the detach drain limit of the session, so a receive that is merely finishing is still awaited.
+const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
 
 pub struct OracleSource {
@@ -56,12 +60,13 @@ pub struct OracleSource {
     filter: Arc<TableFilter>,
     state: Mutex<State>,
     staged: Mutex<Option<Staged>>,
-    session: Mutex<Option<BoxedStream>>,
+    session: Arc<Mutex<Option<BoxedStream>>>,
     /// Held by a receive task for as long as it runs, even when the poll that started it was cancelled, so that
     /// `close` can wait for it.
     receiving: Arc<Mutex<()>>,
     fatal: Mutex<Option<Error>>,
     receive_failures: AtomicU32,
+    close_wait: Duration,
     client: Option<Arc<Client>>,
     params: Option<Arc<ConnectParams>>,
 }
@@ -108,10 +113,11 @@ impl OracleSource {
             state: Mutex::new(restored.unwrap_or(fresh)),
             config,
             staged: Mutex::new(None),
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
             receiving: Arc::new(Mutex::new(())),
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
+            close_wait: CLOSE_WAIT_TIMEOUT,
             client: None,
             params: None,
         }
@@ -309,31 +315,27 @@ impl Source for OracleSource {
         };
         let filter = Arc::clone(&self.filter);
         let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        let slot = Arc::clone(&self.session);
         let (reply, result) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
             let outcome = drain_batch(session.as_mut(), limits, &filter);
-            let session = outcome.is_ok().then_some(session);
-            // The receiver is gone when shutdown cancelled the poll. Nothing was acknowledged, so the rows are
-            // dropped and the stream is detached here, because `close` finds no session.
-            if let Err((Some(mut session), _)) = reply.send((session, outcome))
-                && let Err(error) = session.detach()
-            {
-                warn!("Detach after a cancelled poll failed: {error}");
+            // A live session is stored here, never sent through the channel: when shutdown cancels the poll, a
+            // session still in the channel would be dropped on an async thread, which makes network calls. `close`
+            // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped.
+            if outcome.is_ok() {
+                *slot.blocking_lock() = Some(session);
             }
+            let _ = reply.send(outcome);
         });
-        let (session, outcome) = result.await.unwrap_or_else(|_| {
-            (
-                None,
-                Err(StreamError::Protocol(
-                    "the receive task ended without a result".to_owned(),
-                )),
-            )
+        let outcome = result.await.unwrap_or_else(|_| {
+            Err(StreamError::Protocol(
+                "the receive task ended without a result".to_owned(),
+            ))
         });
         match outcome {
             Ok(drained) => {
-                *self.session.lock().await = session;
                 self.receive_failures.store(0, Ordering::Relaxed);
                 if let Some(blocked) = &drained.blocked {
                     let error = Error::SchemaMismatch(blocked.to_string());
@@ -419,7 +421,15 @@ impl Source for OracleSource {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        let _no_receive_in_flight = self.receiving.lock().await;
+        let Ok(_no_receive_in_flight) = timeout(self.close_wait, self.receiving.lock()).await
+        else {
+            warn!(
+                "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach. \
+                 Set a network timeout so that a lost connection ends the receive",
+                self.id, self.close_wait
+            );
+            return Ok(());
+        };
         if let Some(mut session) = self.session.lock().await.take() {
             match blocking("detach", move || session.detach()).await {
                 Ok(Ok(())) => {}
@@ -881,6 +891,49 @@ mod tests {
         let mut source = source;
         source.close().await.expect("close");
         assert!(detached.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn given_poll_cancelled_after_the_receive_when_closing_should_find_the_session_and_detach()
+     {
+        let mut source = OracleSource::new(1, test_config(), None);
+        let stream = ScriptedStream::new(two_row_transaction())
+            .0
+            .with_receive_delay(Duration::from_millis(50));
+        let detached = stream.detached();
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(
+            cancelled.is_err(),
+            "the poll must be cancelled after it started the receive"
+        );
+        drop(source.receiving.lock().await);
+        assert!(
+            source.session.lock().await.is_some(),
+            "the receive task keeps the live session instead of handing it to a dropped receiver"
+        );
+        source.close().await.expect("close");
+        assert!(detached.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_does_not_return_when_closing_should_give_up_after_the_wait_limit() {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.close_wait = Duration::from_millis(50);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(600));
+        let detached = stream.detached();
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        let started = std::time::Instant::now();
+        source.close().await.expect("close");
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(
+            !detached.load(Ordering::SeqCst),
+            "the session is held by the blocked receive"
+        );
     }
 
     #[tokio::test]

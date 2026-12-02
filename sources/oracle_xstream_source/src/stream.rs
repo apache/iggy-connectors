@@ -708,6 +708,10 @@ mod tests {
         assert!(filter.allows("app.orders"));
         assert!(filter.allows("APP.ORDERS"));
         assert!(filter.allows("Sales.Invoices"));
+        assert!(
+            filter.allows("APP.Orders"),
+            "a quoted mixed-case table matches its upper-case entry"
+        );
         assert!(!filter.allows("app.customers"));
     }
 

@@ -19,7 +19,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
-- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Names match without regard to case. Absent or empty forwards every table the outbound server captures.
+- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Names match without regard to case, so a quoted mixed-case table such as `"APP"."Orders"` and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
 - `poll_interval`: pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once. Defaults to `"100ms"`.
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for about 2 seconds on Oracle 19c, which Oracle decides, regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
@@ -97,7 +97,16 @@ The checkpoint holds a version, the outbound server name, the opaque position of
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. Rows of tables excluded by `tables` are skipped and never stop the connector: list the tables you want without the offending one, then restart.
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot: the stream starts at the outbound server's position.
+- On shutdown the connector waits up to 30 seconds for a receive in progress. Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host. If a receive still does not end, close returns without detaching.
 - Not tested: Standard Edition 2, RAC, Data Guard, managed cloud databases.
+
+## Known issues
+
+These are planned for later PRs.
+
+- Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
+- The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
+- The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
 
 ## Performance
 
@@ -109,6 +118,8 @@ Measured on Oracle 19c Enterprise in Docker on the same host as the connector, w
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
 
 ## Tests
+
+CI has no Oracle database, so it runs only the unit tests. The `unsafe` OCI code in `src/oci/` is exercised only by the ignored tests below and by manual runs.
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle. `tests/smoke.rs` runs against a real outbound server and is ignored by default:
 

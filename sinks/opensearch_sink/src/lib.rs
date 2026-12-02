@@ -66,6 +66,8 @@ const HEADER_DATA_TEMPLATES: [(&str, &str); 2] = [
 const DEFAULT_CREATE_INDEX_IF_NOT_EXISTS: bool = true;
 const DEFAULT_INCLUDE_METADATA: bool = true;
 const DEFAULT_BATCH_SIZE: usize = 1000;
+// Below the 10 MiB `http.max_content_length` of small managed clusters.
+const DEFAULT_MAX_BULK_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT: &str = "30s";
 const DEFAULT_RETRY_DELAY: &str = "500ms";
 const DEFAULT_MAX_RETRY_DELAY: &str = "5s";
@@ -161,6 +163,7 @@ pub struct OpenSearchSinkConfig {
     pub index_mapping: Option<Value>,
     pub include_metadata: Option<bool>,
     pub batch_size: Option<usize>,
+    pub max_bulk_bytes: Option<usize>,
     pub timeout: Option<String>,
     pub refresh: Option<RefreshPolicy>,
     pub max_retries: Option<u32>,
@@ -220,6 +223,7 @@ struct ResolvedOpenSearchSinkConfig {
     index_mapping: Option<Value>,
     include_metadata: bool,
     batch_size: usize,
+    max_bulk_bytes: usize,
     timeout: Duration,
     refresh: Option<Refresh>,
     max_retries: u32,
@@ -245,6 +249,7 @@ impl std::fmt::Debug for ResolvedOpenSearchSinkConfig {
             .field("index_mapping", &self.index_mapping)
             .field("include_metadata", &self.include_metadata)
             .field("batch_size", &self.batch_size)
+            .field("max_bulk_bytes", &self.max_bulk_bytes)
             .field("timeout", &self.timeout)
             .field("refresh", &self.refresh)
             .field("max_retries", &self.max_retries)
@@ -284,8 +289,12 @@ impl ResolvedOpenSearchSinkConfig {
                 .unwrap_or(DEFAULT_CREATE_INDEX_IF_NOT_EXISTS),
             index_mapping: config.index_mapping,
             include_metadata: config.include_metadata.unwrap_or(DEFAULT_INCLUDE_METADATA),
-            // Clamped to 1: `[T]::chunks(0)` panics, and `documents.chunks(batch_size)` would hit it on `batch_size = 0`.
+            // Clamped to 1, where both already mean one document per request.
             batch_size: config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1),
+            max_bulk_bytes: config
+                .max_bulk_bytes
+                .unwrap_or(DEFAULT_MAX_BULK_BYTES)
+                .max(1),
             // Clamped to 1s: a zero timeout expires every request at once, so open() never connects.
             timeout: parse_duration(config.timeout.as_deref(), DEFAULT_TIMEOUT)
                 .max(Duration::from_secs(1)),
@@ -590,10 +599,15 @@ impl OpenSearchSink {
             );
         }
 
+        // Serialized once here, so chunking can measure it and every bulk
+        // body and retry reuses the same bytes.
+        let source = serde_json::to_vec(&document).map_err(|error| {
+            Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
+        })?;
         Ok(PreparedDocument {
             id,
             offset: message.offset,
-            document: Value::Object(document),
+            source: Bytes::from(source),
         })
     }
 
@@ -682,7 +696,13 @@ impl OpenSearchSink {
         // redelivers the batch, so the loop stops at the first failed chunk.
         let mut first_error: Option<Error> = None;
 
-        for chunk in documents.chunks(self.config.batch_size) {
+        let chunks = BulkChunks {
+            documents: &documents,
+            index_len: self.config.index.len(),
+            max_documents: self.config.batch_size,
+            max_bytes: self.config.max_bulk_bytes,
+        };
+        for chunk in chunks {
             match self.index_chunk(client, chunk).await {
                 Ok(outcome) => {
                     indexed += outcome.indexed;
@@ -755,7 +775,11 @@ impl OpenSearchSink {
                                 .and_then(parse_retry_after);
                         }
                         let response_body = response.text().await.unwrap_or_default();
-                        let error = map_status_error("bulk request", status, &response_body);
+                        let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                            payload_too_large(pending.len(), body.len())
+                        } else {
+                            map_status_error("bulk request", status, &response_body)
+                        };
                         if !is_transient_status(status) {
                             // Documents an earlier attempt in this same retry loop
                             // already indexed must still count; only `pending` (not
@@ -1097,7 +1121,53 @@ impl Sink for OpenSearchSink {
 struct PreparedDocument {
     id: String,
     offset: u64,
-    document: Value,
+    /// The serialized document body.
+    source: Bytes,
+}
+
+impl PreparedDocument {
+    /// Bytes this document adds to a bulk body: its action line and source,
+    /// each with a newline. Exact unless the `_id` needs JSON escaping, which
+    /// adds up to 5 bytes per escaped character.
+    fn bulk_bytes(&self, index_len: usize) -> usize {
+        ACTION_LINE_SKELETON_BYTES + index_len + self.id.len() + self.source.len() + 1
+    }
+}
+
+/// Splits documents into bulk requests of at most `max_documents` documents
+/// and `max_bytes` bytes, since a body above the cluster's
+/// `http.max_content_length` is rejected whole with a 413. A document larger
+/// than `max_bytes` goes alone.
+struct BulkChunks<'a> {
+    documents: &'a [PreparedDocument],
+    index_len: usize,
+    max_documents: usize,
+    max_bytes: usize,
+}
+
+impl<'a> Iterator for BulkChunks<'a> {
+    type Item = &'a [PreparedDocument];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.documents.is_empty() {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut end = 0;
+        // At least one document per chunk, or a zero limit would loop forever.
+        for document in self.documents.iter().take(self.max_documents.max(1)) {
+            let size = document.bulk_bytes(self.index_len);
+            if end > 0 && bytes + size > self.max_bytes {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        debug_assert!(end > 0, "a chunk must hold at least one document");
+        let (chunk, rest) = self.documents.split_at(end);
+        self.documents = rest;
+        Some(chunk)
+    }
 }
 
 #[derive(Debug)]
@@ -1252,14 +1322,11 @@ struct BulkActionTarget<'a> {
 
 /// Serializes the `_bulk` NDJSON payload (alternating `index` action line and
 /// document line per document) into one `Bytes` buffer. Takes references so a
-/// retry can serialize just the rejected subset without cloning documents.
+/// retry can rebuild just the rejected subset without cloning documents.
 fn build_bulk_body(index: &str, documents: &[&PreparedDocument]) -> Result<Bytes, Error> {
-    // Reserves only the action line's exact size (known up front) plus the
-    // index/id lengths, not a guess at document body size - the unpredictable
-    // part still grows the buffer normally, same as before this reservation.
     let capacity: usize = documents
         .iter()
-        .map(|document| ACTION_LINE_SKELETON_BYTES + index.len() + document.id.len())
+        .map(|document| document.bulk_bytes(index.len()))
         .sum();
     let mut buffer = BytesMut::with_capacity(capacity);
     for document in documents {
@@ -1278,11 +1345,7 @@ fn build_bulk_body(index: &str, documents: &[&PreparedDocument]) -> Result<Bytes
             ))
         })?;
         buffer.put_u8(b'\n');
-        serde_json::to_writer((&mut buffer).writer(), &document.document).map_err(|error| {
-            Error::Serialization(format!(
-                "Failed to serialize OpenSearch bulk document: {error}"
-            ))
-        })?;
+        buffer.put_slice(&document.source);
         buffer.put_u8(b'\n');
     }
     Ok(buffer.freeze())
@@ -1607,6 +1670,19 @@ fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
     }
 }
 
+/// A 413 names the fix that can work: `max_bulk_bytes` cannot shrink a
+/// request that already holds a single document.
+fn payload_too_large(documents: usize, bytes: usize) -> Error {
+    let advice = if documents > 1 {
+        "lower max_bulk_bytes below the cluster's http.max_content_length"
+    } else {
+        "a single document exceeds the cluster's http.max_content_length, so raise that limit or shrink the document"
+    };
+    Error::PermanentHttpError(format!(
+        "OpenSearch rejected a bulk request of {documents} document(s) and {bytes} bytes as too large (413): {advice}"
+    ))
+}
+
 fn map_status_error(operation: &str, status: StatusCode, body: &str) -> Error {
     let message = format!("OpenSearch {operation} failed with status {status}: {body}");
     if is_transient_status(status) {
@@ -1831,6 +1907,16 @@ mod tests {
         }
     }
 
+    impl PreparedDocument {
+        fn document(&self) -> Value {
+            serde_json::from_slice(&self.source).expect("prepared source is JSON")
+        }
+    }
+
+    fn source(document: Value) -> Bytes {
+        Bytes::from(serde_json::to_vec(&document).expect("serialize test document"))
+    }
+
     fn topic_metadata() -> TopicMetadata {
         TopicMetadata {
             stream: "orders.stream".to_string(),
@@ -1898,6 +1984,7 @@ mod tests {
         assert!(sink.config.create_index_if_not_exists);
         assert!(sink.config.include_metadata);
         assert_eq!(sink.config.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(sink.config.max_bulk_bytes, DEFAULT_MAX_BULK_BYTES);
         assert_eq!(sink.config.timeout, Duration::from_secs(30));
         assert_eq!(sink.config.max_retries, DEFAULT_MAX_RETRIES);
         assert_eq!(sink.config.retry_delay, Duration::from_millis(500));
@@ -1973,6 +2060,14 @@ mod tests {
         config.batch_size = Some(0);
 
         assert_eq!(sink_with_config(config).config.batch_size, 1);
+    }
+
+    #[test]
+    fn given_zero_max_bulk_bytes_should_clamp_to_one() {
+        let mut config = base_config();
+        config.max_bulk_bytes = Some(0);
+
+        assert_eq!(sink_with_config(config).config.max_bulk_bytes, 1);
     }
 
     #[test]
@@ -2105,13 +2200,13 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
-        assert_eq!(prepared.document["name"], "Alice");
-        assert_eq!(prepared.document["iggy_offset"], 11);
-        assert_eq!(prepared.document["iggy_stream"], "orders.stream");
-        assert_eq!(prepared.document["iggy_topic"], "created/topic");
-        assert_eq!(prepared.document["iggy_partition"], 7);
-        assert_eq!(prepared.document["iggy_checksum"], "12");
-        assert_eq!(prepared.document["iggy_message_id"], "42");
+        assert_eq!(prepared.document()["name"], "Alice");
+        assert_eq!(prepared.document()["iggy_offset"], 11);
+        assert_eq!(prepared.document()["iggy_stream"], "orders.stream");
+        assert_eq!(prepared.document()["iggy_topic"], "created/topic");
+        assert_eq!(prepared.document()["iggy_partition"], 7);
+        assert_eq!(prepared.document()["iggy_checksum"], "12");
+        assert_eq!(prepared.document()["iggy_message_id"], "42");
     }
 
     #[test]
@@ -2128,9 +2223,9 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["name"], "Alice");
-        assert!(prepared.document.get("iggy_offset").is_none());
-        assert!(prepared.document.get("iggy_stream").is_none());
+        assert_eq!(prepared.document()["name"], "Alice");
+        assert!(prepared.document().get("iggy_offset").is_none());
+        assert!(prepared.document().get("iggy_stream").is_none());
         assert!(prepared.id.starts_with(GENERATED_ID_PREFIX));
     }
 
@@ -2147,9 +2242,9 @@ mod tests {
             .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
             .expect("prepare document");
 
-        assert_eq!(prepared.document["iggy_offset"], 11);
-        assert_eq!(prepared.document["iggy_stream"], "orders.stream");
-        assert_eq!(prepared.document["iggy_checksum"], "12");
+        assert_eq!(prepared.document()["iggy_offset"], 11);
+        assert_eq!(prepared.document()["iggy_stream"], "orders.stream");
+        assert_eq!(prepared.document()["iggy_checksum"], "12");
     }
 
     #[test]
@@ -2164,7 +2259,7 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["value"], json!(["a", "b"]));
+        assert_eq!(prepared.document()["value"], json!(["a", "b"]));
     }
 
     #[test]
@@ -2180,7 +2275,7 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["name"], "from-raw");
+        assert_eq!(prepared.document()["name"], "from-raw");
     }
 
     #[test]
@@ -2195,9 +2290,9 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["data"], "AAECAw==");
-        assert_eq!(prepared.document["data_encoding"], ENCODING_BASE64);
-        assert_eq!(prepared.document["data_type"], "raw");
+        assert_eq!(prepared.document()["data"], "AAECAw==");
+        assert_eq!(prepared.document()["data_encoding"], ENCODING_BASE64);
+        assert_eq!(prepared.document()["data_type"], "raw");
     }
 
     #[test]
@@ -2214,7 +2309,7 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["data"], expected);
+        assert_eq!(prepared.document()["data"], expected);
     }
 
     #[test]
@@ -2236,7 +2331,7 @@ mod tests {
             .prepare_document(&topic_metadata(), &messages_metadata(), message)
             .expect("prepare document");
 
-        let headers = &prepared.document["iggy_headers"];
+        let headers = &prepared.document()["iggy_headers"];
         assert_eq!(headers["x-correlation-id"]["data"], "abc-123");
         assert_eq!(
             headers["x-correlation-id"]["data_encoding"],
@@ -2302,7 +2397,8 @@ mod tests {
             .prepare_document(&topic_metadata(), &messages_metadata(), message)
             .expect("prepare document");
 
-        let headers = prepared.document["iggy_headers"]
+        let document = prepared.document();
+        let headers = document["iggy_headers"]
             .as_object()
             .expect("headers should be an object");
         assert_eq!(headers.len(), cases.len());
@@ -2328,7 +2424,7 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert!(prepared.document.get("iggy_headers").is_none());
+        assert!(prepared.document().get("iggy_headers").is_none());
     }
 
     #[test]
@@ -2346,8 +2442,8 @@ mod tests {
                 .prepare_document(&topic_metadata(), &messages_metadata(), message)
                 .expect("prepare document");
 
-            assert_eq!(prepared.document["name"], "Alice");
-            assert!(prepared.document.get("iggy_headers").is_none());
+            assert_eq!(prepared.document()["name"], "Alice");
+            assert!(prepared.document().get("iggy_headers").is_none());
         }
     }
 
@@ -2363,8 +2459,8 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["text"], "hello");
-        assert_eq!(prepared.document["data_type"], "text");
+        assert_eq!(prepared.document()["text"], "hello");
+        assert_eq!(prepared.document()["data_type"], "text");
     }
 
     #[test]
@@ -2381,9 +2477,9 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["name"], "user_1");
-        assert_eq!(prepared.document["amount"], 2.5);
-        assert!(prepared.document.get("data_type").is_none());
+        assert_eq!(prepared.document()["name"], "user_1");
+        assert_eq!(prepared.document()["amount"], 2.5);
+        assert!(prepared.document().get("data_type").is_none());
     }
 
     #[test]
@@ -2398,8 +2494,8 @@ mod tests {
             )
             .expect("prepare document");
 
-        assert_eq!(prepared.document["text"], "name: \"user_1\"");
-        assert_eq!(prepared.document["data_type"], "text");
+        assert_eq!(prepared.document()["text"], "name: \"user_1\"");
+        assert_eq!(prepared.document()["data_type"], "text");
     }
 
     #[test]
@@ -2500,8 +2596,8 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, "mongo-1");
-        assert!(prepared.document.get("_id").is_none());
-        assert_eq!(prepared.document["name"], "Alice");
+        assert!(prepared.document().get("_id").is_none());
+        assert_eq!(prepared.document()["name"], "Alice");
     }
 
     #[test]
@@ -2521,7 +2617,7 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, "42");
-        assert!(prepared.document.get("_id").is_none());
+        assert!(prepared.document().get("_id").is_none());
     }
 
     #[test]
@@ -2538,7 +2634,7 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
-        assert_eq!(prepared.document, serde_json::json!({ "name": "Alice" }));
+        assert_eq!(prepared.document(), serde_json::json!({ "name": "Alice" }));
     }
 
     #[test]
@@ -2558,8 +2654,8 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, "A-1");
-        assert_eq!(prepared.document["_id"], "mongo-1");
-        assert_eq!(prepared.document["order_id"], "A-1");
+        assert_eq!(prepared.document()["_id"], "mongo-1");
+        assert_eq!(prepared.document()["order_id"], "A-1");
     }
 
     #[test]
@@ -2778,7 +2874,7 @@ mod tests {
                 .map(|offset| PreparedDocument {
                     id: offset.to_string(),
                     offset,
-                    document: json!({}),
+                    source: source(json!({})),
                 })
                 .collect();
             let sent: Vec<&PreparedDocument> = documents.iter().collect();
@@ -3148,7 +3244,7 @@ mod tests {
         PreparedDocument {
             id: id.to_string(),
             offset: 0,
-            document: json!({ "id": id }),
+            source: source(json!({ "id": id })),
         }
     }
 
@@ -3156,7 +3252,7 @@ mod tests {
         PreparedDocument {
             id: id.to_string(),
             offset: 0,
-            document: json!({ "id": id, "version": version }),
+            source: source(json!({ "id": id, "version": version })),
         }
     }
 
@@ -3177,7 +3273,7 @@ mod tests {
             .map(|document| {
                 (
                     document.id.as_str(),
-                    document.document["version"].as_u64().unwrap(),
+                    document.document()["version"].as_u64().unwrap(),
                 )
             })
             .collect();
@@ -3263,7 +3359,7 @@ mod tests {
         let document = PreparedDocument {
             id: "a\"b\\c\nd".to_string(),
             offset: 0,
-            document: json!({ "value": 1 }),
+            source: source(json!({ "value": 1 })),
         };
 
         let body = build_bulk_body(index, &[&document]).expect("build body");
@@ -4390,6 +4486,224 @@ mod tests {
         assert_eq!(error.indexed, 2);
         assert_eq!(error.failed_offsets, [21]);
         assert_eq!(error.not_attempted, 0);
+    }
+
+    fn chunk_sizes(
+        documents: &[PreparedDocument],
+        max_documents: usize,
+        max_bytes: usize,
+    ) -> Vec<usize> {
+        BulkChunks {
+            documents,
+            index_len: 5,
+            max_documents,
+            max_bytes,
+        }
+        .map(<[PreparedDocument]>::len)
+        // Bounded, so a chunker that yields empty chunks fails instead of hanging.
+        .take(documents.len() + 1)
+        .collect()
+    }
+
+    #[test]
+    fn given_documents_within_both_limits_should_fit_one_chunk() {
+        let documents: Vec<PreparedDocument> = ["a", "b", "c"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 10, usize::MAX), [3]);
+    }
+
+    #[test]
+    fn given_more_documents_than_batch_size_should_split_by_count() {
+        let documents: Vec<PreparedDocument> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(prepared)
+            .collect();
+
+        assert_eq!(chunk_sizes(&documents, 2, usize::MAX), [2, 2, 1]);
+    }
+
+    #[test]
+    fn given_documents_over_max_bulk_bytes_should_split_by_size() {
+        let documents: Vec<PreparedDocument> =
+            ["a", "b", "c", "d"].into_iter().map(prepared).collect();
+        let two_documents = documents[0].bulk_bytes(5) + documents[1].bulk_bytes(5);
+
+        assert_eq!(chunk_sizes(&documents, 10, two_documents), [2, 2]);
+    }
+
+    #[test]
+    fn given_both_limits_should_close_each_chunk_at_whichever_comes_first() {
+        let big = PreparedDocument {
+            source: source(json!({ "pad": "x".repeat(100) })),
+            ..prepared("big")
+        };
+        let documents = vec![
+            prepared("a"),
+            prepared("b"),
+            big,
+            prepared("c"),
+            prepared("d"),
+        ];
+        let two_small = documents[0].bulk_bytes(5) + documents[1].bulk_bytes(5);
+
+        // Count closes [a, b], size closes [big] alone, count closes [c, d].
+        assert_eq!(chunk_sizes(&documents, 2, two_small), [2, 1, 2]);
+    }
+
+    #[test]
+    fn given_zero_max_documents_should_still_take_one_document_per_chunk() {
+        let documents: Vec<PreparedDocument> = ["a", "b"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 0, usize::MAX), [1, 1]);
+    }
+
+    #[test]
+    fn given_document_larger_than_max_bulk_bytes_should_go_alone() {
+        let documents: Vec<PreparedDocument> = ["a", "b"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 10, 1), [1, 1]);
+    }
+
+    #[test]
+    fn given_no_documents_should_yield_no_chunks() {
+        assert!(chunk_sizes(&[], 10, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn given_bulk_body_should_measure_exactly_what_bulk_bytes_predicts() {
+        let documents = [prepared("a"), prepared("b")];
+        let index = "iggy_probe";
+
+        let body = build_bulk_body(index, &[&documents[0], &documents[1]]).expect("build body");
+
+        assert_eq!(
+            body.len(),
+            documents[0].bulk_bytes(index.len()) + documents[1].bulk_bytes(index.len())
+        );
+    }
+
+    #[tokio::test]
+    async fn given_small_documents_over_max_bulk_bytes_should_split_requests_by_size() {
+        let server = MockServer::start().await;
+        let documents = vec![at_offset("a", 1), at_offset("b", 2), at_offset("c", 3)];
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        let index_len = config.index.trim().len();
+        config.max_bulk_bytes =
+            Some(documents[0].bulk_bytes(index_len) + documents[1].bulk_bytes(index_len));
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let first = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
+            .expect("build first body");
+        let second =
+            build_bulk_body(&sink.config.index, &[&documents[2]]).expect("build second body");
+
+        for (body, ids) in [(first, vec!["a", "b"]), (second, vec!["c"])] {
+            let items: Vec<Value> = ids
+                .into_iter()
+                .map(|id| json!({ "index": { "_id": id, "status": 201, "result": "created" } }))
+                .collect();
+            Mock::given(method("POST"))
+                .and(path("/_bulk"))
+                .and(body_bytes(body))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "errors": false, "items": items })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both requests should be indexed");
+
+        assert_eq!(indexed, 3);
+    }
+
+    #[tokio::test]
+    async fn given_batch_over_max_bulk_bytes_should_send_one_bulk_request_per_chunk() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_bulk_bytes = Some(1);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![at_offset("a", 1), at_offset("b", 2)];
+        let bodies = [
+            build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build body a"),
+            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build body b"),
+        ];
+
+        for (body, id) in bodies.into_iter().zip(["a", "b"]) {
+            Mock::given(method("POST"))
+                .and(path("/_bulk"))
+                .and(body_bytes(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "errors": false,
+                    "items": [{ "index": { "_id": id, "status": 201, "result": "created" } }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both chunks should be indexed");
+
+        assert_eq!(indexed, 2);
+    }
+
+    async fn payload_too_large_message(documents: Vec<PreparedDocument>) -> (String, Vec<u64>) {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a 413 should surface an error");
+        let Error::PermanentHttpError(message) = error.error else {
+            panic!("a 413 is permanent: {:?}", error.error);
+        };
+        (message, error.failed_offsets)
+    }
+
+    #[tokio::test]
+    async fn given_payload_too_large_for_several_documents_should_name_max_bulk_bytes() {
+        let (message, failed_offsets) =
+            payload_too_large_message(vec![at_offset("a", 60), at_offset("b", 61)]).await;
+
+        assert!(message.contains("lower max_bulk_bytes"), "{message}");
+        assert_eq!(failed_offsets, [60, 61]);
+    }
+
+    // max_bulk_bytes cannot shrink a request that holds one document.
+    #[tokio::test]
+    async fn given_payload_too_large_for_one_document_should_name_the_cluster_limit() {
+        let (message, failed_offsets) = payload_too_large_message(vec![at_offset("a", 60)]).await;
+
+        assert!(message.contains("single document"), "{message}");
+        assert!(!message.contains("lower max_bulk_bytes"), "{message}");
+        assert_eq!(failed_offsets, [60]);
+    }
+
+    #[test]
+    fn given_payload_too_large_on_open_should_not_mention_max_bulk_bytes() {
+        let error = map_status_error("index creation", StatusCode::PAYLOAD_TOO_LARGE, "");
+
+        assert!(!error.to_string().contains("max_bulk_bytes"), "{error}");
     }
 
     #[test]

@@ -98,6 +98,8 @@ The checkpoint holds a version, the outbound server name, the opaque position of
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host. If a receive still does not end, close returns without detaching.
+- Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet.
+- On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - Not tested: Standard Edition 2, RAC, Data Guard, managed cloud databases.
 
 ## Known issues

@@ -51,6 +51,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 iggy = { workspace = true }

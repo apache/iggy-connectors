@@ -11,6 +11,7 @@ url = "https://opensearch.example.com:9200"
 index = "iggy_messages"
 # username = "admin"
 # password = "..."
+# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # https:// URLs only
 # document_id_field = "order_id"
 create_index_if_not_exists = true
 include_metadata = true
@@ -42,6 +43,18 @@ verbose_logging = false
   `password` is a `SecretString` and is never logged. AWS SigV4 (for
   AWS-managed OpenSearch / OpenSearch Serverless) is not supported; basic
   auth only.
+- `tls_ca_cert_path`: Optional path to a PEM file with one or more CA
+  certificates to trust for an `https://` URL, in addition to the system's
+  trusted CAs, for a cluster signed by a private CA. The hostname is still
+  verified, so the URL's host must be one of the names in the cluster's
+  certificate, which OpenSearch's demo certificates often do not include.
+  The operating system's certificate verifier applies its own rules too, so
+  on macOS, for example, a server certificate valid for over 825 days is
+  rejected even when its CA is trusted.
+  The file is read once at `open()`, which fails with a config error if it
+  is missing or holds no valid certificate, even when the URL is `http://`.
+  A rotated CA takes effect when the connector restarts. There is no option
+  to accept any certificate.
 - `document_id_field`: Optional top-level payload field supplying the
   document `_id`. Nested paths (for example `"order.id"`) are not supported;
   only a direct top-level key is looked up. The value must be a string,

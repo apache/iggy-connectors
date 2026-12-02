@@ -35,6 +35,7 @@ url = "http://localhost:9200"
 index = "iggy_messages"
 # username = "admin"
 # password = "..."
+# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # https:// URLs only
 # document_id_field = "order_id"
 create_index_if_not_exists = true
 include_metadata = true

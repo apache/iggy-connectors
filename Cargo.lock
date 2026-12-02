@@ -5855,6 +5855,8 @@ name = "iggy_connector_opensearch_sink"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "axum-server",
  "base64 0.23.1",
  "bytes",
  "ctor 1.0.14",

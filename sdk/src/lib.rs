@@ -388,15 +388,8 @@ impl Schema {
     /// protobuf wire bytes and is read as a `prost_types::Any`. Use
     /// `Payload::try_from_schema` to invert a tag that came from
     /// `Payload::schema` instead.
-    pub fn try_into_payload(self, mut value: Vec<u8>) -> Result<Payload, Error> {
+    pub fn try_into_payload(self, value: Vec<u8>) -> Result<Payload, Error> {
         match self {
-            Schema::Json => Ok(Payload::Json(
-                crate::json::to_owned_value(&mut value).map_err(|_| Error::InvalidJsonPayload)?,
-            )),
-            Schema::Raw => Ok(Payload::Raw(value)),
-            Schema::Text => Ok(Payload::Text(
-                String::from_utf8(value).map_err(|_| Error::InvalidTextPayload)?,
-            )),
             Schema::Proto => match prost_types::Any::decode(value.as_slice()) {
                 Ok(any) => {
                     let json_value = simd_json::json!({
@@ -407,8 +400,7 @@ impl Schema {
                 }
                 Err(_) => Ok(Payload::Raw(value)),
             },
-            Schema::FlatBuffer => Ok(Payload::FlatBuffer(value)),
-            Schema::Avro => Ok(Payload::Avro(value)),
+            schema => Payload::try_from_schema(schema, value),
         }
     }
 

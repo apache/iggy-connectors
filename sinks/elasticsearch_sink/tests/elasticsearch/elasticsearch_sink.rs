@@ -258,10 +258,6 @@ async fn json_message_with_a_repeated_key_is_indexed_with_its_last_value(
         .wait_for_documents(1)
         .await
         .expect("Elasticsearch must index the document");
-    fixture
-        .refresh_index()
-        .await
-        .expect("Failed to refresh index");
     let search_result = fixture
         .search_documents()
         .await

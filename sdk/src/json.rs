@@ -25,7 +25,8 @@
 
 use simd_json::{OwnedValue, owned};
 
-/// Parse `json` in place. A key that repeats in an object keeps its last value.
+/// Parse `json` in place. A key that repeats in an object keeps its last value, at the position
+/// of that value.
 pub fn to_owned_value(json: &mut [u8]) -> simd_json::Result<OwnedValue> {
     #[allow(
         clippy::disallowed_methods,
@@ -43,45 +44,79 @@ pub fn to_owned_value(json: &mut [u8]) -> simd_json::Result<OwnedValue> {
 // list on the heap, so its stack use does not grow with depth. This test guards it:
 // `given_json_at_the_simd_json_depth_limit_should_parse_within_a_tokio_worker_stack`.
 //
-// Only containers are queued, so a document without nested objects or arrays never allocates
-// the list. An object is rebuilt with `insert`, which keeps the first position of a repeated key
-// and its last value. The last value is what simd-json keeps in an object of more than 32 keys.
+// The list holds one iterator for each open array or object, so it grows with depth and not with
+// width. A container goes on the list only when it holds a nested array or object, so a document
+// without nested arrays or objects never allocates the list.
 fn keep_last_owned(root: &mut OwnedValue) {
-    let mut pending = Vec::new();
-    let mut next = Some(root);
-    while let Some(value) = next {
-        match value {
-            OwnedValue::Array(items) => {
-                pending.extend(
-                    items.iter_mut().filter(|item| {
-                        matches!(item, OwnedValue::Array(_) | OwnedValue::Object(_))
-                    }),
-                );
-            }
+    let mut open = Vec::new();
+    let mut value = root;
+    loop {
+        let mut children = match value {
+            OwnedValue::Array(items) => Children::Items(items.iter_mut()),
             OwnedValue::Object(fields) => {
-                // Only an object on the vec backend can hold a repeated key, because simd-json
-                // inserts into a hash-backed one with a check.
-                if fields.len() > 1
-                    && fields.is_vec()
-                    && repeats_a_key(fields.keys().map(String::as_str))
-                {
-                    let mut unique =
-                        owned::Object::with_capacity_and_hasher(fields.len(), Default::default());
-                    for (key, field) in std::mem::take(&mut **fields) {
-                        unique.insert(key, field);
-                    }
-                    **fields = unique;
-                }
-                pending.extend(
-                    fields.values_mut().filter(|field| {
-                        matches!(field, OwnedValue::Array(_) | OwnedValue::Object(_))
-                    }),
-                );
+                keep_last_fields(fields);
+                Children::Fields(fields.values_mut())
             }
-            OwnedValue::Static(_) | OwnedValue::String(_) => {}
-        }
-        next = pending.pop();
+            OwnedValue::Static(_) | OwnedValue::String(_) => return,
+        };
+        value = match children.next_container() {
+            Some(child) => {
+                open.push(children);
+                child
+            }
+            None => loop {
+                let Some(parent) = open.last_mut() else {
+                    return;
+                };
+                if let Some(child) = parent.next_container() {
+                    break child;
+                }
+                open.pop();
+            },
+        };
     }
+}
+
+/// The values of an open array or object. `F` is the iterator of halfbrown, the map of
+/// simd-json's object, which simd-json does not export.
+enum Children<'v, F> {
+    Items(std::slice::IterMut<'v, OwnedValue>),
+    Fields(F),
+}
+
+impl<'v, F: Iterator<Item = &'v mut OwnedValue>> Children<'v, F> {
+    fn next_container(&mut self) -> Option<&'v mut OwnedValue> {
+        match self {
+            Children::Items(items) => items.find(|item| is_container(item)),
+            Children::Fields(fields) => fields.find(|field| is_container(field)),
+        }
+    }
+}
+
+fn is_container(value: &OwnedValue) -> bool {
+    matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+}
+
+/// Keeps the last value of each repeated key, at the position of that value. A field mapping that
+/// renames two keys to one name then keeps the value that comes last in the input. The last value
+/// is also what simd-json keeps in an object of more than 32 keys.
+fn keep_last_fields(fields: &mut owned::Object) {
+    // Only an object on the vec backend can hold a repeated key, because simd-json inserts into a
+    // hash-backed one with a check.
+    if fields.len() < 2 || !fields.is_vec() || !repeats_a_key(fields.keys().map(String::as_str)) {
+        return;
+    }
+    let mut entries: Vec<(String, OwnedValue)> = std::mem::take(fields).into_iter().collect();
+    let mut unique = Vec::with_capacity(entries.len());
+    while let Some((key, field)) = entries.pop() {
+        if unique
+            .iter()
+            .all(|(kept, _): &(String, OwnedValue)| *kept != key)
+        {
+            unique.push((key, field));
+        }
+    }
+    *fields = unique.into_iter().rev().collect();
 }
 
 /// How many keys `repeats_a_key` sorts on the stack. A vec-backed object holds at most 32, the
@@ -162,15 +197,28 @@ mod tests {
     }
 
     #[test]
-    fn given_repeated_key_in_nested_objects_should_keep_the_last_value_at_the_first_position() {
+    fn given_repeated_key_should_keep_the_last_value_at_its_position() {
         for (json, expected) in [
+            (
+                r#"{"env":"staging","msg":"login","env":"prod"}"#,
+                r#"{"msg":"login","env":"prod"}"#,
+            ),
+            (
+                r#"{"a":1,"b":2,"a":3,"c":4,"a":5}"#,
+                r#"{"b":2,"c":4,"a":5}"#,
+            ),
             (
                 r#"{"outer":{"k":1,"k":2},"list":[{"k":3,"k":4}]}"#,
                 r#"{"outer":{"k":2},"list":[{"k":4}]}"#,
             ),
             (
                 r#"{"a":{"x":1,"x":2},"b":1,"a":{"y":1,"y":2}}"#,
-                r#"{"a":{"y":2},"b":1}"#,
+                r#"{"b":1,"a":{"y":2}}"#,
+            ),
+            // Siblings after a nested branch, so the walk returns to each open container.
+            (
+                r#"{"a":[{"k":1,"k":2},[{"k":3,"k":4}],5,{"k":6,"k":7}],"b":{"k":8,"k":9}}"#,
+                r#"{"a":[{"k":2},[{"k":4}],5,{"k":7}],"b":{"k":9}}"#,
             ),
         ] {
             let value = to_owned_value(&mut json.as_bytes().to_vec()).expect("valid JSON");

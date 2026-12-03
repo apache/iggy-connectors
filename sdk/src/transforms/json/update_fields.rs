@@ -103,7 +103,7 @@ mod tests {
         let bytes = result.payload.try_into_vec().unwrap();
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            r#"{"env":"redacted","msg":"login"}"#
+            r#"{"msg":"login","env":"redacted"}"#
         );
     }
 

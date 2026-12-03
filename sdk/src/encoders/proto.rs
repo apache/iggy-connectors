@@ -727,10 +727,7 @@ impl ProtoStreamEncoder {
             }
 
             (Payload::Text(text), Schema::Json) => {
-                let mut text_bytes = text.into_bytes();
-                let json_value = crate::json::to_owned_value(&mut text_bytes)
-                    .map_err(|_| Error::InvalidJsonPayload)?;
-                Ok(Payload::Json(json_value))
+                Payload::try_from_schema(Schema::Json, text.into_bytes())
             }
             (Payload::Text(text), Schema::Raw) => Ok(Payload::Raw(text.into_bytes())),
 
@@ -738,19 +735,12 @@ impl ProtoStreamEncoder {
                 let text = String::from_utf8(data).map_err(|_| Error::InvalidTextPayload)?;
                 Ok(Payload::Text(text))
             }
-            (Payload::Raw(mut data), Schema::Json) => {
-                let json_value = crate::json::to_owned_value(&mut data)
-                    .map_err(|_| Error::InvalidJsonPayload)?;
-                Ok(Payload::Json(json_value))
-            }
+            (Payload::Raw(data), Schema::Json) => Payload::try_from_schema(Schema::Json, data),
 
             (Payload::Proto(text), Schema::Text) => Ok(Payload::Text(text)),
             (Payload::Proto(text), Schema::Raw) => Ok(Payload::Raw(text.into_bytes())),
             (Payload::Proto(text), Schema::Json) => {
-                let mut text_bytes = text.into_bytes();
-                let json_value = crate::json::to_owned_value(&mut text_bytes)
-                    .map_err(|_| Error::InvalidJsonPayload)?;
-                Ok(Payload::Json(json_value))
+                Payload::try_from_schema(Schema::Json, text.into_bytes())
             }
 
             (payload, _) => Ok(payload),

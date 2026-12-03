@@ -1977,6 +1977,26 @@ mod tests {
     }
 
     #[test]
+    fn given_a_timestamp_key_repeated_in_the_same_case_when_appending_should_use_its_last_value() {
+        let mut mapping = mapping();
+        mapping.timestamp_source = TimestampSource::Payload;
+        mapping.timestamp_field = Some("ts".to_owned());
+        mapping.timestamp_unit = TimestampUnit::Micros;
+        let mut buffer = buffer();
+
+        mapping
+            .append_row(
+                &mut buffer,
+                &json_message(r#"{"ts":1700000000000000,"ts":1788523200000000,"price":1.5}"#),
+                context(),
+            )
+            .unwrap();
+
+        let line = rendered(&buffer);
+        assert!(line.contains("1788523200000000000"), "{line}");
+    }
+
+    #[test]
     fn given_message_timestamp_above_the_client_range_when_appending_should_reject_the_row() {
         // `Buffer::at` refuses a negative value without rolling the row back, so
         // this is the one input that could leave a partial row behind.

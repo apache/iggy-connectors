@@ -910,7 +910,7 @@ async fn assert_healthy_bucket_delivers_beside_one_out_of_range<const HEALTHY: i
     );
     wait_for_runtime_log(harness, &named, OUTAGE_TIMEOUT).await;
 
-    // The polls have been failing for a while by now.
+    // The bucket has been set aside for a while by now.
     let later = numbered_payloads("while-failing", BUCKETED_ROW_COUNT);
     fixture
         .append_rows_to_the_healthy_bucket(&later)

@@ -153,24 +153,22 @@ impl FlussSourceFixture {
 
     /// Drops the table and creates it again under the same name, which gives it a new table id.
     pub async fn recreate_table(&self) -> Result<(), TestBinaryError> {
-        let connection = self.connect().await?;
-        let admin = connection.get_admin().map_err(|error| self.error(error))?;
-        admin
-            .drop_table(&Self::table_path(), false)
-            .await
-            .map_err(|error| self.error(error))?;
+        self.drop_table().await?;
         self.create_table_when_ready(events_schema, TableLayout::default())
             .await
     }
 
     /// Drops the table and leaves its database in place.
     async fn drop_table(&self) -> Result<(), TestBinaryError> {
-        let connection = self.connect().await?;
-        let admin = connection.get_admin().map_err(|error| self.error(error))?;
-        admin
-            .drop_table(&Self::table_path(), false)
-            .await
-            .map_err(|error| self.error(error))
+        self.within_limit("Dropping the table", async {
+            let connection = self.connect().await?;
+            let admin = connection.get_admin().map_err(|error| self.error(error))?;
+            admin
+                .drop_table(&Self::table_path(), false)
+                .await
+                .map_err(|error| self.error(error))
+        })
+        .await?
     }
 
     /// Adds a nullable string column at the end of the table.
@@ -209,18 +207,10 @@ impl FlussSourceFixture {
     /// its coordinator answers for the table again.
     pub async fn start_cluster(&self) -> Result<(), TestBinaryError> {
         self.container.start_again().await?;
-        let mut last_error = None;
-        for _ in 0..RESTART_ATTEMPTS {
-            match self.try_find_table().await {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-            sleep(READY_RETRY_DELAY).await;
-        }
-        Err(last_error.unwrap_or_else(|| TestBinaryError::FixtureSetup {
-            fixture_type: "FlussSourceFixture".to_string(),
-            message: "The cluster never answered again".to_string(),
-        }))
+        self.repeated("Finding the table again", RESTART_ATTEMPTS, || {
+            self.try_find_table()
+        })
+        .await
     }
 
     async fn try_find_table(&self) -> Result<(), TestBinaryError> {
@@ -248,10 +238,12 @@ impl FlussSourceFixture {
             }],
             ..AlterTableChanges::default()
         };
-        admin
-            .alter_table(&Self::table_path(), false, changes)
-            .await
-            .map_err(|error| self.error(error))
+        self.within_limit(
+            "Adding a column",
+            admin.alter_table(&Self::table_path(), false, changes),
+        )
+        .await?
+        .map_err(|error| self.error(error))
     }
 
     /// Starts a cluster and creates the table the connector reads, with the given schema.
@@ -277,9 +269,7 @@ impl FlussSourceFixture {
     }
 
     /// Repeats a client call until it works. Bucket leadership settles a moment after the
-    /// tablet server registers, so the first calls can still be refused. Each attempt also
-    /// gets a limit: fluss-rs 1.0 puts no deadline on a request, and one that the cluster
-    /// never answers would keep the whole test binary waiting.
+    /// tablet server registers, so the first calls can still be refused.
     async fn when_ready<T, Attempt>(
         &self,
         action: &str,
@@ -288,17 +278,38 @@ impl FlussSourceFixture {
     where
         Attempt: Future<Output = Result<T, TestBinaryError>>,
     {
+        self.repeated(action, READY_ATTEMPTS, attempt).await
+    }
+
+    /// Gives a client call a limit. fluss-rs 1.0 puts no deadline on a request, and one that
+    /// the cluster never answers would keep the whole test binary waiting.
+    async fn within_limit<T>(
+        &self,
+        action: &str,
+        call: impl Future<Output = T>,
+    ) -> Result<T, TestBinaryError> {
+        timeout(ATTEMPT_TIMEOUT, call)
+            .await
+            .map_err(|_| TestBinaryError::FixtureSetup {
+                fixture_type: "FlussSourceFixture".to_string(),
+                message: format!("{action} got no answer within {ATTEMPT_TIMEOUT:?}"),
+            })
+    }
+
+    async fn repeated<T, Attempt>(
+        &self,
+        action: &str,
+        attempts: usize,
+        attempt: impl Fn() -> Attempt,
+    ) -> Result<T, TestBinaryError>
+    where
+        Attempt: Future<Output = Result<T, TestBinaryError>>,
+    {
         let mut last_error = None;
-        for _ in 0..READY_ATTEMPTS {
-            match timeout(ATTEMPT_TIMEOUT, attempt()).await {
+        for _ in 0..attempts {
+            match self.within_limit(action, attempt()).await {
                 Ok(Ok(value)) => return Ok(value),
-                Ok(Err(error)) => last_error = Some(error),
-                Err(_) => {
-                    last_error = Some(TestBinaryError::FixtureSetup {
-                        fixture_type: "FlussSourceFixture".to_string(),
-                        message: format!("{action} got no answer within {ATTEMPT_TIMEOUT:?}"),
-                    });
-                }
+                Ok(Err(error)) | Err(error) => last_error = Some(error),
             }
             sleep(READY_RETRY_DELAY).await;
         }

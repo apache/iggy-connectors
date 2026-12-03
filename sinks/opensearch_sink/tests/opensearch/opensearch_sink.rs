@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::fixtures::{OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture};
+use crate::fixtures::{
+    OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture, POLL_ATTEMPTS,
+    POLL_INTERVAL,
+};
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
@@ -125,8 +128,8 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
     // interval (~1s default) even though the config is applied correctly.
     // The document count alone cannot detect this: an upsert leaves the
     // count at 2 whether or not the new content has landed yet, so only a
-    // content-based poll can distinguish "still stale" from "genuinely
-    // failed to upsert."
+    // content-based poll can distinguish "still stale" from "failed to
+    // upsert".
     let updated_first_hit = wait_for_updated_name(&fixture, "first-updated").await;
     assert_eq!(updated_first_hit["_source"]["order_id"], "A-1");
 
@@ -140,7 +143,7 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
     );
 
     // A message carrying both a string and a raw binary header, proving
-    // iggy_headers is actually indexed against a live server. The conversion
+    // iggy_headers is indexed against a live server. The conversion
     // itself is unit-tested in isolation, and only a real send_messages round
     // trip proves the wire-decoded headers survive all the way into the
     // indexed document.
@@ -304,9 +307,6 @@ async fn wait_for_updated_name(
     fixture: &OpenSearchSinkFixture,
     expected_name: &str,
 ) -> serde_json::Value {
-    const POLL_ATTEMPTS: usize = 40;
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
     for _ in 0..POLL_ATTEMPTS {
         if let Ok(documents) = fixture.search_all(fixture.index()).await
             && let Some(hits) = documents["hits"]["hits"].as_array()

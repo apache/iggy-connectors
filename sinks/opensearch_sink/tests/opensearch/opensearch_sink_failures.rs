@@ -15,45 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Real-infra failure-state coverage for the OpenSearch sink, mirroring
-//! `runtime/error_isolation.rs` but driving the failures through this sink's
-//! own code paths against a live OpenSearch server rather than a
-//! misconfigured `stdout_sink`.
+//! Failure states of the OpenSearch sink against a live server, at most once,
+//! with the connectors configured in `failure_states/`:
 //!
-//! Two failure states, both configured in `failure_states/`, with two
-//! structurally different outcomes:
-//!
-//!   * `opensearch_missing_index` never reaches `Running`. The target index
-//!     does not exist and `create_index_if_not_exists = false`, so `open()`
-//!     fails with `Error::InitError`. This goes through the sink init path
-//!     (`runtime/src/sink.rs::init` / `manager/sink.rs::set_error`), which
-//!     genuinely does flip `ConnectorStatus::Error`, observable via
-//!     `/sinks`.
-//!
-//!   * `opensearch_mapping_conflict` reaches `Running`, indexes a first
-//!     document successfully, then receives a batch containing one document
-//!     that violates its own explicit `count: integer` mapping. OpenSearch
-//!     answers that bulk call with a `mapper_parsing_exception`: HTTP 200 at
-//!     the top level, with the failure in a per-item `items[]` entry, and
-//!     `Sink::consume()` returns `Err`.
-//!
-//!     That `Err` does not halt the connector. `process_messages` in
-//!     `runtime/src/sink.rs` counts a non-zero FFI status in the sink's
-//!     error counter and moves on to the next run, so `/stats` `errors`
-//!     rises once per failed run. `ConnectorStatus` never leaves `Running`
-//!     and `last_error` stays empty. The malformed document is dropped; the
-//!     counter and this connector's own `tracing` output are the only trace.
-//!     Subscribes to `test_topic_2`, distinct from the healthy
-//!     sink's `test_topic`, so it never receives the healthy sink's
-//!     messages or vice versa.
-//!
-//! `opensearch_healthy` is the control: it subscribes to a different topic
-//! and must keep indexing normally throughout, proving the runtime process
-//! (`/health`) and sibling connectors are unaffected. The stronger proof
-//! point is that `opensearch_mapping_conflict` itself survives its own
-//! failure and keeps indexing later messages.
+//! - `opensearch_missing_index` targets a missing index with
+//!   `create_index_if_not_exists = false`, so `open()` fails and `/sinks`
+//!   reports `ConnectorStatus::Error`.
+//! - `opensearch_mapping_conflict` indexes a document, then gets one that
+//!   breaks its `count: integer` mapping. `consume()` fails, which raises
+//!   `/stats` `errors` once per failed call, but the connector stays
+//!   `Running` and keeps indexing later messages. It reads `test_topic_2`,
+//!   so it never sees the healthy sink's messages.
+//! - `opensearch_healthy` reads `test_topic` and keeps indexing throughout,
+//!   showing that one failing connector does not affect its siblings.
 
-use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps};
+use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps, POLL_ATTEMPTS, POLL_INTERVAL};
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
 use iggy_common::{Identifier, MessageClient};
@@ -65,9 +41,6 @@ use integration::iggy_harness;
 use reqwest::Client;
 use std::time::Duration;
 use tokio::time::sleep;
-
-const POLL_ATTEMPTS: usize = 50;
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 async fn assert_runtime_healthy(http_client: &Client, api_address: &str) {
     let response = http_client
@@ -337,7 +310,7 @@ async fn given_missing_index_and_mapping_conflict_should_isolate_failures_from_h
     // assert per-chunk call counts:
     // `given_permanently_failing_chunk_should_not_abandon_later_chunks` in
     // `opensearch_sink/src/lib.rs`. What this test proves that the unit test
-    // can't is that real documents genuinely survive in a live index across
+    // can't is that real documents survive in a live index across
     // that chunk boundary.
     let mut chunked_batch = vec![
         IggyMessage::builder()
@@ -384,7 +357,7 @@ async fn given_missing_index_and_mapping_conflict_should_isolate_failures_from_h
     );
 
     // The healthy sibling, on a different topic, never saw the conflicting
-    // document, actually indexed the traffic it did receive, and must still
+    // document, indexed the traffic it did receive, and must still
     // be running. Refetched rather than reusing the snapshot taken above:
     // two more sends have happened since then, so a stale snapshot would
     // pass even if the runtime had since flipped its status.

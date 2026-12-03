@@ -19,12 +19,12 @@ use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2, OpenSearchContainer,
     OpenSearchOps, create_http_client,
 };
+use super::{POLL_ATTEMPTS, POLL_INTERVAL};
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::time::Duration;
 use tokio::time::sleep;
 use tracing::info;
 use uuid::Uuid;
@@ -60,8 +60,6 @@ const ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_RETRY_MAX_BACKOFF";
 
 const SINK_INDEX_PREFIX: &str = "iggy_messages";
-const POLL_ATTEMPTS: usize = 100;
-const POLL_INTERVAL_MS: u64 = 50;
 
 pub struct OpenSearchSinkFixture {
     container: OpenSearchContainer,
@@ -97,7 +95,7 @@ impl OpenSearchSinkFixture {
                 info!("Found {count} documents in OpenSearch (expected {expected_count})");
                 return Ok(count);
             }
-            sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+            sleep(POLL_INTERVAL).await;
         }
 
         let final_count = self.count_documents(&self.index).await.unwrap_or(0);

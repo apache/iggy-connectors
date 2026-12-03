@@ -18,19 +18,18 @@
 //! At-least-once delivery against a live server: a rejected document stops
 //! the topic, and a restart once writes are accepted indexes it.
 
-use crate::fixtures::{OpenSearchAtLeastOnceSinkFixture, OpenSearchOps};
+use crate::fixtures::{
+    OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, POLL_ATTEMPTS, POLL_INTERVAL,
+};
 use bytes::Bytes;
 use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
 use iggy_common::{Identifier, MessageClient};
 use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
-use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
 const SINK_KEY: &str = "opensearch";
-const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
@@ -80,19 +79,10 @@ async fn given_at_least_once_when_a_stopped_sink_restarts_should_index_the_rejec
     restart_sink(harness).await;
     send(&client, "D-2", 2).await;
 
-    // The restart reopens the sink first, which can outlast the fixture's
-    // short document-count wait.
-    timeout(DELIVERY_TIMEOUT, async {
-        while !fixture
-            .count_documents(fixture.index())
-            .await
-            .is_ok_and(|count| count >= 2)
-        {
-            sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .expect("the rejected document and the next one should be indexed");
+    fixture
+        .wait_for_document_count(2)
+        .await
+        .expect("the rejected document and the next one should be indexed");
     let documents = fixture
         .search_all(fixture.index())
         .await
@@ -148,7 +138,7 @@ async fn wait_for_sink(
     harness: &TestHarness,
     condition: impl Fn(&SinkInfoResponse) -> bool,
 ) -> SinkInfoResponse {
-    timeout(DELIVERY_TIMEOUT, async {
+    timeout(POLL_INTERVAL * POLL_ATTEMPTS as u32, async {
         loop {
             let sink = sink_info(harness).await;
             if condition(&sink) {

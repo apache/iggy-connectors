@@ -110,24 +110,20 @@ else:
             {"/pulls": self.pulls, "/runs?": {"workflow_runs": [{"id": int(self.RUN_ID)}]}}))
         result = run("bash", str(REPLAY), "plan", str(self.root / "out"), env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        output = (self.root / "github-output").read_text()
-        self.assertEqual(output.count("flags="), 1, output)
-        return json.loads(output.split("flags=", 1)[1]), result.stdout
-
-    def replayed_files(self):
-        out = self.root / "out"
-        return sorted(str(path.relative_to(out)) for path in out.rglob("*") if path.is_file())
+        output, = (self.root / "github-output").read_text().splitlines()
+        key, value = output.split("=", 1)
+        self.assertEqual(key, "files")
+        return [Path(path) for path in value.split(",") if path], result.stdout
 
     def shard_files(self):
-        return [f"rust/codecov-rust-{partition}/1/codecov.json" for partition in range(1, 5)]
+        return [self.root / f"out/codecov-rust-{partition}/1/codecov.json" for partition in range(1, 5)]
 
     def test_rust_shards_that_tested_the_merged_tree_are_replayed(self):
         self.rust_shards()
         self.bundle("python", "python")
-        flags, stdout = self.plan()
-        self.assertEqual(flags, ["rust"])
-        self.assertEqual(self.replayed_files(), self.shard_files())
-        self.assertEqual((self.root / "out/rust/codecov-rust-3/1/codecov.json").read_text(), "shard 3")
+        files, stdout = self.plan()
+        self.assertEqual(files, self.shard_files())
+        self.assertEqual([report.read_text() for report in files], [f"shard {i}" for i in range(1, 5)])
         self.assertIn("Not replaying python: the coverage baseline does not upload it", stdout)
 
     def test_rust_without_full_coverage_of_the_merged_tree_is_not_replayed(self):
@@ -137,6 +133,8 @@ else:
 
         cases = {
             "a shard is missing": lambda: self.rust_shards(count=3),
+            "an extra shard cannot replace a missing shard":
+                lambda: self.rust_shards(count=3) + [self.bundle("rust-5", "rust", parts=4)],
             "a shard tested only the affected packages":
                 lambda: self.rust_shards(count=3) + [self.bundle("rust-4", "rust", parts=4, complete="false")],
             "a shard tested another tree": lambda: other_tree(self.rust_shards()),
@@ -148,9 +146,8 @@ else:
             with self.subTest(case=case):
                 self.reset()
                 stage()
-                flags, stdout = self.plan()
-                self.assertEqual(flags, [])
-                self.assertEqual(self.replayed_files(), [])
+                files, stdout = self.plan()
+                self.assertEqual(files, [])
                 self.assertIn("Not replaying rust", stdout)
 
     def test_missing_coverage_file_marks_the_bundle_incomplete(self):
@@ -177,9 +174,8 @@ else:
             (bundle / "1").mkdir(parents=True)
             (bundle / "1/codecov.json").write_text("coverage")
             (bundle / "manifest").write_text(manifest)
-        flags, stdout = self.plan()
-        self.assertEqual(flags, ["rust"])
-        self.assertEqual(self.replayed_files(), self.shard_files())
+        files, stdout = self.plan()
+        self.assertEqual(files, self.shard_files())
         self.assertFalse((self.root / "evaluated").exists())
         self.assertEqual(stdout.count("its manifest is not valid"), len(manifests))
 
@@ -189,16 +185,15 @@ else:
         shard = self.rust_shards()[3] / "1/codecov.json"
         shard.unlink()
         shard.symlink_to(secret)
-        flags, stdout = self.plan()
-        self.assertEqual(flags, [])
-        self.assertEqual(self.replayed_files(), [])
+        files, stdout = self.plan()
+        self.assertEqual(files, [])
         self.assertIn("Not replaying rust: bundle codecov-rust-4 has no coverage files", stdout)
 
     def test_push_without_a_merged_pull_request_replays_nothing(self):
         self.pulls = []
         self.rust_shards()
-        flags, stdout = self.plan()
-        self.assertEqual(flags, [])
+        files, stdout = self.plan()
+        self.assertEqual(files, [])
         self.assertIn("No pull request was merged as", stdout)
         self.assertNotIn('"download"', (self.root / "gh-calls").read_text())
 

@@ -32,6 +32,10 @@ inputs:
     description: Codecov upload token, empty on fork pull requests
     required: false
     default: ""
+  require-upload:
+    description: Fail if Codecov skips or rejects the upload
+    required: false
+    default: "false"
   name:
     description: Bundle name, unique in the workflow run. The default is the flag.
     required: false
@@ -59,9 +63,13 @@ runs:
       env:
         CODECOV_TOKEN: ${{ inputs.token }}
         FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
+        REQUIRE_UPLOAD: ${{ inputs.require-upload }}
       run: |
         if [[ -n "$CODECOV_TOKEN" || "$FORK_PR" == true ]]; then
           echo "upload=true" >> "$GITHUB_OUTPUT"
+        elif [[ "$REQUIRE_UPLOAD" == true ]]; then
+          echo "::error::CODECOV_TOKEN is required to replay coverage"
+          exit 1
         else
           echo "::notice::CODECOV_TOKEN is not set, so the coverage upload is skipped"
           echo "upload=false" >> "$GITHUB_OUTPUT"
@@ -75,7 +83,7 @@ runs:
         files: ${{ inputs.files }}
         disable_search: true
         flags: ${{ inputs.flag }}
-        fail_ci_if_error: false
+        fail_ci_if_error: ${{ inputs.require-upload }}
         verbose: true
         override_pr: ${{ github.event.pull_request.number }}
 
@@ -83,7 +91,8 @@ runs:
     # so the bundle never fails the pull request. A run without the token
     # still saves it, and master uploads it with the token.
     - name: Stage coverage bundle
-      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      id: bundle
+      if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.complete == 'true' }}
       continue-on-error: true
       shell: bash
       env:
@@ -95,7 +104,7 @@ runs:
       run: ./scripts/ci/coverage-replay.sh bundle "$BUNDLE_DIR" "$FLAG" "$PARTS" "$COMPLETE" "$FILES"
 
     - name: Save coverage bundle
-      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

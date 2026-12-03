@@ -33,20 +33,16 @@ shopt -s nullglob
 #
 # Usage: coverage-replay.sh plan <out-dir>
 #   Find the pull request merged as GITHUB_SHA and the last successful
-#   Pre-merge run of its head. Replay a flag when the coverage baseline uploads
-#   it and all its bundles arrived complete from the tree of GITHUB_SHA. Copy
-#   the coverage files of each replayed flag to <out-dir>/<flag>/ and append
-#   flags=<JSON array> to GITHUB_OUTPUT.
+#   Pre-merge run of its head. Download its bundles to <out-dir> and emit a
+#   comma-separated files output only if every Rust shard covered the merged tree.
 #
 # Pull request runs write the bundles, so plan validates every manifest value
-# and copies regular files only.
+# and selects regular Rust reports only.
 
 readonly PRE_MERGE_WORKFLOW=pre-merge.yml
 # Keep in step with the artifact name in .github/actions/utils/codecov-upload.
 readonly BUNDLE_PREFIX=codecov-
 readonly MANIFEST=manifest
-# The only flag that the coverage baseline uploads.
-readonly BASELINE_FLAG=rust
 
 main() {
   case "${1:-}" in
@@ -82,11 +78,9 @@ bundle() {
 }
 
 plan() {
-  local out=$1
-  local tree head run bundles bundle fields flag bundle_tree bundle_parts complete
-  local file target copied reason
-  local -A count=() expected=() rejected=()
-  local -a replayed=()
+  local bundles=$1 tree head run bundle fields flag bundle_tree parts complete
+  local name shard report expected=0
+  local -a files=()
 
   tree=$(git rev-parse "$GITHUB_SHA^{tree}")
   head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
@@ -95,7 +89,6 @@ plan() {
   run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$PRE_MERGE_WORKFLOW/runs?event=pull_request&status=success&head_sha=$head&per_page=1" \
     --jq '.workflow_runs[0].id // empty')
   [[ -n "$run" ]] || skip "No successful Pre-merge run tested pull request head $head"
-  bundles=$(mktemp -d)
   gh run download "$run" --repo "$GITHUB_REPOSITORY" --pattern "$BUNDLE_PREFIX*" --dir "$bundles" ||
     skip "Pre-merge run $run has no coverage bundles"
 
@@ -105,51 +98,35 @@ plan() {
       echo "::warning::Ignoring bundle ${bundle##*/}: its manifest is not valid"
       continue
     fi
-    read -r flag bundle_tree bundle_parts complete <<< "$fields"
-    count[$flag]=$((${count[$flag]:-0} + 1))
-    if [[ "${expected[$flag]:-$bundle_parts}" != "$bundle_parts" ]]; then
-      rejected[$flag]="its bundles disagree on the number of parts"
-    fi
-    expected[$flag]=$bundle_parts
-    if [[ "$bundle_tree" != "$tree" ]]; then
-      rejected[$flag]="bundle ${bundle##*/} tested tree $bundle_tree, not $tree"
-    elif [[ "$complete" != true ]]; then
-      rejected[$flag]="bundle ${bundle##*/} did not test all the code"
-    fi
-    copied=0
-    while IFS= read -r -d '' file; do
-      target="$out/$flag/${file#"$bundles"/}"
-      mkdir -p "${target%/*}"
-      cp "$file" "$target"
-      copied=$((copied + 1))
-    done < <(find "$bundle" -mindepth 2 -maxdepth 2 -type f -print0)
-    if ((copied == 0)); then
-      rejected[$flag]="bundle ${bundle##*/} has no coverage files"
-    fi
-  done
-
-  for flag in $(printf '%s\n' "${!count[@]}" | sort); do
-    if [[ "$flag" != "$BASELINE_FLAG" ]]; then
-      reason="the coverage baseline does not upload it"
-    elif [[ -n "${rejected[$flag]:-}" ]]; then
-      reason=${rejected[$flag]}
-    elif [[ "${count[$flag]}" != "${expected[$flag]}" ]]; then
-      reason="${count[$flag]} of its ${expected[$flag]} bundles arrived"
-    else
-      replayed+=("$flag")
+    read -r flag bundle_tree parts complete <<< "$fields"
+    if [[ "$flag" != rust ]]; then
+      echo "::notice::Not replaying $flag: the coverage baseline does not upload it"
       continue
     fi
-    echo "::notice::Not replaying $flag: $reason"
-    rm -rf "${out:?}/$flag"
+    name=${bundle##*/}
+    shard=${name#"${BUNDLE_PREFIX}rust-"}
+    [[ "$shard" =~ ^[1-9][0-9]?$ && "$shard" -le "$parts" ]] ||
+      skip "Not replaying rust: invalid shard $name for $parts parts"
+    ((expected == 0 || expected == parts)) || skip "Not replaying rust: shard counts differ"
+    expected=$parts
+    [[ "$bundle_tree" == "$tree" && "$complete" == true ]] ||
+      skip "Not replaying rust: $name did not cover the whole merged tree"
+    report="$bundle/1/codecov.json"
+    [[ ! -L "$bundle" && ! -L "$bundle/1" && -f "$report" && ! -L "$report" ]] ||
+      skip "Not replaying rust: bundle $name has no coverage files"
+    files+=("$report")
   done
-  echo "flags=$(jq -nc '$ARGS.positional' --args "${replayed[@]}")" >> "$GITHUB_OUTPUT"
-  echo "Replaying [${replayed[*]}] from Pre-merge run $run"
+  ((expected > 0 && ${#files[@]} == expected)) ||
+    skip "Not replaying rust: ${#files[@]} of $expected shards arrived"
+  local IFS=,
+  echo "files=${files[*]}" >> "$GITHUB_OUTPUT"
+  echo "Replaying $expected Rust shards from Pre-merge run $run"
 }
 
 # Ends the plan without a replay, so the coverage baseline runs the tests.
 skip() {
   echo "::notice::$1. The coverage baseline runs the tests."
-  echo 'flags=[]' >> "$GITHUB_OUTPUT"
+  echo 'files=' >> "$GITHUB_OUTPUT"
   exit 0
 }
 

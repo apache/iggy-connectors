@@ -48,6 +48,7 @@ jobs:
           path: ${{ runner.temp }}/rust-test-build
 
       - name: Run test shard
+        id: shard
         uses: ./.github/actions/rust/pre-merge
         with:
           task: test
@@ -55,6 +56,7 @@ jobs:
           partitions: ${{ strategy.job-total }}
 
       - name: Generate coverage report
+        id: report
         if: always() && !cancelled()
         # Coverage must not block the PR: llvm-profdata rejects the whole
         # merge when a single .profraw file is truncated.
@@ -70,15 +72,10 @@ jobs:
             find target/debug/build -mindepth 3 -maxdepth 3 -type d -name out \
               -execdir mkdir -p fingerprint \;
             cargo llvm-cov report --codecov --output-path codecov.json
+            echo "scope=$(cat "$RUNNER_TEMP/rust-test-build/scope")" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No coverage profiles found; skipping report"
           fi
-        shell: bash
-
-      - name: Read test scope
-        id: scope
-        if: always() && !cancelled() && hashFiles('codecov.json') != ''
-        run: echo "scope=$(cat "$RUNNER_TEMP/rust-test-build/scope")" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Upload coverage to Codecov
@@ -90,7 +87,7 @@ jobs:
           files: codecov.json
           parts: ${{ strategy.job-total }}
           # Master replays only a run of every workspace test.
-          complete: ${{ steps.scope.outputs.scope == 'workspace' }}
+          complete: ${{ steps.shard.outcome == 'success' && steps.report.outputs.scope == 'workspace' }}
           token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload reports

@@ -57,89 +57,54 @@ jobs:
       timeout-minutes: 60
 
   rust-test-build:
-    name: Rust test artifacts
-    if: github.ref == 'refs/heads/master'
+    name: Rust test build
+    needs: replay
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
-      task: test-build
+      task: ${{ needs.replay.outputs.uploaded == 'true' && 'test-cache' || 'test-build' }}
       test-scope: workspace
       save-cache: true
 
   replay:
-    name: Replay pull request coverage
-    runs-on: ubuntu-slim
+    name: Replay Rust coverage
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
+    continue-on-error: true
     permissions:
       actions: read
       contents: read
       pull-requests: read
     outputs:
-      # Replay is an optimization. Unless the replayed files were saved, this
-      # is empty and the Rust tests run.
-      flags: ${{ steps.save.outcome == 'success' && steps.plan.outputs.flags || '[]' }}
+      uploaded: ${{ steps.upload.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v7.0.1
 
       - name: Plan replay
         id: plan
-        if: github.event_name == 'push'
-        # A step timeout leaves flags empty, so the tests run. A hang that
-        # reaches the job timeout would skip them.
         timeout-minutes: 5
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/coverage-replay.sh plan "$RUNNER_TEMP/codecov-replay"
         shell: bash
 
-      - name: Save replayed coverage
-        id: save
-        if: steps.plan.outputs.flags != '' && steps.plan.outputs.flags != '[]'
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: codecov-replay
-          path: ${{ runner.temp }}/codecov-replay
-          if-no-files-found: error
-          retention-days: 1
-
-  replay-upload:
-    name: Replay ${{ matrix.flag }}
-    needs: replay
-    if: needs.replay.outputs.flags != '[]'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        flag: ${{ fromJSON(needs.replay.outputs.flags) }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Download replayed coverage
-        uses: actions/download-artifact@v8
-        with:
-          name: codecov-replay
-          path: codecov-replay
-
-      - name: List coverage files
-        id: files
-        env:
-          FLAG: ${{ matrix.flag }}
-        run: echo "files=$(find "codecov-replay/$FLAG" -type f | sort | paste -sd, -)" >> "$GITHUB_OUTPUT"
-        shell: bash
-
       - name: Upload to Codecov
+        id: upload
+        if: steps.plan.outputs.files != ''
         uses: ./.github/actions/utils/codecov-upload
         with:
-          flag: ${{ matrix.flag }}
-          files: ${{ steps.files.outputs.files }}
+          flag: rust
+          files: ${{ steps.plan.outputs.files }}
+          require-upload: "true"
           token: ${{ secrets.CODECOV_TOKEN }}
 
   rust-coverage:
     name: Rust
     needs: [test-server, rust-test-build, replay]
-    if: ${{ !contains(fromJSON(needs.replay.outputs.flags), 'rust') }}
+    if: >-
+      !cancelled() && needs.test-server.result == 'success' &&
+      needs.rust-test-build.result == 'success' && needs.replay.outputs.uploaded != 'true'
     uses: ./.github/workflows/_rust_tests.yml
     with:
       timeout-minutes: 120

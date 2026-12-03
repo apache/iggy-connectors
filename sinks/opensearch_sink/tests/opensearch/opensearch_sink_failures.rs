@@ -39,7 +39,6 @@ use iggy_connector_sdk::api::{
 use integration::harness::seeds;
 use integration::iggy_harness;
 use reqwest::Client;
-use std::time::Duration;
 use tokio::time::sleep;
 
 async fn assert_runtime_healthy(http_client: &Client, api_address: &str) {
@@ -68,7 +67,7 @@ async fn fetch_sinks(http_client: &Client, api_address: &str) -> Vec<SinkInfoRes
 
 /// Polls `/stats` until the sink reports at least one error, then returns its count.
 async fn wait_for_sink_errors(http_client: &Client, api_address: &str, key: &str) -> u64 {
-    for _ in 0..100 {
+    for _ in 0..POLL_ATTEMPTS {
         let stats: ConnectorRuntimeStats = http_client
             .get(format!("{api_address}/stats"))
             .send()
@@ -86,7 +85,7 @@ async fn wait_for_sink_errors(http_client: &Client, api_address: &str, key: &str
         if errors > 0 {
             return errors;
         }
-        sleep(Duration::from_millis(50)).await;
+        sleep(POLL_INTERVAL).await;
     }
     panic!("sink '{key}' never reported an error in /stats");
 }

@@ -27,18 +27,18 @@ verbose_logging = false
 ```
 
 An unknown key or a value of the wrong type fails config parsing before
-`open()` runs, so a misspelled option is not silently ignored. The runtime
-then logs `Failed to parse configuration for sink connector with ID: <id>`
-with the reason. The text options `url`, `index`, `username`,
+`open()` runs, so a misspelled option is not silently ignored. The SDK code in
+the plugin then logs `Failed to parse configuration for sink connector with
+ID: <id>` with the reason. The text options `url`, `index`, `username`,
 `document_id_field` and `tls_ca_cert_path` are trimmed. `url` and `index` are
 required, so a blank one fails `open()`, while a blank optional one counts as
 unset, as does a blank `password`. A blank duration or `refresh` is
 not unset: see those options.
 
 The runtime reads environment overrides as numbers or booleans when they look
-like one, so an override such as `..._PLUGIN_CONFIG_INDEX=2026` arrives as a
-number and fails parsing for a text option. Set such values in the TOML file
-as quoted strings instead.
+like one, and as a JSON array when wrapped in `[ ]`, so an override such as
+`..._PLUGIN_CONFIG_INDEX=2026` arrives as a number and fails parsing for a
+text option. Set such values in the TOML file as quoted strings instead.
 
 - `url`: OpenSearch base URL. A path is kept and used as the base every
   request is joined onto, so OpenSearch behind a reverse-proxy subpath
@@ -80,25 +80,25 @@ as quoted strings instead.
   like a refused connection, up to `max_open_retries`, before `open()`
   fails. A rotated CA takes effect when the connector restarts.
   There is no option to accept any certificate.
-- `document_id_field`: Optional top-level payload field supplying the
-  document `_id`. Only a direct top-level key is looked up, so nested paths
-  (for example `"order.id"`) are not supported. The value must be a string,
-  number, or boolean, not empty, and at most 512 bytes (OpenSearch's `_id`
-  limit). When the field is absent from a message (or unconfigured), the
-  connector falls back to a generated, deterministic `_id`. A field that is
-  present but `null`, an array, an object, empty or too long does not fall
-  back: the record is dropped as described in [Dropped
-  records](#dropped-records). `"_id"` itself is allowed
-  and is removed from the indexed body (see [Document ID](#document-id)).
-  Other OpenSearch metadata fields (`_index`, `_routing`, `_source`,
-  `_seq_no`, `_version`, `_primary_term`, `_ignored`, `_field_names`) fail
-  config validation. See [Behavior](#behavior) below for what each mode buys
-  you.
+- `document_id_field`: Optional top-level payload field supplying the document
+  `_id`. Only a direct top-level key is looked up, so nested paths (for
+  example `"order.id"`) are not supported. The value must be a string, number,
+  or boolean, not empty or only whitespace, and at most 512 bytes
+  (OpenSearch's `_id` limit). When the field is absent from a message (or
+  unconfigured), the connector falls back to a generated, deterministic `_id`.
+  A field that is present but `null`, an array, an object, empty or too long
+  does not fall back: the record is dropped as described in [Dropped
+  records](#dropped-records). `"_id"` itself is allowed and is removed from
+  the indexed body (see [Document ID](#document-id)). Other OpenSearch
+  metadata fields (`_index`, `_routing`, `_source`, `_seq_no`, `_version`,
+  `_primary_term`, `_ignored`, `_field_names`) fail config validation. See
+  [Behavior](#behavior) below for what each mode buys you.
 - `create_index_if_not_exists`: Create the index during `open()` when
   missing. Defaults to `true`. When `false` and the index does not exist,
   `open()` fails.
-- `index_mapping`: Optional OpenSearch index mapping body, applied when the
-  index is created. With `include_metadata = true` the sink adds its header
+- `index_mapping`: Optional body of the create-index request (with `mappings`
+  and, if wanted, `settings` at its top level), sent when the index is
+  created. With `include_metadata = true` the sink adds its header
   templates to it, so it must be a table, and its `mappings` and
   `mappings.dynamic_templates`, when present, must be a table and an array,
   or `open()` fails config validation. For example:
@@ -111,7 +111,9 @@ as quoted strings instead.
 - `include_metadata`: Add `iggy_*` provenance fields to each document.
   Defaults to `true`.
 - `batch_size`: Maximum documents per OpenSearch `_bulk` request. Defaults
-  to `1000`. A value of `0` is raised to `1`.
+  to `1000`. A value of `0` is raised to `1`. A request never holds more than
+  one runtime batch, so the stream's `batch_length` caps it too, and a
+  `batch_size` above `batch_length` has no effect.
 - `max_bulk_bytes`: Maximum size in bytes of one `_bulk` request body.
   Defaults to `5242880` (5 MiB), and a value of `0` is raised to `1`. A
   request closes at whichever of
@@ -139,7 +141,10 @@ as quoted strings instead.
 - `max_retries`: Maximum transient retries for a bulk request after the
   initial attempt, so `3` (the default) allows up to 4 attempts. The
   OpenSearch source and the Elasticsearch sink count total attempts in their
-  `max_retries` instead.
+  `max_retries` instead. Each request has its own retry budget, so against an
+  unreachable host a `consume()` call can block for about 2 minutes per
+  request with the defaults: 4 attempts of up to the 30s `timeout`, plus
+  backoff.
 - `retry_delay` / `max_retry_delay`: Exponential backoff bounds for
   transient retries, shared by both bulk requests and `open()`-time requests
   (see `max_open_retries` below). Defaults to `500ms` / `5s`. If configured
@@ -338,8 +343,11 @@ The sink supports both of the runtime's sink delivery guarantees (see the
 [runtime README](../../runtime/README.md#sink-delivery-guarantees)).
 
 The runtime re-emits the sink's log lines under the target `connector`, with
-`iggy_connector_opensearch_sink` in the `connector_target` field, so filter
-on that field, not on the target, to see only this sink.
+the module path of each line in the `connector_target` field: this crate's
+lines carry `iggy_connector_opensearch_sink`, and those of the SDK code built
+into the plugin, such as config-parse errors and open-time retry warnings,
+carry `iggy_connector_sdk`. Filter on that field, not on the target, and
+include both prefixes.
 
 **A failure at `open()` time is visible in both modes.** A missing index with
 `create_index_if_not_exists = false`, a persistently unreachable cluster, and
@@ -386,8 +394,9 @@ did not index, as ranges such as `offsets [10-19, 25]`. It gives the error the
 call returned and, when the call also dropped records the sink cannot index,
 their count and the first one's reason. At most once, these are the offsets to
 replay. At least once, they are the documents that failed, and the runtime
-hands the whole batch over again from its first unflushed message: at once
-after a transient failure, or after a restart once a permanent one is fixed.
+hands the whole batch over again from its first unflushed message: after its
+capped backoff following a transient failure, or after a restart once a
+permanent one is fixed.
 Documents left unsent after an at-least-once failure are not indexed either,
 and the line gives only their count, as "not attempted", since that redelivery
 covers them.

@@ -235,10 +235,9 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
         .await
         .expect("send raw JSON message");
 
-    // Raw bytes that are not valid JSON: the simd_json parse fails, falling
-    // back to base64-encoding the bytes verbatim. This message has no
-    // `order_id` field, so it also exercises the generated-document-ID
-    // fallback, which previously had no live-server coverage either.
+    // Raw bytes that are not valid JSON: the JSON parse fails, falling back
+    // to base64-encoding the bytes verbatim. This message has no `order_id`
+    // field, so it also exercises the generated-document-ID fallback.
     let non_json_bytes: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF];
     let mut raw_binary_message = vec![
         IggyMessage::builder()

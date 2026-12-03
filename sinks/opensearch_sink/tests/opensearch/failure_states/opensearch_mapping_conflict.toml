@@ -18,11 +18,10 @@
 # Opens and indexes successfully, then receives a document that violates its
 # own explicit mapping (count is pinned to integer at index-creation time, so
 # the conflict is deterministic rather than dependent on dynamic-mapping
-# inference order). Asserts the real OpenSearch 400 mapper_parsing_exception
-# propagates as Error::PermanentHttpError and consume() returns Err, but the
-# connectors runtime discards that return value (see opensearch_sink_failures.rs
-# module doc), so the connector stays Running and keeps indexing later
-# messages; this failure is only visible in its own tracing output. Subscribes
+# inference order). The real OpenSearch 400 mapper_parsing_exception makes
+# consume() return Err, which at most once only raises the runtime's /stats
+# errors counter (see opensearch_sink_failures.rs module doc), so the
+# connector stays Running and keeps indexing later messages. Subscribes
 # to test_topic_2, distinct from the healthy sink's test_topic, so it never
 # receives the healthy sink's messages or vice versa.
 

@@ -41,8 +41,10 @@ const OPENSEARCH_HEALTH_ENDPOINT: &str = "/_cluster/health";
 // Fixed name + ReuseDirective::Always shares one container across nextest's
 // per-test processes, mirroring the Elasticsearch fixture: the first test
 // creates it, later test processes attach by name. Per-test isolation comes
-// from a unique index per fixture, not a fresh container.
-const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch";
+// from a unique index per fixture, not a fresh container. Reuse matches by
+// name, not image, so the name differs from the OpenSearch source fixture,
+// which runs another OpenSearch version.
+const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch-sink";
 
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
 pub const DEFAULT_TEST_TOPIC: &str = "test_topic";

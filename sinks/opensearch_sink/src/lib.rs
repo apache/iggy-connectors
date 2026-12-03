@@ -83,6 +83,7 @@ const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
 /// `_bulk` call with an `action_request_validation_exception` rather than the
 /// one item: a single oversized ID would cost every document in its chunk.
 const MAX_DOCUMENT_ID_BYTES: usize = 512;
+const MAX_ERROR_BODY_CHARS: usize = 512;
 const MAX_INDEX_NAME_BYTES: usize = 255;
 const FORBIDDEN_INDEX_NAME_CHARS: [char; 12] =
     ['\\', '/', '*', '?', '"', '<', '>', '|', ' ', ',', '#', ':'];
@@ -151,13 +152,43 @@ impl From<RefreshPolicy> for Refresh {
     }
 }
 
+// The runtime parses environment overrides into typed JSON, so a password of
+// digits arrives as a number. Rejecting it would fail parsing with an error
+// that quotes the value, and the SDK logs that error.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PasswordRepr {
+    Text(String),
+    Number(serde_json::Number),
+    Flag(bool),
+}
+
+impl From<PasswordRepr> for SecretString {
+    fn from(repr: PasswordRepr) -> Self {
+        match repr {
+            PasswordRepr::Text(text) => SecretString::from(text),
+            PasswordRepr::Number(number) => SecretString::from(number.to_string()),
+            PasswordRepr::Flag(flag) => SecretString::from(flag.to_string()),
+        }
+    }
+}
+
+fn deserialize_password<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PasswordRepr>::deserialize(deserializer)?.map(SecretString::from))
+}
+
 // No `Serialize`: nothing serializes this type, and `serde_secret::serialize_secret`
 // writes a `SecretString` credential in plaintext.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenSearchSinkConfig {
     pub url: String,
     pub index: String,
     pub username: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_password")]
     pub password: Option<SecretString>,
     pub document_id_field: Option<String>,
     pub create_index_if_not_exists: Option<bool>,
@@ -354,6 +385,27 @@ impl OpenSearchSink {
             )),
             _ => Ok(()),
         }
+    }
+
+    async fn connect(&mut self) -> Result<(), Error> {
+        self.validate_config()?;
+        let normalized_url = normalize_url(self.id, &self.config.url)?;
+        info!(
+            "Opening OpenSearch sink connector with ID: {} for URL: {}, index: {}",
+            self.id, normalized_url, self.config.index
+        );
+
+        let ca_certificate = self.load_ca_certificate().await?;
+        let client = self.create_client(&normalized_url, ca_certificate)?;
+        self.check_connectivity(&client).await?;
+        self.ensure_index_exists(&client).await?;
+        self.client = Some(client);
+
+        info!(
+            "Successfully opened OpenSearch sink connector with ID: {}",
+            self.id
+        );
+        Ok(())
     }
 
     /// Reads `tls_ca_cert_path` once at `open()`, so a wrong path or a file
@@ -1016,24 +1068,16 @@ impl OpenSearchSink {
 #[async_trait]
 impl Sink for OpenSearchSink {
     async fn open(&mut self) -> Result<(), Error> {
-        self.validate_config()?;
-        let normalized_url = normalize_url(self.id, &self.config.url)?;
-        info!(
-            "Opening OpenSearch sink connector with ID: {} for URL: {}, index: {}",
-            self.id, normalized_url, self.config.index
-        );
-
-        let ca_certificate = self.load_ca_certificate().await?;
-        let client = self.create_client(&normalized_url, ca_certificate)?;
-        self.check_connectivity(&client).await?;
-        self.ensure_index_exists(&client).await?;
-        self.client = Some(client);
-
-        info!(
-            "Successfully opened OpenSearch sink connector with ID: {}",
-            self.id
-        );
-        Ok(())
+        let result = self.connect().await;
+        if let Err(error) = &result {
+            // The runtime keeps only "Plugin initialization failed", so this
+            // line is the only place the cause is recorded.
+            error!(
+                "Failed to open OpenSearch sink connector with ID: {}: {error}",
+                self.id
+            );
+        }
+        result
     }
 
     async fn consume(
@@ -1724,6 +1768,19 @@ fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
     }
 }
 
+/// A response body for an error message, cut to `MAX_ERROR_BODY_CHARS`, so a
+/// proxy's HTML error page is not repeated whole in every retry warning.
+struct ErrorBody<'a>(&'a str);
+
+impl std::fmt::Display for ErrorBody<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+            Some((end, _)) => write!(f, "{}... ({} bytes in total)", &self.0[..end], self.0.len()),
+            None => f.write_str(self.0),
+        }
+    }
+}
+
 /// An error followed by each of its causes. A client error's own text names
 /// only the failed request, so its causes are what name a refused connection
 /// or a rejected certificate. A wrapper that prints its cause as its own text,
@@ -1761,7 +1818,10 @@ fn payload_too_large(documents: usize, bytes: usize) -> Error {
 }
 
 fn map_status_error(operation: &str, status: StatusCode, body: &str) -> Error {
-    let message = format!("OpenSearch {operation} failed with status {status}: {body}");
+    let message = format!(
+        "OpenSearch {operation} failed with status {status}: {}",
+        ErrorBody(body)
+    );
     if is_transient_status(status) {
         Error::HttpRequestFailed(message)
     } else {
@@ -2432,6 +2492,10 @@ mod tests {
             "orders#1",
             "orders:1",
             "orders 1",
+            "orders\\1",
+            "orders\"1",
+            "orders>1",
+            "orders|1",
             "<orders-{now/d}>",
             too_long.as_str(),
         ];
@@ -2981,7 +3045,17 @@ mod tests {
 
     #[test]
     fn given_metadata_field_as_document_id_field_should_fail_validation() {
-        for field in METADATA_FIELDS_INVALID_AS_DOCUMENT_ID {
+        let fields = [
+            "_index",
+            "_routing",
+            "_source",
+            "_seq_no",
+            "_version",
+            "_primary_term",
+            "_ignored",
+            "_field_names",
+        ];
+        for field in fields {
             let mut config = base_config();
             config.document_id_field = Some(field.to_string());
 
@@ -3063,6 +3137,26 @@ mod tests {
             .expect_err("oversized document ID should be rejected");
 
         assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    #[test]
+    fn given_document_id_field_at_the_byte_limit_should_be_accepted() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let longest = "x".repeat(MAX_DOCUMENT_ID_BYTES);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "order_id": longest.clone() }),
+                )),
+            )
+            .expect("a 512-byte document ID is within OpenSearch's limit");
+
+        assert_eq!(prepared.id, longest);
     }
 
     #[test]
@@ -3170,7 +3264,7 @@ mod tests {
     #[test]
     fn given_max_length_stream_and_topic_names_should_generate_id_within_byte_limit() {
         // iggy_common::MAX_NAME_LENGTH is 255; encoding two such names
-        // verbatim (as the pre-hash implementation did) would exceed
+        // verbatim would exceed
         // MAX_DOCUMENT_ID_BYTES once base64-expanded. Hashing keeps the ID a
         // constant length regardless of input length.
         let topic_metadata = TopicMetadata {
@@ -3425,7 +3519,7 @@ mod tests {
 
     #[test]
     fn given_bulk_response_without_items_should_be_rejected_as_unparsable() {
-        // Fails at deserialization now, one layer earlier than parse_bulk_response.
+        // Fails at deserialization, one layer before parse_bulk_response.
         assert!(serde_json::from_value::<BulkResponseBody>(json!({})).is_err());
     }
 
@@ -5088,6 +5182,79 @@ mod tests {
         assert_eq!(
             ErrorChain(&error).to_string(),
             "error sending request: connection refused"
+        );
+    }
+
+    fn parsed_config(value: Value) -> Result<OpenSearchSinkConfig, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    // The runtime turns an environment override of digits into a number, and a
+    // type error would quote the password in the SDK's parse-failure log.
+    #[test]
+    fn given_numeric_or_boolean_password_should_parse_as_text() {
+        for (raw, expected) in [(json!(123456), "123456"), (json!(true), "true")] {
+            let config = parsed_config(json!({
+                "url": "http://localhost:9200",
+                "index": "iggy",
+                "username": "admin",
+                "password": raw,
+            }))
+            .expect("a scalar password should parse");
+
+            assert_eq!(
+                config.password.expect("password set").expose_secret(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn given_unknown_config_key_should_fail_to_parse() {
+        let error = parsed_config(json!({
+            "url": "http://localhost:9200",
+            "index": "iggy",
+            "document_id": "order_id",
+        }))
+        .expect_err("a misspelled key should not be ignored");
+
+        assert!(error.to_string().contains("document_id"), "{error}");
+    }
+
+    #[test]
+    fn given_long_error_body_should_be_cut_with_its_full_size() {
+        let body = "x".repeat(MAX_ERROR_BODY_CHARS + 100);
+
+        let shown = ErrorBody(&body).to_string();
+
+        assert!(shown.starts_with(&"x".repeat(MAX_ERROR_BODY_CHARS)));
+        assert!(shown.ends_with(&format!("... ({} bytes in total)", body.len())));
+        assert_eq!(ErrorBody("short").to_string(), "short");
+    }
+
+    // The runtime records only "Plugin initialization failed", so the cause
+    // has to reach the sink's own log.
+    #[tokio::test]
+    async fn given_open_failure_should_log_the_cause() {
+        let mut config = base_config();
+        config.index = "Orders".to_string();
+        let mut sink = sink_with_config(config);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        sink.open()
+            .await
+            .expect_err("an invalid index should fail open()");
+
+        let errors = errors.lock().expect("error log lock");
+        assert!(
+            errors.iter().any(
+                |line| line.starts_with("Failed to open OpenSearch sink connector")
+                    && line.contains("must be lowercase")
+            ),
+            "{errors:?}"
         );
     }
 

@@ -11,7 +11,7 @@ url = "https://opensearch.example.com:9200"
 index = "iggy_messages"
 # username = "admin"
 # password = "..."
-# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # ignored for http://
+# tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"  # only used for https://
 # document_id_field = "order_id"
 create_index_if_not_exists = true
 include_metadata = true
@@ -26,9 +26,11 @@ max_open_retries = 5
 verbose_logging = false
 ```
 
-Text values other than `password` are trimmed, since spaces in a password
-can be real, and a blank optional value, `password` included, counts as
-unset.
+An unknown key fails config parsing, so a misspelled option is not silently
+ignored. The text options `url`, `index`, `username`, `document_id_field` and
+`tls_ca_cert_path` are trimmed, and a blank one counts as unset, as does a
+blank `password`, which is otherwise kept exactly as written. A blank
+duration or `refresh` is not unset: see those options.
 
 - `url`: OpenSearch base URL. A path is kept and used as the base every
   request is joined onto, so OpenSearch behind a reverse-proxy subpath
@@ -42,12 +44,15 @@ unset.
   `.` or `..`, no leading `_`, `-` or `+`, and none of
   `\ / * ? " < > | , # :` or a space. Wildcards, comma lists and date math
   expressions fail config validation, since `_bulk` rejects every document
-  sent to them.
+  sent to them. A data stream is not supported: it passes `open()`, but the
+  sink writes with the bulk `index` action, which data streams reject, so
+  every document fails.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
   set together, or neither, and setting only one fails config validation.
-  `password` is a `SecretString` and is never logged. AWS SigV4 (for
-  AWS-managed OpenSearch / OpenSearch Serverless) is not supported, only
-  basic auth.
+  `password` is a `SecretString` and is never logged. A number or boolean,
+  which an environment override of digits becomes, is taken as its text.
+  AWS SigV4 (for AWS-managed OpenSearch / OpenSearch Serverless) is not
+  supported, only basic auth.
 - `tls_ca_cert_path`: Optional path to a PEM file with one or more CA
   certificates to trust for an `https://` URL, in addition to the system's
   trusted CAs, for a cluster signed by a private CA. The hostname is still
@@ -111,7 +116,8 @@ unset.
   the same holds for `retry_delay` and `max_retry_delay`.
 - `refresh`: OpenSearch bulk `refresh` parameter: `"false"` (default),
   `"true"`, or `"wait_for"`. Booleans are accepted for `true` and `false`, so
-  an environment override such as `..._REFRESH=true` works. `"wait_for"`
+  an environment override such as `..._REFRESH=true` works. Any other value,
+  a blank one included, fails config parsing. `"wait_for"`
   blocks the bulk response until the write is visible to search, but only at
   the *next* scheduled OpenSearch refresh cycle (default interval ~1s), not
   immediately. Do not assume a fixed short delay is enough to observe a write
@@ -137,7 +143,9 @@ unset.
   existence check, and index creation. Defaults to `5`. Paced by the same
   `retry_delay` / `max_retry_delay` backoff bounds used for bulk requests. A
   permanent failure (for example a rejected index mapping) is not retried and
-  fails `open()` immediately.
+  fails `open()` immediately. Against an unreachable host, `open()` can block
+  for about 3 minutes with the defaults: 6 attempts of up to the 30s
+  `timeout`, plus backoff.
 - `verbose_logging`: Log per-batch receive and index counts at `info` instead
   of `debug`. Defaults to `false`.
 
@@ -174,7 +182,8 @@ Two kinds of record cannot be indexed at all and are dropped:
   (such as a MongoDB `{"$oid": "..."}`), empty, or over 512 bytes
 
 The rest of the batch is still indexed, and `consume()` then returns
-`InvalidRecordValue`, so the call counts as failed in the runtime's `/stats`
+`InvalidRecordValue`, or the bulk error when the bulk request of the same
+call fails too, so the call counts as failed in the runtime's `/stats`
 `errors`. The first drop is logged as a warning and later ones at `debug`,
 and the failed call's `error!` line lists every dropped offset (see [Delivery
 Semantics](#delivery-semantics)). At most once, the runtime has already
@@ -206,7 +215,9 @@ distinct messages, those messages will collapse into a single document.
 Operators choosing this field are responsible for its uniqueness. Within one
 batch the last message for an `_id` wins and earlier ones are not sent, so a
 per-item retry can never overwrite a newer copy with an older one. Superseded
-copies count neither as indexed nor as errors.
+copies count neither as indexed nor as errors. If the newest copy is then
+rejected permanently, the older copies are not written either, and skipping
+its offset at least once skips them too.
 
 OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
@@ -308,9 +319,9 @@ The sink supports both of the runtime's sink delivery guarantees (see the
 **A failure at `open()` time is visible in both modes.** A missing index with
 `create_index_if_not_exists = false`, a persistently unreachable cluster, and
 similar setup failures flip the connector to `ConnectorStatus::Error`,
-reported via the runtime's `/sinks` endpoint. When the open-time retries run
-out, its `last_error` reads `OpenSearch <operation> failed after <N> retries
-(<cause>)`.
+reported via the runtime's `/sinks` endpoint. That only says the plugin failed
+to initialize, so the sink logs the cause as an `error!` reading `Failed to
+open OpenSearch sink connector with ID: <id>: <cause>`.
 
 **At most once (the default), a failed batch is lost.** A failed `consume()`
 counts in `/stats` `errors`, but `ConnectorStatus` stays `Running`,
@@ -367,7 +378,9 @@ still failing once retries are exhausted is reported as a failed document for
 the batch, with the consequences described above for each delivery guarantee.
 
 **Counters.** The runtime's `/stats` `errors` rises once per failed call. The
-sink's own `documents_indexed` and `errors`, reported in its close-time log
-line, count documents and bulk operations, not distinct documents: a
-redelivered or replayed batch is indexed and counted again, so both grow with
-retries even though the document count in OpenSearch does not change.
+sink's own counters, reported in its close-time log line, count documents:
+`documents_indexed` the successful bulk index operations and `errors` the
+dropped or failed ones, leaving out those not attempted. They count bulk
+operations, not distinct documents, so a redelivered or replayed batch is
+indexed and counted again, and both grow with retries even though the
+document count in OpenSearch does not change.

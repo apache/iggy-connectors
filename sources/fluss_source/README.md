@@ -16,7 +16,7 @@ After five rejected batches in a row the source stops and needs a manual connect
 | `table_type` | no | `log` | Only `log` is accepted. See [Limitations](#limitations). |
 | `starting_offset` | no | `earliest` | `earliest`, `latest` (each bucket's tail, resolved at startup), or an explicit non-negative offset such as `128`. Applies to the first start only, while no offsets are saved. An explicit offset is used as is for every bucket, so it suits a table whose bucket offsets you know, such as one with a single bucket. Once offsets are saved, a bucket they do not hold was added to the table later, and the next start reads it from its beginning. |
 | `columns` | no | all columns | Columns written to each message, in this order. Must name at least one column, and no column twice. They are picked after the rows are read, so the server still sends every column: a projection pushed down to `fluss-rs` 1.0 fails on rows tiered to remote storage before a column was added. |
-| `poll_interval` | no | `1s` | Delay before each poll. A poll that follows a full `batch_size` read, or the short read right after one, starts at once, since more rows are likely waiting. After a failed poll the delay is at least `1s`, since the connector is polled again right after an error. |
+| `poll_interval` | no | `1s` | Delay before each poll. While rows are known to be waiting the next poll starts at once, see [Reading a backlog](#reading-a-backlog). After a failed poll the delay is at least `1s`, since the connector is polled again right after an error. Before the connector connects again the delay doubles with each request that got no answer, up to `5m`. |
 | `poll_timeout` | no | `5s` | How long a single server poll waits for records. It and `poll_interval` cannot both be zero. Must not exceed `1day`. |
 | `request_timeout` | no | `30s` | How long the cluster may take to answer. Opening fails after that long without an answer. While reading, the connector asks each bucket leader for its end offset once per `request_timeout`, and when that request gets no answer in time it reports an error and connects again from the last acknowledged offsets. Must be greater than 0 and must not exceed `1day`. |
 | `batch_size` | no | `500` | Maximum records returned per poll (`scanner.log.max-poll-records`). Must be greater than 0. |
@@ -27,6 +27,18 @@ After five rejected batches in a row the source stops and needs a manual connect
 | `verbose_logging` | no | `false` | Logs per-batch counts at info instead of debug. |
 
 A `poll_interval`, `poll_timeout` or `request_timeout` that cannot be parsed is replaced by its default, with a warning in the runtime log.
+
+### Reading a backlog
+
+The connector reads again without the `poll_interval` delay in three cases:
+
+- after a read of `batch_size` rows,
+- after the short read right behind such a read,
+- after a read that returned rows while a bucket is short of the end offset the cluster reported.
+
+The third case covers wide rows. `fluss-rs` fetches at most 1 MiB per bucket, which is fewer rows than the default `batch_size` once a row passes about 2 KiB, so a read of a backlog comes back short of a full batch.
+
+The end offsets come from the request the connector sends with the first poll and then once per `request_timeout`. Rows written after that request count from the next one on, so a table that grows faster than one fetch per `poll_interval` is caught up once per `request_timeout`. A read that returns no rows always waits `poll_interval`.
 
 ## Example
 
@@ -61,7 +73,8 @@ Bring up a local cluster with the [official Docker compose recipe](https://fluss
 | Apache Fluss type | JSON |
 | ----------------- | ---- |
 | `BOOLEAN` | boolean |
-| `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | number |
+| `TINYINT`, `SMALLINT`, `INT` | number |
+| `BIGINT` | number. A value beyond 2^53 loses precision in a consumer that reads JSON numbers as doubles, such as JavaScript |
 | `FLOAT`, `DOUBLE` | number, `null` when not finite |
 | `CHAR`, `STRING` | string |
 | `DECIMAL` | string without an exponent, to keep the full precision, `0.00000012` |
@@ -77,6 +90,8 @@ Temporal values keep every fractional digit the column holds, so the default `TI
 Rows are decoded with the table schema read when the connector starts. A row written before a column was added carries `null` for it, and a column added after startup stays out of the output until the connector restarts.
 
 Rows the cluster has already moved to remote storage are read from there, with the credentials the cluster hands out. The client reads remote storage on a local file system, S3 or OSS. Reading from a cluster that tiers to another store, such as HDFS, fails. The client downloads those segments into a `fluss-remote-logs*` directory under the system temp directory and removes it when the connector closes, so a runtime that is killed leaves the directory behind.
+
+A client that was replaced while a server stayed silent keeps its directory as well, see [Limitations](#limitations).
 
 Every message carries an `id` derived from its bucket and offset, so a consumer can spot a record replayed after an at-least-once redelivery (the Apache Iggy server does not deduplicate on it). The offset fills the low 64 bits, the bucket the next 32, and the top bit is always set, since a zero id would be replaced with a random one when the message is sent.
 
@@ -94,13 +109,15 @@ These are limits of this connector, not of the `fluss-rs` client.
 - **A stop right after starting from `latest` can miss rows.** The resolved start offsets stay in memory until the batch that carries them alone is acknowledged, which normally takes one poll. If the connector crashes or is stopped in that window, the next start resolves `latest` again and misses the rows written in between.
 - **A state file that cannot be written keeps that window open.** That batch carries no rows, so rejected rows cannot hold it back. A failed state save does: the runtime rejects the batch, and after five rejections in a row it stops the source with the start offsets still unsaved.
 - **An unreadable saved state stops the connector at startup.** Starting over from `starting_offset` could skip rows that were never delivered, `latest` above all, so the connector refuses to open until the saved state is removed (the `source_<key>.state` file under the runtime's state path with the default file storage).
-- **A saved state only fits the table it was read from.** The state records the table name and id, and the connector refuses to open over a state saved for another table, or for a table dropped and created again under the same name, until that state is removed. Table ids start over in every cluster, so a table with the same name and id on another cluster is not told apart.
+- **A saved state only fits the table it was read from.** The state records the table name, its id and when it was created. The connector refuses to open over a state saved for another table, for a table dropped and created again under the same name, or for a table of that name on another cluster, until that state is removed.
 - **The reason a start failed is only in the runtime log.** The runtime reports a failed start as a generic initialization error in `last_error`, so the connector logs the cause at error level.
 - **A cluster outage does not show in the connector status.** While the servers refuse connections, the `fluss-rs` client retries inside each poll and returns no rows, so the source stays `running` and counts no error. Only warnings in the runtime log show the outage. Reading resumes from the same offsets once the cluster is back.
 - **A server that stops answering is noticed only after `request_timeout`.** `fluss-rs` 1.0 puts no deadline on a request, so a connection that stays open without answering would leave the scanner waiting on it. The check runs between polls, so it can take `poll_timeout` plus `poll_interval` plus twice `request_timeout` until the connector reports an error and connects again from the last acknowledged offsets.
+- **The wait before connecting again grows.** It is `poll_interval` or at least `1s` at first, then twice as long after each further request without an answer, up to `5m`. An answer from the cluster starts that over. After a long silence the connector can therefore lag the cluster's return by up to `5m`.
 - **Connecting again keeps what the connector opened with.** The new client reads the same table with the same columns. If the table was dropped and created again, or one of those columns was dropped, renamed or changed type, polls fail without connecting until the connector is restarted.
-- **A replaced client keeps its connections open.** `fluss-rs` 1.0 does not close the connections of a client that still waits for an answer on them, so they stay open until the server closes them or the runtime stops. A server that stays silent for hours adds a few sockets with each reconnect.
-- **An offset outside a bucket's range is not reset.** If a configured offset, or one restored from state after retention removed it, falls outside what the bucket still holds, polls keep failing until the offset is changed. The connector does not move to the earliest or latest offset on its own.
+- **A replaced client is not released while its server stays silent.** `fluss-rs` 1.0 neither cancels the fetch requests of a dropped client nor puts a deadline on them. The client stays in memory with its connections, its buffered fetch responses (up to about 1 MiB per bucket) and its `fluss-remote-logs*` directory, until the server closes them or the runtime stops. The growing wait holds that to one client per `5m` in a long silence. All connectors of the runtime share its file descriptors.
+- **An offset outside a bucket's range is not reset.** A `starting_offset`, or an offset restored from the state after retention removed its rows, can fall outside what a bucket still holds. Polls then fail once per `poll_interval`, at most once a second, and each error names the bucket, its offset and the offsets it holds. Buckets in range keep delivering. The status stays `running`, so only the runtime log shows it.
+- **No setting changes a saved offset.** The connector does not move to the earliest or latest offset on its own. To get past an offset out of range, stop the connector, remove the saved state if one was written, and start again with a `starting_offset` that the table holds. Every bucket then starts from it: `earliest` sends again what was already delivered, and `latest` skips what was not read yet.
 
 ## Build and test
 

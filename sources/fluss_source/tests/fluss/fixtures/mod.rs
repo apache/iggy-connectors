@@ -19,13 +19,13 @@ mod container;
 mod source;
 
 pub use source::{
-    FlussSourceAllTypesFixture, FlussSourceBucketsFixture, FlussSourceExplicitOffsetFixture,
-    FlussSourceFixture, FlussSourceLatestFixture, FlussSourceMissingTableFixture,
-    FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
+    FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
+    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceLatestFixture,
+    FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
     FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
     FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,
     FlussSourceReservedColumnFixture, FlussSourceSaslFixture, FlussSourceSilentBootstrapFixture,
     FlussSourceSilentConnectionFixture, FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture,
     FlussSourceTieredProjectionFixture, FlussSourceUnconvertibleRowFixture,
-    FlussSourceUnreachableFixture, FlussSourceWrongPasswordFixture,
+    FlussSourceUnreachableFixture, FlussSourceWideRowsFixture, FlussSourceWrongPasswordFixture,
 };

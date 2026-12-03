@@ -17,15 +17,15 @@
 
 use super::{API_KEY, POLL_ATTEMPTS, POLL_INTERVAL_MS, SOURCE_KEY, STATE_FILE, TEST_ROW_COUNT};
 use crate::fixtures::{
-    FlussSourceAllTypesFixture, FlussSourceBucketsFixture, FlussSourceExplicitOffsetFixture,
-    FlussSourceFixture, FlussSourceLatestFixture, FlussSourceMissingTableFixture,
-    FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
+    FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
+    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceLatestFixture,
+    FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
     FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
     FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,
     FlussSourceReservedColumnFixture, FlussSourceSaslFixture, FlussSourceSilentBootstrapFixture,
     FlussSourceSilentConnectionFixture, FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture,
     FlussSourceTieredProjectionFixture, FlussSourceUnconvertibleRowFixture,
-    FlussSourceUnreachableFixture, FlussSourceWrongPasswordFixture,
+    FlussSourceUnreachableFixture, FlussSourceWideRowsFixture, FlussSourceWrongPasswordFixture,
 };
 use iggy::prelude::IggyClient;
 use iggy_common::MessageClient;
@@ -55,6 +55,9 @@ const UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(90);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Far below the time the same rows take when every full batch waits `poll_interval`.
 const FULL_BATCHES_TIMEOUT: Duration = Duration::from_secs(40);
+/// The rows take at least four reads, so with a pause before each they need 20 seconds.
+const WIDE_ROWS_TIMEOUT: Duration = Duration::from_secs(12);
+const WIDE_ROWS_BATCH_SIZE: usize = 500;
 const OUTAGE_TIMEOUT: Duration = Duration::from_secs(60);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(90);
 const CRASH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -74,6 +77,9 @@ const STATE_SAVE_FAILURE: &str = "Failed to save state for source connector";
 const NACK_LIMIT: &str = "consecutive NACK limit reached";
 const NO_ANSWER: &str = "Apache Fluss did not answer";
 const CONNECTED_AGAIN: &str = "connected again";
+const FIRST_RECONNECT_PAUSE: &str = "so the connector connects again in 1s";
+const PRODUCED: &str = " produced ";
+const PRODUCED_END: &str = " messages from table";
 const OTHER_TABLE: &str = "the saved state was read from table";
 const EARLIEST_OFFSET: i64 = -2;
 
@@ -106,6 +112,7 @@ struct SavedTable {
     database: String,
     table: String,
     table_id: i64,
+    created_time: i64,
 }
 
 /// An Apache Iggy message reduced to what the tests check.
@@ -356,9 +363,13 @@ async fn given_table_created_again_under_the_same_name_when_runtime_restarts_sho
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_source_status(&Client::new(), &runtime.http_url(), ConnectorStatus::Error).await;
     let (stdout, _) = runtime.collect_logs();
+    assert!(
+        saved_table.created_time > 0,
+        "The saved state should hold when the table was created"
+    );
     let saved_name = format!(
-        "the saved state was read from table '{}.{}' (id {})",
-        saved_table.database, saved_table.table, saved_table.table_id
+        "the saved state was read from table '{}.{}' (id {}, created at {})",
+        saved_table.database, saved_table.table, saved_table.table_id, saved_table.created_time
     );
     assert!(
         stdout.contains(&saved_name),
@@ -801,9 +812,18 @@ async fn given_numeric_starting_offset_should_start_at_that_row(
 )]
 async fn given_starting_offset_past_the_end_should_keep_failing_at_a_bounded_rate(
     harness: &TestHarness,
-    _fixture: FlussSourceOffsetPastTheEndFixture,
+    fixture: FlussSourceOffsetPastTheEndFixture,
 ) {
     wait_for_runtime_log(harness, POLL_FAILURE, OUTAGE_TIMEOUT).await;
+    let bucket = format!(
+        "Out of range: bucket 0 at offset {} (it holds 0 to {})",
+        fixture.start_offset(),
+        fixture.next_offset(0).await.expect("Failed to read offset")
+    );
+    assert!(
+        runtime_log(harness).contains(&bucket),
+        "The failed poll should say `{bucket}`"
+    );
 
     let failures_before = runtime_log(harness).matches(POLL_FAILURE).count();
     sleep(FAILED_POLL_WINDOW).await;
@@ -819,6 +839,100 @@ async fn given_starting_offset_past_the_end_should_keep_failing_at_a_bounded_rat
     assert!(
         poll_once(&client, DRAIN_BATCH).await.is_empty(),
         "No row should be delivered from an offset the table does not hold"
+    );
+}
+
+/// One bucket holds every row and the other none, and the source starts at an offset that only
+/// the first one has. Every fetch of the empty bucket fails its poll, and the rows of the other
+/// bucket still have to arrive, each once, for as long as that goes on.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_bucket_out_of_range_beside_a_healthy_one_should_name_it_and_deliver_the_other(
+    harness: &TestHarness,
+    fixture: FlussSourceBucketOutOfRangeFixture,
+) {
+    let start = fixture.start_offset();
+    let existing = fixture.existing_payloads();
+    let mut end_offsets = HashMap::new();
+    for bucket in 0..fixture.bucket_count() {
+        let end = fixture
+            .next_offset(bucket)
+            .await
+            .expect("Failed to read offset");
+        end_offsets.insert(bucket, end);
+    }
+    let healthy = (0..fixture.bucket_count())
+        .find(|bucket| end_offsets[bucket] == existing.len() as i64)
+        .expect("One bucket should hold every row");
+    let out_of_range = (0..fixture.bucket_count())
+        .find(|bucket| *bucket != healthy)
+        .expect("The table should have a second bucket");
+    assert_eq!(
+        end_offsets[&out_of_range], 0,
+        "The other bucket should be empty"
+    );
+
+    let client = harness.root_client().await.unwrap();
+    let received =
+        drain_records_and_settle(&client, existing.len() - start, DELIVERY_TIMEOUT).await;
+    assert_bucket_delivered_once(&received, healthy, start, &existing[start..]);
+    let named = format!("Out of range: bucket {out_of_range} at offset {start} (it holds 0 to 0)");
+    wait_for_runtime_log(harness, &named, OUTAGE_TIMEOUT).await;
+
+    // The polls have been failing for a while by now.
+    let later = numbered_payloads("while-failing", BUCKETED_ROW_COUNT);
+    fixture
+        .append_rows_to_the_same_bucket(&later)
+        .await
+        .expect("Failed to append rows");
+    let received = drain_records_and_settle(&client, later.len(), DELIVERY_TIMEOUT).await;
+    assert_bucket_delivered_once(&received, healthy, existing.len(), &later);
+    let saved = wait_for_saved_offset(
+        &state_path(harness),
+        healthy,
+        (existing.len() + later.len()) as i64,
+    )
+    .await;
+    assert_eq!(
+        saved.bucket_offsets.get(&out_of_range),
+        Some(&(start as i64)),
+        "The bucket out of range should keep its offset"
+    );
+}
+
+/// A fetch holds at most 1 MiB of a bucket, which is far fewer of these rows than a batch. A
+/// read that is short of a full batch must not be taken for the end of the backlog.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_backlog_of_wide_rows_should_deliver_it_without_waiting_between_reads(
+    harness: &TestHarness,
+    fixture: FlussSourceWideRowsFixture,
+) {
+    let payloads = fixture.payloads();
+
+    let client = harness.root_client().await.unwrap();
+    let received = drain_records_and_settle(&client, payloads.len(), WIDE_ROWS_TIMEOUT).await;
+
+    assert!(
+        received.len() >= payloads.len(),
+        "Only {} of {} rows arrived within {WIDE_ROWS_TIMEOUT:?}, as if the source waited \
+         poll_interval after each read",
+        received.len(),
+        payloads.len()
+    );
+    assert_bucket_delivered_once(&received, 0, 0, payloads);
+    let batches = produced_batches(harness);
+    assert!(
+        batches.len() >= 4
+            && batches
+                .iter()
+                .all(|produced| *produced < WIDE_ROWS_BATCH_SIZE),
+        "The rows should take several reads that each stay short of a full batch, or this \
+         test does not cover wide rows. Batches: {batches:?}"
     );
 }
 
@@ -982,6 +1096,24 @@ async fn given_connections_that_go_silent_should_connect_again_and_deliver_every
     assert!(
         fixture.source_connections() > connections_before,
         "The rows should arrive on new connections"
+    );
+
+    // The cluster answered the new client, so the next silence starts over at the first pause.
+    let first_pauses = runtime_log(harness).matches(FIRST_RECONNECT_PAUSE).count();
+    assert!(first_pauses > 0, "The source should say when it connects");
+    wait_for_saved_offset(&state_path(harness), 0, 2 * TEST_ROW_COUNT as i64).await;
+    fixture.silence_source_connections();
+    let third_payloads = numbered_payloads("after-second-silence", TEST_ROW_COUNT);
+    fixture
+        .append_rows(&third_payloads)
+        .await
+        .expect("Failed to append rows");
+    let received = drain_records_and_settle(&client, third_payloads.len(), RECOVERY_TIMEOUT).await;
+    assert_each_row_once(&received, &third_payloads);
+    let pauses_after = runtime_log(harness).matches(FIRST_RECONNECT_PAUSE).count();
+    assert!(
+        pauses_after > first_pauses,
+        "The second silence should start at the first pause again, saw it {pauses_after} time(s)"
     );
     let api_url = harness
         .connectors_runtime()
@@ -1456,6 +1588,44 @@ fn assert_each_row_once(received: &[FlussRecord], payloads: &[String]) {
         payloads.len()
     );
     assert_message_ids(received);
+}
+
+/// The rows of one bucket from `first_offset` on, each once and in place, and no other row.
+fn assert_bucket_delivered_once(
+    received: &[FlussRecord],
+    bucket: i32,
+    first_offset: usize,
+    payloads: &[String],
+) {
+    assert_each_row_once(received, payloads);
+    let delivered = offsets_by_bucket(received);
+    let last_offset = first_offset + payloads.len();
+    assert_eq!(
+        delivered,
+        HashMap::from([(
+            bucket,
+            (first_offset as i64..last_offset as i64).collect::<Vec<_>>()
+        )]),
+        "Bucket {bucket} alone should deliver the offsets {first_offset} to {last_offset}"
+    );
+    for record in received {
+        assert_eq!(
+            record.payload,
+            payloads[record.offset as usize - first_offset]
+        );
+    }
+}
+
+/// How many messages each batch held, from the lines verbose logging writes.
+fn produced_batches(harness: &TestHarness) -> Vec<usize> {
+    runtime_log(harness)
+        .lines()
+        .filter_map(|line| {
+            let (_, produced) = line.split_once(PRODUCED)?;
+            let (count, _) = produced.split_once(PRODUCED_END)?;
+            count.parse().ok()
+        })
+        .collect()
 }
 
 /// The offsets each bucket delivered, in ascending order.

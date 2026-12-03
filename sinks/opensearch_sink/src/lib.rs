@@ -698,10 +698,12 @@ impl OpenSearchSink {
                 ("text".to_string(), Value::String(text)),
                 ("data_type".to_string(), Value::String("text".to_string())),
             ]),
-            _ => {
+            // The payload's own type, since a transform can change it from
+            // the stream schema. Not its `Display`, which prints the content.
+            other => {
                 return Err(Error::InvalidRecordValue(format!(
                     "Unsupported payload format for OpenSearch sink: {}",
-                    messages_metadata.schema
+                    other.schema()
                 )));
             }
         };
@@ -1585,7 +1587,7 @@ fn parse_bulk_response(
                 .as_ref()
                 .and_then(|error| error.reason.as_deref())
                 .unwrap_or("unknown error");
-            format!("status {status}: {reason}")
+            format!("status {status}: {}", ErrorBody(reason))
         };
 
         // A 2xx status reaching here always means `error` was present (the
@@ -1796,8 +1798,9 @@ fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
     }
 }
 
-/// A response body for an error message, cut to `MAX_ERROR_BODY_CHARS`, so a
-/// proxy's HTML error page is not repeated whole in every retry warning.
+/// A response body or item reason for an error message, cut to
+/// `MAX_ERROR_BODY_CHARS`, so a proxy's HTML error page or a long field-value
+/// preview is not repeated whole in every retry warning.
 struct ErrorBody<'a>(&'a str);
 
 impl std::fmt::Display for ErrorBody<'_> {
@@ -2620,6 +2623,16 @@ mod tests {
         assert_eq!(prepared.document()["iggy_partition"], 7);
         assert_eq!(prepared.document()["iggy_checksum"], "12");
         assert_eq!(prepared.document()["iggy_message_id"], "42");
+        assert_eq!(prepared.document()["iggy_timestamp"], 13);
+        assert_eq!(prepared.document()["iggy_origin_timestamp"], 14);
+        // Milliseconds of the current time, not micro- or nanoseconds.
+        let ingested_at = prepared.document()["iggy_ingested_at"]
+            .as_i64()
+            .expect("iggy_ingested_at is a number");
+        assert!(
+            (1_600_000_000_000..10_000_000_000_000).contains(&ingested_at),
+            "{ingested_at}"
+        );
     }
 
     #[test]
@@ -4080,6 +4093,42 @@ mod tests {
         assert!(line.contains("not attempted: 1"), "{line}");
     }
 
+    // A call that fails after indexing some documents still counts those as
+    // indexed.
+    #[tokio::test]
+    async fn given_partly_rejected_batch_should_count_its_indexed_documents() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = [1, 2]
+            .into_iter()
+            .map(|offset| ConsumedMessage {
+                offset,
+                ..message(Payload::Text("hello".to_string()))
+            })
+            .collect();
+        sink.consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect_err("the rejected document should fail the call");
+
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn given_only_invalid_records_should_skip_bulk_and_return_invalid_record() {
         let server = MockServer::start().await;
@@ -5457,6 +5506,45 @@ mod tests {
         assert_eq!(attempt.permanent, [0]);
     }
 
+    // A transform can turn a `json` stream's payload into a FlatBuffer, so the
+    // error has to name what arrived, not the stream schema.
+    #[test]
+    fn given_unsupported_payload_on_json_stream_should_name_the_payload_type() {
+        let sink = sink_with_config(base_config());
+
+        let Err(Error::InvalidRecordValue(message)) = sink.prepare_document(
+            &topic_metadata(),
+            &messages_metadata(),
+            message(Payload::FlatBuffer(vec![1, 2, 3])),
+        ) else {
+            panic!("a FlatBuffer payload should be rejected as invalid");
+        };
+
+        assert!(
+            message.ends_with(&format!(": {}", Schema::FlatBuffer)),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn given_long_item_reason_should_be_cut_like_a_body() {
+        let reason = "x".repeat(MAX_ERROR_BODY_CHARS + 100);
+        let response = json!({
+            "errors": true,
+            "items": [{ "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": reason } } }]
+        });
+
+        let attempt = parsed(&response, 1).expect("well-formed response");
+        let failure = attempt
+            .first_permanent_failure
+            .expect("the rejected item has a reason");
+
+        assert!(
+            failure.ends_with(&format!("... ({} bytes in total)", reason.len())),
+            "{failure}"
+        );
+    }
+
     #[test]
     fn given_offsets_should_display_consecutive_runs_as_ranges() {
         let cases: [(&[u64], &str); 5] = [
@@ -5633,6 +5721,39 @@ mod tests {
         sink.create_index(&client)
             .await
             .expect("another instance winning the create race should not fail open()");
+    }
+
+    // Only an index that already exists may be treated as created. A rejected
+    // mapping must fail open(), or the first bulk request would create the
+    // index with dynamic mapping and without the header templates.
+    #[tokio::test]
+    async fn given_rejected_index_mapping_should_fail_index_creation() {
+        let server = MockServer::start().await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        Mock::given(method("PUT"))
+            .and(path(format!("/{}", sink.config.index)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "type": "mapper_parsing_exception",
+                    "reason": "unknown parameter [typo]"
+                },
+                "status": 400
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .create_index(&client)
+            .await
+            .expect_err("a rejected mapping should fail index creation");
+
+        assert!(
+            matches!(error, Error::PermanentHttpError(_)),
+            "a rejected mapping is permanent: {error:?}"
+        );
     }
 
     #[test]

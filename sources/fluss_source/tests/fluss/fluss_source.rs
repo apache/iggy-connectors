@@ -1939,7 +1939,7 @@ async fn wait_for_runtime_log(harness: &TestHarness, line: &str, limit: Duration
 }
 
 /// The source failed to open. The runtime reports that as a generic initialization error, so
-/// the reason is looked up in the log the connector writes.
+/// the reason is looked up in the log, where the SDK writes it.
 async fn assert_fails_to_start(harness: &TestHarness, reason: &str, limit: Duration) {
     let api_url = harness
         .connectors_runtime()
@@ -1956,7 +1956,7 @@ async fn assert_fails_to_start(harness: &TestHarness, reason: &str, limit: Durat
     );
     let log = runtime_log(harness);
     assert!(
-        log.contains("Failed to open Apache Fluss source") && log.contains(reason),
+        log.contains("Failed to open source connector with ID") && log.contains(reason),
         "The source should log why it failed to open, expected `{reason}`"
     );
 }

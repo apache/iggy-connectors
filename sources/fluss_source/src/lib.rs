@@ -1117,20 +1117,11 @@ impl Source for FlussSource {
         // Without the limit a server that accepts the connection and never answers would keep
         // `open()`, and with it the start of the whole runtime, waiting forever.
         let limit = self.request_timeout;
-        let opened = timeout(limit, self.open_inner()).await.unwrap_or_else(|_| {
+        timeout(limit, self.open_inner()).await.unwrap_or_else(|_| {
             Err(Error::Connection(format!(
                 "Apache Fluss did not answer within {limit:?}"
             )))
-        });
-        // The SDK reports only whether `open` failed and the runtime records a generic
-        // "Plugin initialization failed", so the reason reaches the operator through this log.
-        if let Err(error) = &opened {
-            error!(
-                "Failed to open {CONNECTOR_NAME} connector with ID: {}: {error}",
-                self.id
-            );
-        }
-        opened
+        })
     }
 
     async fn poll(&self) -> Result<ProducedMessages, Error> {

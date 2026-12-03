@@ -20,7 +20,7 @@ mod mapping;
 use async_trait::async_trait;
 use fluss::client::{EARLIEST_OFFSET, FlussConnection, LogScanner};
 use fluss::config::Config;
-use fluss::metadata::{DataField, RowType, TablePath};
+use fluss::metadata::{DataField, RowType, TableInfo, TablePath};
 use fluss::record::ScanRecords;
 use fluss::row::InternalRow;
 use fluss::rpc::message::OffsetSpec;
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
@@ -49,6 +49,9 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// together. Both additions panic on overflow, which this cap keeps out of reach.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const MIN_PAUSE_AFTER_FAILED_POLL: Duration = Duration::from_secs(1);
+/// The pause before connecting again doubles up to this. Every client replaced while a server
+/// stays silent is kept in memory by fluss-rs 1.0, so the attempts have to thin out.
+const MAX_PAUSE_BEFORE_RECONNECT: Duration = Duration::from_secs(5 * 60);
 const LOG_TABLE_TYPE: &str = "log";
 const JSON_PAYLOAD_FORMAT: &str = "json";
 const METADATA_BUCKET: &str = "_fluss_bucket";
@@ -108,21 +111,24 @@ struct State {
 }
 
 /// Offsets only mean something for the table they were read from. A table dropped and created
-/// again under the same name gets a new id, while ids start over in every cluster, so the name
-/// and the id are kept together.
+/// again under the same name gets a new id. Ids start over in every cluster, so a table of that
+/// name on another cluster can have the same id, and its creation time tells the two apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TableIdentity {
     database: String,
     table: String,
     table_id: i64,
+    /// Milliseconds since the Unix epoch, as the cluster reports them.
+    created_time: i64,
 }
 
 impl TableIdentity {
-    fn new(table_path: &TablePath, table_id: i64) -> Self {
+    fn new(table_path: &TablePath, table_info: &TableInfo) -> Self {
         Self {
             database: table_path.database().to_owned(),
             table: table_path.table().to_owned(),
-            table_id,
+            table_id: table_info.get_table_id(),
+            created_time: table_info.get_created_time(),
         }
     }
 }
@@ -131,19 +137,77 @@ impl std::fmt::Display for TableIdentity {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "'{}.{}' (id {})",
-            self.database, self.table, self.table_id
+            "'{}.{}' (id {}, created at {})",
+            self.database, self.table, self.table_id, self.created_time
         )
     }
 }
 
-/// The scanner and the connection it reads through. The connection is kept for the check that
-/// the cluster still answers.
-struct Reader {
+/// What the connector asks of an open table. The cluster answers in production. The unit tests
+/// put a scripted table behind it, since a real scanner cannot be made to fail after it moved
+/// past rows or to stop answering.
+#[async_trait]
+trait TableClient: Send + Sync {
+    async fn poll(&self, timeout: Duration) -> fluss::error::Result<ScanRecords>;
+
+    /// Points the scanner at these offsets.
+    async fn seek(&self, offsets: &HashMap<i32, i64>) -> fluss::error::Result<()>;
+
+    async fn list_offsets(
+        &self,
+        buckets: &[i32],
+        offset_spec: OffsetSpec,
+    ) -> fluss::error::Result<HashMap<i32, i64>>;
+}
+
+/// The scanner and the connection it reads through. The connection is kept for the offset
+/// requests.
+struct ClusterTable {
     connection: FlussConnection,
     scanner: LogScanner,
-    /// When the cluster last answered that check, or when the reader was made.
-    checked_at: Instant,
+    table_path: TablePath,
+}
+
+#[async_trait]
+impl TableClient for ClusterTable {
+    async fn poll(&self, timeout: Duration) -> fluss::error::Result<ScanRecords> {
+        self.scanner.poll(timeout).await
+    }
+
+    async fn seek(&self, offsets: &HashMap<i32, i64>) -> fluss::error::Result<()> {
+        self.scanner.subscribe_buckets(offsets).await
+    }
+
+    async fn list_offsets(
+        &self,
+        buckets: &[i32],
+        offset_spec: OffsetSpec,
+    ) -> fluss::error::Result<HashMap<i32, i64>> {
+        self.connection
+            .get_admin()?
+            .list_offsets(&self.table_path, buckets, offset_spec)
+            .await
+    }
+}
+
+struct Reader {
+    client: Box<dyn TableClient>,
+    /// When the cluster last answered the check that it still does. `None` before the first
+    /// check, which the first poll of a reader therefore makes.
+    checked_at: Option<Instant>,
+    /// The end offset of each bucket at that check. A bucket only grows, so a reader that is
+    /// short of one has rows waiting, however old the check is.
+    end_offsets: HashMap<i32, i64>,
+}
+
+impl Reader {
+    fn new(client: impl TableClient + 'static) -> Self {
+        Self {
+            client: Box::new(client),
+            checked_at: None,
+            end_offsets: HashMap::new(),
+        }
+    }
 }
 
 /// A batch handed to the runtime and not acknowledged yet, kept with the records it was built
@@ -248,6 +312,9 @@ pub struct FlussSource {
     /// up: the scanner keeps waiting on it and every poll comes back empty. The next poll drops
     /// the client and connects again at the committed offsets.
     connection_lost: AtomicBool,
+    /// How many requests in a row got no answer. The pause before connecting again grows with
+    /// it, and an answer from the cluster clears it.
+    unanswered: AtomicU32,
     /// Why the table can no longer be read by a client made after `open()`. No retry clears it,
     /// so once set every poll returns it without connecting.
     refusal: OnceLock<String>,
@@ -342,6 +409,7 @@ impl FlussSource {
             replay: Mutex::new(None),
             rewind_required: AtomicBool::new(false),
             connection_lost: AtomicBool::new(false),
+            unanswered: AtomicU32::new(0),
             refusal: OnceLock::new(),
             full_batch_read: AtomicBool::new(false),
             backlog_likely: AtomicBool::new(false),
@@ -354,14 +422,18 @@ impl FlussSource {
     /// that repeats, such as an offset out of range or a cluster that cannot be reached again,
     /// would be retried at network speed.
     ///
+    /// Before connecting again the pause doubles with every request in a row that got no
+    /// answer, up to [`MAX_PAUSE_BEFORE_RECONNECT`].
+    ///
     /// While more rows are likely waiting it reads again at once, since waiting `poll_interval`
     /// there would cap the source at one fetch response per interval. An idle table still waits
     /// on the server for up to `poll_timeout`.
     fn pause_before_poll(&self) -> Duration {
-        if self.rewind_required.load(Ordering::Acquire)
-            || self.connection_lost.load(Ordering::Acquire)
-        {
-            self.poll_interval.max(MIN_PAUSE_AFTER_FAILED_POLL)
+        let after_failure = self.poll_interval.max(MIN_PAUSE_AFTER_FAILED_POLL);
+        if self.connection_lost.load(Ordering::Acquire) {
+            pause_before_reconnect(after_failure, self.unanswered.load(Ordering::Acquire))
+        } else if self.rewind_required.load(Ordering::Acquire) {
+            after_failure
         } else if self.backlog_likely.load(Ordering::Acquire) {
             Duration::ZERO
         } else {
@@ -369,15 +441,20 @@ impl FlussSource {
         }
     }
 
-    /// Records how many rows the scanner returned. A full batch means more rows are buffered.
-    /// So does a short batch right after a full one: the client asks the server for the next
-    /// rows only once a response is read out, so the tail of a response comes back short while
-    /// the next response is already on its way.
-    fn note_read(&self, count: usize) {
+    /// Records what the scanner returned. More rows are waiting after a full batch, since the
+    /// rest of the response is still buffered. They also are after a read that returned rows
+    /// and either follows a full batch or leaves a bucket short of its known end. The first is
+    /// the tail of a response, read while the next response is already on its way. The second
+    /// is what a backlog of wide rows looks like: the client fetches at most 1 MiB per bucket,
+    /// which is fewer rows than a full batch once a row passes about 2 KiB at the default
+    /// `batch_size`. A read without rows always pauses, so nothing here can turn into a loop.
+    fn note_read(&self, count: usize, behind_known_end: bool) {
         let full = count >= self.max_poll_records;
         let after_full = self.full_batch_read.swap(full, Ordering::AcqRel);
-        self.backlog_likely
-            .store(full || (after_full && count > 0), Ordering::Release);
+        self.backlog_likely.store(
+            full || (count > 0 && (after_full || behind_known_end)),
+            Ordering::Release,
+        );
     }
 
     /// Keeps a refusal that no retry can clear, so later polls do not connect to find it again.
@@ -561,7 +638,7 @@ impl FlussSource {
     ) -> Result<(Vec<ProducedMessage>, Option<ConnectorState>), Error> {
         let buckets = records.records_by_buckets();
         let mut messages = Vec::with_capacity(records.count());
-        let mut polled_offsets = HashMap::with_capacity(buckets.len());
+        let polled_offsets = next_offsets(&records);
         let mut skipped = 0;
         // Rows of one table come out at about the same size, so each payload starts at the size
         // of the one before it instead of growing from serde_json's 128 bytes.
@@ -590,9 +667,6 @@ impl FlussSource {
                         );
                     }
                 }
-            }
-            if let Some(last) = bucket_records.last() {
-                polled_offsets.insert(bucket_id, last.offset() + 1);
             }
         }
 
@@ -682,11 +756,12 @@ impl FlussSource {
     }
 
     /// Reads the next records, first connecting again if the cluster stopped answering, and
-    /// pointing the scanner back at the committed offsets if its last poll failed. A failed poll
-    /// can drop records it already collected, either when a later fetch in the same poll fails
-    /// or when sending the next fetches fails. The rewind is safe in both cases: the scanner
-    /// never fetches a bucket that still has buffered records, and sends nothing between
-    /// collecting them and failing, so no fetch is in flight for those buckets.
+    /// pointing the scanner back at the committed offsets if its last poll failed. In fluss-rs
+    /// 1.0 a poll that collected records sends the next fetches before it returns, and when
+    /// that fails the poll fails and the records are gone, with the scanner already past them.
+    /// The rewind is safe there: the scanner never fetches a bucket that still has buffered
+    /// records, and sends nothing between collecting them and failing, so no fetch is in flight
+    /// for those buckets.
     async fn read(&self) -> Result<ScanRecords, Error> {
         if let Some(refusal) = self.refusal.get() {
             return Err(Error::InitError(refusal.clone()));
@@ -725,7 +800,7 @@ impl FlussSource {
             self.answered(
                 "the rewind of its scanner",
                 self.request_timeout,
-                reader.scanner.subscribe_buckets(&committed),
+                reader.client.seek(&committed),
             )
             .await?
             .map_err(|error| {
@@ -743,16 +818,34 @@ impl FlussSource {
         }
 
         // An idle table answers after `poll_timeout`, so the limit starts where that ends.
-        self.answered(
-            "a poll",
-            self.poll_timeout + self.request_timeout,
-            reader.scanner.poll(self.poll_timeout),
-        )
-        .await?
-        .map_err(|error| {
-            self.rewind_required.store(true, Ordering::Release);
-            Error::Connection(format!("failed to poll Apache Fluss: {error}"))
-        })
+        let polled = self
+            .answered(
+                "a poll",
+                self.poll_timeout + self.request_timeout,
+                reader.client.poll(self.poll_timeout),
+            )
+            .await?;
+        match polled {
+            Ok(records) => {
+                let behind_known_end = {
+                    let state = self.state.lock().await;
+                    is_behind(
+                        &reader.end_offsets,
+                        &state.bucket_offsets,
+                        &next_offsets(&records),
+                    )
+                };
+                self.note_read(records.count(), behind_known_end);
+                Ok(records)
+            }
+            Err(error) => {
+                self.rewind_required.store(true, Ordering::Release);
+                let out_of_range = self.buckets_out_of_range(reader).await;
+                Err(Error::Connection(format!(
+                    "failed to poll Apache Fluss: {error}{out_of_range}"
+                )))
+            }
+        }
     }
 
     /// Waits for `call` up to `limit`. Past it the cluster counts as lost, and the next poll
@@ -765,9 +858,11 @@ impl FlussSource {
     ) -> Result<T, Error> {
         timeout(limit, call).await.map_err(|_| {
             self.connection_lost.store(true, Ordering::Release);
+            self.unanswered.fetch_add(1, Ordering::AcqRel);
             Error::Connection(format!(
                 "Apache Fluss did not answer {request} within {limit:?}, so the connector \
-                 connects again"
+                 connects again in {:?}",
+                self.pause_before_poll()
             ))
         })
     }
@@ -778,7 +873,10 @@ impl FlussSource {
     /// A request that fails was answered, or failed on a connection the client replaces by
     /// itself, so only one that gets no answer counts.
     async fn ensure_cluster_answers(&self, reader: &mut Reader) -> Result<(), Error> {
-        if reader.checked_at.elapsed() < self.request_timeout {
+        if reader
+            .checked_at
+            .is_some_and(|checked_at| checked_at.elapsed() < self.request_timeout)
+        {
             return Ok(());
         }
         let buckets: Vec<i32> = {
@@ -789,23 +887,54 @@ impl FlussSource {
             .answered(
                 "a request for its end offsets",
                 self.request_timeout,
-                async {
-                    let admin = reader.connection.get_admin()?;
-                    admin
-                        .list_offsets(&self.table_path, &buckets, OffsetSpec::Latest)
-                        .await
-                },
+                reader.client.list_offsets(&buckets, OffsetSpec::Latest),
             )
             .await?;
-        if let Err(error) = checked {
-            warn!(
+        self.unanswered.store(0, Ordering::Release);
+        match checked {
+            Ok(end_offsets) => reader.end_offsets = end_offsets,
+            Err(error) => warn!(
                 "{CONNECTOR_NAME} connector with ID: {} could not read the end offsets of table \
                  '{}': {error}",
                 self.id, self.table_path
-            );
+            ),
         }
-        reader.checked_at = Instant::now();
+        reader.checked_at = Some(Instant::now());
         Ok(())
+    }
+
+    /// Names the buckets whose offset lies outside what they hold, for the error of a failed
+    /// poll. The client reports such an offset without its bucket, and the poll fails the same
+    /// way until an operator steps in. The two requests only add detail to an error that is
+    /// reported either way, so when they fail or get no answer the detail is left out.
+    async fn buckets_out_of_range(&self, reader: &Reader) -> String {
+        let positions = { self.state.lock().await.bucket_offsets.clone() };
+        let buckets: Vec<i32> = positions.keys().copied().collect();
+        let ranges = timeout(self.request_timeout, async {
+            let earliest = reader
+                .client
+                .list_offsets(&buckets, OffsetSpec::Earliest)
+                .await?;
+            let latest = reader
+                .client
+                .list_offsets(&buckets, OffsetSpec::Latest)
+                .await?;
+            Ok::<_, fluss::error::Error>((earliest, latest))
+        })
+        .await;
+        let Ok(Ok((earliest, latest))) = ranges else {
+            return String::new();
+        };
+        let outside = out_of_range(&positions, &earliest, &latest);
+        if outside.is_empty() {
+            return String::new();
+        }
+        let buckets: Vec<String> = outside.iter().map(ToString::to_string).collect();
+        format!(
+            ". Out of range: {}. An offset is not reset, so remove the saved state, if there is \
+             one, and start again from a starting_offset that the table holds",
+            buckets.join(", ")
+        )
     }
 
     /// Builds a new client and subscribes it at the committed offsets. The columns chosen by
@@ -827,7 +956,7 @@ impl FlussSource {
             let table_info = table.get_table_info();
             self.remember_refusal(ensure_same_table(
                 opened_table.as_ref(),
-                &TableIdentity::new(&self.table_path, table_info.get_table_id()),
+                &TableIdentity::new(&self.table_path, table_info),
             ))?;
             self.remember_refusal(ensure_same_columns(
                 &self.columns,
@@ -842,11 +971,11 @@ impl FlussSource {
             .subscribe_buckets(&committed)
             .await
             .map_err(connection_error)?;
-        Ok(Reader {
+        Ok(Reader::new(ClusterTable {
             connection,
             scanner,
-            checked_at: Instant::now(),
-        })
+            table_path: self.table_path.clone(),
+        }))
     }
 
     async fn open_inner(&mut self) -> Result<(), Error> {
@@ -914,7 +1043,7 @@ impl FlussSource {
                 scanner,
                 columns,
                 table_info.get_num_buckets(),
-                TableIdentity::new(&self.table_path, table_info.get_table_id()),
+                TableIdentity::new(&self.table_path, table_info),
             )
         };
 
@@ -964,11 +1093,11 @@ impl FlussSource {
         }
 
         self.columns = columns;
-        *self.reader.get_mut() = Some(Reader {
+        *self.reader.get_mut() = Some(Reader::new(ClusterTable {
             connection,
             scanner,
-            checked_at: Instant::now(),
-        });
+            table_path: self.table_path.clone(),
+        }));
 
         info!(
             "Opened {CONNECTOR_NAME} connector with ID: {}, table: {}, buckets: {bucket_count}, \
@@ -1010,11 +1139,7 @@ impl Source for FlussSource {
         let replayed = self.replay.lock().await.take();
         let records = match replayed {
             Some(records) => records,
-            None => {
-                let records = self.read().await?;
-                self.note_read(records.count());
-                records
-            }
+            None => self.read().await?,
         };
         // Unsaved start offsets go out alone first. A batch without rows has nothing for the
         // runtime to encode or send, so they reach disk even when every row would be rejected,
@@ -1095,6 +1220,85 @@ impl Source for FlussSource {
 /// low 64 bits, the bucket the next 32, and [`MESSAGE_ID_TAG`] keeps the id from being zero.
 fn message_id(bucket: i32, offset: i64) -> u128 {
     MESSAGE_ID_TAG | ((bucket as u32 as u128) << 64) | (offset as u64 as u128)
+}
+
+/// The first pause is the one after any failed poll. It doubles with each further request that
+/// got no answer and stops at [`MAX_PAUSE_BEFORE_RECONNECT`], or at a longer `poll_interval`.
+fn pause_before_reconnect(first: Duration, unanswered: u32) -> Duration {
+    let doublings = unanswered.saturating_sub(1).min(u32::BITS - 1);
+    first
+        .saturating_mul(1 << doublings)
+        .min(MAX_PAUSE_BEFORE_RECONNECT.max(first))
+}
+
+/// The offset after the last record of each bucket that has records.
+fn next_offsets(records: &ScanRecords) -> HashMap<i32, i64> {
+    records
+        .records_by_buckets()
+        .iter()
+        .filter_map(|(bucket, bucket_records)| {
+            bucket_records
+                .last()
+                .map(|last| (bucket.bucket_id(), last.offset() + 1))
+        })
+        .collect()
+}
+
+/// Whether a bucket is short of an end offset the cluster reported. A bucket the last read
+/// returned rows of stands after them, and any other at its committed offset. A bucket that has
+/// not resolved its start yet carries a negative marker and is left out.
+fn is_behind(
+    end_offsets: &HashMap<i32, i64>,
+    committed: &HashMap<i32, i64>,
+    read: &HashMap<i32, i64>,
+) -> bool {
+    end_offsets.iter().any(|(bucket, end)| {
+        read.get(bucket)
+            .or_else(|| committed.get(bucket))
+            .is_some_and(|next| (0..*end).contains(next))
+    })
+}
+
+/// A bucket whose next offset the cluster cannot serve.
+#[derive(Debug, PartialEq, Eq)]
+struct OutOfRange {
+    bucket: i32,
+    offset: i64,
+    earliest: i64,
+    latest: i64,
+}
+
+impl std::fmt::Display for OutOfRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "bucket {} at offset {} (it holds {} to {})",
+            self.bucket, self.offset, self.earliest, self.latest
+        )
+    }
+}
+
+/// The buckets positioned before their earliest or after their latest offset, in bucket order.
+/// A negative position is a start that the client still resolves by itself.
+fn out_of_range(
+    positions: &HashMap<i32, i64>,
+    earliest: &HashMap<i32, i64>,
+    latest: &HashMap<i32, i64>,
+) -> Vec<OutOfRange> {
+    let mut outside: Vec<OutOfRange> = positions
+        .iter()
+        .filter_map(|(bucket, offset)| {
+            let (earliest, latest) = (*earliest.get(bucket)?, *latest.get(bucket)?);
+            (*offset >= 0 && !(earliest..=latest).contains(offset)).then_some(OutOfRange {
+                bucket: *bucket,
+                offset: *offset,
+                earliest,
+                latest,
+            })
+        })
+        .collect();
+    outside.sort_unstable_by_key(|bucket| bucket.bucket);
+    outside
 }
 
 fn origin_timestamp_nanos(timestamp_millis: i64) -> Option<u64> {
@@ -1218,8 +1422,10 @@ mod tests {
     use fluss::record::{ArrowReader, ChangeType, RowAppendRecordBatchBuilder, ScanRecord};
     use fluss::row::{Date, GenericRow};
     use serde_json::Value;
+    use std::collections::VecDeque;
     use std::net::TcpListener;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
     use std::thread;
 
     /// Far past the request timeout under test, so a hang fails the test instead of stalling it.
@@ -1328,8 +1534,118 @@ mod tests {
             .collect()
     }
 
+    const CREATED_TIME: i64 = 1_700_000_000_000;
+
     fn events_table(table_id: i64) -> TableIdentity {
-        TableIdentity::new(&TablePath::new("analytics", "events"), table_id)
+        table_identity("events", table_id, CREATED_TIME)
+    }
+
+    fn table_identity(table: &str, table_id: i64, created_time: i64) -> TableIdentity {
+        TableIdentity {
+            database: "analytics".to_owned(),
+            table: table.to_owned(),
+            table_id,
+            created_time,
+        }
+    }
+
+    enum ScriptedPoll {
+        Rows(usize),
+        /// Moves past this many rows and then fails, which is how fluss-rs 1.0 loses the
+        /// records of a poll that cannot send its next fetches.
+        FailsAfter(usize),
+    }
+
+    /// Bucket 0 of a table, standing in for the client. It keeps a position the way the scanner
+    /// does, so a test sees which rows a poll hands over after the ones before it were lost.
+    struct ScriptedTable {
+        position: AtomicI64,
+        polls: std::sync::Mutex<VecDeque<ScriptedPoll>>,
+        /// `None` fails the request for the earliest offsets.
+        earliest: Option<i64>,
+        /// `None` leaves the request for the end offsets without an answer.
+        latest: Option<i64>,
+    }
+
+    impl ScriptedTable {
+        fn new(position: i64, latest: Option<i64>, polls: Vec<ScriptedPoll>) -> Self {
+            Self {
+                position: AtomicI64::new(position),
+                polls: std::sync::Mutex::new(polls.into()),
+                earliest: Some(0),
+                latest,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TableClient for ScriptedTable {
+        async fn poll(&self, _timeout: Duration) -> fluss::error::Result<ScanRecords> {
+            let next = self.polls.lock().expect("poisoned script").pop_front();
+            match next {
+                None => Ok(ScanRecords::empty()),
+                Some(ScriptedPoll::Rows(count)) => {
+                    let first = self.position.fetch_add(count as i64, Ordering::AcqRel);
+                    Ok(scan_records(0, first, &vec![7; count]))
+                }
+                Some(ScriptedPoll::FailsAfter(count)) => {
+                    let offset = self.position.fetch_add(count as i64, Ordering::AcqRel);
+                    Err(scripted_failure(format!(
+                        "The fetching offset {offset} is out of range"
+                    )))
+                }
+            }
+        }
+
+        async fn seek(&self, offsets: &HashMap<i32, i64>) -> fluss::error::Result<()> {
+            self.position.store(offsets[&0], Ordering::Release);
+            Ok(())
+        }
+
+        async fn list_offsets(
+            &self,
+            _buckets: &[i32],
+            offset_spec: OffsetSpec,
+        ) -> fluss::error::Result<HashMap<i32, i64>> {
+            match offset_spec {
+                OffsetSpec::Latest => match self.latest {
+                    Some(latest) => Ok(HashMap::from([(0, latest)])),
+                    None => std::future::pending().await,
+                },
+                _ => self
+                    .earliest
+                    .map(|earliest| HashMap::from([(0, earliest)]))
+                    .ok_or_else(|| scripted_failure("no earliest offset".to_owned())),
+            }
+        }
+    }
+
+    fn scripted_failure(message: String) -> fluss::error::Error {
+        fluss::error::Error::UnexpectedError {
+            message,
+            source: None,
+        }
+    }
+
+    /// A source that reads `table` with bucket 0 committed at `committed`.
+    fn source_reading(
+        table: ScriptedTable,
+        config: FlussSourceConfig,
+        committed: i64,
+    ) -> FlussSource {
+        let mut source = FlussSource::new(1, config, None);
+        source.state.get_mut().bucket_offsets = HashMap::from([(0, committed)]);
+        *source.reader.get_mut() = Some(Reader::new(table));
+        source
+    }
+
+    fn first_offset(records: &ScanRecords) -> Option<i64> {
+        records
+            .records_by_buckets()
+            .values()
+            .flatten()
+            .map(ScanRecord::offset)
+            .min()
     }
 
     #[test]
@@ -1414,21 +1730,36 @@ mod tests {
 
         assert!(
             matches!(&error, Error::InitError(message)
-                if message.contains("'analytics.events' (id 3)")
-                    && message.contains("'analytics.events' (id 4)")),
+                if message.contains("'analytics.events' (id 3, ")
+                    && message.contains("'analytics.events' (id 4, ")),
             "unexpected error: {error}"
         );
     }
 
     #[test]
     fn given_state_saved_for_another_table_should_refuse_it() {
-        let other = TableIdentity::new(&TablePath::new("analytics", "orders"), 3);
+        let other = table_identity("orders", 3, CREATED_TIME);
 
         let error = ensure_same_table(Some(&other), &events_table(3))
             .expect_err("Offsets of another table should be refused");
 
         assert!(
             matches!(&error, Error::InitError(message) if message.contains("'analytics.orders'")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn given_state_saved_for_a_table_of_the_same_id_on_another_cluster_should_refuse_it() {
+        let elsewhere = table_identity("events", 3, CREATED_TIME + 1);
+
+        let error = ensure_same_table(Some(&events_table(3)), &elsewhere)
+            .expect_err("Offsets of a table created at another time should be refused");
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains(&format!("(id 3, created at {CREATED_TIME})"))
+                    && message.contains(&format!("(id 3, created at {})", CREATED_TIME + 1))),
             "unexpected error: {error}"
         );
     }
@@ -1925,7 +2256,7 @@ mod tests {
     #[test]
     fn given_full_batch_should_read_again_without_pausing() {
         let source = FlussSource::new(1, test_config(), None);
-        source.note_read(source.max_poll_records);
+        source.note_read(source.max_poll_records, false);
 
         assert_eq!(source.pause_before_poll(), Duration::ZERO);
 
@@ -2140,21 +2471,306 @@ mod tests {
     #[test]
     fn given_short_batch_after_a_full_one_should_read_again_without_pausing() {
         let source = FlussSource::new(1, test_config(), None);
-        source.note_read(source.max_poll_records);
-        source.note_read(1);
+        source.note_read(source.max_poll_records, false);
+        source.note_read(1, false);
 
         assert_eq!(source.pause_before_poll(), Duration::ZERO);
 
         // The next short batch is not the tail of a full response any more.
-        source.note_read(1);
+        source.note_read(1, false);
         assert_eq!(source.pause_before_poll(), source.poll_interval);
+    }
+
+    #[test]
+    fn given_short_read_that_leaves_a_bucket_behind_its_end_should_read_again_without_pausing() {
+        let source = FlussSource::new(1, test_config(), None);
+
+        source.note_read(1, true);
+        assert_eq!(source.pause_before_poll(), Duration::ZERO);
+
+        source.note_read(1, false);
+        assert_eq!(source.pause_before_poll(), source.poll_interval);
+    }
+
+    #[test]
+    fn given_read_without_rows_should_pause_even_behind_a_known_end() {
+        let source = FlussSource::new(1, test_config(), None);
+
+        source.note_read(0, true);
+
+        assert_eq!(source.pause_before_poll(), source.poll_interval);
+    }
+
+    #[test]
+    fn given_bucket_short_of_its_end_offset_should_count_as_behind() {
+        let end_offsets = HashMap::from([(0, 10), (1, 10)]);
+        let at_the_end = HashMap::from([(0, 10), (1, 10)]);
+
+        assert!(!is_behind(&end_offsets, &at_the_end, &HashMap::new()));
+        // Bucket 1 returned rows up to offset 6 while its committed offset still says 10.
+        assert!(is_behind(
+            &end_offsets,
+            &at_the_end,
+            &HashMap::from([(1, 6)])
+        ));
+        // Bucket 0 returned nothing and its committed offset is short of the end.
+        assert!(is_behind(
+            &end_offsets,
+            &HashMap::from([(0, 4), (1, 10)]),
+            &HashMap::from([(1, 10)])
+        ));
+    }
+
+    #[test]
+    fn given_bucket_past_its_end_or_without_a_resolved_start_should_not_count_as_behind() {
+        let end_offsets = HashMap::from([(0, 10), (1, 10)]);
+        let committed = HashMap::from([(0, 1_000), (1, EARLIEST_OFFSET)]);
+
+        assert!(!is_behind(&end_offsets, &committed, &HashMap::new()));
+        assert!(!is_behind(
+            &HashMap::new(),
+            &HashMap::from([(0, 4)]),
+            &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn given_wide_rows_short_of_the_end_offset_should_read_on_without_pausing_until_the_end() {
+        let table = ScriptedTable::new(
+            0,
+            Some(6),
+            vec![ScriptedPoll::Rows(3), ScriptedPoll::Rows(3)],
+        );
+        let source = source_reading(table, test_config(), 0);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let first = runtime
+            .block_on(source.read())
+            .expect("The read should work");
+        assert_eq!(first.count(), 3);
+        assert_eq!(
+            source.pause_before_poll(),
+            Duration::ZERO,
+            "Three rows of six are a backlog, however few rows fit into a response"
+        );
+
+        runtime
+            .block_on(source.read())
+            .expect("The read should work");
+        assert_eq!(source.pause_before_poll(), source.poll_interval);
+
+        runtime
+            .block_on(source.read())
+            .expect("The read should work");
+        assert_eq!(source.pause_before_poll(), source.poll_interval);
+    }
+
+    #[test]
+    fn given_poll_that_fails_after_moving_past_rows_should_read_them_again() {
+        let table = ScriptedTable::new(
+            5,
+            Some(100),
+            vec![ScriptedPoll::FailsAfter(3), ScriptedPoll::Rows(2)],
+        );
+        let source = source_reading(table, test_config(), 5);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The scripted poll should fail");
+        assert!(
+            matches!(&error, Error::Connection(message) if message.starts_with("failed to poll Apache Fluss")),
+            "unexpected error: {error}"
+        );
+
+        let records = runtime
+            .block_on(source.read())
+            .expect("The poll after the rewind should work");
+        assert_eq!(
+            first_offset(&records),
+            Some(5),
+            "The rows the failed poll moved past should be read again"
+        );
+    }
+
+    #[test]
+    fn given_failed_poll_with_a_bucket_out_of_range_should_name_the_bucket_and_what_it_holds() {
+        let mut table = ScriptedTable::new(5, Some(45), vec![ScriptedPoll::FailsAfter(0)]);
+        table.earliest = Some(20);
+        let source = source_reading(table, test_config(), 5);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The scripted poll should fail");
+
+        assert!(
+            matches!(&error, Error::Connection(message)
+                if message.contains("The fetching offset 5 is out of range")
+                    && message.contains("Out of range: bucket 0 at offset 5 (it holds 20 to 45)")
+                    && message.contains("remove the saved state")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn given_failed_poll_within_range_should_not_blame_an_offset() {
+        let table = ScriptedTable::new(5, Some(45), vec![ScriptedPoll::FailsAfter(0)]);
+        let source = source_reading(table, test_config(), 5);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The scripted poll should fail");
+
+        assert!(
+            matches!(&error, Error::Connection(message) if !message.contains("Out of range")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn given_failed_poll_when_the_ranges_cannot_be_read_should_still_report_the_poll() {
+        let mut table = ScriptedTable::new(5, Some(45), vec![ScriptedPoll::FailsAfter(0)]);
+        table.earliest = None;
+        let source = source_reading(table, test_config(), 5);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The scripted poll should fail");
+
+        assert!(
+            matches!(&error, Error::Connection(message)
+                if message.contains("The fetching offset 5 is out of range")
+                    && !message.contains("Out of range:")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn given_offsets_outside_what_buckets_hold_should_list_those_buckets_in_order() {
+        let positions = HashMap::from([(3, 10), (2, EARLIEST_OFFSET), (1, 40), (0, 5)]);
+        let earliest = HashMap::from([(0, 20), (1, 0), (2, 0), (3, 0)]);
+        let latest = HashMap::from([(0, 45), (1, 30), (2, 9), (3, 10)]);
+
+        let outside = out_of_range(&positions, &earliest, &latest);
+
+        assert_eq!(
+            outside,
+            vec![
+                OutOfRange {
+                    bucket: 0,
+                    offset: 5,
+                    earliest: 20,
+                    latest: 45
+                },
+                OutOfRange {
+                    bucket: 1,
+                    offset: 40,
+                    earliest: 0,
+                    latest: 30
+                },
+            ],
+            "A bucket at its end and one that still resolves its start are in range"
+        );
+    }
+
+    #[test]
+    fn given_requests_without_an_answer_should_double_the_pause_before_connecting_again() {
+        let first = Duration::from_secs(1);
+
+        assert_eq!(pause_before_reconnect(first, 0), first);
+        assert_eq!(pause_before_reconnect(first, 1), first);
+        assert_eq!(pause_before_reconnect(first, 2), Duration::from_secs(2));
+        assert_eq!(pause_before_reconnect(first, 3), Duration::from_secs(4));
+        assert_eq!(pause_before_reconnect(first, 9), Duration::from_secs(256));
+        assert_eq!(
+            pause_before_reconnect(first, 10),
+            MAX_PAUSE_BEFORE_RECONNECT
+        );
+        assert_eq!(
+            pause_before_reconnect(first, u32::MAX),
+            MAX_PAUSE_BEFORE_RECONNECT
+        );
+    }
+
+    #[test]
+    fn given_poll_interval_above_the_longest_pause_should_keep_it_before_connecting_again() {
+        let poll_interval = MAX_PAUSE_BEFORE_RECONNECT * 2;
+
+        assert_eq!(pause_before_reconnect(poll_interval, 1), poll_interval);
+        assert_eq!(pause_before_reconnect(poll_interval, 5), poll_interval);
+    }
+
+    #[test]
+    fn given_request_without_an_answer_should_lose_the_connection_and_say_when_it_connects_again() {
+        let source = FlussSource::new(1, test_config(), None);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        for pause in ["1s", "2s", "4s"] {
+            let unanswered = runtime.block_on(source.answered(
+                "a request",
+                Duration::from_millis(10),
+                std::future::pending::<()>(),
+            ));
+
+            let error = unanswered.expect_err("A request that never ends should time out");
+            assert!(
+                matches!(&error, Error::Connection(message)
+                    if message.ends_with(&format!("connects again in {pause}"))),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(source.connection_lost.load(Ordering::Acquire));
+        assert_eq!(source.pause_before_poll(), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn given_cluster_that_answers_should_start_the_pause_before_reconnect_over() {
+        let table = ScriptedTable::new(0, Some(0), Vec::new());
+        let source = source_reading(table, test_config(), 0);
+        source.unanswered.store(4, Ordering::Release);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        runtime
+            .block_on(source.read())
+            .expect("The read should work");
+
+        assert_eq!(source.unanswered.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn given_cluster_that_does_not_answer_the_first_poll_of_a_reader_should_lose_the_connection() {
+        let table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1)]);
+        let mut config = test_config();
+        config.request_timeout = Some("50ms".to_owned());
+        let source = source_reading(table, config, 0);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("A reader whose cluster never answers should not read");
+
+        assert!(
+            matches!(&error, Error::Connection(message)
+                if message.contains("did not answer a request for its end offsets within 50ms")),
+            "unexpected error: {error}"
+        );
+        assert!(source.connection_lost.load(Ordering::Acquire));
+        assert_eq!(source.unanswered.load(Ordering::Acquire), 1);
     }
 
     #[test]
     fn given_empty_read_after_a_full_batch_should_pause() {
         let source = FlussSource::new(1, test_config(), None);
-        source.note_read(source.max_poll_records);
-        source.note_read(0);
+        source.note_read(source.max_poll_records, false);
+        source.note_read(0, false);
 
         assert_eq!(source.pause_before_poll(), source.poll_interval);
     }

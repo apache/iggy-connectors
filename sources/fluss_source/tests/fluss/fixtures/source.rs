@@ -20,8 +20,8 @@ use super::container::{
     ENV_SOURCE_INCLUDE_METADATA, ENV_SOURCE_PATH, ENV_SOURCE_POLL_INTERVAL,
     ENV_SOURCE_POLL_TIMEOUT, ENV_SOURCE_REQUEST_TIMEOUT, ENV_SOURCE_SASL_PASSWORD,
     ENV_SOURCE_SASL_USERNAME, ENV_SOURCE_STARTING_OFFSET, ENV_SOURCE_STREAMS_0_SCHEMA,
-    ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE, FlussContainer,
-    reserve_host_ports, start_silent_server,
+    ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
+    ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, reserve_host_ports, start_silent_server,
 };
 use async_trait::async_trait;
 use fluss::client::FlussConnection;
@@ -56,6 +56,14 @@ const SMALL_BATCH_SIZE: usize = 7;
 const ROWS_BEFORE_EXPLICIT_START: usize = 10;
 const EXPLICIT_START_OFFSET: usize = 5;
 const OFFSET_PAST_THE_END: &str = "1000";
+const TWO_BUCKETS: i32 = 2;
+/// Every row of the uneven table carries this id, so all of them hash to one bucket.
+const ONE_BUCKET_ID: i32 = 0;
+const UNEVEN_ROW_COUNT: usize = 40;
+const UNEVEN_START_OFFSET: usize = 10;
+const WIDE_ROW_COUNT: usize = 600;
+/// Eight times the row width at which a 1 MiB fetch stops filling a batch of 500 rows.
+const WIDE_ROW_BYTES: usize = 16 * 1024;
 const PARTITION_KEY: &str = "region";
 const SASL_USERNAME: &str = "reader";
 const SASL_PASSWORD: &str = "reader-secret-4c1f";
@@ -690,7 +698,21 @@ impl TestFixture for FlussSourceExplicitOffsetFixture {
 /// Starts far past the end of a table and polls without a pause of its own, so only the
 /// connector's pause after a failed poll keeps it from retrying at network speed.
 pub struct FlussSourceOffsetPastTheEndFixture {
-    _inner: FlussSourceFixture,
+    inner: FlussSourceFixture,
+}
+
+impl FlussSourceOffsetPastTheEndFixture {
+    pub fn start_offset(&self) -> &'static str {
+        OFFSET_PAST_THE_END
+    }
+}
+
+impl Deref for FlussSourceOffsetPastTheEndFixture {
+    type Target = FlussSourceFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 #[async_trait]
@@ -701,11 +723,11 @@ impl TestFixture for FlussSourceOffsetPastTheEndFixture {
             .map(|index| format!("before-start-{index}"))
             .collect();
         inner.append_rows(&existing_payloads).await?;
-        Ok(Self { _inner: inner })
+        Ok(Self { inner })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        let mut envs = self._inner.connectors_runtime_envs();
+        let mut envs = self.inner.connectors_runtime_envs();
         envs.insert(
             ENV_SOURCE_STARTING_OFFSET.to_string(),
             OFFSET_PAST_THE_END.to_string(),
@@ -716,6 +738,129 @@ impl TestFixture for FlussSourceOffsetPastTheEndFixture {
         );
         envs
     }
+}
+
+/// Two buckets, of which one holds every row and the other stays empty. The source starts at
+/// an offset inside the first, which the second does not have.
+pub struct FlussSourceBucketOutOfRangeFixture {
+    inner: FlussSourceFixture,
+    existing_payloads: Vec<String>,
+}
+
+impl FlussSourceBucketOutOfRangeFixture {
+    /// Rows appended before the runtime starts, on both sides of the starting offset.
+    pub fn existing_payloads(&self) -> &[String] {
+        &self.existing_payloads
+    }
+
+    pub fn start_offset(&self) -> usize {
+        UNEVEN_START_OFFSET
+    }
+
+    pub fn bucket_count(&self) -> i32 {
+        TWO_BUCKETS
+    }
+
+    /// Appends rows that all land in the bucket the existing rows are in.
+    pub async fn append_rows_to_the_same_bucket(
+        &self,
+        payloads: &[String],
+    ) -> Result<(), TestBinaryError> {
+        let rows: Vec<(i32, String)> = payloads
+            .iter()
+            .map(|payload| (ONE_BUCKET_ID, payload.clone()))
+            .collect();
+        self.inner.append_rows_with_ids(&rows).await
+    }
+}
+
+impl Deref for FlussSourceBucketOutOfRangeFixture {
+    type Target = FlussSourceFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceBucketOutOfRangeFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let fixture = Self {
+            inner: FlussSourceFixture::start_with(
+                events_schema,
+                TableLayout {
+                    bucket_count: Some(TWO_BUCKETS),
+                    ..TableLayout::default()
+                },
+            )
+            .await?,
+            existing_payloads: (0..UNEVEN_ROW_COUNT)
+                .map(|index| format!("before-start-{index}"))
+                .collect(),
+        };
+        fixture
+            .append_rows_to_the_same_bucket(&fixture.existing_payloads)
+            .await?;
+        Ok(fixture)
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.insert(
+            ENV_SOURCE_STARTING_OFFSET.to_string(),
+            UNEVEN_START_OFFSET.to_string(),
+        );
+        envs
+    }
+}
+
+/// A backlog of rows too wide for a fetch to hold a full batch of them, read with seconds
+/// between polls. The rows are there before the runtime starts and arrive in time only when
+/// the source reads on without the pause.
+pub struct FlussSourceWideRowsFixture {
+    inner: FlussSourceFixture,
+    payloads: Vec<String>,
+}
+
+impl FlussSourceWideRowsFixture {
+    pub fn payloads(&self) -> &[String] {
+        &self.payloads
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceWideRowsFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let inner = FlussSourceFixture::setup().await?;
+        let payloads: Vec<String> = (0..WIDE_ROW_COUNT).map(wide_payload).collect();
+        inner.append_rows(&payloads).await?;
+        Ok(Self { inner, payloads })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.insert(
+            ENV_SOURCE_POLL_INTERVAL.to_string(),
+            SLOW_POLL_INTERVAL.to_string(),
+        );
+        envs.insert(ENV_SOURCE_VERBOSE_LOGGING.to_string(), "true".to_string());
+        envs
+    }
+}
+
+/// Text the table's compression cannot shrink much, or a fetch would hold a full batch of
+/// these rows after all. The generator is a xorshift seeded by the row.
+fn wide_payload(row: usize) -> String {
+    const SYMBOLS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut seed = (row as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..WIDE_ROW_BYTES)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            SYMBOLS[(seed >> 58) as usize] as char
+        })
+        .collect()
 }
 
 /// Starts from `latest` over a table that already holds rows, into a stream whose `raw` schema

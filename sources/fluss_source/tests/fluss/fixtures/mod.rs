@@ -20,7 +20,8 @@ mod source;
 
 pub use source::{
     FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
-    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceLatestFixture,
+    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceHealthyFirstBucketFixture,
+    FlussSourceHealthySecondBucketFixture, FlussSourceLatestFixture,
     FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
     FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
     FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,

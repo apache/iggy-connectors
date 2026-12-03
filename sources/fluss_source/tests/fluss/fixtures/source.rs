@@ -39,7 +39,7 @@ use std::ops::Deref;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 const DATABASE: &str = "iggy_test";
 const TABLE: &str = "events";
@@ -47,7 +47,6 @@ const BUCKET_KEY: &str = "id";
 const POLL_INTERVAL: &str = "100ms";
 const SLOW_POLL_INTERVAL: &str = "5s";
 const UNHURRIED_POLL_INTERVAL: &str = "2s";
-const NO_POLL_INTERVAL: &str = "0s";
 const QUICK_POLL_TIMEOUT: &str = "200ms";
 const SHORT_REQUEST_TIMEOUT: &str = "2s";
 const EXISTING_ROW_COUNT: usize = 3;
@@ -55,10 +54,8 @@ const BUCKET_COUNT: i32 = 3;
 const SMALL_BATCH_SIZE: usize = 7;
 const ROWS_BEFORE_EXPLICIT_START: usize = 10;
 const EXPLICIT_START_OFFSET: usize = 5;
-const OFFSET_PAST_THE_END: &str = "1000";
+const OFFSET_PAST_THE_END: usize = EXISTING_ROW_COUNT + 2;
 const TWO_BUCKETS: i32 = 2;
-/// Every row of the uneven table carries this id, so all of them hash to one bucket.
-const ONE_BUCKET_ID: i32 = 0;
 const UNEVEN_ROW_COUNT: usize = 40;
 const UNEVEN_START_OFFSET: usize = 10;
 const WIDE_ROW_COUNT: usize = 600;
@@ -71,6 +68,7 @@ const WRONG_SASL_PASSWORD: &str = "wrong-secret-9e7a";
 const ALL_TYPES_COLUMN_COUNT: usize = 18;
 const READY_ATTEMPTS: usize = 20;
 const READY_RETRY_DELAY: Duration = Duration::from_millis(500);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const RESTART_ATTEMPTS: usize = 120;
 const TIERED_BATCH_COUNT: usize = 4;
 const TIERED_ROWS_PER_BATCH: usize = 5;
@@ -182,6 +180,11 @@ impl FlussSourceFixture {
 
     /// The offset the next row appended to `bucket` gets.
     pub async fn next_offset(&self, bucket: i32) -> Result<i64, TestBinaryError> {
+        self.when_ready("Reading an offset", || self.try_next_offset(bucket))
+            .await
+    }
+
+    async fn try_next_offset(&self, bucket: i32) -> Result<i64, TestBinaryError> {
         let connection = self.connect().await?;
         let admin = connection.get_admin().map_err(|error| self.error(error))?;
         let offsets = admin
@@ -269,17 +272,39 @@ impl FlussSourceFixture {
     }
 
     async fn append(&self, rows: &[GenericRow<'_>]) -> Result<(), TestBinaryError> {
+        self.when_ready("Appending rows", || self.try_append(rows))
+            .await
+    }
+
+    /// Repeats a client call until it works. Bucket leadership settles a moment after the
+    /// tablet server registers, so the first calls can still be refused. Each attempt also
+    /// gets a limit: fluss-rs 1.0 puts no deadline on a request, and one that the cluster
+    /// never answers would keep the whole test binary waiting.
+    async fn when_ready<T, Attempt>(
+        &self,
+        action: &str,
+        attempt: impl Fn() -> Attempt,
+    ) -> Result<T, TestBinaryError>
+    where
+        Attempt: Future<Output = Result<T, TestBinaryError>>,
+    {
         let mut last_error = None;
         for _ in 0..READY_ATTEMPTS {
-            match self.try_append(rows).await {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
+            match timeout(ATTEMPT_TIMEOUT, attempt()).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => {
+                    last_error = Some(TestBinaryError::FixtureSetup {
+                        fixture_type: "FlussSourceFixture".to_string(),
+                        message: format!("{action} got no answer within {ATTEMPT_TIMEOUT:?}"),
+                    });
+                }
             }
             sleep(READY_RETRY_DELAY).await;
         }
         Err(last_error.unwrap_or_else(|| TestBinaryError::FixtureSetup {
             fixture_type: "FlussSourceFixture".to_string(),
-            message: "Failed to append rows".to_string(),
+            message: format!("{action} was never tried"),
         }))
     }
 
@@ -293,18 +318,10 @@ impl FlussSourceFixture {
         schema: fn() -> fluss::error::Result<Schema>,
         layout: TableLayout,
     ) -> Result<(), TestBinaryError> {
-        let mut last_error = None;
-        for _ in 0..READY_ATTEMPTS {
-            match self.try_create_table(schema, layout).await {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-            sleep(READY_RETRY_DELAY).await;
-        }
-        Err(last_error.unwrap_or_else(|| TestBinaryError::FixtureSetup {
-            fixture_type: "FlussSourceFixture".to_string(),
-            message: "Failed to create table".to_string(),
-        }))
+        self.when_ready("Creating the table", || {
+            self.try_create_table(schema, layout)
+        })
+        .await
     }
 
     async fn try_create_table(
@@ -695,14 +712,15 @@ impl TestFixture for FlussSourceExplicitOffsetFixture {
     }
 }
 
-/// Starts far past the end of a table and polls without a pause of its own, so only the
-/// connector's pause after a failed poll keeps it from retrying at network speed.
+/// Starts two rows past the end of a table with one bucket, so the table reaches the offset
+/// once a few more rows are appended. The short request timeout makes the source look at the
+/// bucket again every two seconds.
 pub struct FlussSourceOffsetPastTheEndFixture {
     inner: FlussSourceFixture,
 }
 
 impl FlussSourceOffsetPastTheEndFixture {
-    pub fn start_offset(&self) -> &'static str {
+    pub fn start_offset(&self) -> usize {
         OFFSET_PAST_THE_END
     }
 }
@@ -733,21 +751,29 @@ impl TestFixture for FlussSourceOffsetPastTheEndFixture {
             OFFSET_PAST_THE_END.to_string(),
         );
         envs.insert(
-            ENV_SOURCE_POLL_INTERVAL.to_string(),
-            NO_POLL_INTERVAL.to_string(),
+            ENV_SOURCE_REQUEST_TIMEOUT.to_string(),
+            SHORT_REQUEST_TIMEOUT.to_string(),
         );
         envs
     }
 }
 
-/// Two buckets, of which one holds every row and the other stays empty. The source starts at
-/// an offset inside the first, which the second does not have.
-pub struct FlussSourceBucketOutOfRangeFixture {
+/// Two buckets. One holds nearly every row and the source starts at an offset inside it,
+/// which the other bucket does not have. `HEALTHY` is the bucket with the rows: the order of
+/// the two buckets in a fetch response decides whether the client drops rows it had collected.
+pub struct FlussSourceBucketOutOfRangeFixture<const HEALTHY: i32> {
     inner: FlussSourceFixture,
+    /// The rows of the healthy bucket, in offset order.
     existing_payloads: Vec<String>,
+    /// The id that hashes to the healthy bucket.
+    id: i32,
 }
 
-impl FlussSourceBucketOutOfRangeFixture {
+/// `#[iggy_harness]` takes a fixture by a plain type name.
+pub type FlussSourceHealthyFirstBucketFixture = FlussSourceBucketOutOfRangeFixture<0>;
+pub type FlussSourceHealthySecondBucketFixture = FlussSourceBucketOutOfRangeFixture<1>;
+
+impl<const HEALTHY: i32> FlussSourceBucketOutOfRangeFixture<HEALTHY> {
     /// Rows appended before the runtime starts, on both sides of the starting offset.
     pub fn existing_payloads(&self) -> &[String] {
         &self.existing_payloads
@@ -757,24 +783,28 @@ impl FlussSourceBucketOutOfRangeFixture {
         UNEVEN_START_OFFSET
     }
 
-    pub fn bucket_count(&self) -> i32 {
-        TWO_BUCKETS
+    pub fn healthy_bucket(&self) -> i32 {
+        HEALTHY
     }
 
-    /// Appends rows that all land in the bucket the existing rows are in.
-    pub async fn append_rows_to_the_same_bucket(
+    pub fn bucket_out_of_range(&self) -> i32 {
+        TWO_BUCKETS - 1 - HEALTHY
+    }
+
+    /// Appends rows that all land in the healthy bucket.
+    pub async fn append_rows_to_the_healthy_bucket(
         &self,
         payloads: &[String],
     ) -> Result<(), TestBinaryError> {
         let rows: Vec<(i32, String)> = payloads
             .iter()
-            .map(|payload| (ONE_BUCKET_ID, payload.clone()))
+            .map(|payload| (self.id, payload.clone()))
             .collect();
         self.inner.append_rows_with_ids(&rows).await
     }
 }
 
-impl Deref for FlussSourceBucketOutOfRangeFixture {
+impl<const HEALTHY: i32> Deref for FlussSourceBucketOutOfRangeFixture<HEALTHY> {
     type Target = FlussSourceFixture;
 
     fn deref(&self) -> &Self::Target {
@@ -783,24 +813,44 @@ impl Deref for FlussSourceBucketOutOfRangeFixture {
 }
 
 #[async_trait]
-impl TestFixture for FlussSourceBucketOutOfRangeFixture {
+impl<const HEALTHY: i32> TestFixture for FlussSourceBucketOutOfRangeFixture<HEALTHY> {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let fixture = Self {
-            inner: FlussSourceFixture::start_with(
-                events_schema,
-                TableLayout {
-                    bucket_count: Some(TWO_BUCKETS),
-                    ..TableLayout::default()
-                },
-            )
-            .await?,
-            existing_payloads: (0..UNEVEN_ROW_COUNT)
-                .map(|index| format!("before-start-{index}"))
-                .collect(),
+        let inner = FlussSourceFixture::start_with(
+            events_schema,
+            TableLayout {
+                bucket_count: Some(TWO_BUCKETS),
+                ..TableLayout::default()
+            },
+        )
+        .await?;
+        // The bucket of a row follows from the hash of its id, so ids are tried until one
+        // lands in the wanted bucket. The few rows that land in the other bucket leave it
+        // well short of the starting offset.
+        let mut healthy_id = None;
+        for id in 0..UNEVEN_START_OFFSET as i32 {
+            let before = inner.next_offset(HEALTHY).await?;
+            inner
+                .append_rows_with_ids(&[(id, format!("probe-{id}"))])
+                .await?;
+            if inner.next_offset(HEALTHY).await? > before {
+                healthy_id = Some(id);
+                break;
+            }
+        }
+        let id = healthy_id.ok_or_else(|| TestBinaryError::FixtureSetup {
+            fixture_type: "FlussSourceBucketOutOfRangeFixture".to_string(),
+            message: format!("No id hashed to bucket {HEALTHY}"),
+        })?;
+        let mut fixture = Self {
+            inner,
+            existing_payloads: vec![format!("probe-{id}")],
+            id,
         };
-        fixture
-            .append_rows_to_the_same_bucket(&fixture.existing_payloads)
-            .await?;
+        let payloads: Vec<String> = (1..UNEVEN_ROW_COUNT)
+            .map(|index| format!("before-start-{index}"))
+            .collect();
+        fixture.append_rows_to_the_healthy_bucket(&payloads).await?;
+        fixture.existing_payloads.extend(payloads);
         Ok(fixture)
     }
 

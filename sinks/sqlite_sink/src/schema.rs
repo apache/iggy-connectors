@@ -20,6 +20,7 @@ use super::{init_error, sqlite_error};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Payload, TopicMetadata};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, ErrorCode};
+use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
@@ -121,14 +122,12 @@ impl TableSchema {
         topic: &'a TopicMetadata,
         metadata: &MessagesMetadata,
         values: &mut Vec<ToSqlOutput<'a>>,
-    ) -> Result<u128, Error> {
-        let id = message.id;
-
+    ) -> Result<(), Error> {
         for column in &self.columns {
             values.push(column.prepare_value(&mut message, topic, metadata)?);
         }
 
-        Ok(id)
+        Ok(())
     }
 
     pub(super) fn insert_sql(&self) -> &str {
@@ -199,59 +198,41 @@ impl TableSchema {
         error_kind: fn(String) -> Error,
     ) -> Result<(), Error> {
         let table_name = self.table_name.as_str();
-        let mut declared_columns =
-            read_declared_columns(connection, table_name).map_err(sqlite_error(
+        let mut table_columns =
+            read_table_columns(connection, table_name).map_err(sqlite_error(
                 error_kind,
                 format_args!("Failed to read SQLite columns for table '{table_name}'"),
             ))?;
 
-        for definition in self.columns.iter().map(Column::definition) {
-            let column = definition.name;
-            let expected = definition.declared_type;
-            let index = declared_columns
-                .iter()
-                .position(|actual| actual.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| {
-                    Error::SchemaMismatch(format!(
-                        "SQLite table '{table_name}' is missing column '{column}'"
-                    ))
-                })?;
+        for expected in self.columns.iter().map(Column::definition) {
+            let found = table_columns.remove(expected.name).ok_or_else(|| {
+                Error::SchemaMismatch(format!(
+                    "SQLite table '{table_name}' is missing column '{}'",
+                    expected.name
+                ))
+            })?;
+            found.ensure_type(expected, table_name)?;
+        }
 
-            let actual = declared_columns.swap_remove(index);
-            if actual.column_type() != Some(expected) {
-                return Err(Error::SchemaMismatch(format!(
-                    "SQLite table '{table_name}' column '{column}' must be declared {expected}, found '{}'",
-                    actual.declared_type
-                )));
-            }
-
-            if !actual.writable {
-                return Err(Error::SchemaMismatch(format!(
-                    "SQLite table '{table_name}' column '{column}' is not writable"
-                )));
+        // A metadata column that is still here is disabled. It must store NULL, so that a default
+        // cannot pass for metadata.
+        for expected in Column::METADATA.iter().map(Column::definition) {
+            if let Some(found) = table_columns.remove(expected.name) {
+                found.ensure_type(expected, table_name)?;
+                if found.when_omitted != WhenOmitted::StoresNull {
+                    return Err(Error::SchemaMismatch(format!(
+                        "SQLite table '{table_name}' omitted metadata column '{}' must be a writable, nullable column without a default or primary key",
+                        expected.name
+                    )));
+                }
             }
         }
 
-        // Only disabled metadata columns may remain after matching the INSERT columns.
-        for column in declared_columns {
-            let Some(metadata) = Column::METADATA
-                .iter()
-                .map(Column::definition)
-                .find(|definition| definition.name.eq_ignore_ascii_case(&column.name))
-            else {
+        // The remaining columns are the user's own.
+        for (name, column) in table_columns {
+            if column.when_omitted == WhenOmitted::RejectsRow {
                 return Err(Error::SchemaMismatch(format!(
-                    "SQLite table '{table_name}' contains unsupported column '{}'",
-                    column.name
-                )));
-            };
-
-            if !column.writable
-                || !column.can_omit_as_null
-                || column.column_type() != Some(metadata.declared_type)
-            {
-                return Err(Error::SchemaMismatch(format!(
-                    "SQLite table '{table_name}' omitted metadata column '{}' must be a writable, nullable {} column without a default or primary key",
-                    column.name, metadata.declared_type
+                    "SQLite table '{table_name}' column '{name}' must be nullable or have a non-NULL default"
                 )));
             }
         }
@@ -397,33 +378,72 @@ impl From<PayloadFormat> for ColumnType {
     }
 }
 
-struct DeclaredColumn {
-    name: String,
+struct TableColumn {
     declared_type: String,
-    writable: bool,
-    can_omit_as_null: bool,
+    when_omitted: WhenOmitted,
 }
 
-impl DeclaredColumn {
-    fn column_type(&self) -> Option<ColumnType> {
-        self.declared_type.parse().ok()
+/// What SQLite does with a column that the INSERT leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenOmitted {
+    StoresNull,
+    /// A default, a generated value, or the row number of an `INTEGER PRIMARY KEY`.
+    StoresValue,
+    /// The column is NOT NULL without a default. This includes an `INTEGER PRIMARY KEY NOT NULL`,
+    /// although SQLite could number it.
+    RejectsRow,
+}
+
+impl TableColumn {
+    fn ensure_type(&self, expected: ColumnDefinition, table_name: &str) -> Result<(), Error> {
+        if self.declared_type.parse().ok() == Some(expected.declared_type) {
+            return Ok(());
+        }
+
+        Err(Error::SchemaMismatch(format!(
+            "SQLite table '{table_name}' column '{}' must be declared {}, found '{}'",
+            expected.name, expected.declared_type, self.declared_type
+        )))
     }
 }
 
-fn read_declared_columns(
+/// Reads the table's columns by lowercase name, because SQLite ignores case in column names.
+fn read_table_columns(
     connection: &Connection,
     table_name: &str,
-) -> rusqlite::Result<Vec<DeclaredColumn>> {
-    let mut columns = Vec::new();
+) -> rusqlite::Result<BTreeMap<String, TableColumn>> {
+    let mut columns = BTreeMap::new();
+
     connection.pragma(Some("main"), "table_xinfo", table_name, |row| {
-        columns.push(DeclaredColumn {
-            name: row.get(1)?,
-            declared_type: row.get(2)?,
-            can_omit_as_null: !row.get::<_, bool>(3)?
-                && matches!(row.get_ref(4)?, ValueRef::Null)
-                && row.get::<_, i32>(5)? == 0,
-            writable: row.get::<_, i32>(6)? == 0,
-        });
+        let not_null: bool = row.get("notnull")?;
+        let default: Option<String> = row.get("dflt_value")?;
+        let primary_key = row.get::<_, i32>("pk")? != 0;
+        // In an ordinary table, only generated columns are hidden.
+        let generated = row.get::<_, i32>("hidden")? != 0;
+
+        let has_default_value = match default.as_deref() {
+            Some(sql) => !sql.eq_ignore_ascii_case("NULL"),
+            None => false,
+        };
+
+        let needs_explicit_value = not_null && !generated && !has_default_value;
+
+        let when_omitted = if needs_explicit_value {
+            WhenOmitted::RejectsRow
+        } else if default.is_some() || generated || primary_key {
+            WhenOmitted::StoresValue
+        } else {
+            WhenOmitted::StoresNull
+        };
+
+        let name: String = row.get("name")?;
+        columns.insert(
+            name.to_ascii_lowercase(),
+            TableColumn {
+                declared_type: row.get("type")?,
+                when_omitted,
+            },
+        );
         Ok(())
     })?;
 
@@ -446,29 +466,30 @@ fn checked_sqlite_integer(
 }
 
 fn sqlite_payload(format: PayloadFormat, payload: Payload, id: u128) -> Result<Value, Error> {
-    match format {
-        PayloadFormat::Blob => Ok(Value::Blob(payload.try_into_vec()?)),
-        PayloadFormat::Text => utf8_text(payload, id).map(Value::Text),
-        PayloadFormat::Json => {
-            // A `Payload::Json` was parsed by the stream decoder, so only other variants need the check.
-            let already_parsed = matches!(payload, Payload::Json(_));
+    match (format, payload) {
+        (PayloadFormat::Blob, payload) => Ok(Value::Blob(payload.try_into_vec()?)),
+        // The stream decoder parsed a `Payload::Json`, so only other variants need the JSON check.
+        (PayloadFormat::Text, payload) | (PayloadFormat::Json, payload @ Payload::Json(_)) => {
+            utf8_text(payload, id).map(Value::Text)
+        }
+        (PayloadFormat::Json, payload) => {
             let text = utf8_text(payload, id)?;
-            if !already_parsed {
-                serde_json::from_str::<&serde_json::value::RawValue>(&text).map_err(|error| {
-                    Error::InvalidRecordValue(format!(
-                        "Invalid JSON payload for message {id}: {error}"
-                    ))
-                })?;
-            }
+            serde_json::from_str::<&serde_json::value::RawValue>(&text).map_err(|error| {
+                Error::InvalidRecordValue(format!("Invalid JSON payload for message {id}: {error}"))
+            })?;
             Ok(Value::Text(text))
         }
     }
 }
 
 fn utf8_text(payload: Payload, id: u128) -> Result<String, Error> {
-    String::from_utf8(payload.try_into_vec()?).map_err(|error| {
-        Error::InvalidRecordValue(format!("Invalid UTF-8 payload for message {id}: {error}"))
-    })
+    match payload {
+        // A `String` is already valid UTF-8.
+        Payload::Text(text) | Payload::Proto(text) => Ok(text),
+        payload => String::from_utf8(payload.try_into_vec()?).map_err(|error| {
+            Error::InvalidRecordValue(format!("Invalid UTF-8 payload for message {id}: {error}"))
+        }),
+    }
 }
 
 #[cfg(test)]

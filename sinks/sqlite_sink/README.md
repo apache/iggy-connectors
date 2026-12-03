@@ -16,7 +16,7 @@ path = "target/release/libiggy_connector_sqlite_sink"
 stream = "user_events"
 topics = ["events"]
 schema = "json"
-consumer_group = "sqlite-sink"
+consumer_group = "sqlite_sink"
 
 [plugin_config]
 database_path = "events.db"
@@ -24,8 +24,9 @@ target_table = "iggy_messages"
 auto_create_db = true
 auto_create_table = true
 payload_format = "json"
+journal_mode = "wal"
 ```
 
-`database_path` and `target_table` are required. Without the creation flags, the database file and the table must already exist. `payload_format` stores the payload as `blob` (default), validated UTF-8 `text`, or validated `json`.
+`database_path` and `target_table` are required. Without the creation flags, the database file and the table must already exist. `payload_format` stores the payload as `blob` (default), validated UTF-8 `text`, or validated `json`. WAL mode keeps readers of the database from blocking the sink's commits.
 
-The [SQLite sink docs](../../docs/sinks/sqlite.mdx) cover every option, the stored columns, schema checks on existing tables, and delivery semantics.
+The [SQLite sink docs](https://iggy.apache.org/docs/connectors/sinks/sqlite/) cover every option, the stored columns, schema checks on existing tables, and delivery semantics.

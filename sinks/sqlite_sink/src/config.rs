@@ -123,6 +123,8 @@ impl TryFrom<PathBuf> for DatabasePath {
 
     fn try_from(path: PathBuf) -> Result<Self, Error> {
         let name = path.as_os_str();
+        // Bundled SQLite is built with SQLITE_USE_URI, so it reads a `file:` name as a URI
+        // whatever the open flags say. This check is the only guard.
         if name.is_empty() || name == ":memory:" || name.as_encoded_bytes().starts_with(b"file:") {
             return Err(Error::InvalidConfigValue(
                 "database_path must be a persistent SQLite file path".to_owned(),
@@ -253,6 +255,13 @@ pub enum CreationPolicy {
 }
 
 impl CreationPolicy {
+    pub(super) const fn creates_database(self) -> bool {
+        match self {
+            Self::CreateDbAndTable => true,
+            Self::ExistingOnly | Self::CreateTable => false,
+        }
+    }
+
     fn from_flags(auto_create_db: bool, auto_create_table: bool) -> Result<Self, Error> {
         match (auto_create_db, auto_create_table) {
             (false, false) => Ok(Self::ExistingOnly),

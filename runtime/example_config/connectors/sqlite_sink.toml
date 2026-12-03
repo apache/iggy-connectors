@@ -26,7 +26,7 @@ path = "target/release/libiggy_connector_sqlite_sink"
 stream = "user_events"
 topics = ["events"]
 schema = "json"
-consumer_group = "sqlite-sink"
+consumer_group = "sqlite_sink"
 
 [plugin_config]
 database_path = "events.db"
@@ -34,3 +34,4 @@ target_table = "iggy_messages"
 auto_create_db = true
 auto_create_table = true
 payload_format = "json"
+journal_mode = "wal"

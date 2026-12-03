@@ -103,7 +103,7 @@ impl Sink for SqliteSink {
             messages,
         );
 
-        self.record(&report);
+        self.record(&report, topic_metadata, messages_metadata.partition_id);
         report.into_result()
     }
 
@@ -157,17 +157,24 @@ impl SqliteSink {
 
     fn open_connection(&self) -> Result<Connection, Error> {
         let path = self.config.database_path.as_path();
+        let creates_database = self.config.creation.creates_database();
         let mut flags = OpenFlags::default();
+        flags.set(OpenFlags::SQLITE_OPEN_CREATE, creates_database);
 
-        flags.set(
-            OpenFlags::SQLITE_OPEN_CREATE,
-            matches!(self.config.creation, CreationPolicy::CreateDbAndTable),
-        );
-
-        flags.remove(OpenFlags::SQLITE_OPEN_URI);
-        let connection = Connection::open_with_flags(path, flags).map_err(init_error(
-            format_args!("Failed to open SQLite database '{}'", path.display()),
-        ))?;
+        let connection = Connection::open_with_flags(path, flags).map_err(|error| {
+            // `try_exists`, because `exists` reports a permission error as a missing file.
+            if !creates_database && matches!(path.try_exists(), Ok(false)) {
+                Error::InitError(format!(
+                    "SQLite database '{}' does not exist and auto_create_db is disabled",
+                    path.display()
+                ))
+            } else {
+                init_error(format_args!(
+                    "Failed to open SQLite database '{}'",
+                    path.display()
+                ))(error)
+            }
+        })?;
 
         let is_read_only = connection
             .is_readonly("main")
@@ -223,11 +230,13 @@ impl SqliteSink {
         Ok(())
     }
 
-    fn record(&self, report: &WriteReport) {
+    // Offsets are stored on read, so these lines are the only record of the lost messages.
+    fn record(&self, report: &WriteReport, topic_metadata: &TopicMetadata, partition_id: u32) {
         let table = self.config.target_table.as_str();
+        let (stream, topic) = (&topic_metadata.stream, &topic_metadata.topic);
         for WriteFailure { scope, error } in report.failures() {
             error!(
-                "{scope} for connector ID: {}, table: {table}, error: {error}",
+                "{scope} for connector ID: {}, stream: {stream}, topic: {topic}, partition_id: {partition_id}, table: {table}, error: {error}",
                 self.id
             );
         }
@@ -497,7 +506,10 @@ mod tests {
         let mut sink = SqliteSink::new(1, config);
 
         get_runtime().block_on(async {
-            assert!(matches!(sink.open().await, Err(Error::InitError(_))));
+            assert!(matches!(
+                sink.open().await,
+                Err(Error::InitError(message)) if message.contains("auto_create_db is disabled")
+            ));
             assert!(
                 !path.exists(),
                 "create-table policy must leave a missing file absent"
@@ -979,15 +991,74 @@ mod tests {
     }
 
     #[test]
-    fn given_custom_columns_or_incompatible_disabled_metadata_when_opening_should_reject_table() {
+    fn given_custom_columns_the_insert_can_omit_when_consuming_should_let_sqlite_fill_them() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("messages.db");
+        Connection::open(&path)
+            .expect("open SQLite fixture")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    seq INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    tenant TEXT,
+                    imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    size INTEGER GENERATED ALWAYS AS (length(payload))
+                )",
+            )
+            .expect("create table with custom columns");
+        let mut sink = SqliteSink::new(1, test_config(&path));
+
+        get_runtime().block_on(async {
+            sink.open().await.expect("accept omittable custom columns");
+            consume(&sink, &[(1, b"first"), (2, b"second")])
+                .await
+                .expect("write rows around the custom columns");
+            sink.close().await.expect("close SQLite sink");
+        });
+
+        let reader = Connection::open(&path).expect("open SQLite reader");
+        let filled: Vec<(i64, String, Option<String>, bool, i64)> = reader
+            .prepare(
+                "SELECT seq, id, tenant, imported_at IS NOT NULL, size FROM messages ORDER BY seq",
+            )
+            .expect("prepare query for custom columns")
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .expect("query custom columns")
+            .collect::<rusqlite::Result<_>>()
+            .expect("read custom columns");
+        assert_eq!(
+            filled,
+            [
+                (1, "1".to_owned(), None, true, 5),
+                (2, "2".to_owned(), None, true, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn given_required_custom_columns_or_incompatible_disabled_metadata_when_opening_should_reject_table()
+     {
         for (name, declaration) in [
-            ("tenant", "tenant TEXT"),
-            ("imported_at", "imported_at TEXT DEFAULT CURRENT_TIMESTAMP"),
-            ("size", "size INTEGER GENERATED ALWAYS AS (length(payload))"),
+            ("tenant", "tenant TEXT NOT NULL"),
+            ("tenant", "tenant TEXT NOT NULL DEFAULT NULL"),
+            ("tenant", "tenant TEXT NOT NULL PRIMARY KEY"),
             ("iggy_offset", "iggy_offset TEXT"),
             ("iggy_offset", "iggy_offset INTEGER NOT NULL"),
             ("iggy_offset", "iggy_offset INTEGER DEFAULT 42"),
             ("iggy_offset", "iggy_offset INTEGER PRIMARY KEY"),
+            (
+                "iggy_offset",
+                "iggy_offset INTEGER GENERATED ALWAYS AS (length(payload))",
+            ),
         ] {
             let directory = tempfile::tempdir().expect("create temporary directory");
             let path = directory.path().join("messages.db");
@@ -1000,7 +1071,7 @@ mod tests {
             let mut sink = SqliteSink::new(1, test_config(&path));
             let error = get_runtime()
                 .block_on(sink.open())
-                .expect_err("reject incompatible extra column");
+                .expect_err("reject a column that the INSERT cannot leave out");
             assert!(
                 matches!(error, Error::SchemaMismatch(ref message) if message.contains(name)),
                 "{declaration}: {error}"

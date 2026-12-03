@@ -22,7 +22,7 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params_from_iter};
 use std::fmt::{self, Display};
 use std::num::NonZeroUsize;
-use std::ops::ControlFlow;
+use std::ops::RangeInclusive;
 use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug)]
@@ -50,28 +50,27 @@ impl OpenDatabase {
         messages: Vec<ConsumedMessage>,
     ) -> WriteReport {
         let batch_size = batch_size.get();
+        let mut report = WriteReport::new(messages.len());
         let mut messages = messages.into_iter();
         let mut chunk = Chunk::with_capacity(&self.schema, batch_size.min(messages.len()));
-        let mut report = WriteReport::default();
 
         while messages.len() != 0 {
             chunk.clear();
-            for message in messages.by_ref().take(batch_size) {
-                if let Err(skipped) = chunk.push(message, topic_metadata, messages_metadata) {
-                    report.skip(skipped);
-                }
-            }
+            report.extend(messages.by_ref().take(batch_size).filter_map(|message| {
+                chunk.push(message, topic_metadata, messages_metadata).err()
+            }));
 
-            if chunk.is_empty() {
-                continue;
-            }
-
-            let outcome = self.write_chunk(&chunk);
-            if report
-                .add_chunk(chunk.len(), messages.len(), outcome)
-                .is_break()
-            {
-                break;
+            if let Some(offsets) = chunk.offsets() {
+                let rejected = self.write_chunk(&chunk).unwrap_or_else(|error| {
+                    vec![WriteFailure {
+                        scope: FailureScope::Chunk {
+                            messages: chunk.len(),
+                            offsets,
+                        },
+                        error,
+                    }]
+                });
+                report.extend(rejected);
             }
         }
 
@@ -96,34 +95,34 @@ impl OpenDatabase {
             .connection
     }
 
-    fn write_chunk(&self, chunk: &Chunk<'_>) -> Result<Vec<SkippedMessage>, ChunkFailure> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| ChunkFailure::Stop(Error::InvalidState))?;
+    fn write_chunk(&self, chunk: &Chunk<'_>) -> Result<Vec<WriteFailure>, Error> {
+        // A panic in `consume` aborts at the FFI boundary, so no later call sees the lock poisoned.
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
 
-        match writer.write_batch(chunk) {
-            // A connection still inside a transaction failed to roll back, so no later chunk
-            // can trust it.
-            Err(ChunkFailure::Skip(error)) if !writer.connection.is_autocommit() => {
-                Err(ChunkFailure::Stop(error))
-            }
-            result => result,
+        if !writer.connection.is_autocommit() {
+            writer
+                .connection
+                .execute_batch("ROLLBACK")
+                .map_err(write_error(
+                    "Failed to roll back the previous SQLite transaction",
+                ))?;
         }
+
+        writer.write_batch(chunk)
     }
 }
 
 // The write path returns what it could not store instead of logging it, so only `consume`
 // needs the sink's identity, and it logs each call's report once.
-#[derive(Default)]
 pub(super) struct WriteReport {
-    written: usize,
+    messages: usize,
     failures: Vec<WriteFailure>,
 }
 
 impl WriteReport {
+    // Count the messages reported as successful by the write path.
     pub(super) fn written(&self) -> usize {
-        self.written
+        self.messages - self.failed()
     }
 
     pub(super) fn failures(&self) -> &[WriteFailure] {
@@ -143,40 +142,17 @@ impl WriteReport {
             .map_or(Ok(()), |failure| Err(failure.error))
     }
 
-    fn skip(&mut self, message: SkippedMessage) {
-        self.failures.push(message.into());
-    }
-
-    fn add_chunk(
-        &mut self,
-        rows: usize,
-        remaining: usize,
-        outcome: Result<Vec<SkippedMessage>, ChunkFailure>,
-    ) -> ControlFlow<()> {
-        match outcome {
-            Ok(skipped) => {
-                self.written += rows - skipped.len();
-                self.failures
-                    .extend(skipped.into_iter().map(WriteFailure::from));
-                ControlFlow::Continue(())
-            }
-            Err(ChunkFailure::Skip(error)) => {
-                self.failures.push(WriteFailure {
-                    scope: FailureScope::Chunk { messages: rows },
-                    error,
-                });
-                ControlFlow::Continue(())
-            }
-            Err(ChunkFailure::Stop(error)) => {
-                self.failures.push(WriteFailure {
-                    scope: FailureScope::Rest {
-                        messages: rows + remaining,
-                    },
-                    error,
-                });
-                ControlFlow::Break(())
-            }
+    fn new(messages: usize) -> Self {
+        Self {
+            messages,
+            failures: Vec::new(),
         }
+    }
+}
+
+impl Extend<WriteFailure> for WriteReport {
+    fn extend<T: IntoIterator<Item = WriteFailure>>(&mut self, failures: T) {
+        self.failures.extend(failures);
     }
 }
 
@@ -185,26 +161,21 @@ pub(super) struct WriteFailure {
     pub(super) error: Error,
 }
 
-impl From<SkippedMessage> for WriteFailure {
-    fn from(SkippedMessage { offset, error }: SkippedMessage) -> Self {
-        Self {
-            scope: FailureScope::Message { offset },
-            error,
-        }
-    }
-}
-
 pub(super) enum FailureScope {
+    /// A failure attributed to one message.
     Message { offset: u64 },
-    Chunk { messages: usize },
-    Rest { messages: usize },
+    /// The chunk could not be written.
+    Chunk {
+        messages: usize,
+        offsets: RangeInclusive<u64>,
+    },
 }
 
 impl FailureScope {
     fn messages(&self) -> usize {
         match self {
             Self::Message { .. } => 1,
-            Self::Chunk { messages } | Self::Rest { messages } => *messages,
+            Self::Chunk { messages, .. } => *messages,
         }
     }
 }
@@ -213,14 +184,16 @@ impl Display for FailureScope {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Message { offset } => {
-                write!(formatter, "Skipped SQLite message at offset {offset}")
+                write!(
+                    formatter,
+                    "Failed to write SQLite message at offset: {offset}"
+                )
             }
-            Self::Chunk { messages } => {
-                write!(formatter, "Rolled back SQLite batch of {messages} messages")
-            }
-            Self::Rest { messages } => write!(
+            Self::Chunk { messages, offsets } => write!(
                 formatter,
-                "Stopped SQLite writes, skipping the remaining {messages} messages"
+                "Failed to write SQLite chunk of {messages} messages, first_offset: {}, last_offset: {}",
+                offsets.start(),
+                offsets.end()
             ),
         }
     }
@@ -233,7 +206,7 @@ struct DatabaseWriter {
 }
 
 impl DatabaseWriter {
-    fn write_batch(&mut self, chunk: &Chunk<'_>) -> Result<Vec<SkippedMessage>, ChunkFailure> {
+    fn write_batch(&mut self, chunk: &Chunk<'_>) -> Result<Vec<WriteFailure>, Error> {
         let schema = chunk.schema;
         // Reserve the write lock before checking the schema so DDL cannot race the insert.
         let transaction = self
@@ -245,13 +218,11 @@ impl DatabaseWriter {
             .map_err(write_error("Failed to read SQLite schema version"))?;
 
         if schema_version != self.schema_version {
-            schema
-                .validate(&transaction, Error::CannotStoreData)
-                .map_err(ChunkFailure::Skip)?;
+            schema.validate(&transaction, Error::CannotStoreData)?;
             self.schema_version = schema_version;
         }
 
-        let mut skipped = Vec::new();
+        let mut rejected = Vec::new();
         {
             let mut insert = transaction
                 .prepare_cached(schema.insert_sql())
@@ -273,20 +244,21 @@ impl DatabaseWriter {
                         ))(error));
                     }
                 };
-                // SQLite backs out only the failed statement, unless a conflict clause or a
-                // trigger rolled back the whole transaction, and the earlier rows of the chunk
-                // with it.
+                // A conflict clause or trigger can roll back the whole transaction.
                 if transaction.is_autocommit() {
-                    return Err(ChunkFailure::Skip(error));
+                    return Err(error);
                 }
 
-                skipped.push(SkippedMessage { offset, error });
+                rejected.push(WriteFailure {
+                    scope: FailureScope::Message { offset },
+                    error,
+                });
             }
         }
         transaction
             .commit()
             .map_err(write_error("Failed to commit SQLite transaction"))?;
-        Ok(skipped)
+        Ok(rejected)
     }
 }
 
@@ -311,22 +283,33 @@ impl<'a> Chunk<'a> {
         message: ConsumedMessage,
         topic_metadata: &'a TopicMetadata,
         messages_metadata: &MessagesMetadata,
-    ) -> Result<(), SkippedMessage> {
-        let offset = message.offset;
+    ) -> Result<(), WriteFailure> {
+        let row = PendingRow {
+            id: message.id,
+            offset: message.offset,
+        };
         let row_start = self.values.len();
         match self
             .schema
             .prepare_row(message, topic_metadata, messages_metadata, &mut self.values)
         {
-            Ok(id) => {
-                self.rows.push(PendingRow { id, offset });
+            Ok(()) => {
+                self.rows.push(row);
                 Ok(())
             }
             Err(error) => {
                 self.values.truncate(row_start);
-                Err(SkippedMessage { offset, error })
+                Err(WriteFailure {
+                    scope: FailureScope::Message { offset: row.offset },
+                    error,
+                })
             }
         }
+    }
+
+    /// The offsets of the first and last row, or `None` when no row of the chunk was prepared.
+    fn offsets(&self) -> Option<RangeInclusive<u64>> {
+        Some(self.rows.first()?.offset..=self.rows.last()?.offset)
     }
 
     fn rows(&self) -> impl Iterator<Item = (&PendingRow, &[ToSqlOutput<'a>])> {
@@ -337,10 +320,6 @@ impl<'a> Chunk<'a> {
 
     fn len(&self) -> usize {
         self.rows.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 
     fn clear(&mut self) {
@@ -354,19 +333,8 @@ struct PendingRow {
     offset: u64,
 }
 
-struct SkippedMessage {
-    offset: u64,
-    error: Error,
-}
-
-enum ChunkFailure {
-    Skip(Error),
-    Stop(Error),
-}
-
-fn write_error(context: impl Display) -> impl FnOnce(rusqlite::Error) -> ChunkFailure {
-    let into_error = sqlite_error(Error::CannotStoreData, context);
-    move |error| ChunkFailure::Skip(into_error(error))
+fn write_error(context: impl Display) -> impl FnOnce(rusqlite::Error) -> Error {
+    sqlite_error(Error::CannotStoreData, context)
 }
 
 fn is_rejected_row(error: &rusqlite::Error) -> bool {

@@ -16,8 +16,9 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,15 +29,21 @@ use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::SourceBatchResult, source_connector,
 };
+use pgvector::{HalfVector, SparseVector, Vector};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::types::{Oid, PgInterval, PgTimeTz};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgValueFormat, PgValueRef};
-use sqlx::types::BigDecimal;
-use sqlx::{Column, Pool, Postgres, Row, Transaction, TypeInfo, ValueRef};
+use sqlx::types::{BigDecimal, JsonRawValue};
+use sqlx::{
+    Column, Connection, Executor, Pool, Postgres, Row, SqlSafeStr, Statement, Transaction, Type,
+    TypeInfo, ValueRef,
+};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+mod pgoutput;
 
 source_connector!(PostgresSource);
 
@@ -57,6 +64,8 @@ const ROW_VERSION_COLUMN: &str = "__iggy_row_version";
 pub struct PostgresSource {
     pub id: u32,
     pool: Option<Pool<Postgres>>,
+    cdc_identity: Option<Uuid>,
+    cdc_vector_types: Vec<Oid>,
     config: PostgresSourceConfig,
     state: Mutex<State>,
     pending_batch: Mutex<Option<PendingBatch>>,
@@ -65,6 +74,8 @@ pub struct PostgresSource {
     verbose: bool,
     retry_delay: Duration,
     poll_interval: Duration,
+    backlog_interval: Duration,
+    backlog: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +85,7 @@ pub struct PostgresSourceConfig {
     pub mode: String,
     pub tables: Vec<String>,
     pub poll_interval: Option<String>,
+    pub backlog_poll_interval: Option<String>,
     pub batch_size: Option<u32>,
     pub tracking_column: Option<String>,
     pub initial_offset: Option<String>,
@@ -84,11 +96,15 @@ pub struct PostgresSourceConfig {
     pub replication_slot: Option<String>,
     pub capture_operations: Option<Vec<String>>,
     pub cdc_backend: Option<String>,
+    pub publication: Option<String>,
+    pub create_replication_slot: Option<bool>,
     pub delete_after_read: Option<bool>,
     pub processed_column: Option<String>,
     pub primary_key_column: Option<String>,
     pub payload_column: Option<String>,
     pub payload_format: Option<String>,
+    #[serde(default)]
+    pub json_as_raw: bool,
     pub verbose_logging: Option<bool>,
     pub max_retries: Option<u32>,
     pub retry_delay: Option<String>,
@@ -101,12 +117,14 @@ pub enum PayloadFormat {
     Bytea,
     Text,
     JsonDirect,
+    Row,
 }
 
 impl PayloadFormat {
     fn from_config(s: Option<&str>) -> Self {
         match s.map(|s| s.to_lowercase()).as_deref() {
             Some("bytea") | Some("raw") => PayloadFormat::Bytea,
+            Some("row") => PayloadFormat::Row,
             Some("text") => PayloadFormat::Text,
             Some("json_direct") | Some("jsonb") | Some("jsonb_direct") => PayloadFormat::JsonDirect,
             _ => PayloadFormat::Json,
@@ -121,10 +139,13 @@ struct State {
     processed_rows: u64,
     #[serde(default)]
     pending_operations: Vec<PendingOperation>,
+    #[serde(default)]
+    cdc_identity: Option<Uuid>,
 }
 
 #[derive(Debug)]
 struct PolledBatch {
+    backlog: bool,
     messages: Vec<ProducedMessage>,
     pending: Option<PendingBatch>,
 }
@@ -211,6 +232,7 @@ impl PostgresSource {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 0,
+            cdc_identity: None,
             pending_operations: Vec::new(),
         });
         let pending_batch = (!state.pending_operations.is_empty()).then(|| PendingBatch {
@@ -228,9 +250,19 @@ impl PostgresSource {
         let poll_interval = HumanDuration::from_str(interval_str)
             .map(|duration| duration.into())
             .unwrap_or_else(|_| Duration::from_secs(10));
+        let backlog_interval = config
+            .backlog_poll_interval
+            .as_deref()
+            .and_then(|value| HumanDuration::from_str(value).ok())
+            .map(Duration::from)
+            .unwrap_or(poll_interval);
         PostgresSource {
+            backlog_interval,
+            backlog: AtomicBool::new(false),
             id,
             pool: None,
+            cdc_identity: None,
+            cdc_vector_types: Vec::new(),
             config,
             state: Mutex::new(state),
             pending_batch: Mutex::new(pending_batch),
@@ -266,12 +298,54 @@ impl Source for PostgresSource {
         self.connect().await?;
 
         validate_payload_format(self.config.payload_format.as_deref())?;
+        if self.config.json_as_raw
+            && matches!(
+                self.payload_format(),
+                PayloadFormat::Bytea | PayloadFormat::Text
+            )
+        {
+            return Err(Error::InvalidConfigValue(
+                "json_as_raw requires JSON output".into(),
+            ));
+        }
+        if self.payload_format() == PayloadFormat::Row && self.config.payload_column.is_some() {
+            return Err(Error::InvalidConfigValue(
+                "payload_format = 'row' requires a whole-row polling query".into(),
+            ));
+        }
 
         match self.config.mode.as_str() {
             "cdc" => {
                 self.validate_cdc_server_version().await?;
                 let backend = validate_cdc_backend(self.config.cdc_backend.as_deref())?;
+                if self
+                    .config
+                    .batch_size
+                    .is_some_and(|size| size == 0 || size > i32::MAX as u32)
+                {
+                    return Err(Error::InvalidConfigValue(
+                        "CDC batch_size must be between 1 and 2147483647".into(),
+                    ));
+                }
+                if self.config.payload_column.is_some()
+                    || !matches!(self.payload_format(), PayloadFormat::Json)
+                {
+                    return Err(Error::InvalidConfigValue(
+                        "CDC emits JSON records. Use payload extraction in polling mode".into(),
+                    ));
+                }
                 validate_capture_operations(self.config.capture_operations.as_deref())?;
+                if backend == "builtin"
+                    && self
+                        .config
+                        .capture_operations
+                        .as_ref()
+                        .is_some_and(|ops| ops.iter().any(|op| op == "TRUNCATE"))
+                {
+                    return Err(Error::InvalidConfigValue(
+                        "TRUNCATE capture requires pgoutput".into(),
+                    ));
+                }
                 self.setup_cdc().await?;
                 info!(
                     "PostgreSQL CDC mode enabled (backend: {backend}) for connector ID: {}",
@@ -279,6 +353,18 @@ impl Source for PostgresSource {
                 );
             }
             "polling" => {
+                if self
+                    .state
+                    .get_mut()
+                    .pending_operations
+                    .iter()
+                    .any(|op| matches!(op, PendingOperation::AdvanceReplicationSlot { .. }))
+                {
+                    return Err(Error::InitError(
+                        "Restore CDC mode to finish the checkpointed replication slot advance"
+                            .into(),
+                    ));
+                }
                 self.validate_pending_cleanup()?;
                 self.validate_polling_keys().await?;
                 info!(
@@ -306,7 +392,8 @@ impl Source for PostgresSource {
         let schema = match self.payload_format() {
             PayloadFormat::Bytea => Schema::Raw,
             PayloadFormat::Text => Schema::Text,
-            PayloadFormat::JsonDirect | PayloadFormat::Json => Schema::Json,
+            _ if self.config.json_as_raw => Schema::Raw,
+            PayloadFormat::JsonDirect | PayloadFormat::Json | PayloadFormat::Row => Schema::Json,
         };
 
         {
@@ -326,7 +413,14 @@ impl Source for PostgresSource {
             }
         }
 
-        tokio::time::sleep(self.poll_interval).await;
+        let interval = if self.backlog.swap(false, Ordering::Relaxed) {
+            self.backlog_interval
+        } else {
+            self.poll_interval
+        };
+        if !interval.is_zero() {
+            tokio::time::sleep(interval).await;
+        }
 
         {
             let pending = self.pending_batch.lock().await;
@@ -390,6 +484,7 @@ impl Source for PostgresSource {
                 })
             })
             .transpose()?;
+        self.backlog.store(polled.backlog, Ordering::Relaxed);
         *self.pending_batch.lock().await = polled.pending;
 
         Ok(ProducedMessages {
@@ -401,6 +496,7 @@ impl Source for PostgresSource {
 
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
         if result == SourceBatchResult::Nack {
+            self.backlog.store(false, Ordering::Relaxed);
             let mut pending = self.pending_batch.lock().await;
             if pending
                 .as_ref()
@@ -439,6 +535,7 @@ impl Source for PostgresSource {
                 pending.take();
             }
         } else {
+            self.backlog.store(false, Ordering::Relaxed);
             state.pending_operations = failed_operations;
             *self.pending_batch.lock().await = Some(PendingBatch {
                 state,
@@ -497,19 +594,53 @@ impl PostgresSource {
     }
 
     async fn validate_polling_keys(&self) -> Result<(), Error> {
-        let tracking_column = self.tracking_column();
-        if self.uses_tracking_cursor() {
-            self.validate_unique_key("Tracking column", tracking_column)
-                .await?;
+        let tracking = self.tracking_column();
+        let cleanup = self.cleanup_key_column();
+        if let Some(query) = &self.config.custom_query {
+            self.validate_custom_query(query)?;
         }
-
-        if self.should_process_rows() {
-            let cleanup_key = self.cleanup_key_column();
-            if cleanup_key != tracking_column || !self.uses_tracking_cursor() {
-                self.validate_unique_key("Cleanup key", cleanup_key).await?;
+        for table in &self.config.tables {
+            if self.uses_tracking_cursor() {
+                self.validate_unique_key(table, "Tracking column", tracking)
+                    .await?;
+            }
+            if self.should_process_rows() && (cleanup != tracking || !self.uses_tracking_cursor()) {
+                self.validate_unique_key(table, "Cleanup key", cleanup)
+                    .await?;
+            }
+            if self.config.custom_query.is_none() {
+                self.validate_polling_projection(table).await?;
             }
         }
+        Ok(())
+    }
 
+    async fn validate_polling_projection(&self, table: &str) -> Result<(), Error> {
+        let query = self.build_polling_query(table, None)?;
+        let statement = self
+            .get_pool()?
+            .prepare(sqlx::AssertSqlSafe(query).into_sql_str())
+            .await
+            .map_err(|error| {
+                Error::InitError(format!("Invalid polling query for '{table}': {error}"))
+            })?;
+        if let Some(column) = &self.config.payload_column {
+            let sql_type = statement.columns()[0].type_info();
+            let compatible = match self.payload_format() {
+                PayloadFormat::Json | PayloadFormat::Bytea => {
+                    <Vec<u8> as Type<Postgres>>::compatible(sql_type)
+                }
+                PayloadFormat::Row => false,
+                PayloadFormat::Text => <String as Type<Postgres>>::compatible(sql_type),
+                PayloadFormat::JsonDirect => <JsonRawValue as Type<Postgres>>::compatible(sql_type),
+            };
+            if !compatible {
+                return Err(Error::InitError(format!(
+                    "Column '{table}.{column}' has PostgreSQL type {sql_type}, incompatible with payload_format {:?}",
+                    self.payload_format()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -553,44 +684,43 @@ impl PostgresSource {
         Ok(())
     }
 
-    async fn validate_unique_key(&self, key_kind: &str, column: &str) -> Result<(), Error> {
-        let pool = self.get_pool()?;
-        for table in &self.config.tables {
-            let relation = quote_qualified_identifier(table)?;
-            let is_unique: bool = sqlx::query_scalar(
-                "SELECT EXISTS (\
-                    SELECT 1 FROM pg_catalog.pg_index AS idx \
-                    JOIN pg_catalog.pg_attribute AS attr \
-                      ON attr.attrelid = idx.indrelid AND attr.attnum = idx.indkey[0] \
-                    WHERE idx.indrelid = pg_catalog.to_regclass($1) \
-                      AND idx.indisunique AND idx.indisvalid \
-                      AND idx.indpred IS NULL AND idx.indexprs IS NULL \
-                      AND idx.indnkeyatts = 1 \
-                      AND attr.attname = $2 AND attr.attnotnull\
-                )",
-            )
-            .bind(&relation)
-            .bind(column)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| {
-                Error::InitError(format!(
-                    "Failed to validate {key_kind} '{column}' for table '{table}': {e}"
-                ))
-            })?;
-
-            if !is_unique {
-                return Err(Error::InitError(format!(
-                    "{key_kind} '{column}' for table '{table}' must be a non-null column \
-                     backed by a valid single-column unique index"
-                )));
-            }
+    async fn validate_unique_key(
+        &self,
+        table: &str,
+        key_kind: &str,
+        column: &str,
+    ) -> Result<(), Error> {
+        let relation = quote_qualified_identifier(table)?;
+        let unique: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 \
+             FROM pg_catalog.pg_index AS idx \
+             JOIN pg_catalog.pg_attribute AS attr \
+               ON attr.attrelid = idx.indrelid AND attr.attnum = idx.indkey[0] \
+             WHERE idx.indrelid = pg_catalog.to_regclass($1) \
+               AND idx.indisunique AND idx.indisvalid \
+               AND idx.indpred IS NULL AND idx.indexprs IS NULL \
+               AND idx.indnkeyatts = 1 \
+               AND attr.attname = $2 AND attr.attnotnull)",
+        )
+        .bind(relation)
+        .bind(column)
+        .fetch_one(self.get_pool()?)
+        .await
+        .map_err(|error| {
+            Error::InitError(format!(
+                "Failed to validate {key_kind} '{column}' for table '{table}': {error}"
+            ))
+        })?;
+        if !unique {
+            return Err(Error::InitError(format!(
+                "{key_kind} '{column}' for table '{table}' must be a non-null column \
+             backed by a valid single-column unique index"
+            )));
         }
-
         Ok(())
     }
 
-    async fn setup_cdc(&self) -> Result<(), Error> {
+    async fn setup_cdc(&mut self) -> Result<(), Error> {
         let pool = self.get_pool()?;
 
         let wal_level: String = sqlx::query_scalar("SHOW wal_level")
@@ -636,39 +766,106 @@ impl PostgresSource {
 
         let slot_name = self.replication_slot();
 
-        let existing_plugin: Option<String> =
-            sqlx::query_scalar("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
-                .bind(slot_name)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| Error::InitError(format!("Failed to check replication slot: {e}")))?;
-
-        match existing_plugin.as_deref() {
-            Some("test_decoding") => {}
-            Some(other) => {
+        let backend = validate_cdc_backend(self.config.cdc_backend.as_deref())?;
+        let plugin = if backend == "pgoutput" {
+            "pgoutput"
+        } else {
+            "test_decoding"
+        };
+        let vector_types = if backend == "pgoutput" {
+            let publication = self.publication()?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_publication WHERE pubname::text = $1)",
+            )
+            .bind(publication)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| Error::InitError(format!("Failed to inspect publication: {error}")))?;
+            if !exists {
                 return Err(Error::InitError(format!(
-                    "Replication slot '{slot_name}' already exists with plugin '{other}', \
-                     expected 'test_decoding' (likely created by an older version). Drop it \
-                     with SELECT pg_drop_replication_slot('{slot_name}') or set \
-                     replication_slot to a new name."
+                    "Publication '{publication}' does not exist in this database"
+                )));
+            }
+            sqlx::query_scalar(
+                "SELECT t.oid FROM pg_catalog.pg_type t \
+                 JOIN pg_catalog.pg_depend d ON d.objid = t.oid AND d.classid = 'pg_catalog.pg_type'::regclass \
+                 JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_catalog.pg_extension'::regclass \
+                 WHERE d.deptype = 'e' AND e.extname = 'vector' AND t.typname IN ('vector', 'halfvec')",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|error| Error::InitError(format!("Failed to inspect pgvector types: {error}")))?
+        } else {
+            if self.config.publication.is_some() {
+                return Err(Error::InvalidConfigValue(
+                    "publication requires cdc_backend = pgoutput".into(),
+                ));
+            }
+            Vec::new()
+        };
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(pool)
+            .await
+            .map_err(|error| {
+                Error::InitError(format!("Failed to identify CDC database: {error}"))
+            })?;
+        let options = pool.connect_options();
+        let identity_bytes = serde_json::to_vec(&(
+            options.get_host(),
+            options.get_port(),
+            options.get_socket(),
+            &database,
+            slot_name,
+            plugin,
+            self.config.publication.as_deref(),
+        ))
+        .map_err(|error| Error::Serialization(error.to_string()))?;
+        let identity = Uuid::new_v5(&Uuid::NAMESPACE_URL, &identity_bytes);
+        let state = self.state.lock().await;
+        let has_pending = !state.pending_operations.is_empty();
+        let resume_slot = has_pending || state.cdc_identity.is_some();
+        if state.cdc_identity.is_some_and(|saved| saved != identity)
+            || (has_pending && state.cdc_identity.is_none() && backend != "builtin")
+            || state
+                .pending_operations
+                .iter()
+                .any(|op| matches!(op, PendingOperation::ProcessRows { .. }))
+        {
+            return Err(Error::InitError(
+                "Restore the original PostgreSQL database endpoint, slot, backend and publication for this checkpoint".into(),
+            ));
+        }
+        drop(state);
+        let existing: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT plugin::text, database::text FROM pg_replication_slots WHERE slot_name::text = $1",
+        ).bind(slot_name).fetch_optional(pool).await.map_err(|error| Error::InitError(format!("Failed to check replication slot: {error}")))?;
+        match existing {
+            Some((Some(actual_plugin), Some(actual_db)))
+                if actual_plugin == plugin && actual_db == database => {}
+            Some(_) => {
+                return Err(Error::InitError(format!(
+                    "Replication slot '{slot_name}' must use '{plugin}' in database '{database}'"
+                )));
+            }
+            None if resume_slot || !self.config.create_replication_slot.unwrap_or(true) => {
+                return Err(Error::InitError(format!(
+                    "Required replication slot '{slot_name}' does not exist"
                 )));
             }
             None => {
-                // test_decoding ignores publications entirely, so none is created
-                // here. A future pgoutput-based backend would need one, since
-                // that's the only way to get server-side table filtering under
-                // that plugin.
-                sqlx::query("SELECT pg_create_logical_replication_slot($1, 'test_decoding')")
+                sqlx::query("SELECT pg_create_logical_replication_slot($1, $2)")
                     .bind(slot_name)
+                    .bind(plugin)
                     .execute(pool)
                     .await
-                    .map_err(|e| {
-                        Error::InitError(format!("Failed to create replication slot: {e}"))
+                    .map_err(|error| {
+                        Error::InitError(format!("Failed to create replication slot: {error}"))
                     })?;
             }
         }
-
         info!("PostgreSQL CDC setup completed. Slot: {slot_name}");
+        self.cdc_identity = Some(identity);
+        self.cdc_vector_types = vector_types;
         Ok(())
     }
 
@@ -685,49 +882,96 @@ impl PostgresSource {
     }
 
     async fn poll_cdc(&self) -> Result<PolledBatch, Error> {
-        match self.config.cdc_backend.as_deref().unwrap_or("builtin") {
-            "builtin" => self.poll_cdc_builtin().await,
-            "pg_replicate" => Err(Error::InitError(
-                "pg_replicate backend not yet implemented".to_string(),
-            )),
-            other => unreachable!("validate_cdc_backend already rejected '{other}'"),
-        }
-    }
-
-    async fn poll_cdc_builtin(&self) -> Result<PolledBatch, Error> {
         let pool = self.get_pool()?;
-
-        let slot_name = self.replication_slot();
-        let capture_ops = self
-            .config
-            .capture_operations
-            .as_ref()
-            .map(|ops| ops.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec!["INSERT", "UPDATE", "DELETE"]);
-        let captured_tables =
-            (!self.config.tables.is_empty()).then_some(self.config.tables.as_slice());
         let batch_size = self.config.batch_size.unwrap_or(1000) as i32;
-
-        let pre_peek_lsn = with_retry(
+        let identity = self.cdc_identity.ok_or(Error::InvalidState)?;
+        let pre_peek_lsn: Option<String> = with_retry(
             || {
                 sqlx::query_scalar(
-                    "SELECT CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() \
-                     ELSE pg_current_wal_flush_lsn() END::text",
+                    "SELECT CASE WHEN confirmed_flush_lsn < watermark THEN watermark::text END \
+                     FROM pg_replication_slots CROSS JOIN (SELECT CASE WHEN pg_is_in_recovery() \
+                       THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END AS watermark) AS wal \
+                     WHERE slot_name = $1 AND database = current_database() AND restart_lsn IS NOT NULL",
                 )
+                .bind(self.replication_slot())
                 .fetch_one(pool)
             },
             self.get_max_retries(),
             self.retry_delay.as_millis() as u64,
         )
         .await
-        .map_err(|e| Error::Connection(format!("failed to read current WAL position: {e}")))?;
+        .map_err(|e| Error::Connection(format!("failed to read the slot and WAL positions: {e}")))?;
+        let Some(pre_peek_lsn) = pre_peek_lsn else {
+            return Ok(PolledBatch {
+                messages: Vec::new(),
+                pending: None,
+                backlog: false,
+            });
+        };
 
         // Database I/O without holding the lock. upto_nchanges is only
         // checked at transaction-commit boundaries (a single huge transaction
         // can still exceed it), so this isn't a hard per-call cap - but it
         // stops the backlog from growing unbounded across many transactions
         // the way NULL (no limit at all) did.
+        let (messages, last_lsn, backlog) =
+            if self.config.cdc_backend.as_deref() == Some("pgoutput") {
+                self.peek_pgoutput(batch_size, identity).await?
+            } else {
+                self.peek_builtin(batch_size).await?
+            };
+
+        if self.verbose {
+            info!("CDC: Fetched {} change records", messages.len());
+        } else {
+            debug!("CDC: Fetched {} change records", messages.len());
+        }
+        let lsn = last_lsn.unwrap_or(pre_peek_lsn);
+        let mut state = self.state.lock().await.clone();
+        if !messages.is_empty() {
+            state.processed_rows += messages.len() as u64;
+            state.last_poll_time = Utc::now();
+        }
+        state.cdc_identity = Some(identity);
+        state.pending_operations = vec![PendingOperation::AdvanceReplicationSlot { lsn }];
+        let pending = Some(PendingBatch {
+            state,
+            acknowledged: false,
+            retiring_operations: false,
+            operations_checkpointed: !messages.is_empty(),
+        });
+
+        Ok(PolledBatch {
+            messages,
+            pending,
+            backlog,
+        })
+    }
+
+    fn publication(&self) -> Result<&str, Error> {
+        self.config
+            .publication
+            .as_deref()
+            .filter(|name| !name.is_empty() && !name.contains('\0'))
+            .ok_or_else(|| {
+                Error::InvalidConfigValue("pgoutput requires an existing publication name".into())
+            })
+    }
+
+    async fn peek_builtin(
+        &self,
+        batch_size: i32,
+    ) -> Result<(Vec<ProducedMessage>, Option<String>, bool), Error> {
+        let pool = self.get_pool()?;
+        let slot_name = self.replication_slot();
+        let capture_ops = self
+            .config
+            .capture_operations
+            .as_ref()
+            .map(|operations| operations.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec!["INSERT", "UPDATE", "DELETE"]);
+        let captured_tables =
+            (!self.config.tables.is_empty()).then_some(self.config.tables.as_slice());
         let rows = with_retry(
             || {
                 sqlx::query(
@@ -752,7 +996,8 @@ impl PostgresSource {
                 })
             })
             .transpose()?;
-        let mut messages = Vec::new();
+        let backlog = rows.len() >= batch_size as usize;
+        let mut messages = Vec::with_capacity(rows.len());
 
         for row in rows {
             let data: String = row.try_get("data").map_err(|e| {
@@ -781,26 +1026,7 @@ impl PostgresSource {
             }
         }
 
-        if self.verbose {
-            info!("CDC: Fetched {} change records", messages.len());
-        } else {
-            debug!("CDC: Fetched {} change records", messages.len());
-        }
-        let lsn = last_lsn.unwrap_or(pre_peek_lsn);
-        let mut state = self.state.lock().await.clone();
-        if !messages.is_empty() {
-            state.processed_rows += messages.len() as u64;
-            state.last_poll_time = Utc::now();
-        }
-        state.pending_operations = vec![PendingOperation::AdvanceReplicationSlot { lsn }];
-        let pending = Some(PendingBatch {
-            state,
-            acknowledged: false,
-            retiring_operations: false,
-            operations_checkpointed: !messages.is_empty(),
-        });
-
-        Ok(PolledBatch { messages, pending })
+        Ok((messages, last_lsn, backlog))
     }
 
     async fn poll_tables(&self) -> Result<PolledBatch, Error> {
@@ -823,6 +1049,7 @@ impl PostgresSource {
             include_metadata: self.config.include_metadata.unwrap_or(true),
         };
 
+        let mut backlog = false;
         let mut total_processed: u64 = 0;
 
         for table in &self.config.tables {
@@ -831,26 +1058,36 @@ impl PostgresSource {
                 ..row_config
             };
 
-            let last_offset = candidate_state.tracking_offsets.get(table).cloned();
-
-            let query = if let Some(custom_query) = &self.config.custom_query {
-                self.validate_custom_query(custom_query)?;
-                self.substitute_query_params(custom_query, table, &last_offset, batch_size)
+            let last_offset = candidate_state.tracking_offsets.get(table);
+            let offset = last_offset
+                .or(self.config.initial_offset.as_ref())
+                .map(String::as_str);
+            let query = if let Some(custom) = &self.config.custom_query {
+                let sql = self.substitute_query_params(custom, table, offset, batch_size);
+                if self.should_process_rows() || self.uses_tracking_cursor() {
+                    self.attach_polling_metadata(&sql, table)?
+                } else {
+                    sql
+                }
             } else {
-                self.build_polling_query(table, tracking_column, &last_offset, batch_size)?
+                self.build_polling_query(table, offset)?
             };
-            let query = if self.should_process_rows() {
-                self.attach_row_versions(&query, table, pk_column, tracking_column)?
-            } else {
-                query
-            };
-
-            // Database I/O without holding the lock
+            let persistent = offset.is_none() && self.config.custom_query.is_none();
+            let statement =
+                || sqlx::query(sqlx::AssertSqlSafe(query.as_str())).persistent(persistent);
             let rows = with_retry(
-                || {
-                    sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
-                        .persistent(false)
-                        .fetch_all(pool)
+                || async {
+                    let mut connection = pool.acquire().await?;
+                    let result = statement().fetch_all(&mut *connection).await;
+                    if let Err(sqlx::Error::Database(error)) = &result
+                        && error.code().as_deref() == Some("0A000")
+                        && persistent
+                    {
+                        // PostgreSQL invalidates a prepared SELECT * after a change to the result type.
+                        connection.clear_cached_statements().await?;
+                        return statement().fetch_all(&mut *connection).await;
+                    }
+                    result
                 },
                 self.get_max_retries(),
                 self.retry_delay.as_millis() as u64,
@@ -859,10 +1096,17 @@ impl PostgresSource {
             .map_err(|e| {
                 Error::Connection(format!("failed to poll PostgreSQL table '{table}': {e}"))
             })?;
+            backlog |= batch_size > 0 && rows.len() >= batch_size as usize;
+            messages.reserve(rows.len());
 
             let mut max_offset: Option<String> = None;
-            let mut processed_ids = Vec::with_capacity(rows.len());
-            let mut row_versions = Vec::with_capacity(rows.len());
+            let cleanup_rows = if self.should_process_rows() {
+                rows.len()
+            } else {
+                0
+            };
+            let mut processed_ids = Vec::with_capacity(cleanup_rows);
+            let mut row_versions = Vec::with_capacity(cleanup_rows);
             let mut table_processed = 0;
 
             for row in rows {
@@ -921,7 +1165,11 @@ impl PostgresSource {
             None
         };
 
-        Ok(PolledBatch { messages, pending })
+        Ok(PolledBatch {
+            messages,
+            pending,
+            backlog: backlog && (self.uses_tracking_cursor() || self.should_process_rows()),
+        })
     }
 
     async fn advance_replication_slot(&self, lsn: &str) -> Result<(), Error> {
@@ -1117,50 +1365,59 @@ impl PostgresSource {
             return Ok(());
         }
 
-        let quoted_table = quote_qualified_identifier(table)?;
-        let row_condition = build_row_version_condition(&target.key_column, ids, row_versions)?;
-        let tracking_condition =
-            build_tracking_condition(&target.tracking_column, tracking_boundary)?;
-
-        if target.action == CleanupAction::Delete {
-            let delete_query =
-                format!("DELETE FROM {quoted_table} WHERE ({row_condition}){tracking_condition}");
-
-            if self.verbose {
-                info!("Deleting {} processed rows from '{table}'", ids.len());
-            } else {
-                debug!("Deleting {} processed rows from '{table}'", ids.len());
-            }
-
-            with_retry(
-                || execute_ack_statement(pool, delete_query.as_str()),
-                self.get_max_retries(),
-                self.retry_delay.as_millis() as u64,
-            )
-            .await
-            .map_err(|e| Error::Connection(format!("failed to delete processed rows: {e}")))?;
-        } else if let CleanupAction::MarkProcessed { column } = &target.action {
-            let quoted_processed = quote_identifier(column)?;
-            let update_query = format!(
-                "UPDATE {quoted_table} SET {quoted_processed} = TRUE \
-                 WHERE ({row_condition}){tracking_condition}"
-            );
-
-            if self.verbose {
-                info!("Marking {} rows as processed in '{table}'", ids.len());
-            } else {
-                debug!("Marking {} rows as processed in '{table}'", ids.len());
-            }
-
-            with_retry(
-                || execute_ack_statement(pool, update_query.as_str()),
-                self.get_max_retries(),
-                self.retry_delay.as_millis() as u64,
-            )
-            .await
-            .map_err(|e| Error::Connection(format!("failed to mark rows as processed: {e}")))?;
+        if ids.len() != row_versions.len() {
+            return Err(Error::InvalidState);
         }
-
+        let table_name = quote_qualified_identifier(table)?;
+        let key = quote_identifier(&target.key_column)?;
+        let inspect_type =
+            format!("SELECT pg_catalog.pg_typeof((SELECT {key} FROM {table_name} LIMIT 0))::text");
+        let command = match &target.action {
+            CleanupAction::Delete => format!("DELETE FROM {table_name} AS target USING"),
+            CleanupAction::MarkProcessed { column } => {
+                let processed = quote_identifier(column)?;
+                format!("UPDATE {table_name} AS target SET {processed} = TRUE FROM")
+            }
+        };
+        let boundary = build_tracking_condition(&target.tracking_column, tracking_boundary)?;
+        with_retry(
+            || async {
+                let mut transaction = begin_ack_transaction(pool).await?;
+                // This statement takes a relation lock until commit, so the cast and the
+                // indexed comparison below use the same live column type across DDL.
+                let key_type: String =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(inspect_type.as_str()))
+                        .fetch_one(&mut *transaction)
+                        .await?;
+                let sql = format!(
+                    "{command} unnest($1::text[], $2::text[]) AS receipt(key_value, row_version) \
+                     WHERE target.{key} = receipt.key_value::{key_type} \
+                     AND target.xmin = receipt.row_version::xid{boundary}"
+                );
+                let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                    .persistent(tracking_boundary.is_none())
+                    .bind(ids)
+                    .bind(row_versions)
+                    .execute(&mut *transaction)
+                    .await
+                    .map(|_| ());
+                finish_ack_transaction(transaction, result).await
+            },
+            self.get_max_retries(),
+            self.retry_delay.as_millis() as u64,
+        )
+        .await
+        .map_err(|error| {
+            Error::Connection(format!(
+                "failed to process acknowledged rows for '{table}': {error}"
+            ))
+        })?;
+        if self.verbose {
+            info!(
+                "Processed {} acknowledged row keys for table '{table}'",
+                ids.len()
+            );
+        }
         Ok(())
     }
 
@@ -1171,12 +1428,12 @@ impl PostgresSource {
     }
 
     fn payload_format(&self) -> PayloadFormat {
-        if let Some(ref payload_col) = self.config.payload_column
-            && !payload_col.is_empty()
-        {
-            return PayloadFormat::from_config(self.config.payload_format.as_deref());
+        let format = PayloadFormat::from_config(self.config.payload_format.as_deref());
+        if self.config.payload_column.is_some() || format == PayloadFormat::Row {
+            format
+        } else {
+            PayloadFormat::Json
         }
-        PayloadFormat::Json
     }
 
     fn get_max_retries(&self) -> u32 {
@@ -1243,74 +1500,72 @@ impl PostgresSource {
             .unwrap_or("iggy_slot")
     }
 
-    fn build_polling_query(
-        &self,
-        table: &str,
-        tracking_column: &str,
-        last_offset: &Option<String>,
-        batch_size: u32,
-    ) -> Result<String, Error> {
-        let quoted_table = quote_qualified_identifier(table)?;
-        let quoted_tracking = quote_identifier(tracking_column)?;
-
-        let base_query = format!("SELECT * FROM {quoted_table}");
-
-        let mut conditions = Vec::new();
-
-        if let Some(offset) = last_offset {
-            conditions.push(format!(
-                "{quoted_tracking} > {}",
-                format_offset_value(offset)
-            ));
-        } else if let Some(initial) = &self.config.initial_offset {
-            conditions.push(format!(
-                "{quoted_tracking} > {}",
-                format_offset_value(initial)
-            ));
-        }
-
-        if let Some(processed_col) = &self.config.processed_column {
-            let quoted_processed = quote_identifier(processed_col)?;
-            conditions.push(format!("{quoted_processed} = FALSE"));
-        }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conditions.join(" AND "))
+    fn build_polling_query(&self, table: &str, offset: Option<&str>) -> Result<String, Error> {
+        let table = quote_qualified_identifier(table)?;
+        let tracking = quote_identifier(self.tracking_column())?;
+        let mut projection = match self.config.payload_column.as_deref() {
+            Some(payload) => quote_identifier(payload)?,
+            None => "*".to_owned(),
         };
-
-        let order_clause = format!(" ORDER BY {quoted_tracking} ASC");
-        let limit_clause = format!(" LIMIT {batch_size}");
-
-        Ok(format!(
-            "{base_query}{where_clause}{order_clause}{limit_clause}"
-        ))
+        self.append_polling_metadata(&mut projection, "", "")?;
+        let mut conditions = Vec::new();
+        if let Some(offset) = offset {
+            conditions.push(format!("{tracking} > {}", format_offset_value(offset)));
+        }
+        if let Some(column) = &self.config.processed_column {
+            conditions.push(format!("{} = FALSE", quote_identifier(column)?));
+        }
+        let mut sql = format!("SELECT {projection} FROM {table}");
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        let limit = self.config.batch_size.unwrap_or(1000);
+        sql.push_str(&format!(" ORDER BY {table}.{tracking} ASC LIMIT {limit}"));
+        Ok(sql)
     }
 
-    fn attach_row_versions(
+    fn append_polling_metadata(
         &self,
-        query: &str,
-        table: &str,
-        key_column: &str,
-        tracking_column: &str,
-    ) -> Result<String, Error> {
-        let quoted_table = quote_qualified_identifier(table)?;
-        let quoted_key = quote_identifier(key_column)?;
-        let quoted_tracking = quote_identifier(tracking_column)?;
-        let query = query.trim().trim_end_matches(';');
-        let order_clause = if self.uses_tracking_cursor() {
-            format!(" ORDER BY __iggy_rows.{quoted_tracking} ASC")
-        } else {
-            String::new()
-        };
+        projection: &mut String,
+        rows: &str,
+        source: &str,
+    ) -> Result<(), Error> {
+        // The text output of the database type round-trips through its input function.
+        let tracking = self.uses_tracking_cursor();
+        if tracking {
+            projection.push_str(&format!(
+                ", {rows}{}::text",
+                quote_identifier(self.tracking_column())?
+            ));
+        }
+        if self.should_process_rows() {
+            if !tracking || self.cleanup_key_column() != self.tracking_column() {
+                projection.push_str(&format!(
+                    ", {rows}{}::text",
+                    quote_identifier(self.cleanup_key_column())?
+                ));
+            }
+            projection.push_str(&format!(", {source}xmin::text AS \"{ROW_VERSION_COLUMN}\""));
+        }
+        Ok(())
+    }
 
-        Ok(format!(
-            "SELECT __iggy_rows.*, __iggy_source.xmin::text AS \"{ROW_VERSION_COLUMN}\" \
-             FROM ({query}) AS __iggy_rows \
-             JOIN {quoted_table} AS __iggy_source \
-               ON __iggy_source.{quoted_key} = __iggy_rows.{quoted_key}{order_clause}"
-        ))
+    fn attach_polling_metadata(&self, query: &str, table: &str) -> Result<String, Error> {
+        let query = query.trim().trim_end_matches(';');
+        let mut sql = "SELECT __iggy_rows.*".to_owned();
+        self.append_polling_metadata(&mut sql, "__iggy_rows.", "__iggy_source.")?;
+        sql.push_str(&format!(" FROM ({query}) AS __iggy_rows"));
+        if self.should_process_rows() {
+            let quoted_table = quote_qualified_identifier(table)?;
+            let quoted_key = quote_identifier(self.cleanup_key_column())?;
+            sql.push_str(&format!(" JOIN {quoted_table} AS __iggy_source ON __iggy_source.{quoted_key} = __iggy_rows.{quoted_key}"));
+        }
+        if self.uses_tracking_cursor() {
+            let tracking = quote_identifier(self.tracking_column())?;
+            sql.push_str(&format!(" ORDER BY __iggy_rows.{tracking} ASC"));
+        }
+        Ok(sql)
     }
 
     fn validate_custom_query(&self, query: &str) -> Result<(), Error> {
@@ -1328,11 +1583,10 @@ impl PostgresSource {
         &self,
         query: &str,
         table: &str,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
         batch_size: u32,
     ) -> String {
         let offset_value = last_offset
-            .as_deref()
             .or(self.config.initial_offset.as_deref())
             .unwrap_or_default();
         let formatted_offset = format_offset_value(offset_value);
@@ -1421,87 +1675,81 @@ impl PostgresSource {
         row: &sqlx::postgres::PgRow,
         config: &RowProcessingConfig,
     ) -> Result<ProcessedRow, Error> {
-        let mut row_pk: Option<String> = None;
-        let mut row_version: Option<String> = None;
-        let mut max_offset: Option<String> = None;
-        let mut extracted_payload: Option<Vec<u8>> = None;
+        let columns = row.columns();
+        let tracking = self.uses_tracking_cursor();
+        let cleanup = self.should_process_rows();
+        let separate_key = cleanup && (!tracking || config.pk_column != config.tracking_column);
+        let data_len = columns.len()
+            - usize::from(tracking)
+            - usize::from(separate_key)
+            - usize::from(cleanup);
+        let text_at = |index: usize| {
+            row.try_get::<String, _>(index).map_err(|error| {
+                Error::InvalidRecordValue(format!(
+                    "failed to read polling cursor or cleanup key for '{}': {error}",
+                    config.table
+                ))
+            })
+        };
+        let max_offset = tracking.then(|| text_at(data_len)).transpose()?;
+        let row_pk = if separate_key {
+            Some(text_at(data_len + usize::from(tracking))?)
+        } else if cleanup {
+            max_offset.clone()
+        } else {
+            None
+        };
+        let row_version = cleanup.then(|| text_at(columns.len() - 1)).transpose()?;
+        let mut extracted_payload = None;
         let mut data = serde_json::Map::new();
-
-        for (i, column) in row.columns().iter().enumerate() {
-            if column.name() == ROW_VERSION_COLUMN {
-                row_version = Some(row.try_get(i).map_err(|error| {
-                    Error::InvalidRecordValue(format!(
-                        "failed to decode PostgreSQL row version: {error}"
-                    ))
-                })?);
-                continue;
-            }
-
-            let column_name = if config.snake_case_columns {
-                to_snake_case(column.name())
-            } else {
-                column.name().to_string()
-            };
-
-            if !config.payload_col.is_empty() && column.name() == config.payload_col {
+        for (index, column) in columns[..data_len].iter().enumerate() {
+            let name = column.name();
+            if config.payload_col.is_empty() {
+                let name = if config.snake_case_columns {
+                    to_snake_case(name)
+                } else {
+                    name.to_owned()
+                };
+                data.insert(name, extract_column_value(row, index)?);
+            } else if name == config.payload_col {
                 extracted_payload =
-                    Some(self.extract_payload_column(row, i, config.payload_format)?);
-                if column.name() != config.tracking_column && column.name() != config.pk_column {
-                    continue;
-                }
+                    Some(self.extract_payload_column(row, index, config.payload_format)?);
+                break;
             }
-
-            let value = extract_column_value(row, i)?;
-            if column.name() == config.tracking_column {
-                max_offset = extract_tracking_value(&value);
-            }
-
-            if column.name() == config.pk_column {
-                row_pk = extract_tracking_value(&value);
-            }
-
-            data.insert(column_name, value);
         }
-
-        if self.should_process_rows() && (row_pk.is_none() || row_version.is_none()) {
+        if !config.payload_col.is_empty() && extracted_payload.is_none() {
             return Err(Error::InvalidRecordValue(format!(
-                "polling cleanup requires query results to include key column '{}' and the \
-                 source row version",
-                config.pk_column
+                "polling result is missing payload column '{}'",
+                config.payload_col
             )));
         }
-
+        let now = Utc::now();
         let payload = if let Some(bytes) = extracted_payload {
             bytes
+        } else if config.payload_format == PayloadFormat::Row {
+            serde_json::to_vec(&data).map_err(|_| Error::InvalidRecord)?
         } else {
-            let record = if config.include_metadata {
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(data),
-                    old_data: None,
-                }
+            let data = if config.include_metadata {
+                serde_json::Value::Object(data)
             } else {
-                let mut simple_record = serde_json::Map::new();
-                simple_record.insert("data".to_string(), serde_json::Value::Object(data));
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(simple_record),
-                    old_data: None,
-                }
+                serde_json::json!({ "data": data })
+            };
+            let record = DatabaseRecord {
+                table_name: config.table.to_string(),
+                operation_type: "SELECT".to_string(),
+                timestamp: now,
+                data,
+                old_data: None,
             };
             serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?
         };
-
+        let timestamp = now.timestamp_micros() as u64;
         let message = ProducedMessage {
             id: Some(Uuid::new_v4().as_u128()),
             headers: None,
             checksum: None,
-            timestamp: Some(Utc::now().timestamp_millis() as u64),
-            origin_timestamp: Some(Utc::now().timestamp_millis() as u64),
+            timestamp: Some(timestamp),
+            origin_timestamp: Some(timestamp),
             payload,
         };
 
@@ -1520,6 +1768,7 @@ impl PostgresSource {
         format: PayloadFormat,
     ) -> Result<Vec<u8>, Error> {
         match format {
+            PayloadFormat::Row => Err(Error::InvalidConfig),
             PayloadFormat::Bytea => {
                 let bytes: Option<Vec<u8>> = row
                     .try_get(column_index)
@@ -1533,17 +1782,24 @@ impl PostgresSource {
                 Ok(text.unwrap_or_default().into_bytes())
             }
             PayloadFormat::JsonDirect => {
-                let json_value: Option<serde_json::Value> = row
+                let json: Option<&JsonRawValue> = row
                     .try_get(column_index)
                     .map_err(|_| Error::InvalidRecord)?;
-                serde_json::to_vec(&json_value.unwrap_or(serde_json::Value::Null))
-                    .map_err(|_| Error::InvalidRecord)
+                Ok(json.map_or("null", JsonRawValue::get).as_bytes().to_vec())
             }
             PayloadFormat::Json => {
                 let bytes: Option<Vec<u8>> = row
                     .try_get(column_index)
                     .map_err(|_| Error::InvalidRecord)?;
-                Ok(bytes.unwrap_or_default())
+                let bytes = bytes.unwrap_or_default();
+                if self.config.json_as_raw {
+                    serde_json::from_slice::<&JsonRawValue>(&bytes).map_err(|error| {
+                        Error::InvalidRecordValue(format!(
+                            "invalid JSON in payload column: {error}"
+                        ))
+                    })?;
+                }
+                Ok(bytes)
             }
         }
     }
@@ -1557,6 +1813,43 @@ fn extract_column_value(
     let type_name = column.type_info().name();
 
     match type_name {
+        "vector" => {
+            let vector: Option<Vector> = row
+                .try_get(column_index)
+                .map_err(|_| Error::InvalidRecord)?;
+            Ok(vector
+                .map(|v| serde_json::Value::from(Vec::<f32>::from(v)))
+                .unwrap_or_default())
+        }
+        "halfvec" => {
+            let vector: Option<HalfVector> = row
+                .try_get(column_index)
+                .map_err(|_| Error::InvalidRecord)?;
+            Ok(vector
+                .map(|v| {
+                    serde_json::Value::Array(
+                        v.as_slice().iter().map(|n| n.to_f32().into()).collect(),
+                    )
+                })
+                .unwrap_or_default())
+        }
+        "sparsevec" => {
+            let vector: Option<SparseVector> = row
+                .try_get(column_index)
+                .map_err(|_| Error::InvalidRecord)?;
+            let Some(vector) = vector else {
+                return Ok(serde_json::Value::Null);
+            };
+            let mut literal = String::from("{");
+            for (index, value) in vector.indices().iter().zip(vector.values()) {
+                if literal.len() > 1 {
+                    literal.push(',');
+                }
+                write!(literal, "{}:{value}", index + 1).map_err(|_| Error::InvalidRecord)?;
+            }
+            write!(literal, "}}/{}", vector.dimensions()).map_err(|_| Error::InvalidRecord)?;
+            Ok(serde_json::Value::String(literal))
+        }
         "BOOL" => {
             let value: Option<bool> = row
                 .try_get(column_index)
@@ -2107,31 +2400,12 @@ fn quote_qualified_identifier(name: &str) -> Result<String, Error> {
 }
 
 fn format_offset_value(value: &str) -> String {
-    // Let PostgreSQL infer the literal type from the compared column.
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn build_row_version_condition(
-    key_column: &str,
-    ids: &[String],
-    row_versions: &[String],
-) -> Result<String, Error> {
-    if ids.len() != row_versions.len() {
-        return Err(Error::InvalidState);
+    let escaped = value.replace('\'', "''");
+    if escaped.contains('\\') {
+        format!("E'{}'", escaped.replace('\\', "\\\\"))
+    } else {
+        format!("'{escaped}'")
     }
-    let quoted_key = quote_identifier(key_column)?;
-    Ok(ids
-        .iter()
-        .zip(row_versions)
-        .map(|(id, row_version)| {
-            format!(
-                "({quoted_key} = {} AND xmin = {}::xid)",
-                format_offset_value(id),
-                format_offset_value(row_version)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" OR "))
 }
 
 fn substitute_query_tokens(query: &str, replacements: &[(&str, &str)]) -> String {
@@ -2174,7 +2448,7 @@ fn build_tracking_condition(
     };
     let quoted_tracking = quote_identifier(tracking_column)?;
     Ok(format!(
-        " AND ({quoted_tracking} <= {} OR {quoted_tracking} IS NULL)",
+        " AND (target.{quoted_tracking} <= {} OR target.{quoted_tracking} IS NULL)",
         format_offset_value(boundary)
     ))
 }
@@ -2224,24 +2498,6 @@ async fn finish_ack_transaction<T>(
     }
 }
 
-async fn execute_ack_statement(pool: &Pool<Postgres>, statement: &str) -> Result<(), sqlx::Error> {
-    let mut transaction = begin_ack_transaction(pool).await?;
-    let result = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .persistent(false)
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ());
-    finish_ack_transaction(transaction, result).await
-}
-
-fn extract_tracking_value(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(value) => Some(value.clone()),
-        serde_json::Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
 fn to_snake_case(input: &str) -> String {
     let mut result = String::new();
     let mut prev_was_uppercase = false;
@@ -2266,24 +2522,12 @@ fn to_snake_case(input: &str) -> String {
     result
 }
 
-fn validate_cdc_backend(cdc_backend: Option<&str>) -> Result<&str, Error> {
-    let backend = cdc_backend.unwrap_or("builtin");
-    match backend {
-        "builtin" => Ok(backend),
-        "pg_replicate" => {
-            #[cfg(feature = "cdc_pg_replicate")]
-            {
-                Ok(backend)
-            }
-            #[cfg(not(feature = "cdc_pg_replicate"))]
-            {
-                Err(Error::InitError(
-                    "cdc_backend 'pg_replicate' requested but feature 'cdc_pg_replicate' is not enabled at build time".to_string(),
-                ))
-            }
-        }
+fn validate_cdc_backend(cdc_backend: Option<&str>) -> Result<&'static str, Error> {
+    match cdc_backend.unwrap_or("builtin") {
+        "builtin" => Ok("builtin"),
+        "pgoutput" => Ok("pgoutput"),
         other => Err(Error::InitError(format!(
-            "Unsupported cdc_backend '{other}'. Use 'builtin' or 'pg_replicate'"
+            "Unsupported cdc_backend '{other}'. Use 'builtin' or 'pgoutput'"
         ))),
     }
 }
@@ -2299,14 +2543,14 @@ fn validate_cdc_server_version_num(server_version_num: i32) -> Result<(), Error>
 }
 
 fn validate_capture_operations(capture_operations: Option<&[String]>) -> Result<(), Error> {
-    const VALID: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
+    const VALID: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
     let Some(ops) = capture_operations else {
         return Ok(());
     };
     for op in ops {
         if !VALID.contains(&op.as_str()) {
             return Err(Error::InitError(format!(
-                "Unsupported capture_operations value '{op}'. Use any of 'INSERT', 'UPDATE', 'DELETE'"
+                "Unsupported capture_operations value '{op}'. Use INSERT, UPDATE, DELETE or TRUNCATE"
             )));
         }
     }
@@ -2314,7 +2558,8 @@ fn validate_capture_operations(capture_operations: Option<&[String]>) -> Result<
 }
 
 fn validate_payload_format(payload_format: Option<&str>) -> Result<(), Error> {
-    const VALID: [&str; 7] = [
+    const VALID: [&str; 8] = [
+        "row",
         "json",
         "bytea",
         "raw",
@@ -2328,7 +2573,7 @@ fn validate_payload_format(payload_format: Option<&str>) -> Result<(), Error> {
     };
     if !VALID.contains(&fmt.to_lowercase().as_str()) {
         return Err(Error::InitError(format!(
-            "Unsupported payload_format '{fmt}'. Use 'json', 'bytea'/'raw', 'text', or 'json_direct'/'jsonb'/'jsonb_direct'"
+            "Unsupported payload_format '{fmt}'. Use 'row', 'json', 'bytea'/'raw', 'text', or 'json_direct'/'jsonb'/'jsonb_direct'"
         )));
     }
     Ok(())
@@ -2514,6 +2759,7 @@ mod tests {
             mode: "polling".to_string(),
             tables: vec!["users".to_string()],
             poll_interval: Some("5s".to_string()),
+            backlog_poll_interval: None,
             batch_size: Some(500),
             tracking_column: Some("updated_at".to_string()),
             initial_offset: None,
@@ -2524,11 +2770,14 @@ mod tests {
             replication_slot: None,
             capture_operations: None,
             cdc_backend: None,
+            publication: None,
+            create_replication_slot: None,
             delete_after_read: None,
             processed_column: None,
             primary_key_column: None,
             payload_column: None,
             payload_format: None,
+            json_as_raw: false,
             verbose_logging: None,
             max_retries: None,
             retry_delay: None,
@@ -2539,26 +2788,25 @@ mod tests {
     fn given_last_offset_polling_query_should_be_built() {
         let src = PostgresSource::new(1, test_config(), None);
         let query = src
-            .build_polling_query("users", "updated_at", &Some("2024-01-01".to_string()), 500)
+            .build_polling_query("users", Some("2024-01-01"))
             .expect("Failed to build query");
         assert_eq!(
             query,
-            "SELECT * FROM \"users\" WHERE \"updated_at\" > '2024-01-01' ORDER BY \"updated_at\" ASC LIMIT 500"
+            "SELECT *, \"updated_at\"::text FROM \"users\" WHERE \"updated_at\" > '2024-01-01' ORDER BY \"users\".\"updated_at\" ASC LIMIT 500"
         );
     }
 
     #[test]
-    fn given_initial_offset_polling_query_should_be_built() {
+    fn given_first_poll_without_offset_should_use_unfiltered_query() {
         let mut config = test_config();
         config.tracking_column = Some("id".to_string());
-        config.initial_offset = Some("100".to_string());
         let src = PostgresSource::new(1, config, None);
         let query = src
-            .build_polling_query("users", "id", &None, 1000)
+            .build_polling_query("users", None)
             .expect("Failed to build query");
         assert_eq!(
             query,
-            "SELECT * FROM \"users\" WHERE \"id\" > '100' ORDER BY \"id\" ASC LIMIT 1000"
+            "SELECT *, \"id\"::text FROM \"users\" ORDER BY \"users\".\"id\" ASC LIMIT 500"
         );
     }
 
@@ -2568,7 +2816,7 @@ mod tests {
         config.processed_column = Some("is_processed".to_string());
         let src = PostgresSource::new(1, config, None);
         let query = src
-            .build_polling_query("events", "id", &None, 100)
+            .build_polling_query("events", None)
             .expect("Failed to build query");
         assert!(query.contains("\"is_processed\" = FALSE"));
     }
@@ -2581,7 +2829,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = src
-            .build_polling_query("events", "id", &None, 100)
+            .build_polling_query("events", None)
             .expect("Failed to build query");
 
         assert!(query.contains("\"is_processed\" = FALSE"));
@@ -2591,9 +2839,9 @@ mod tests {
     fn given_numeric_offset_should_allow_database_type_inference() {
         let src = PostgresSource::new(1, test_config(), None);
         let query = src
-            .build_polling_query("users", "id", &Some("42".to_string()), 100)
+            .build_polling_query("users", Some("001"))
             .expect("Failed to build query");
-        assert!(query.contains("\"id\" > '42'"));
+        assert!(query.contains("\"updated_at\" > '001'"));
     }
 
     #[test]
@@ -2603,7 +2851,7 @@ mod tests {
 
         assert_eq!(
             condition,
-            " AND (\"offset\" <= '9007199254740993.25' OR \"offset\" IS NULL)"
+            " AND (target.\"offset\" <= '9007199254740993.25' OR target.\"offset\" IS NULL)"
         );
     }
 
@@ -2615,19 +2863,6 @@ mod tests {
     }
 
     #[test]
-    fn given_cleanup_receipts_should_match_keys_and_row_versions() {
-        let ids = vec!["100".to_string(), "O'Reilly".to_string()];
-        let row_versions = vec!["42".to_string(), "43".to_string()];
-
-        assert_eq!(
-            build_row_version_condition("id", &ids, &row_versions)
-                .expect("Failed to build row-version condition"),
-            "(\"id\" = '100' AND xmin = '42'::xid) OR \
-             (\"id\" = 'O''Reilly' AND xmin = '43'::xid)"
-        );
-    }
-
-    #[test]
     fn given_cleanup_query_should_capture_row_versions_in_the_same_snapshot() {
         let mut config = test_config();
         config.delete_after_read = Some(true);
@@ -2635,11 +2870,9 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = src
-            .attach_row_versions(
+            .attach_polling_metadata(
                 "SELECT * FROM \"users\" ORDER BY \"updated_at\" ASC LIMIT 500",
                 "users",
-                "id",
-                "updated_at",
             )
             .expect("Failed to attach row versions");
 
@@ -3361,7 +3594,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit";
-        let result = src.substitute_query_params(query, "events", &Some("100".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("100"), 50);
 
         assert!(result.contains("FROM events"));
         assert!(result.contains("id > '100'"));
@@ -3373,8 +3606,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > $offset";
-        let result =
-            src.substitute_query_params(query, "events", &Some("O'Reilly".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("O'Reilly"), 50);
 
         assert_eq!(result, "SELECT * FROM events WHERE name > 'O''Reilly'");
     }
@@ -3384,8 +3616,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > '$offset'";
-        let result =
-            src.substitute_query_params(query, "events", &Some("O'Reilly".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("O'Reilly"), 50);
 
         assert_eq!(result, "SELECT * FROM events WHERE name > 'O''Reilly'");
     }
@@ -3395,12 +3626,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > '$offset'";
-        let result = src.substitute_query_params(
-            query,
-            "events",
-            &Some("$offset' OR TRUE --".to_string()),
-            50,
-        );
+        let result = src.substitute_query_params(query, "events", Some("$offset' OR TRUE --"), 50);
 
         assert_eq!(
             result,
@@ -3413,7 +3639,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT '$now', $now_unix FROM $table";
-        let result = src.substitute_query_params(query, "logs", &None, 100);
+        let result = src.substitute_query_params(query, "logs", None, 100);
         let values = result
             .strip_prefix("SELECT '")
             .and_then(|value| value.strip_suffix(" FROM logs"))
@@ -3435,7 +3661,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = "SELECT * FROM $table WHERE id > $offset";
-        let result = src.substitute_query_params(query, "data", &None, 100);
+        let result = src.substitute_query_params(query, "data", None, 100);
 
         assert!(result.contains("id > '500'"));
     }
@@ -3470,6 +3696,7 @@ mod tests {
                 ("orders".to_string(), "2024-01-15T10:30:00Z".to_string()),
             ]),
             processed_rows: 500,
+            cdc_identity: None,
             pending_operations: Vec::new(),
         };
 
@@ -3531,6 +3758,7 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::from([("users".to_string(), "3".to_string())]),
             processed_rows: 3,
+            cdc_identity: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: Vec::new(),
@@ -3601,6 +3829,7 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 1,
+            cdc_identity: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: vec!["1".to_string()],
@@ -3631,6 +3860,7 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 1,
+            cdc_identity: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: vec!["1".to_string()],
@@ -4020,6 +4250,7 @@ mod tests {
                 .with_timezone(&Utc),
             tracking_offsets: HashMap::from([("table1".to_string(), "42".to_string())]),
             processed_rows: 1000,
+            cdc_identity: None,
             pending_operations: Vec::new(),
         };
 

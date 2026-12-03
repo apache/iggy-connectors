@@ -36,7 +36,7 @@ ignored = ["dashmap", "futures"]
 crate-type = ["cdylib", "lib"]
 
 [features]
-# Placeholder feature for future CDC using Supabase's ETL framework
+# Retained for existing build commands. pgoutput is available in every build.
 cdc_pg_replicate = []
 
 [dependencies]
@@ -48,13 +48,15 @@ futures = { workspace = true }
 humantime = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
+pges-replication = { workspace = true }
+pgvector = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
 ctor = { workspace = true }

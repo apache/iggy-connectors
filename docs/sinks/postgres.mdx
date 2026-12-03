@@ -5,7 +5,7 @@ description: "Store messages from Iggy topics in a PostgreSQL table, with option
 
 The PostgreSQL sink connector consumes messages from Iggy topics and stores them in a PostgreSQL table, with optional automatic table creation and configurable payload storage.
 
-This page is a curated subset of the documentation. The canonical reference, including SQL query recipes for each payload format, is the upstream [postgres_sink README](https://github.com/apache/iggy/tree/server-0.10.0/core/connectors/sinks/postgres_sink) in the `apache/iggy` repository.
+This page is a curated subset of the documentation. The connector README includes additional SQL query examples. [PostgreSQL sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/postgres_sink)
 
 ## Features
 
@@ -18,7 +18,7 @@ This page is a curated subset of the documentation. The canonical reference, inc
 
 ## Configuration
 
-Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration). From the matching 0.10.0 repository root, build the plugin:
+Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration). Build the plugin from the connectors repository root.
 
 ```bash
 cargo build --release -p iggy_connector_postgres_sink
@@ -72,6 +72,13 @@ Create the Iggy resources and send a message:
 | ------ | ---- | ------- | ----------- |
 | `connection_string` | string | required | PostgreSQL connection string |
 | `target_table` | string | required | One table identifier, quoted as a whole. `schema.table` names a literal table containing a dot |
+| `target_schema` | string | search path | Destination schema. Set this separately from the table name |
+| `write_mode` | string | `insert` | `insert`, `ignore`, `upsert`, or `cdc` |
+| `columns` | string array | `[]` | Destination columns to populate from JSON. An empty list selects the Iggy message table |
+| `key_columns` | string array | `[]` | Conflict or CDC identity columns for an application table |
+| `source_table` | string | `target_table` | Expected bare table name in a CDC envelope |
+| `source_schema` | string | unset | Require this `schema_name` in CDC envelopes |
+| `checkpoint_table` | string | unset | Required CDC checkpoint table in `target_schema` |
 | `batch_size` | u32 | `100` | Maximum messages per insert statement. `0` behaves as `1` |
 | `max_connections` | u32 | `10` | Max database connections |
 | `auto_create_table` | bool | `false` | Run `CREATE TABLE IF NOT EXISTS`. Existing tables are not migrated |
@@ -82,6 +89,91 @@ Create the Iggy resources and send a message:
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
 | `max_retries` | u32 | `3` | Total attempts per transiently failing insert, including the first. `0` and `1` both allow one attempt |
 | `retry_delay` | string | `"1s"` | Base for linear retry delays. Invalid values silently fall back to `1s` |
+
+## Write to an application table
+
+Create the table before starting the sink. Set `columns` to the destination column names. The sink reads those fields from each JSON object and passes them to PostgreSQL for type conversion. Other fields in the message are ignored. Columns outside the projection keep their database defaults on insert. A missing projected field becomes SQL null on insert or upsert.
+
+At startup, the sink reads the destination types and collations for the configured columns. After changing a selected column’s type or collation, restart the sink so it rebuilds its prepared statements.
+
+In `insert` mode, a duplicate key fails the chunk. In `ignore` mode, PostgreSQL keeps the first row for the configured key. With the default Iggy message table, that key is the message `id`. In `upsert` mode, PostgreSQL inserts a new row or updates the projected columns of the existing row. When several records in one chunk match the same key, the last record wins. Upserts describe the current row state. The sink can combine intermediate changes for a key within one chunk.
+
+For an application table, `ignore`, `upsert`, and `cdc` require a nonempty `key_columns` list. Include each key in `columns` and supply a non-null value for each key. Define a primary key or a matching unique constraint on the destination. Use the same key order throughout the deployment.
+
+For example, install pgvector on the database and create this table with a role that can manage extensions. The sink role needs the privileges for its configured writes.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE TABLE app.embeddings (
+    tenant text,
+    id bigint,
+    embedding vector(3) NOT NULL,
+    PRIMARY KEY (tenant, id)
+);
+```
+
+These settings write JSON objects such as `{"tenant":"acme","id":9,"embedding":[0.1,0.2,0.3]}`. PostgreSQL checks vector dimensions and destination constraints. A stream that carries large exact numeric literals can use the raw stream decoder to preserve the original JSON text until PostgreSQL parses it.
+
+```toml
+[delivery]
+guarantee = "at_least_once"
+
+[plugin_config]
+connection_string = "postgresql://iggy:iggy@localhost:5432/iggy"
+target_schema = "app"
+target_table = "embeddings"
+write_mode = "upsert"
+columns = ["tenant", "id", "embedding"]
+key_columns = ["tenant", "id"]
+batch_size = 1000
+```
+
+## Apply PostgreSQL source changes
+
+Set `write_mode = "cdc"` to apply the PostgreSQL source envelope. Route events from one source table and one replication slot to one ordered Iggy partition. Use a dedicated checkpoint table for each destination and input lineage. If the source starts with existing rows, seed those rows before applying updates. For Aurora PostgreSQL, connect the sink to the writer endpoint with the database credentials and TLS settings for the cluster.
+
+The sink upserts `SELECT` and `INSERT` records. An `UPDATE` finds the destination row by `old_data` when present, or by the key in `data`. This preserves primary-key changes. Absent fields keep their current values and explicit JSON null sets a column to SQL null.
+
+The native `pgoutput` source omits unchanged TOAST fields. Use this backend for CDC updates that need to preserve such values. The sink requires exactly one matching row for an update. A `DELETE` removes the key in `data`. The sink rejects unexpected tables and unsupported operations, including `TRUNCATE`.
+
+Create a checkpoint table in the destination schema before starting the sink. Grant the sink role permission to select, insert, and update its rows.
+
+```sql
+CREATE TABLE app.embedding_offsets (
+    stream text NOT NULL,
+    topic text NOT NULL,
+    partition_id bigint NOT NULL,
+    last_offset bigint NOT NULL,
+    last_commit_lsn pg_lsn,
+    last_event_index bigint,
+    PRIMARY KEY (stream, topic, partition_id)
+);
+```
+
+Use these CDC settings in place of the upsert configuration. Keep `[delivery]` set to `at_least_once`.
+
+```toml
+[plugin_config]
+connection_string = "postgresql://iggy:iggy@localhost:5432/iggy"
+target_schema = "app"
+target_table = "embeddings"
+write_mode = "cdc"
+columns = ["tenant", "id", "embedding"]
+key_columns = ["tenant", "id"]
+source_table = "source_embeddings"
+source_schema = "public"
+checkpoint_table = "embedding_offsets"
+batch_size = 100
+```
+
+Each chunk locks its checkpoint row and writes the destination changes and checkpoint in one PostgreSQL transaction. A failed chunk rolls back and stops the callback. A retry skips Iggy offsets that the database already acknowledged.
+
+Native CDC events also carry a commit log sequence number and an index within the transaction. The sink skips an already applied native event even if the source republishes it at a later Iggy offset. After native CDC starts, the sink requires both fields on subsequent events. A snapshot or legacy event without these fields has only Iggy offset replay protection.
+
+Consecutive snapshot rows and inserts share a bulk statement. The sink compares keys after PostgreSQL type conversion and splits a run at repeated keys. Row triggers observe every event in input order. Statement triggers fire once per statement. Updates and deletes execute individually in input order.
+
+Keep source ordering across updates to each key. Reusing the checkpoint after recreating a stream or switching database histories can skip new events. Restore or rebuild the destination and its checkpoint together. Each sink chunk commits independently. Downstream readers can observe part of a source transaction if it spans multiple chunks.
 
 ## Payload Format
 
@@ -118,7 +210,9 @@ CREATE TABLE iggy_messages (
 
 Disabling `include_metadata` omits the five offset/timestamp/stream/topic/partition columns. Checksum and origin timestamp flags work independently. `id`, `payload` and `created_at` are always created. With `auto_create_table = false`, provision a compatible table yourself. Startup does not check its existence or schema.
 
-`id` stores the full unsigned 128-bit message ID as a decimal, without stream, topic, partition or offset in the key. Offset and checksum values are cast to signed 64-bit integers, and partition IDs to signed 32-bit integers. Values above those signed ranges appear negative. Message and origin timestamps are interpreted as Unix microseconds. Zero becomes the Unix epoch. A timestamp outside the date library's range falls back to the current time. `created_at` is generated by PostgreSQL when inserting.
+`id` stores the full unsigned 128-bit message ID as a decimal, without stream, topic, partition or offset in the key. Offset and checksum values are cast to signed 64-bit integers, and partition IDs to signed 32-bit integers. Values above those signed ranges appear negative.
+
+Message and origin timestamps are interpreted as Unix microseconds. Zero becomes the Unix epoch. A timestamp outside the date library's range falls back to the current time. `created_at` is generated by PostgreSQL when inserting.
 
 ## Querying the Data
 
@@ -134,19 +228,23 @@ FROM iggy_messages
 WHERE iggy_stream = 'user_events';
 ```
 
-For a JSONB query example, a TEXT search example, and recommended indexes, see the upstream [postgres_sink README](https://github.com/apache/iggy/tree/server-0.10.0/core/connectors/sinks/postgres_sink).
+The README includes example JSONB queries, text searches and indexes. [PostgreSQL sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/postgres_sink)
 
 ## Delivery Semantics
 
-Each poll is split into chunks of at most `batch_size` messages. One multi-row `INSERT` writes each chunk. A duplicate primary key, incompatible table, invalid payload or other terminal error rejects that chunk. Later chunks are still attempted. The plugin logs failures, increments its private insertion-error count by the failed chunk size, and returns success after attempting all chunks. Both its processed count and runtime's processed count can therefore include messages that were never stored. Runtime error counts do not expose these insert failures.
+The default Iggy message table uses strict inserts. A duplicate message ID rejects the entire chunk. To keep the existing row on redelivery, set `write_mode = "ignore"`. Use stable, unique message IDs across every stream that writes to this table.
 
-Transient insert failures are retried within the chunk. `max_retries` counts total attempts, and waits grow linearly as `retry_delay`, twice that delay, and so on. Retried SQLSTATEs are `40001`, `40P01`, `57P01`, `57P02`, `57P03`, `08000`, `08003` and `08006`. SQLx I/O and pool-acquisition timeouts are also retried. Other errors stop that chunk's retry loop. Startup has no plugin retry loop.
+The runtime defaults to at-most-once delivery. To store Iggy offsets after PostgreSQL acknowledges the writes, set `[delivery].guarantee = "at_least_once"` and select `ignore`, `upsert`, or `cdc`. Keep PostgreSQL durability enabled for the destination and checkpoint. A permanent payload or schema error stops at-least-once delivery.
 
-The sink uses plain `INSERT`, with no conflict-ignore or upsert clause. Reusing an ID already in the table rejects the entire chunk, including any new IDs alongside it. There is no transaction covering the complete poll. The runtime auto-commits while polling and does not replay failed chunks. A connection failure can leave the write outcome uncertain. These retries do not provide an end-to-end at-least-once guarantee.
+In envelope and projected row modes, the sink attempts later chunks and returns an error if any chunk fails. Earlier successful chunks stay committed. CDC mode stops on the first failed chunk.
+
+The sink retries network failures, connection pool timeouts, deadlocks, serialization conflicts, lock timeouts, connection limits and server restarts. A read-only session can occur during writer failover. The sink discards that connection and reconnects through the configured endpoint. The destination must be writable.
+
+The default `max_retries = 3` includes the first attempt. Zero permits one attempt. Waits grow linearly from `retry_delay`, which defaults to one second. A permanent payload or schema error fails the chunk immediately.
 
 ## Performance Considerations
 
 - Use an appropriate `batch_size` for your workload (larger batches give better throughput)
 - Create indexes on frequently queried columns (`iggy_stream`, `iggy_topic`, `created_at`)
 - Set the pool limit with `max_connections`. It does not report pool usage
-- Keep each actual chunk within PostgreSQL's [65,535 query-parameter limit](https://www.postgresql.org/docs/15/limits.html). Each row binds `2 + 5 * include_metadata + include_checksum + include_origin_timestamp` parameters, so the default flags allow at most 7,281 rows per statement. Larger chunks are rejected by SQLx. `batch_length` also limits how many rows reach a poll.
+- The envelope writer binds one array per variable column. The chunk boundary stays at 7,281 rows with all metadata enabled. The runtime's `batch_length` also limits callback size.

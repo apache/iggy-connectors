@@ -17,6 +17,7 @@
 
 mod fixtures;
 mod postgres_sink;
+mod relational;
 mod restart;
 
 integration::install_log_capture!();

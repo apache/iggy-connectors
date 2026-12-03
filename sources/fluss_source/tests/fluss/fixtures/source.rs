@@ -224,6 +224,11 @@ impl FlussSourceFixture {
 
     /// Adds a nullable column at the end of the table, which gives it a new schema version.
     async fn add_column(&self, name: &str, data_type: DataType) -> Result<(), TestBinaryError> {
+        self.within_limit("Adding a column", self.try_add_column(name, data_type))
+            .await?
+    }
+
+    async fn try_add_column(&self, name: &str, data_type: DataType) -> Result<(), TestBinaryError> {
         let connection = self.connect().await?;
         let admin = connection.get_admin().map_err(|error| self.error(error))?;
         let data_type_json = data_type
@@ -238,12 +243,10 @@ impl FlussSourceFixture {
             }],
             ..AlterTableChanges::default()
         };
-        self.within_limit(
-            "Adding a column",
-            admin.alter_table(&Self::table_path(), false, changes),
-        )
-        .await?
-        .map_err(|error| self.error(error))
+        admin
+            .alter_table(&Self::table_path(), false, changes)
+            .await
+            .map_err(|error| self.error(error))
     }
 
     /// Starts a cluster and creates the table the connector reads, with the given schema.

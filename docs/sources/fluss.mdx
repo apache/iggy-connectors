@@ -47,7 +47,7 @@ Set `sasl_username` and `sasl_password` together to use SASL/PLAIN. `fluss-rs` 1
 
 `poll_interval` is the delay before each poll, and `poll_timeout` is how long one poll waits on the server for rows. They cannot both be zero. While rows are known to be waiting the next poll starts at once, so a backlog is read without the delay. That is the case after a full `batch_size` read, and after a read that left one of its buckets short of the end offset the cluster reported.
 
-`request_timeout` limits how long the cluster may take to answer. Opening fails after that long without an answer. While it reads, the source asks each bucket leader for its end offset once per `request_timeout`. When no answer comes in time, the source reports an error and connects again from the last acknowledged offsets. The wait before each attempt doubles while the cluster stays silent, up to `5m`. Meanwhile the source keeps reading the buckets that answer. An attempt itself can hold every bucket for up to `request_timeout`. `poll_timeout` and `request_timeout` must not exceed `1day`.
+`request_timeout` limits how long the cluster may take to answer. Opening fails after that long without an answer. While it reads, the source asks each bucket leader for its end offset once per `request_timeout`. When no answer comes in time, the source reports an error and connects again from the last acknowledged offsets. The wait before each attempt doubles while the attempts fail, up to `5m`. Meanwhile the source keeps reading the buckets that answer. An attempt itself can hold every bucket for up to twice `request_timeout`. `poll_timeout` and `request_timeout` must not exceed `1day`.
 
 ## Delivery behavior
 

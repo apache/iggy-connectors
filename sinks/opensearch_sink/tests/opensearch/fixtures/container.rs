@@ -34,7 +34,7 @@ const OPENSEARCH_IMAGE: &str = "opensearchproject/opensearch";
 // Pinned rather than a floating major tag: verified against this exact tag
 // that DISABLE_SECURITY_PLUGIN=true still boots green over plain HTTP with no
 // OPENSEARCH_INITIAL_ADMIN_PASSWORD (required since 2.12 unless the security
-// plugin is genuinely disabled).
+// plugin is disabled).
 const OPENSEARCH_TAG: &str = "3.8.0";
 const OPENSEARCH_PORT: u16 = 9200;
 const OPENSEARCH_HEALTH_ENDPOINT: &str = "/_cluster/health";
@@ -127,9 +127,9 @@ impl OpenSearchContainer {
         let mapped_port = container
             .ports()
             .await
-            .map_err(|e| TestBinaryError::FixtureSetup {
+            .map_err(|error| TestBinaryError::FixtureSetup {
                 fixture_type: "OpenSearchContainer".to_string(),
-                message: format!("Failed to get ports: {e}"),
+                message: format!("Failed to get ports: {error}"),
             })?
             .map_to_host_port_ipv4(OPENSEARCH_PORT)
             .ok_or_else(|| TestBinaryError::FixtureSetup {
@@ -171,9 +171,9 @@ pub trait OpenSearchOps: Sync {
         async move {
             let url = format!("{}/{}/_count", self.container().base_url, index_name);
 
-            let response = self.http_client().get(&url).send().await.map_err(|e| {
+            let response = self.http_client().get(&url).send().await.map_err(|error| {
                 TestBinaryError::InvalidState {
-                    message: format!("Failed to count OpenSearch documents: {e}"),
+                    message: format!("Failed to count OpenSearch documents: {error}"),
                 }
             })?;
 
@@ -196,8 +196,8 @@ pub trait OpenSearchOps: Sync {
                 .json::<OpenSearchCountResponse>()
                 .await
                 .map(|response| response.count)
-                .map_err(|e| TestBinaryError::InvalidState {
-                    message: format!("Failed to parse OpenSearch count response: {e}"),
+                .map_err(|error| TestBinaryError::InvalidState {
+                    message: format!("Failed to parse OpenSearch count response: {error}"),
                 })
         }
     }
@@ -217,8 +217,8 @@ pub trait OpenSearchOps: Sync {
                 .json(&query)
                 .send()
                 .await
-                .map_err(|e| TestBinaryError::InvalidState {
-                    message: format!("Failed to search OpenSearch index: {e}"),
+                .map_err(|error| TestBinaryError::InvalidState {
+                    message: format!("Failed to search OpenSearch index: {error}"),
                 })?;
 
             if !response.status().is_success() {
@@ -231,12 +231,11 @@ pub trait OpenSearchOps: Sync {
                 });
             }
 
-            response
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| TestBinaryError::InvalidState {
-                    message: format!("Failed to parse OpenSearch search response: {e}"),
-                })
+            response.json::<serde_json::Value>().await.map_err(|error| {
+                TestBinaryError::InvalidState {
+                    message: format!("Failed to parse OpenSearch search response: {error}"),
+                }
+            })
         }
     }
 
@@ -256,8 +255,8 @@ pub trait OpenSearchOps: Sync {
                 .json(&settings)
                 .send()
                 .await
-                .map_err(|e| TestBinaryError::InvalidState {
-                    message: format!("Failed to update OpenSearch index settings: {e}"),
+                .map_err(|error| TestBinaryError::InvalidState {
+                    message: format!("Failed to update OpenSearch index settings: {error}"),
                 })?;
 
             if !response.status().is_success() {

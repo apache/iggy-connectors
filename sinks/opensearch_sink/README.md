@@ -30,8 +30,9 @@ An unknown key or a value of the wrong type fails config parsing before
 `open()` runs, so a misspelled option is not silently ignored. The runtime
 then logs `Failed to parse configuration for sink connector with ID: <id>`
 with the reason. The text options `url`, `index`, `username`,
-`document_id_field` and `tls_ca_cert_path` are trimmed, and a blank one
-counts as unset, as does a blank `password`. A blank duration or `refresh` is
+`document_id_field` and `tls_ca_cert_path` are trimmed. `url` and `index` are
+required, so a blank one fails `open()`, while a blank optional one counts as
+unset, as does a blank `password`. A blank duration or `refresh` is
 not unset: see those options.
 
 The runtime reads environment overrides as numbers or booleans when they look
@@ -59,8 +60,9 @@ as quoted strings instead.
   `password` is a `SecretString` and is never logged. A number or boolean is
   taken as its text, so a digits-only override does not fail, but the runtime
   has already parsed it as a number: `0123` arrives as `123` and `1e3` as
-  `1000.0`. Set a password that looks like a number or boolean in the TOML
-  file as a quoted string.
+  `1000.0`. The same holds for booleans, so `True` arrives as `true`. Set a
+  password that looks like a number or boolean in the TOML file as a quoted
+  string.
   AWS SigV4 (for AWS-managed OpenSearch / OpenSearch Serverless) is not
   supported, only basic auth.
 - `tls_ca_cert_path`: Optional path to a PEM file with one or more CA
@@ -74,7 +76,9 @@ as quoted strings instead.
   The file is read once at `open()`, which fails with a config error if it
   is missing or holds no valid certificate, even when the URL is `http://`.
   With an `http://` URL the certificate is never used, and `open()` logs a
-  warning saying so. A rotated CA takes effect when the connector restarts.
+  warning saying so. A cluster certificate the CA does not cover is retried
+  like a refused connection, up to `max_open_retries`, before `open()`
+  fails. A rotated CA takes effect when the connector restarts.
   There is no option to accept any certificate.
 - `document_id_field`: Optional top-level payload field supplying the
   document `_id`. Only a direct top-level key is looked up, so nested paths
@@ -280,8 +284,8 @@ keeps one field type across messages:
   not valid UTF-8 as standard base64 (`data_encoding: "base64"`), and every
   other value as decimal or `true` / `false` text.
 
-These are the names that every sink in this repository writes, as described
-in the SDK `headers` module.
+These names come from the SDK `headers` module, so they match the other sinks
+that use it.
 
 The sink also adds two dynamic templates to the index it creates, mapping
 `iggy_headers.*.data` as `keyword` for string and date-like values. Without
@@ -293,7 +297,10 @@ key such as `x.data`, whose object lands on the same path, is not mapped as
 `dynamic_templates` in `index_mapping`, a template whose name is already there
 is not added again, and both are skipped when `include_metadata = false`. An
 index that already exists keeps its mapping, so add both templates to it by
-hand:
+hand. Updating a mapping replaces its whole `dynamic_templates` list, so read
+the current list first with `GET <index>/_mapping`, put these two ahead of
+its entries, and send the merged list in `PUT <index>/_mapping`. Sending only
+these two would delete the index's own templates.
 
 ```json
 [
@@ -321,8 +328,8 @@ Semantics](#delivery-semantics)).
 **The timestamp fields do not share a unit.** `iggy_timestamp` and
 `iggy_origin_timestamp` come from the Iggy message header and are
 **microseconds** since the Unix epoch. `iggy_ingested_at` is stamped by this
-connector and is **milliseconds**, matching the `elasticsearch_sink` and
-`meilisearch_sink` convention. All three are indexed as `long`, so subtracting
+connector and is **milliseconds**, matching the `meilisearch_sink`
+convention. All three are indexed as `long`, so subtracting
 one from another without converting first is off by a factor of 1000.
 
 ## Delivery Semantics
@@ -362,7 +369,9 @@ overwrites itself instead of duplicating.
   set, until the attempts run out, which stops the delivery of that topic. A
   call with both a transient and a permanent failure counts as transient, so
   it is retried until the transient cause clears and then stops at the
-  permanent one.
+  permanent one. A malformed `_bulk` response, such as one with the wrong
+  number of items, also counts as transient, so a proxy that keeps returning
+  one is retried without end unless `retry_max_attempts` is set.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the

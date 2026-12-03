@@ -39,3 +39,4 @@ consumer_group = "opensearch_missing_index"
 url = "http://localhost:9200"
 index = "iggy_this_index_does_not_exist"
 create_index_if_not_exists = false
+refresh = "wait_for"

@@ -44,6 +44,7 @@ consumer_group = "opensearch_mapping_conflict"
 url = "http://localhost:9200"
 index = "iggy_mapping_conflict"
 create_index_if_not_exists = true
+refresh = "wait_for"
 # Small enough that one consume() batch spans several _bulk calls, so the test
 # can prove a failing chunk does not abandon the chunks queued behind it.
 batch_size = 2

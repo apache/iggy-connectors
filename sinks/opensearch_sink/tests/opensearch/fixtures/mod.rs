@@ -15,9 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::time::Duration;
+
 mod container;
 mod failure;
 mod sink;
+
+/// One wait budget for every poll in this suite: 30s, long enough for a
+/// restarted sink to reopen and redeliver on a slow runner.
+pub const POLL_ATTEMPTS: usize = 300;
+pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub use container::OpenSearchOps;
 pub use failure::OpenSearchFailureFixture;

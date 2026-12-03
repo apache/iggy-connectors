@@ -182,7 +182,7 @@ where
 
 // No `Serialize`: nothing serializes this type, and `serde_secret::serialize_secret`
 // writes a `SecretString` credential in plaintext.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenSearchSinkConfig {
     pub url: String,
@@ -204,6 +204,36 @@ pub struct OpenSearchSinkConfig {
     pub max_open_retries: Option<u32>,
     pub verbose_logging: Option<bool>,
     pub tls_ca_cert_path: Option<String>,
+}
+
+// A derived `Debug` would print `url` verbatim, credentials included, which
+// `open()` rejects but only after this value may have been formatted.
+impl std::fmt::Debug for OpenSearchSinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSearchSinkConfig")
+            .field("url", &redact_url_credentials(&self.url))
+            .field("index", &self.index)
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .field("document_id_field", &self.document_id_field)
+            .field(
+                "create_index_if_not_exists",
+                &self.create_index_if_not_exists,
+            )
+            .field("index_mapping", &self.index_mapping)
+            .field("include_metadata", &self.include_metadata)
+            .field("batch_size", &self.batch_size)
+            .field("max_bulk_bytes", &self.max_bulk_bytes)
+            .field("timeout", &self.timeout)
+            .field("refresh", &self.refresh)
+            .field("max_retries", &self.max_retries)
+            .field("retry_delay", &self.retry_delay)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("max_open_retries", &self.max_open_retries)
+            .field("verbose_logging", &self.verbose_logging)
+            .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .finish()
+    }
 }
 
 pub struct OpenSearchSink {
@@ -936,7 +966,11 @@ impl OpenSearchSink {
                                         body = build_bulk_body(&self.config.index, &pending)?;
                                     }
                                     format!(
-                                        "{rejected} document(s) rejected with a transient status"
+                                        "{rejected} document(s) rejected with a transient status, first: {}",
+                                        attempt
+                                            .first_retryable_failure
+                                            .as_deref()
+                                            .unwrap_or("unknown")
                                     )
                                 }
                                 // A 200 whose `items` array can't be trusted to cover
@@ -1487,7 +1521,7 @@ struct BulkItemErrorDetail {
 }
 
 /// Why a `_bulk` response's `items` array could not be trusted to reflect
-/// what OpenSearch actually did with every pending document. A missing
+/// what OpenSearch did with every pending document. A missing
 /// `items` field fails earlier, at `BulkResponseBody` deserialization.
 #[derive(Debug)]
 enum BulkResponseError {
@@ -2130,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn given_zero_timeout_should_clamp_to_one_second() {
+    fn given_timeout_under_one_second_should_clamp_to_one_second() {
         for raw in ["0s", "0ms", "500ms"] {
             let mut config = base_config();
             config.timeout = Some(raw.to_string());
@@ -4322,11 +4356,11 @@ mod tests {
 
         assert_eq!(outcome.failed_offsets, [70]);
         assert!(outcome.transient);
+        // The item's own reason, not the request-level cap's summary.
         assert!(
-            outcome
-                .first_failure
-                .as_deref()
-                .is_some_and(|failure| failure.contains("queue full")),
+            outcome.first_failure.as_deref().is_some_and(
+                |failure| failure.contains("queue full") && !failure.contains("failed after")
+            ),
             "{:?}",
             outcome.first_failure
         );
@@ -4450,49 +4484,6 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(900),
             "expected the Retry-After header to be honored, waited only {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn given_retry_after_header_exceeding_max_retry_delay_should_be_capped() {
-        let server = MockServer::start().await;
-        let sink = mock_bulk_sink(&server, 1);
-        let client = mock_client(&sink);
-        let documents = [prepared("a")];
-        let body = build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build body");
-
-        Mock::given(method("POST"))
-            .and(path("/_bulk"))
-            .and(body_bytes(body.clone()))
-            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "3600"))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/_bulk"))
-            .and(body_bytes(body))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "errors": false,
-                "items": [{ "index": { "_id": "a", "status": 201, "result": "created" } }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let start = std::time::Instant::now();
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("resending after the capped wait should succeed");
-        let elapsed = start.elapsed();
-
-        assert_eq!(outcome.indexed, 1);
-        // fast_retry_config caps max_retry_delay at 2ms; without the cap this
-        // would wait the full hour the header named.
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "expected the Retry-After header to be capped by max_retry_delay, waited {elapsed:?}"
         );
     }
 
@@ -4712,16 +4703,9 @@ mod tests {
         assert_eq!(indexed, 5);
     }
 
-    // Pins the claim the real-infra
-    // `given_missing_index_and_mapping_conflict_should_isolate_failures_from_healthy_sibling`
-    // integration test documents but cannot itself verify: a chunk failing
-    // must not stop `index_documents` from attempting the chunks queued
-    // behind it. Real OpenSearch's own per-item bulk semantics mean the
-    // final document count there is identical whether chunking happened or
-    // the whole batch went out in one `_bulk` call, so only a mocked
-    // per-chunk response (asserted here via wiremock's per-mock `.expect(1)`,
-    // which panics on drop if a mock is never hit) can prove every chunk was
-    // actually sent.
+    // At most once, a failed chunk must not stop the chunks behind it. A live
+    // server gives the same document count either way, so only per-chunk
+    // mocks with `.expect(1)` can show that every chunk was sent.
     #[tokio::test]
     async fn given_permanently_failing_chunk_should_not_abandon_later_chunks() {
         let server = MockServer::start().await;
@@ -5321,7 +5305,7 @@ mod tests {
 
     // The only notice that credentials go out without TLS.
     #[test]
-    fn given_credentials_over_plain_http_to_remote_host_should_warn_once() {
+    fn given_credentials_should_warn_only_for_plain_http_to_a_remote_host() {
         let cases = [
             ("http://search.example.com:9200", true, 1),
             ("https://search.example.com:9200", true, 0),
@@ -5342,6 +5326,135 @@ mod tests {
                 "url {url}, password {has_password}"
             );
         }
+    }
+
+    fn paced_sink(retry_delay: &str, max_retry_delay: &str) -> OpenSearchSink {
+        let mut config = base_config();
+        config.retry_delay = Some(retry_delay.to_string());
+        config.max_retry_delay = Some(max_retry_delay.to_string());
+        sink_with_config(config)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_bulk_retry_without_retry_after_should_wait_the_configured_backoff() {
+        let sink = paced_sink("100ms", "150ms");
+
+        let start = tokio::time::Instant::now();
+        sink.sleep_before_retry("bulk request", 1, 3, "queue full", None)
+            .await;
+        let first = start.elapsed();
+        sink.sleep_before_retry("bulk request", 2, 3, "queue full", None)
+            .await;
+        let second = start.elapsed() - first;
+
+        // 100ms within the 20% jitter, then 200ms capped at 150ms.
+        assert!(
+            first >= Duration::from_millis(80) && first <= Duration::from_millis(120),
+            "{first:?}"
+        );
+        assert!(
+            second >= Duration::from_millis(120) && second <= Duration::from_millis(150),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_retry_after_should_replace_the_backoff_up_to_max_retry_delay() {
+        let sink = paced_sink("100ms", "5s");
+
+        let start = tokio::time::Instant::now();
+        sink.sleep_before_retry("bulk request", 1, 3, "busy", Some(Duration::from_secs(1)))
+            .await;
+        let honored = start.elapsed();
+        sink.sleep_before_retry(
+            "bulk request",
+            1,
+            3,
+            "busy",
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+        let capped = start.elapsed() - honored;
+
+        assert_eq!(honored, Duration::from_secs(1));
+        assert_eq!(capped, Duration::from_secs(5));
+    }
+
+    // A refused connection has no HTTP status and must be retried, so a
+    // cluster still restarting does not fail open() at once.
+    #[tokio::test]
+    async fn given_unreachable_cluster_on_open_should_retry_then_report_init_error() {
+        let mut config = fast_retry_config(2);
+        config.url = "http://127.0.0.1:1".to_string();
+        let mut sink = sink_with_config(config);
+
+        let error = sink.open().await.expect_err("nothing listens on port 1");
+
+        let Error::InitError(message) = error else {
+            panic!("an exhausted transient failure should be InitError: {error:?}");
+        };
+        assert!(message.contains("after 2 retries"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn given_health_check_unavailable_once_should_retry_and_open() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(2);
+        config.url = server.uri();
+        let mut sink = sink_with_config(config);
+
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "green" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/iggy_messages"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        sink.open()
+            .await
+            .expect("a 503 health check should be retried");
+    }
+
+    #[test]
+    fn given_config_with_url_credentials_should_redact_them_in_debug() {
+        let config = OpenSearchSinkConfig {
+            url: "https://admin:hunter2@search.example.com:9200".to_string(),
+            index: "iggy".to_string(),
+            ..Default::default()
+        };
+
+        let formatted = format!("{config:?}");
+
+        assert!(!formatted.contains("hunter2"), "{formatted}");
+        assert!(formatted.contains("search.example.com"), "{formatted}");
+    }
+
+    // A response without `errors` cannot vouch that every item succeeded, so
+    // each item is checked.
+    #[test]
+    fn given_bulk_response_without_errors_field_should_check_each_item() {
+        let response = json!({
+            "items": [
+                { "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+            ]
+        });
+
+        let attempt = parsed(&response, 1).expect("a missing errors field is not malformed");
+
+        assert_eq!(attempt.permanent, [0]);
     }
 
     #[test]

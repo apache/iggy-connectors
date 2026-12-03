@@ -141,9 +141,9 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
 
     // A message carrying both a string and a raw binary header, proving
     // iggy_headers is actually indexed against a live server. The conversion
-    // itself (headers_to_json) is unit-tested in isolation; only a real
-    // send_messages round trip proves the wire-decoded headers survive all
-    // the way into the indexed document.
+    // itself is unit-tested in isolation, and only a real send_messages round
+    // trip proves the wire-decoded headers survive all the way into the
+    // indexed document.
     let string_header_key = HeaderKey::try_from("x-correlation-id").expect("header key");
     let string_header_value = HeaderValue::try_from("abc-123").expect("header value");
     let raw_header_key = HeaderKey::try_from("x-raw").expect("header key");

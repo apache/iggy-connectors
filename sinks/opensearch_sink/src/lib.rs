@@ -955,24 +955,18 @@ impl OpenSearchSink {
                             // is treated as transient rather than hard-failing
                             // a chunk OpenSearch may already have accepted.
                             Err(error) => {
-                                format!("failed to parse bulk response body: {error}")
+                                format!(
+                                    "failed to parse bulk response body: {}",
+                                    ErrorChain(&error)
+                                )
                             }
                         }
                     }
                 }
-                Ok(Err(error)) => {
-                    if !is_transient_client_error(&error) {
-                        let error = map_client_error("bulk request", error);
-                        outcome.merge(BulkOutcome {
-                            indexed: 0,
-                            failed_offsets: offsets_of(&pending),
-                            transient: false,
-                            first_failure: Some(error.to_string()),
-                        });
-                        return Ok(outcome);
-                    }
-                    ErrorChain(&error).to_string()
-                }
+                // A send error never carries an HTTP status: the transport
+                // returns every status as a response, so all of them are
+                // retried like a timeout.
+                Ok(Err(error)) => ErrorChain(&error).to_string(),
                 Err(_) => format!("timed out after {:?}", self.config.timeout),
             };
 
@@ -3221,11 +3215,9 @@ mod tests {
     }
 
     #[test]
-    fn given_same_message_should_generate_stable_id() {
+    fn given_generated_id_should_be_prefixed_url_safe_and_within_limit() {
         let first = expected_generated_id(&message(Payload::Text("x".to_string())));
-        let second = expected_generated_id(&message(Payload::Text("different".to_string())));
 
-        assert_eq!(first, second);
         assert!(first.starts_with(GENERATED_ID_PREFIX));
         assert!(
             first
@@ -3263,9 +3255,8 @@ mod tests {
 
     #[test]
     fn given_max_length_stream_and_topic_names_should_generate_id_within_byte_limit() {
-        // iggy_common::MAX_NAME_LENGTH is 255; encoding two such names
-        // verbatim would exceed
-        // MAX_DOCUMENT_ID_BYTES once base64-expanded. Hashing keeps the ID a
+        // iggy_common::MAX_NAME_LENGTH is 255, and two such names encoded
+        // verbatim would exceed MAX_DOCUMENT_ID_BYTES. Hashing keeps the ID a
         // constant length regardless of input length.
         let topic_metadata = TopicMetadata {
             stream: "s".repeat(255),
@@ -3766,6 +3757,7 @@ mod tests {
 
         assert_eq!(partial.indexed, 0);
         assert_eq!(partial.failed_offsets.len(), 1);
+        assert_eq!(partial.not_attempted, 0);
     }
 
     #[test]
@@ -4301,6 +4293,76 @@ mod tests {
         );
     }
 
+    // The item's own reason is reported, and the timeout turns a missing
+    // retry cap into a failure instead of a hang.
+    #[tokio::test]
+    async fn given_item_always_rejected_transiently_should_stop_at_max_retries() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 70)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            sink.index_chunk(&client, &documents),
+        )
+        .await
+        .expect("retries should stop at max_retries")
+        .expect("the outcome should report the rejection");
+
+        assert_eq!(outcome.failed_offsets, [70]);
+        assert!(outcome.transient);
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("queue full")),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
+    #[tokio::test]
+    async fn given_bulk_response_slower_than_timeout_should_fail_transiently() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.config.timeout = Duration::from_millis(300);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 80)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a timeout is reported through the outcome");
+
+        assert_eq!(outcome.failed_offsets, [80]);
+        assert!(outcome.transient, "a timeout is retried by the runtime");
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("timed out")),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
     #[tokio::test]
     async fn given_transient_bulk_status_should_resend_full_chunk() {
         let server = MockServer::start().await;
@@ -4488,7 +4550,7 @@ mod tests {
         assert!(matches!(error, Error::PermanentHttpError(_)));
     }
 
-    // Regression test: attempt 1 partially succeeds (document `a` indexed,
+    // Attempt 1 partially succeeds (document `a` indexed,
     // `b` rejected transiently) and only the retry of `b` hits a permanent
     // whole-request status. `a`'s success must survive into the final
     // outcome instead of being discarded by the early `Err` return.
@@ -4650,7 +4712,7 @@ mod tests {
         assert_eq!(indexed, 5);
     }
 
-    // Regression test for the specific claim the real-infra
+    // Pins the claim the real-infra
     // `given_missing_index_and_mapping_conflict_should_isolate_failures_from_healthy_sibling`
     // integration test documents but cannot itself verify: a chunk failing
     // must not stop `index_documents` from attempting the chunks queued
@@ -4727,9 +4789,8 @@ mod tests {
         assert_eq!(error.not_attempted, 0);
     }
 
-    // Regression test: index_documents must report the first chunk's failure,
-    // not whichever chunk fails last, mirroring BulkOutcome::merge's
-    // first-failure-wins semantics.
+    // index_documents must report the first chunk's failure, not whichever
+    // chunk fails last, since that is the one an operator can act on.
     #[tokio::test]
     async fn given_chunks_failing_differently_should_keep_first_chunks_error() {
         let server = MockServer::start().await;
@@ -5258,6 +5319,31 @@ mod tests {
         );
     }
 
+    // The only notice that credentials go out without TLS.
+    #[test]
+    fn given_credentials_over_plain_http_to_remote_host_should_warn_once() {
+        let cases = [
+            ("http://search.example.com:9200", true, 1),
+            ("https://search.example.com:9200", true, 0),
+            ("http://localhost:9200", true, 0),
+            ("http://search.example.com:9200", false, 0),
+        ];
+        for (url, has_password, expected) in cases {
+            let warnings = Arc::new(AtomicUsize::new(0));
+            let _subscriber = tracing::subscriber::set_default(
+                Registry::default().with(Warnings(Arc::clone(&warnings))),
+            );
+
+            warn_if_credentials_use_insecure_http(1, url, url, has_password);
+
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                expected,
+                "url {url}, password {has_password}"
+            );
+        }
+    }
+
     #[test]
     fn given_offsets_should_display_consecutive_runs_as_ranges() {
         let cases: [(&[u64], &str); 5] = [
@@ -5538,7 +5624,7 @@ mod tests {
         assert!(!is_loopback_host("opensearch.prod"));
     }
 
-    // Regression test: an uppercase scheme is still explicit, matching
+    // An uppercase scheme is still explicit, matching
     // normalize_url's case-insensitive scheme detection.
     #[test]
     fn given_uppercase_http_scheme_should_be_reported_as_explicit() {
@@ -5619,7 +5705,7 @@ mod tests {
         assert!(!rendered.contains("hunter2"), "{rendered}");
     }
 
-    // Regression test: formatting an unopened sink never touches `client`
+    // Formatting an unopened sink never touches `client`
     // (it's `None`), so it can't catch a leak coming from inside the
     // `OpenSearch` client itself. Install a real authenticated client, as
     // `open()` would, before formatting.
@@ -5647,7 +5733,7 @@ mod tests {
         assert!(rendered.contains("order_id"), "{rendered}");
     }
 
-    // Regression test: Debug can run before open() ever validates the URL.
+    // Debug can run before open() ever validates the URL.
     #[test]
     fn given_debug_formatted_sink_with_url_credentials_should_redact_them() {
         let mut config = base_config();

@@ -18,7 +18,8 @@
 use super::{API_KEY, POLL_ATTEMPTS, POLL_INTERVAL_MS, SOURCE_KEY, STATE_FILE, TEST_ROW_COUNT};
 use crate::fixtures::{
     FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
-    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceLatestFixture,
+    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceHealthyFirstBucketFixture,
+    FlussSourceHealthySecondBucketFixture, FlussSourceLatestFixture,
     FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
     FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
     FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,
@@ -70,6 +71,8 @@ const MANY_ROW_COUNT: usize = 500;
 const CRASH_ROW_COUNT: usize = 3000;
 const RESTART_ROUNDS: usize = 5;
 const FAILED_POLL_WINDOW: Duration = Duration::from_secs(5);
+/// The poll that finds the bucket, and one more in case its ranges could not be read at once.
+const BUCKET_SET_ASIDE_FAILURES: usize = 2;
 const POLL_FAILURE: &str = "failed to poll Apache Fluss";
 /// Logged by the Apache Fluss client when no server of the cluster answers.
 const CLUSTER_UNREACHABLE: &str = "Unable to initialize cluster from bootstrap servers";
@@ -368,8 +371,8 @@ async fn given_table_created_again_under_the_same_name_when_runtime_restarts_sho
         "The saved state should hold when the table was created"
     );
     let saved_name = format!(
-        "the saved state was read from table '{}.{}' (id {}, created at {})",
-        saved_table.database, saved_table.table, saved_table.table_id, saved_table.created_time
+        "the saved state was read from table '{}.{}' (id {}, created at ",
+        saved_table.database, saved_table.table, saved_table.table_id
     );
     assert!(
         stdout.contains(&saved_name),
@@ -804,87 +807,113 @@ async fn given_numeric_starting_offset_should_start_at_that_row(
     );
 }
 
-/// The README says such an offset is not reset. With no pause of its own the source would
-/// retry at network speed, so this counts the failed polls of a few seconds.
+/// The README says such an offset is not reset. The bucket is set aside: one poll fails and
+/// names it, the polls after that work, and the source keeps reporting the bucket until the
+/// table reaches the offset.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/fluss/source.toml")),
     seed = seeds::connector_stream
 )]
-async fn given_starting_offset_past_the_end_should_keep_failing_at_a_bounded_rate(
+async fn given_starting_offset_past_the_end_should_set_the_bucket_aside_until_the_table_reaches_it(
     harness: &TestHarness,
     fixture: FlussSourceOffsetPastTheEndFixture,
 ) {
-    wait_for_runtime_log(harness, POLL_FAILURE, OUTAGE_TIMEOUT).await;
-    let bucket = format!(
-        "Out of range: bucket 0 at offset {} (it holds 0 to {})",
-        fixture.start_offset(),
-        fixture.next_offset(0).await.expect("Failed to read offset")
-    );
+    let start = fixture.start_offset();
+    let end = fixture.next_offset(0).await.expect("Failed to read offset") as usize;
+    assert!(end < start, "The table should end before offset {start}");
+    let named = format!("Out of range: bucket 0 at offset {start} (earliest 0, end {end})");
+    wait_for_runtime_log(harness, &named, OUTAGE_TIMEOUT).await;
+    let reported = format!("does not read bucket 0 at offset {start}");
+    wait_for_runtime_log(harness, &reported, OUTAGE_TIMEOUT).await;
+    let failures = runtime_log(harness).matches(POLL_FAILURE).count();
     assert!(
-        runtime_log(harness).contains(&bucket),
-        "The failed poll should say `{bucket}`"
-    );
-
-    let failures_before = runtime_log(harness).matches(POLL_FAILURE).count();
-    sleep(FAILED_POLL_WINDOW).await;
-    let failures = runtime_log(harness).matches(POLL_FAILURE).count() - failures_before;
-
-    // One failure a second is what the pause allows. Without it there are hundreds.
-    assert!(
-        failures <= FAILED_POLL_WINDOW.as_secs() as usize * 2,
-        "{failures} polls failed within {FAILED_POLL_WINDOW:?}, so the source did not pause \
-         between them"
+        failures <= BUCKET_SET_ASIDE_FAILURES,
+        "{failures} polls failed, so the bucket was fetched again after it was set aside"
     );
     let client = harness.root_client().await.unwrap();
     assert!(
         poll_once(&client, DRAIN_BATCH).await.is_empty(),
         "No row should be delivered from an offset the table does not hold"
     );
+
+    let later = numbered_payloads("up-to-the-offset", TEST_ROW_COUNT);
+    fixture
+        .append_rows(&later)
+        .await
+        .expect("Failed to append rows");
+    let expected = &later[start - end..];
+    let received = drain_records_and_settle(&client, expected.len(), DELIVERY_TIMEOUT).await;
+    assert_bucket_delivered_once(&received, 0, start, expected);
+    assert_eq!(
+        runtime_log(harness).matches(POLL_FAILURE).count(),
+        failures,
+        "Reading the bucket again should not take a failed poll"
+    );
 }
 
-/// One bucket holds every row and the other none, and the source starts at an offset that only
-/// the first one has. Every fetch of the empty bucket fails its poll, and the rows of the other
-/// bucket still have to arrive, each once, for as long as that goes on.
+/// One bucket holds nearly every row and the source starts at an offset that only this bucket
+/// has. A fetch of the other bucket fails its poll, and with the two buckets in this order
+/// fluss-rs 1.0 then drops the rows it had collected from the healthy one, every time. They
+/// arrive, each once, because the source stops fetching the bucket out of range and rewinds.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/fluss/source.toml")),
     seed = seeds::connector_stream
 )]
-async fn given_bucket_out_of_range_beside_a_healthy_one_should_name_it_and_deliver_the_other(
+async fn given_bucket_out_of_range_after_a_healthy_one_should_name_it_and_deliver_the_other(
     harness: &TestHarness,
-    fixture: FlussSourceBucketOutOfRangeFixture,
+    fixture: FlussSourceHealthyFirstBucketFixture,
+) {
+    assert_healthy_bucket_delivers_beside_one_out_of_range(harness, &fixture).await;
+}
+
+/// The same with the two buckets the other way around, which changes the order of the error
+/// and the rows in a fetch response.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_bucket_out_of_range_before_a_healthy_one_should_name_it_and_deliver_the_other(
+    harness: &TestHarness,
+    fixture: FlussSourceHealthySecondBucketFixture,
+) {
+    assert_healthy_bucket_delivers_beside_one_out_of_range(harness, &fixture).await;
+}
+
+async fn assert_healthy_bucket_delivers_beside_one_out_of_range<const HEALTHY: i32>(
+    harness: &TestHarness,
+    fixture: &FlussSourceBucketOutOfRangeFixture<HEALTHY>,
 ) {
     let start = fixture.start_offset();
     let existing = fixture.existing_payloads();
-    let mut end_offsets = HashMap::new();
-    for bucket in 0..fixture.bucket_count() {
-        let end = fixture
-            .next_offset(bucket)
-            .await
-            .expect("Failed to read offset");
-        end_offsets.insert(bucket, end);
-    }
-    let healthy = (0..fixture.bucket_count())
-        .find(|bucket| end_offsets[bucket] == existing.len() as i64)
-        .expect("One bucket should hold every row");
-    let out_of_range = (0..fixture.bucket_count())
-        .find(|bucket| *bucket != healthy)
-        .expect("The table should have a second bucket");
-    assert_eq!(
-        end_offsets[&out_of_range], 0,
-        "The other bucket should be empty"
+    let healthy = fixture.healthy_bucket();
+    let out_of_range = fixture.bucket_out_of_range();
+    let healthy_end = fixture
+        .next_offset(healthy)
+        .await
+        .expect("Failed to read offset");
+    assert_eq!(healthy_end, existing.len() as i64);
+    let other_end = fixture
+        .next_offset(out_of_range)
+        .await
+        .expect("Failed to read offset");
+    assert!(
+        other_end < start as i64,
+        "Bucket {out_of_range} ends at {other_end}, so offset {start} is not outside it"
     );
 
     let client = harness.root_client().await.unwrap();
     let received =
         drain_records_and_settle(&client, existing.len() - start, DELIVERY_TIMEOUT).await;
     assert_bucket_delivered_once(&received, healthy, start, &existing[start..]);
-    let named = format!("Out of range: bucket {out_of_range} at offset {start} (it holds 0 to 0)");
+    let named = format!(
+        "Out of range: bucket {out_of_range} at offset {start} (earliest 0, end {other_end})"
+    );
     wait_for_runtime_log(harness, &named, OUTAGE_TIMEOUT).await;
 
     // The polls have been failing for a while by now.
     let later = numbered_payloads("while-failing", BUCKETED_ROW_COUNT);
     fixture
-        .append_rows_to_the_same_bucket(&later)
+        .append_rows_to_the_healthy_bucket(&later)
         .await
         .expect("Failed to append rows");
     let received = drain_records_and_settle(&client, later.len(), DELIVERY_TIMEOUT).await;
@@ -899,6 +928,11 @@ async fn given_bucket_out_of_range_beside_a_healthy_one_should_name_it_and_deliv
         saved.bucket_offsets.get(&out_of_range),
         Some(&(start as i64)),
         "The bucket out of range should keep its offset"
+    );
+    let failures = runtime_log(harness).matches(POLL_FAILURE).count();
+    assert!(
+        failures <= BUCKET_SET_ASIDE_FAILURES,
+        "{failures} polls failed, so the bucket was fetched again after it was set aside"
     );
 }
 

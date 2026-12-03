@@ -26,11 +26,18 @@ max_open_retries = 5
 verbose_logging = false
 ```
 
-An unknown key fails config parsing, so a misspelled option is not silently
-ignored. The text options `url`, `index`, `username`, `document_id_field` and
-`tls_ca_cert_path` are trimmed, and a blank one counts as unset, as does a
-blank `password`, which is otherwise kept exactly as written. A blank
-duration or `refresh` is not unset: see those options.
+An unknown key or a value of the wrong type fails config parsing before
+`open()` runs, so a misspelled option is not silently ignored. The runtime
+then logs `Failed to parse configuration for sink connector with ID: <id>`
+with the reason. The text options `url`, `index`, `username`,
+`document_id_field` and `tls_ca_cert_path` are trimmed, and a blank one
+counts as unset, as does a blank `password`. A blank duration or `refresh` is
+not unset: see those options.
+
+The runtime reads environment overrides as numbers or booleans when they look
+like one, so an override such as `..._PLUGIN_CONFIG_INDEX=2026` arrives as a
+number and fails parsing for a text option. Set such values in the TOML file
+as quoted strings instead.
 
 - `url`: OpenSearch base URL. A path is kept and used as the base every
   request is joined onto, so OpenSearch behind a reverse-proxy subpath
@@ -49,8 +56,11 @@ duration or `refresh` is not unset: see those options.
   every document fails.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
   set together, or neither, and setting only one fails config validation.
-  `password` is a `SecretString` and is never logged. A number or boolean,
-  which an environment override of digits becomes, is taken as its text.
+  `password` is a `SecretString` and is never logged. A number or boolean is
+  taken as its text, so a digits-only override does not fail, but the runtime
+  has already parsed it as a number: `0123` arrives as `123` and `1e3` as
+  `1000.0`. Set a password that looks like a number or boolean in the TOML
+  file as a quoted string.
   AWS SigV4 (for AWS-managed OpenSearch / OpenSearch Serverless) is not
   supported, only basic auth.
 - `tls_ca_cert_path`: Optional path to a PEM file with one or more CA
@@ -145,7 +155,9 @@ duration or `refresh` is not unset: see those options.
   permanent failure (for example a rejected index mapping) is not retried and
   fails `open()` immediately. Against an unreachable host, `open()` can block
   for about 3 minutes with the defaults: 6 attempts of up to the 30s
-  `timeout`, plus backoff.
+  `timeout`, plus backoff. The runtime opens its sinks one at a time, so this
+  also delays every connector loaded after this one. Lower `max_open_retries`
+  or `timeout` to fail faster.
 - `verbose_logging`: Log per-batch receive and index counts at `info` instead
   of `debug`. Defaults to `false`.
 
@@ -242,7 +254,9 @@ timestamps: `iggy_message_id`, `iggy_offset`, `iggy_stream`, `iggy_topic`,
 `iggy_partition`, `iggy_checksum` (stored as a string, since checksums
 exceed the precision JSON numbers can represent exactly), `iggy_timestamp`,
 `iggy_origin_timestamp`, `iggy_ingested_at`, and `iggy_headers` when the
-message carries headers.
+message carries headers. A message without headers has any `iggy_headers`
+field of its payload removed, so the field keeps one shape across
+documents.
 
 Each header becomes a field under `iggy_headers`. Every value uses the same
 shape, `{data: <string>, data_encoding: "utf8" | "base64"}`, so that one header
@@ -316,6 +330,10 @@ one from another without converting first is off by a factor of 1000.
 The sink supports both of the runtime's sink delivery guarantees (see the
 [runtime README](../../runtime/README.md#sink-delivery-guarantees)).
 
+The runtime re-emits the sink's log lines under the target `connector`, with
+`iggy_connector_opensearch_sink` in the `connector_target` field, so filter
+on that field, not on the target, to see only this sink.
+
 **A failure at `open()` time is visible in both modes.** A missing index with
 `create_index_if_not_exists = false`, a persistently unreachable cluster, and
 similar setup failures flip the connector to `ConnectorStatus::Error`,
@@ -354,16 +372,16 @@ overwrites itself instead of duplicating.
   document as the runtime README describes.
 
 **Every failed call names its lost or rejected documents.** The sink logs one
-`error!` at target `iggy_connector_opensearch_sink` with the stream, topic,
-partition and the offsets of the documents it did not index, as ranges such
-as `offsets [10-19, 25]`. It gives the error the call returned and, when the
-call also dropped records the sink cannot index, their count and the first
-one's reason. At most once, these are the offsets to replay. At least once,
-they are the documents that failed, and the runtime hands the whole batch over
-again from its first unflushed message: at once after a transient failure, or
-after a restart once a permanent one is fixed. Documents left unsent after an
-at-least-once failure are not indexed either, and the line gives only their
-count, as "not attempted", since that redelivery covers them.
+`error!` with the stream, topic, partition and the offsets of the documents it
+did not index, as ranges such as `offsets [10-19, 25]`. It gives the error the
+call returned and, when the call also dropped records the sink cannot index,
+their count and the first one's reason. At most once, these are the offsets to
+replay. At least once, they are the documents that failed, and the runtime
+hands the whole batch over again from its first unflushed message: at once
+after a transient failure, or after a restart once a permanent one is fixed.
+Documents left unsent after an at-least-once failure are not indexed either,
+and the line gives only their count, as "not attempted", since that redelivery
+covers them.
 
 Within a single `consume()` call, a `_bulk` request can return HTTP 200 while
 individual documents fail. This connector parses the per-item `items[]`

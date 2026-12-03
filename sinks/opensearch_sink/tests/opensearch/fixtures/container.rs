@@ -137,7 +137,9 @@ impl OpenSearchContainer {
                 message: "No mapping for OpenSearch port".to_string(),
             })?;
 
-        let base_url = format!("http://localhost:{mapped_port}");
+        // IPv4 loopback, as the Elasticsearch fixture uses: Docker publishes
+        // the port on 0.0.0.0, and `localhost` can resolve to ::1 first on macOS.
+        let base_url = format!("http://127.0.0.1:{mapped_port}");
         info!("OpenSearch container available at {base_url}");
 
         Ok(Self {

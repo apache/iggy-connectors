@@ -330,9 +330,9 @@ pub struct FlussSource {
     /// lands, so one requested before the rewind would pass for the rewound fetch and skip the
     /// rejected rows.
     replay: Mutex<Option<ScanRecords>>,
-    /// Set when the scanner fails a poll, or when a poll gets no answer and is dropped. Either
-    /// can happen after the scanner moved past the records it had collected, so the next poll
-    /// points it back at the committed offsets before reading again.
+    /// Set from the start of a scanner poll until the poll hands over its records. A poll that
+    /// fails, or gets no answer and is dropped, can leave the scanner past records it had
+    /// collected, so the next poll points it back at the committed offsets before reading.
     rewind_required: AtomicBool,
     /// When the client is replaced by one that connects again at the committed offsets. It is
     /// set once a request gets no answer within its limit: fluss-rs 1.0 puts no deadline on a
@@ -974,11 +974,15 @@ impl FlussSource {
                 reader.end_offsets = end_offsets;
                 self.review_buckets_set_aside(reader).await;
             }
-            Err(error) => warn!(
-                "{CONNECTOR_NAME} connector with ID: {} could not read the end offsets of table \
-                 '{}': {error}",
-                self.id, self.table_path
-            ),
+            Err(error) => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {} could not read the end offsets of \
+                     table '{}': {error}",
+                    self.id, self.table_path
+                );
+                let set_aside = self.committed_offsets(reader, true).await;
+                self.report_set_aside_unreviewed(&set_aside);
+            }
         }
         Ok(())
     }
@@ -1056,12 +1060,7 @@ impl FlussSource {
         )
         .await;
         let Ok(Ok(earliest)) = earliest else {
-            error!(
-                "{CONNECTOR_NAME} connector with ID: {} does not read the buckets {positions:?} \
-                 (bucket and offset) of table '{}', which it set aside, and could not read \
-                 what they hold now. {SET_ASIDE_ADVICE}",
-                self.id, self.table_path
-            );
+            self.report_set_aside_unreviewed(&positions);
             return;
         };
         let outside = out_of_range(&positions, &earliest, &reader.end_offsets);
@@ -1081,14 +1080,16 @@ impl FlussSource {
                         self.id
                     );
                 }
-                fetched_again => {
-                    warn!(
-                        "{CONNECTOR_NAME} connector with ID: {} could not fetch {back_in_range:?} \
-                         (bucket and offset) again and tries at the next check: \
-                         {fetched_again:?}",
-                        self.id
-                    );
-                }
+                Ok(Err(error)) => warn!(
+                    "{CONNECTOR_NAME} connector with ID: {} could not fetch {back_in_range:?} \
+                     (bucket and offset) again and tries at the next check: {error}",
+                    self.id
+                ),
+                Err(_) => warn!(
+                    "{CONNECTOR_NAME} connector with ID: {} got no answer when it fetched \
+                     {back_in_range:?} (bucket and offset) again and tries at the next check",
+                    self.id
+                ),
             }
         }
         if !outside.is_empty() {
@@ -1100,6 +1101,22 @@ impl FlussSource {
                 self.table_path
             );
         }
+    }
+
+    /// Reports the buckets set aside when the cluster did not say what they hold now, so that a
+    /// check without that answer does not pass in silence.
+    fn report_set_aside_unreviewed(&self, set_aside: &HashMap<i32, i64>) {
+        if set_aside.is_empty() {
+            return;
+        }
+        let mut buckets: Vec<(&i32, &i64)> = set_aside.iter().collect();
+        buckets.sort_unstable();
+        error!(
+            "{CONNECTOR_NAME} connector with ID: {} does not read the buckets {buckets:?} (bucket \
+             and offset) of table '{}', which it set aside, and could not read what they hold \
+             now. {SET_ASIDE_ADVICE}",
+            self.id, self.table_path
+        );
     }
 
     /// Builds a new client and subscribes it at the committed offsets. The columns chosen by
@@ -2632,9 +2649,8 @@ mod tests {
         assert_eq!(source.request_timeout, Duration::from_secs(45));
     }
 
-    /// The server takes the connection and reads the request, and never writes back.
-    #[test]
-    fn given_server_that_never_answers_should_fail_to_open_after_the_request_timeout() {
+    /// A server that takes every connection, reads what comes and never writes back.
+    fn silent_server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to listen");
         let port = listener
             .local_addr()
@@ -2646,8 +2662,43 @@ mod tests {
                 connections.push(connection);
             }
         });
+        port
+    }
+
+    #[test]
+    fn given_reconnect_attempt_without_an_answer_should_keep_the_reader_and_wait_longer() {
+        let table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(2)]);
         let mut config = test_config();
-        config.bootstrap_servers = format!("127.0.0.1:{port}");
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
+        config.request_timeout = Some("300ms".to_owned());
+        let source = source_reading(table, config, 0);
+        // Four reconnects were planned before, so the next wait is long enough for a slow
+        // machine not to reach the attempt after this one.
+        source.unanswered.store(4, Ordering::Release);
+        *source.lock_reconnect_at() = Some(Instant::now());
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The attempt should get no answer");
+        assert!(
+            matches!(&error, Error::Connection(message)
+                if message.contains("did not answer the new connection within 300ms")
+                    && message.ends_with("connects again in 16s")),
+            "unexpected error: {error}"
+        );
+
+        let records = runtime
+            .block_on(source.read())
+            .expect("The reader in place should still be read");
+        assert_eq!(records.count(), 2);
+    }
+
+    #[test]
+    fn given_server_that_never_answers_should_fail_to_open_after_the_request_timeout() {
+        let mut config = test_config();
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
         config.request_timeout = Some("300ms".to_owned());
         let mut source = FlussSource::new(1, config, None);
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
@@ -2791,7 +2842,8 @@ mod tests {
         let source = source_reading(table, test_config(), 5);
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
-        // The client can hold one more failed fetch of the bucket, which fails the next poll.
+        // The second failure stands for the poll that fails on the buffered error of another
+        // bucket out of range. It names this bucket again and does not unsubscribe it twice.
         for _ in 0..2 {
             let error = runtime
                 .block_on(source.read())
@@ -3069,7 +3121,7 @@ mod tests {
     }
 
     #[test]
-    fn given_cluster_that_answers_should_start_the_pause_before_reconnect_over() {
+    fn given_cluster_that_answers_should_start_the_wait_before_reconnect_over() {
         let table = ScriptedTable::new(0, Some(0), Vec::new());
         let source = source_reading(table, test_config(), 0);
         source.unanswered.store(4, Ordering::Release);

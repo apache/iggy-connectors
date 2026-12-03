@@ -80,7 +80,7 @@ const STATE_SAVE_FAILURE: &str = "Failed to save state for source connector";
 const NACK_LIMIT: &str = "consecutive NACK limit reached";
 const NO_ANSWER: &str = "Apache Fluss did not answer";
 const CONNECTED_AGAIN: &str = "connected again";
-const FIRST_RECONNECT_PAUSE: &str = "so the connector connects again in 1s";
+const FIRST_RECONNECT_WAIT: &str = "so the connector connects again in 1s";
 const PRODUCED: &str = " produced ";
 const PRODUCED_END: &str = " messages from table";
 const OTHER_TABLE: &str = "the saved state was read from table";
@@ -1133,7 +1133,7 @@ async fn given_connections_that_go_silent_should_connect_again_and_deliver_every
     );
 
     // The cluster answered the new client, so the next silence starts over at the first pause.
-    let first_pauses = runtime_log(harness).matches(FIRST_RECONNECT_PAUSE).count();
+    let first_pauses = runtime_log(harness).matches(FIRST_RECONNECT_WAIT).count();
     assert!(first_pauses > 0, "The source should say when it connects");
     wait_for_saved_offset(&state_path(harness), 0, 2 * TEST_ROW_COUNT as i64).await;
     fixture.silence_source_connections();
@@ -1144,7 +1144,7 @@ async fn given_connections_that_go_silent_should_connect_again_and_deliver_every
         .expect("Failed to append rows");
     let received = drain_records_and_settle(&client, third_payloads.len(), RECOVERY_TIMEOUT).await;
     assert_each_row_once(&received, &third_payloads);
-    let pauses_after = runtime_log(harness).matches(FIRST_RECONNECT_PAUSE).count();
+    let pauses_after = runtime_log(harness).matches(FIRST_RECONNECT_WAIT).count();
     assert!(
         pauses_after > first_pauses,
         "The second silence should start at the first pause again, saw it {pauses_after} time(s)"

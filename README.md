@@ -214,7 +214,8 @@ A source produces messages to an Iggy stream and topic. Configure one `[[streams
 | [InfluxDB](sources/influxdb_source/README.md)           | InfluxDB V2 (Flux) and V3 (SQL), by polling                                                  |
 | [MQTT](sources/mqtt_source/README.md)                   | the topics of an MQTT 3.1.1 or MQTT 5 broker, with QoS 0, 1 or 2                             |
 | [OpenSearch](sources/opensearch_source/README.md)       | documents of OpenSearch indices and index patterns, by polling with a timestamp watermark    |
-| [PostgreSQL](sources/postgres_source/README.md)         | PostgreSQL tables, by indexed polling or logical decoding with pgoutput and test_decoding    |
+| [Oracle](sources/oracle_xstream_source/README.md)       | Oracle Database row changes, through XStream Out (Oracle GoldenGate licence required)        |
+| [PostgreSQL](sources/postgres_source/README.md)         | indexed table polling or Change Data Capture (CDC) with pgoutput and test_decoding           |
 | [Random](sources/random_source/README.md)               | random test messages, for testing and development                                            |
 
 ## Write a connector

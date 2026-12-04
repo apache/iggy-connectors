@@ -6006,6 +6006,7 @@ dependencies = [
  "dashmap",
  "dtor 1.0.7",
  "futures",
+ "hex",
  "humantime",
  "iggy",
  "iggy_common",

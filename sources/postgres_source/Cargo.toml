@@ -35,16 +35,13 @@ ignored = ["dashmap", "futures"]
 [lib]
 crate-type = ["cdylib", "lib"]
 
-[features]
-# Retained for existing build commands. pgoutput is available in every build.
-cdc_pg_replicate = []
-
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
+hex = { workspace = true }
 humantime = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }

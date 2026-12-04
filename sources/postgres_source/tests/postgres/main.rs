@@ -17,6 +17,7 @@
 
 mod fixtures;
 mod pgoutput;
+mod pgoutput_bench;
 mod pipeline;
 mod polling;
 mod postgres_source;

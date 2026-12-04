@@ -16,7 +16,7 @@
 # under the License.
 
 type = "sink"
-key = "postgres-sink"
+key = "postgres"
 enabled = false
 version = 0
 name = "PostgreSQL sink"

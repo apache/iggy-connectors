@@ -16,7 +16,7 @@
 # under the License.
 
 type = "source"
-key = "postgres-source"
+key = "postgres"
 enabled = false
 version = 0
 name = "PostgreSQL source"
@@ -25,6 +25,7 @@ path = "<BASE_DIR>/target/release/libiggy_connector_postgres_source"
 [[streams]]
 stream = "database_changes"
 topic = "items"
+partition_id = 0
 schema = "raw"
 batch_length = 100
 
@@ -37,5 +38,5 @@ replication_slot = "items_slot"
 create_replication_slot = false
 publication = "items_changes"
 tables = ["public.items"]
-poll_interval = "100ms"
+poll_interval = "5s"
 backlog_poll_interval = "0ms"

@@ -64,6 +64,7 @@ pub struct PostgresSink {
     pool: Option<Pool<Postgres>>,
     config: PostgresSinkConfig,
     writer: Option<Writer>,
+    at_least_once: bool,
     messages_processed: AtomicU64,
     insertion_errors: AtomicU64,
     verbose: bool,
@@ -135,6 +136,7 @@ impl PostgresSink {
             pool: None,
             config,
             writer: None,
+            at_least_once: false,
             messages_processed: AtomicU64::default(),
             insertion_errors: AtomicU64::default(),
             verbose,
@@ -163,14 +165,24 @@ impl Sink for PostgresSink {
         messages_metadata: MessagesMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
+        if self.config.write_mode == WriteMode::Cdc && !self.at_least_once {
+            return Err(Error::InvalidConfigValue(
+                "PostgreSQL CDC requires at_least_once delivery".into(),
+            ));
+        }
         self.process_messages(topic_metadata, &messages_metadata, messages)
             .await
+    }
+
+    fn requires_at_least_once(&self) -> bool {
+        self.config.write_mode == WriteMode::Cdc
     }
 
     fn enable_at_least_once(&mut self) -> Result<(), Error> {
         if self.config.write_mode == WriteMode::Insert {
             return Err(Error::Unsupported("PostgreSQL strict inserts can conflict on redelivery. Configure write_mode as ignore, upsert or cdc.".into()));
         }
+        self.at_least_once = true;
         Ok(())
     }
 
@@ -299,6 +311,8 @@ impl PostgresSink {
                     self.insertion_errors
                         .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                     error!(
+                        first_offset = chunk[0].offset,
+                        last_offset = chunk[chunk.len() - 1].offset,
                         "PostgreSQL sink connector ID: {} failed to write chunk: {error}",
                         self.id
                     );
@@ -308,7 +322,7 @@ impl PostgresSink {
                     {
                         last_error = Some(error);
                     }
-                    if self.config.write_mode == WriteMode::Cdc {
+                    if self.at_least_once {
                         break;
                     }
                 }
@@ -459,7 +473,10 @@ fn reconnect_after_error(error: &sqlx::Error) -> bool {
             .and_then(|db| db.code())
             .is_some_and(|code| {
                 code.starts_with("08")
-                    || matches!(code.as_ref(), "25006" | "57P01" | "57P02" | "57P03")
+                    || matches!(
+                        code.as_ref(),
+                        "25006" | "25P03" | "57P01" | "57P02" | "57P03"
+                    )
             })
 }
 
@@ -469,20 +486,24 @@ fn is_transient_error(e: &sqlx::Error) -> bool {
         sqlx::Error::PoolTimedOut => true,
         sqlx::Error::PoolClosed => false,
         sqlx::Error::Protocol(_) => false,
-        sqlx::Error::Database(db_err) => db_err
-            .code()
-            .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01" | "53300" | "55P03")),
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
+            code.starts_with("53")
+                || code.starts_with("58")
+                || matches!(code.as_ref(), "40001" | "40P01" | "55P03" | "57014")
+        }),
         _ => false,
     }
 }
 
 fn quote_identifier(name: &str) -> Result<String, Error> {
     if name.is_empty() {
-        return Err(Error::InitError("Table name cannot be empty".to_string()));
+        return Err(Error::InitError(
+            "PostgreSQL identifier cannot be empty".to_string(),
+        ));
     }
     if name.contains('\0') {
         return Err(Error::InitError(
-            "Table name cannot contain null characters".to_string(),
+            "PostgreSQL identifier cannot contain null characters".to_string(),
         ));
     }
     let escaped = name.replace('"', "\"\"");
@@ -492,6 +513,27 @@ fn quote_identifier(name: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_cdc_sink_when_opened_without_delivery_guarantee_should_refuse_before_connecting() {
+        extern "C" fn log(
+            _level: u8,
+            _target: *const u8,
+            _len: usize,
+            _message: *const u8,
+            _message_len: usize,
+        ) {
+        }
+        let config =
+            br#"{"connection_string":"invalid","target_table":"items","write_mode":"cdc"}"#;
+        let mut container = iggy_connector_sdk::sink::SinkContainer::new(1);
+        let status =
+            unsafe { container.open(1, config.as_ptr(), config.len(), log, PostgresSink::new) };
+        assert_eq!(
+            status,
+            iggy_connector_sdk::sink::SinkCallStatus::PermanentFailure.code()
+        );
+    }
 
     fn test_config() -> PostgresSinkConfig {
         PostgresSinkConfig {

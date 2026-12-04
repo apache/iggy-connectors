@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -24,68 +24,73 @@ use pges_replication::pgoutput::{KeyColumn, Message, OldRow, Relation, RelationI
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
+use sqlx::PgConnection;
 use sqlx::postgres::types::Oid;
 use uuid::Uuid;
 
-use super::{PostgresSource, with_retry};
+use super::PostgresSource;
 
 impl PostgresSource {
     pub(super) async fn peek_pgoutput(
         &self,
+        connection: &mut PgConnection,
         batch_size: i32,
         identity: Uuid,
-    ) -> Result<(Vec<ProducedMessage>, Option<String>, bool), Error> {
-        let pool = self.get_pool()?;
-        let publication = self.publication()?;
-        with_retry(
-            || async {
-                let mut decoder = Decoder {
-                    source: self,
-                    identity,
-                    relations: HashMap::new(),
-                    transaction: None,
-                    last_commit: None,
-                    messages: Vec::new(),
-                };
-                let mut frames = sqlx::query_scalar::<_, Vec<u8>>(
-                    "SELECT data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2, \
-                     'proto_version', '1', 'publication_names', quote_ident($3))",
-                )
-                .bind(self.replication_slot())
-                .bind(batch_size)
-                .bind(publication)
-                .fetch(pool);
-                let mut count = 0usize;
-                while let Some(bytes) = frames.try_next().await? {
-                    let message = Message::decode(bytes.into())
-                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-                    decoder
-                        .accept(message)
-                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-                    count += 1;
-                }
-                if decoder.transaction.is_some() {
-                    return Err(sqlx::Error::Protocol(
-                        "Incomplete pgoutput transaction".into(),
-                    ));
-                }
-                Ok((
-                    decoder.messages,
-                    decoder.last_commit,
-                    count >= batch_size as usize,
-                ))
-            },
-            self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
+        watermark: &str,
+    ) -> Result<(Vec<ProducedMessage>, Option<String>, bool), sqlx::Error> {
+        let publication = self
+            .publication()
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let mut raw_json_types = HashSet::from([Oid(114), Oid(3802)]);
+        raw_json_types.extend(
+            self.vector_types
+                .iter()
+                .filter_map(|(oid, name)| (name != "sparsevec").then_some(*oid)),
+        );
+        let mut decoder = Decoder {
+            source: self,
+            identity,
+            raw_json_types,
+            relations: HashMap::new(),
+            transaction: None,
+            last_commit: None,
+            messages: Vec::new(),
+        };
+        let mut frames = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT data FROM pg_logical_slot_peek_binary_changes($1, $4::text::pg_lsn, $2, \
+             'proto_version', '1', 'publication_names', quote_ident($3))",
         )
-        .await
-        .map_err(|error| Error::Connection(format!("failed to read pgoutput changes: {error}")))
+        .bind(self.replication_slot())
+        .bind(batch_size)
+        .bind(publication)
+        .bind(watermark)
+        .fetch(connection);
+        let mut count = 0usize;
+        while let Some(bytes) = frames.try_next().await? {
+            let message = Message::decode(bytes.into())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            decoder
+                .accept(message)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            count += 1;
+        }
+        if decoder.transaction.is_some() {
+            return Err(sqlx::Error::Protocol(
+                "Incomplete pgoutput transaction".into(),
+            ));
+        }
+        Ok((
+            decoder.messages,
+            decoder.last_commit,
+            count >= batch_size as usize,
+        ))
     }
 }
 
 struct Decoder<'a> {
     source: &'a PostgresSource,
     identity: Uuid,
+    raw_json_types: HashSet<Oid>,
     relations: HashMap<RelationId, Option<Relation>>,
     transaction: Option<Transaction>,
     last_commit: Option<String>,
@@ -116,7 +121,7 @@ struct Event<'a> {
 struct Row<'a> {
     relation: &'a Relation,
     tuple: Option<(&'a Tuple, bool)>,
-    vectors: &'a [Oid],
+    raw_json_types: &'a HashSet<Oid>,
 }
 
 impl Decoder<'_> {
@@ -175,7 +180,14 @@ impl Decoder<'_> {
                     self.emit(*relation, "TRUNCATE", None, None)?;
                 }
             }
-            Message::Origin(_) | Message::Type(_) => {}
+            Message::Type(ty) => {
+                if matches!(ty.namespace(), "" | "pg_catalog")
+                    && matches!(ty.name(), "json" | "jsonb")
+                {
+                    self.raw_json_types.insert(Oid(ty.id().get()));
+                }
+            }
+            Message::Origin(_) => {}
             _ => {
                 return Err(Error::InvalidRecordValue(
                     "Unexpected pgoutput protocol v1 message".into(),
@@ -210,6 +222,14 @@ impl Decoder<'_> {
                 ops.iter().any(|op| op == operation)
             });
         if !included {
+            if operation == "TRUNCATE" {
+                tracing::error!(
+                    connector_id = self.source.id,
+                    schema = relation.namespace(),
+                    table = relation.name(),
+                    "Dropped TRUNCATE excluded by capture_operations"
+                );
+            }
             return Ok(());
         }
         let event = Event {
@@ -223,12 +243,12 @@ impl Decoder<'_> {
             data: Row {
                 relation,
                 tuple: data,
-                vectors: &self.source.cdc_vector_types,
+                raw_json_types: &self.raw_json_types,
             },
             old_data: old.map(|tuple| Row {
                 relation,
                 tuple: Some(tuple),
-                vectors: &self.source.cdc_vector_types,
+                raw_json_types: &self.raw_json_types,
             }),
         };
         let payload =
@@ -301,7 +321,7 @@ impl Serialize for Row<'_> {
                                 fields.serialize_entry(name, text)?;
                             }
                         }
-                        _ if matches!(oid, 114 | 3802) || self.vectors.contains(&Oid(oid)) => {
+                        _ if self.raw_json_types.contains(&Oid(oid)) => {
                             let raw: &RawValue =
                                 serde_json::from_str(text).map_err(S::Error::custom)?;
                             fields.serialize_entry(name, raw)?;

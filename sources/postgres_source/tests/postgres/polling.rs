@@ -27,11 +27,13 @@ async fn given_vector_rows_when_polling_should_preserve_coordinates_and_checkpoi
     let postgres = PostgresContainer::start_with_pgvector().await.unwrap();
     let pool = postgres.create_pool().await.unwrap();
     sqlx::raw_sql(
-        "CREATE EXTENSION vector;
-         CREATE TABLE embeddings (id BYTEA PRIMARY KEY, embedding vector(3), half halfvec(2), sparse sparsevec(8));
+        "CREATE SCHEMA extensions; CREATE EXTENSION vector WITH SCHEMA extensions;
+         CREATE TYPE public.vector AS ENUM ('north');
+         CREATE TABLE embeddings (id BYTEA PRIMARY KEY, embedding extensions.vector(3), half extensions.halfvec(2), sparse extensions.sparsevec(8));
          INSERT INTO embeddings VALUES
-         ('\\x0080', '[1.5,-2,0]', '[0.5,-3]', '{2:4,8:-1}/8'),
-         ('\\x00ff', NULL, NULL, NULL)",
+         ('\\x0080', '[0.1,-2,0]', '[0.5,-3]', '{2:4,8:-1}/8'),
+         ('\\x00ff', NULL, NULL, NULL);
+         ALTER TABLE embeddings ADD COLUMN direction public.vector NOT NULL DEFAULT 'north'",
     )
     .execute(&pool).await.unwrap();
     let config: PostgresSourceConfig = serde_json::from_value(json!({
@@ -42,12 +44,13 @@ async fn given_vector_rows_when_polling_should_preserve_coordinates_and_checkpoi
     source.open().await.unwrap();
     let first = source.poll().await.unwrap();
     let row: Value = serde_json::from_slice(&first.messages[0].payload).unwrap();
-    assert_eq!(row["data"]["embedding"], json!([1.5, -2.0, 0.0]));
+    assert_eq!(row["data"]["embedding"], json!([0.1, -2.0, 0.0]));
     assert_eq!(row["data"]["half"], json!([0.5, -3.0]));
+    assert_eq!(row["data"]["direction"], "north");
     let sparse = row["data"]["sparse"].as_str().unwrap();
     assert_eq!(sparse, "{2:4,8:-1}/8");
     let matches: bool = sqlx::query_scalar(
-        "SELECT sparse = $1::text::sparsevec FROM embeddings WHERE sparse IS NOT NULL",
+        "SELECT sparse OPERATOR(extensions.=) $1::text::extensions.sparsevec FROM embeddings WHERE sparse IS NOT NULL",
     )
     .bind(sparse)
     .fetch_one(&pool)
@@ -80,15 +83,17 @@ async fn given_vector_rows_when_polling_should_preserve_coordinates_and_checkpoi
     source.close().await.unwrap();
     let mut config = config;
     config.payload_format = Some("row".into());
-    config.custom_query =
-        Some("SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit".into());
+    config.custom_query = Some(
+        "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit -- last line".into(),
+    );
     config.poll_interval = Some("0s".into());
     let mut restored = PostgresSource::new(1, config, replay.state);
     restored.open().await.unwrap();
     let next_after_restart = restored.poll().await.unwrap();
     let restored_row: Value =
         serde_json::from_slice(&next_after_restart.messages[0].payload).unwrap();
-    assert_eq!(restored_row, second["data"]);
+    assert_eq!(restored_row["id"], r"\x00ff");
+    assert!(restored_row["embedding"].is_null());
     restored
         .on_batch_result(SourceBatchResult::Ack)
         .await
@@ -143,7 +148,7 @@ async fn given_large_cleanup_batch_when_rows_change_before_ack_should_keep_new_v
     let postgres = PostgresContainer::start().await.unwrap();
     let pool = postgres.create_pool().await.unwrap();
     sqlx::raw_sql(
-        "CREATE TABLE work (seq bigint NOT NULL UNIQUE, name text PRIMARY KEY, payload text);
+        "CREATE TABLE work (seq bigint NOT NULL UNIQUE, name CHAR(12) PRIMARY KEY, payload text);
          INSERT INTO work SELECT n, 'task_' || n, 'ready' FROM generate_series(1, 8192) n",
     )
     .execute(&pool)
@@ -234,5 +239,67 @@ async fn given_prepared_poll_when_table_gains_column_should_emit_new_row_shape()
         serde_json::from_slice::<Value>(&batch.messages[0].payload).unwrap(),
         json!({"id": 3, "label": "new"})
     );
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn given_unique_index_with_different_collation_when_opening_should_refuse_polling() {
+    let postgres = PostgresContainer::start_with_pgvector().await.unwrap();
+    let pool = postgres.create_pool().await.unwrap();
+    sqlx::raw_sql(r#"CREATE COLLATION folded (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        CREATE TABLE work (id text COLLATE folded NOT NULL);
+        CREATE UNIQUE INDEX work_keys ON work(id COLLATE "C");
+        INSERT INTO work VALUES ('a'), ('A')"#).execute(&pool).await.unwrap();
+    let config = serde_json::from_value(json!({"mode":"polling","tables":["work"],"batch_size":1,"connection_string":postgres.connection_string})).unwrap();
+    let mut source = PostgresSource::new(1, config, None);
+    assert!(
+        source
+            .open()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("matching collation")
+    );
+}
+
+#[tokio::test]
+async fn given_malformed_json_in_bytea_when_repaired_should_deliver_the_full_batch_verbatim() {
+    let postgres = PostgresContainer::start().await.unwrap();
+    let pool = postgres.create_pool().await.unwrap();
+    sqlx::raw_sql(r#"CREATE TABLE documents(id int PRIMARY KEY, payload bytea);
+        INSERT INTO documents VALUES (1,convert_to('{"value":9007199254740993.125}','UTF8')), (2,convert_to('{"value":','UTF8'))"#)
+        .execute(&pool).await.unwrap();
+    let config = serde_json::from_value(json!({
+        "mode":"polling","tables":["documents"],"connection_string":postgres.connection_string,
+        "payload_column":"payload","payload_format":"json","json_as_raw":true,"poll_interval":"0s"
+    }))
+    .unwrap();
+    let mut source = PostgresSource::new(1, config, None);
+    source.open().await.unwrap();
+    assert!(
+        source
+            .poll()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("invalid JSON in payload column")
+    );
+    sqlx::query(r#"UPDATE documents SET payload=convert_to('{"value":null}','UTF8') WHERE id=2"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let batch = source.poll().await.unwrap();
+    assert_eq!(batch.schema, iggy_connector_sdk::Schema::Raw);
+    assert_eq!(batch.messages.len(), 2);
+    assert_eq!(
+        batch.messages[0].payload,
+        br#"{"value":9007199254740993.125}"#
+    );
+    assert_eq!(batch.messages[1].payload, br#"{"value":null}"#);
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .unwrap();
+    assert!(source.poll().await.unwrap().messages.is_empty());
     source.close().await.unwrap();
 }

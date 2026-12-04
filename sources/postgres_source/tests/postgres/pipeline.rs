@@ -39,12 +39,12 @@ impl TestFixture for PostgresPipelineFixture {
         let pool = container.create_pool().await?;
         sqlx::raw_sql(
             "CREATE EXTENSION vector;
-             CREATE TABLE items (id bigint PRIMARY KEY, label text, embedding vector(3), attributes jsonb);
+             CREATE TABLE items (id bigint PRIMARY KEY, label text, embedding vector(3), attributes jsonb, bytes bytea, reading double precision);
              CREATE TABLE items_copy (LIKE items INCLUDING ALL);
              CREATE TABLE items_offsets (
-                stream text NOT NULL, topic text NOT NULL, partition_id bigint NOT NULL,
+                stream text NOT NULL, topic text NOT NULL, target_table text NOT NULL, partition_id bigint NOT NULL,
                 last_offset bigint NOT NULL, last_commit_lsn pg_lsn, last_event_index bigint,
-                PRIMARY KEY (stream, topic, partition_id)
+                PRIMARY KEY (stream, topic, partition_id, target_table)
              );
              CREATE PUBLICATION pipeline_publication FOR TABLE items",
         )
@@ -148,4 +148,23 @@ async fn given_pgoutput_when_rows_change_should_apply_them_to_pgvector(
     })
     .await
     .expect("all committed changes should reach the destination");
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/postgres/polling_pipeline.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_polling_rows_when_upserted_should_preserve_bytea_and_nonfinite_floats(
+    fixture: PostgresPipelineFixture,
+) {
+    sqlx::query("INSERT INTO items(id, bytes, reading) VALUES (1, decode('00ff805c', 'hex'), 'Infinity'), (2, ''::bytea, 'NaN'), (3, NULL, NULL)")
+        .execute(&fixture.pool).await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let matches: i64 = sqlx::query_scalar("SELECT count(*) FROM items JOIN items_copy USING (id) WHERE items.bytes IS NOT DISTINCT FROM items_copy.bytes AND items.reading IS NOT DISTINCT FROM items_copy.reading")
+                .fetch_one(&fixture.pool).await.unwrap();
+            if matches == 3 { break; }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("typed destination should preserve every binary and floating-point value");
 }

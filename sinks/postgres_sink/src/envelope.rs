@@ -73,7 +73,7 @@ impl EnvelopeWriter {
         let arrays = types
             .iter()
             .enumerate()
-            .map(|(index, ty)| format!("${}::{ty}[]", index + 1))
+            .map(|(index, ty)| format!("unnest(${}::{ty}[])", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
         if metadata {
@@ -92,7 +92,7 @@ impl EnvelopeWriter {
             ""
         };
         let sql = format!(
-            "INSERT INTO {table} ({}) SELECT {} FROM unnest({arrays}) AS r({aliases}){conflict}",
+            "INSERT INTO {table} ({}) SELECT {} FROM (SELECT {arrays}) AS r({aliases}){conflict}",
             columns.join(", "),
             select.join(", ")
         );

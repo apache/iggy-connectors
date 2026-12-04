@@ -59,6 +59,8 @@ pub struct OracleSource {
     settings: Result<Settings, Error>,
     filter: Arc<TableFilter>,
     state: Mutex<State>,
+    /// A saved state was handed over but could not be decoded, so `state` is a fresh one.
+    state_unreadable: bool,
     staged: Mutex<Option<Staged>>,
     session: Arc<Mutex<Option<BoxedStream>>>,
     /// Held by a receive task for as long as it runs, even when the poll that started it was cancelled, so that
@@ -92,6 +94,7 @@ struct Staged {
 
 impl OracleSource {
     pub fn new(id: u32, config: OracleSourceConfig, state: Option<ConnectorState>) -> Self {
+        let state_given = state.is_some();
         let restored = state
             .and_then(|stored| stored.deserialize::<State>(CONNECTOR_NAME, id))
             .inspect(|restored| {
@@ -108,6 +111,7 @@ impl OracleSource {
         let fresh = State::new(&config.outbound_server);
         Self {
             id,
+            state_unreadable: state_given && restored.is_none(),
             settings: config.settings(),
             filter: Arc::new(TableFilter::new(config.tables.as_deref().unwrap_or(&[]))),
             state: Mutex::new(restored.unwrap_or(fresh)),
@@ -127,8 +131,21 @@ impl OracleSource {
         self.settings.as_ref().map_err(Clone::clone)
     }
 
-    /// A fresh state always passes, so only a restored one can fail.
+    /// A fresh state always passes, so only a restored or an undecodable one can fail.
     fn validate_state(&mut self) -> Result<(), Error> {
+        if self.state_unreadable {
+            if !self.settings()?.allow_position_reset {
+                return Err(Error::InitError(
+                    "the saved state cannot be decoded. Set allow_position_reset = true to start from the \
+                     outbound server's own position, which replays everything after its processed low position"
+                        .to_owned(),
+                ));
+            }
+            warn!(
+                "The saved state of {CONNECTOR_NAME} ID: {} cannot be decoded, starting from the outbound server's position",
+                self.id
+            );
+        }
         let state = self.state.get_mut();
         if state.version != STATE_VERSION {
             return Err(Error::InitError(format!(
@@ -579,6 +596,27 @@ mod tests {
             Some(ConnectorState(b"not valid msgpack".to_vec())),
         );
         assert_eq!(*source.state.lock().await, State::new("IGGY_XOUT"));
+    }
+
+    #[test]
+    fn given_undecodable_state_when_validating_should_fail_unless_position_reset_is_allowed() {
+        let garbage = || Some(ConnectorState(b"not valid msgpack".to_vec()));
+        let mut source = OracleSource::new(1, test_config(), garbage());
+        let error = source.validate_state().expect_err("must fail");
+        assert!(
+            matches!(&error, Error::InitError(reason) if reason.contains("allow_position_reset")),
+            "{error:?}"
+        );
+        let mut config = test_config();
+        config.allow_position_reset = Some(true);
+        let mut source = OracleSource::new(1, config, garbage());
+        source.validate_state().expect("reset allowed");
+    }
+
+    #[test]
+    fn given_no_state_when_validating_should_pass() {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.validate_state().expect("fresh state");
     }
 
     #[test]

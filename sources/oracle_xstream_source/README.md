@@ -19,7 +19,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
-- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Names match without regard to case, so a quoted mixed-case table such as `"APP"."Orders"` and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
+- `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
 - `poll_interval`: pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once. Defaults to `"100ms"`.
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for about 2 seconds on Oracle 19c, which Oracle decides, regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
@@ -88,7 +88,7 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 
 ## State
 
-The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit and a counter. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint with a different layout cannot be decoded, so it counts as undecodable: the connector starts from the outbound server's own position, which replays everything after its processed low position.
+The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit and a counter. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
 
 ## Limits
 

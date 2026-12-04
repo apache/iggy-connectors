@@ -226,11 +226,12 @@ impl TableFilter {
         if self.tables.is_empty() && self.schemas.is_empty() {
             return true;
         }
-        // Oracle reports unquoted names in upper case, so the common case needs no new string.
-        let table = if table.chars().any(char::is_lowercase) {
-            Cow::Owned(table.to_uppercase())
-        } else {
+        // Oracle reports unquoted names in upper case, so the common case needs no new string. Comparing the
+        // upper-case form with the name also catches titlecase letters, which `char::is_lowercase` does not.
+        let table = if table.chars().flat_map(char::to_uppercase).eq(table.chars()) {
             Cow::Borrowed(table)
+        } else {
+            Cow::Owned(table.to_uppercase())
         };
         self.tables.contains(table.as_ref())
             || table
@@ -250,18 +251,18 @@ pub fn drain_batch(
     limits: Limits,
     filter: &TableFilter,
 ) -> Result<Drained, StreamError> {
-    let deadline = Instant::now() + limits.budget;
+    let started = Instant::now();
     let mut drained = Drained::default();
     let mut transaction_open = false;
     let mut committed = 0;
     while drained.changes.len() < limits.max_events
-        && (transaction_open || Instant::now() < deadline)
+        && (transaction_open || started.elapsed() < limits.budget)
     {
         match stream.receive(&|table| filter.allows(table))? {
             Received::Idle => break,
             Received::Skipped => {
                 transaction_open = true;
-                if Instant::now() >= deadline {
+                if started.elapsed() >= limits.budget {
                     break;
                 }
             }
@@ -713,6 +714,25 @@ mod tests {
             "a quoted mixed-case table matches its upper-case entry"
         );
         assert!(!filter.allows("app.customers"));
+    }
+
+    #[test]
+    fn given_titlecase_letter_in_table_name_when_filtering_should_match_the_upper_case_entry() {
+        let filter = TableFilter::new(&["APP.\u{1C4}".to_owned()]);
+        assert!(filter.allows("APP.\u{1C5}"));
+        assert!(filter.allows("APP.\u{1C6}"));
+    }
+
+    #[test]
+    fn given_budget_beyond_the_clock_range_when_draining_should_not_panic() {
+        let script = vec![insert("APP.T", "1.1.1", 1), commit(7)];
+        let (mut stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
+        let unlimited = Limits {
+            max_events: 100,
+            budget: Duration::MAX,
+        };
+        let drained = drain_batch(&mut stream, unlimited, &TableFilter::default()).expect("drain");
+        assert_eq!(drained.last_commit, Some(vec![7]));
     }
 
     #[test]

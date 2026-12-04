@@ -126,7 +126,7 @@ fn duration(raw: &Option<String>, name: &str, default: Duration) -> Result<Durat
 
 /// An entry that matches no `OWNER.TABLE` would skip its rows silently while the checkpoint moves past them.
 fn validate_table_entry(entry: &str) -> Result<(), Error> {
-    let valid = !entry.chars().any(char::is_whitespace)
+    let valid = !entry.chars().any(|c| c.is_whitespace() || c == '"')
         && entry.split_once('.').is_some_and(|(owner, name)| {
             !owner.is_empty()
                 && !owner.contains(SCHEMA_WILDCARD)
@@ -138,7 +138,7 @@ fn validate_table_entry(entry: &str) -> Result<(), Error> {
         Ok(())
     } else {
         Err(invalid(&format!(
-            "tables entry {entry:?} must be OWNER.TABLE or OWNER.*"
+            "tables entry {entry:?} must be OWNER.TABLE or OWNER.* without quotes"
         )))
     }
 }
@@ -197,8 +197,20 @@ mod tests {
     #[test]
     fn given_malformed_table_entries_when_building_settings_should_reject_each() {
         for entry in [
-            " APP.T", "APP.T ", "APP. T", "APP .T", "APP.T.X", "APP.*.X", ".T", "APP.", "*",
-            "APP.T*", "AP*.T", "APP",
+            " APP.T",
+            "APP.T ",
+            "APP. T",
+            "APP .T",
+            "APP.T.X",
+            "APP.*.X",
+            ".T",
+            "APP.",
+            "*",
+            "APP.T*",
+            "AP*.T",
+            "APP",
+            "\"APP\".\"orders\"",
+            "APP.\"orders\"",
         ] {
             let mut config = config();
             config.tables = Some(vec![entry.to_owned()]);

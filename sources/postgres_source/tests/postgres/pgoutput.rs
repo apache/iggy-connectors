@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
+
 use iggy_connector_postgres_source::{PostgresSource, PostgresSourceConfig};
 use iggy_connector_sdk::{ConnectorState, Source, source::SourceBatchResult};
 use iggy_connector_testing::postgres::PostgresContainer;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
@@ -52,14 +55,13 @@ async fn given_pgoutput_transaction_when_replayed_should_keep_ids_and_advance_on
     ).fetch_one(&pool)
     };
     let initial_lsn = slot_lsn().await.unwrap();
-    let future = json!([chrono::Utc::now(), {}, 0, [{"AdvanceReplicationSlot":{"lsn":"FFFFFFFF/FFFFFFFF"}}]]);
     let mut legacy_config = config.clone();
     legacy_config.cdc_backend = None;
     legacy_config.publication = None;
     let mut restored = PostgresSource::new(
         1,
         legacy_config,
-        ConnectorState::serialize(&future, "PostgreSQL", 1),
+        Some(legacy_pending_advance("FFFFFFFF/FFFFFFFF")),
     );
     assert!(
         restored
@@ -476,17 +478,12 @@ async fn given_legacy_pending_advance_when_restarted_should_replay_from_the_slot
         .fetch_one(&pool)
         .await
         .unwrap();
-    let legacy = json!([chrono::Utc::now(), {}, 0, [{"AdvanceReplicationSlot":{"lsn":target}}]]);
     let config: PostgresSourceConfig = serde_json::from_value(json!({
         "connection_string":postgres.connection_string, "tables":["legacy_items"], "mode":"cdc",
         "replication_slot":"legacy_slot", "max_connections":1, "poll_interval":"0s"
     }))
     .unwrap();
-    let mut source = PostgresSource::new(
-        1,
-        config,
-        ConnectorState::serialize(&legacy, "PostgreSQL", 1),
-    );
+    let mut source = PostgresSource::new(1, config, Some(legacy_pending_advance(&target)));
     source.open().await.unwrap();
     let batch = source.poll().await.unwrap();
     assert_eq!(batch.messages.len(), 1);
@@ -494,6 +491,21 @@ async fn given_legacy_pending_advance_when_restarted_should_replay_from_the_slot
     assert_eq!(payload["data"]["id"], 1);
     assert!(batch.state.is_some());
     source.close().await.unwrap();
+}
+
+fn legacy_pending_advance(lsn: &str) -> ConnectorState {
+    #[derive(Serialize)]
+    enum LegacyPendingOperation<'a> {
+        AdvanceReplicationSlot { lsn: &'a str },
+    }
+
+    let state = (
+        chrono::Utc::now(),
+        HashMap::<String, String>::new(),
+        0u64,
+        [LegacyPendingOperation::AdvanceReplicationSlot { lsn }],
+    );
+    ConnectorState::serialize(&state, "PostgreSQL", 1).expect("legacy checkpoint should serialize")
 }
 
 #[tokio::test]

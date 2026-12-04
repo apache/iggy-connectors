@@ -5939,6 +5939,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy_connector_oracle_xstream_source"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "dashmap",
+ "hex",
+ "humantime",
+ "iggy_common",
+ "iggy_connector_sdk",
+ "libloading",
+ "rmp-serde",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "iggy_connector_otlp_sink"
 version = "0.1.0"
 dependencies = [
@@ -6006,12 +6028,15 @@ dependencies = [
  "dashmap",
  "dtor 1.0.7",
  "futures",
+ "hex",
  "humantime",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
  "iggy_connector_testing",
  "integration",
+ "pges-replication",
+ "pgvector",
  "reqwest 0.13.5",
  "rmp-serde",
  "secrecy",
@@ -6161,7 +6186,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "simd-json",
  "sqlparser 0.64.0",
  "sqlx",
  "testcontainers",
@@ -6195,7 +6219,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "simd-json",
  "tokio",
  "tracing",
  "wiremock",
@@ -6217,7 +6240,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "simd-json",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
@@ -6304,7 +6326,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "simd-json",
  "testcontainers-modules",
  "tokio",
  "tracing",
@@ -6868,6 +6889,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "libm"
@@ -8366,6 +8397,45 @@ dependencies = [
  "bytes",
  "chrono",
  "postgres-types",
+]
+
+[[package]]
+name = "pges-core"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e4ab154be41b50b444123aea8614381391eeb45bc0dc4f9d4c0e35ee52e422e"
+dependencies = [
+ "prost",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "pges-replication"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb2e7563dbbdc43a8e98b981b501203af3bd80724516fd8a41e5ef45795e2221"
+dependencies = [
+ "bytes",
+ "fallible-iterator",
+ "percent-encoding",
+ "pges-core",
+ "postgres-protocol",
+ "strum 0.27.2",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "pgvector"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
+dependencies = [
+ "half",
+ "sqlx",
 ]
 
 [[package]]
@@ -10418,6 +10488,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12178,6 +12254,7 @@ dependencies = [
  "js-sys",
  "rand 0.10.4",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
  "zerocopy",
 ]

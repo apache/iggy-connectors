@@ -206,20 +206,12 @@ mod tests {
         let payload = build_message(Change::Row(update_row()))
             .expect("message")
             .payload;
-        let expected = json!({
-            "table": "APP.ORDERS",
-            "source_database": "PDB1",
-            "op": "update",
-            "position": "ABCD",
-            "xid": "10.25.831",
-            "source_time": "2026-11-25T10:11:12",
-            "before": {"ID": 7, "STATUS": "NEW"},
-            "after": {"ID": 7, "STATUS": "SHIPPED"},
-        });
-        assert_eq!(
-            String::from_utf8(payload).expect("utf8"),
-            expected.to_string()
+        let expected = concat!(
+            r#"{"after":{"ID":7,"STATUS":"SHIPPED"},"before":{"ID":7,"STATUS":"NEW"},"#,
+            r#""op":"update","position":"ABCD","source_database":"PDB1","#,
+            r#""source_time":"2026-11-25T10:11:12","table":"APP.ORDERS","xid":"10.25.831"}"#,
         );
+        assert_eq!(String::from_utf8(payload).expect("utf8"), expected);
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub struct State {
     /// Opaque position of the last commit the runtime confirmed. Never parsed here.
     pub last_acked_position: Option<Vec<u8>>,
     pub messages_produced: u64,
+    /// Database of the first change this state covers. Every attach checks the stream against it, because a position
+    /// of one database means nothing in another.
+    #[serde(default)]
+    pub source_database: Option<String>,
 }
 
 impl State {
@@ -36,6 +40,7 @@ impl State {
             server_name: server_name.to_owned(),
             last_acked_position: None,
             messages_produced: 0,
+            source_database: None,
         }
     }
 }

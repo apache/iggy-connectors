@@ -55,7 +55,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 rmp-serde = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -29,6 +29,9 @@ use serde_json::{Value, json};
 
 const FIRST_RUN_DEADLINE: Duration = Duration::from_secs(120);
 const RESTART_OBSERVATION: Duration = Duration::from_secs(20);
+/// The last rows can arrive in a batch that ends before their commit, so the checkpoint that covers them comes in a
+/// later batch without messages.
+const COMMIT_SETTLE: Duration = Duration::from_secs(5);
 
 fn setting(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("set {name}, see the README"))
@@ -90,6 +93,22 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
         expected,
         "expected {expected} changes within {FIRST_RUN_DEADLINE:?}"
     );
+    let settle = Instant::now() + COMMIT_SETTLE;
+    while Instant::now() < settle {
+        let batch = source.poll().await.expect("poll for the commit");
+        ids.extend(batch.messages.iter().filter_map(|message| message.id));
+        let covers_commit = batch.messages.is_empty() && batch.state.is_some();
+        if let Some(batch_state) = batch.state {
+            state = Some(batch_state);
+        }
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("ack");
+        if covers_commit {
+            break;
+        }
+    }
     source.close().await.expect("close detaches");
 
     let mut restarted = OracleSource::new(1, config(), state);

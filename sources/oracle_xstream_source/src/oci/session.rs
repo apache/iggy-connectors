@@ -19,13 +19,14 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
     DateTimeParts, SQLT_TIMESTAMP_LTZ, SQLT_TIMESTAMP_TZ, decode_date, decode_scalar,
     format_timestamp, is_datetime_descriptor,
 };
+use crate::config::OracleSourceConfig;
 use crate::stream::{
     Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
 };
@@ -71,14 +72,6 @@ const COMMAND_INSERT: &str = "INSERT";
 const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
-#[derive(Debug, Clone)]
-pub struct ConnectParams {
-    pub connect_string: String,
-    pub username: String,
-    pub password: SecretString,
-    pub outbound_server: String,
-}
-
 /// One attached XStream Out session. All raw handles are owned here and released in `Drop`.
 ///
 /// OCI calls are made from whichever blocking thread the caller picks, one call at a time: the source moves the
@@ -93,7 +86,8 @@ pub struct Session {
     server_attached: bool,
     session_begun: bool,
     buffers: ColumnBuffers,
-    /// Database named by the first LCR of this attachment. An empty name means that no LCR was read yet.
+    /// Database that this attachment accepts: the saved one, or the one named by the first LCR. An empty name means
+    /// that none is known yet.
     source_database: String,
 }
 
@@ -135,18 +129,49 @@ struct Header {
     command: String,
     owner: String,
     object: String,
+    pending: PendingDetails,
+}
+
+/// The header values that only a forwarded LCR needs. They stay in the memory of OCI until the filter has decided, so
+/// a skipped row costs no allocation for them.
+#[derive(Clone, Copy)]
+struct PendingDetails {
+    transaction: TextOut,
+    position: TextOut,
+    date: [u8; OCI_DATE_BUFFER],
+}
+
+struct Details {
     transaction_id: String,
     position: Vec<u8>,
     source_time: Option<String>,
 }
 
+impl PendingDetails {
+    /// # Safety
+    /// No OCI call may have been made on the session since the `OCILCRHeaderGet` that filled these values, because
+    /// the next call can invalidate the memory that they point at.
+    unsafe fn read(self) -> Details {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            Details {
+                transaction_id: self.transaction.text(),
+                position: self.position.bytes(),
+                source_time: decode_date(&self.date),
+            }
+        }
+    }
+}
+
 impl Session {
     /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
-    /// server derive the start from its processed low position.
+    /// server derive the start from its processed low position. `expected_database` is the database that the saved
+    /// state belongs to: a change from any other database ends the stream with an error.
     pub fn connect(
         client: Arc<Client>,
-        params: &ConnectParams,
+        config: &OracleSourceConfig,
         position: Option<&[u8]>,
+        expected_database: Option<&str>,
     ) -> Result<Self, StreamError> {
         let mut session = Self {
             client,
@@ -158,13 +183,17 @@ impl Session {
             server_attached: false,
             session_begun: false,
             buffers: ColumnBuffers::new(),
-            source_database: String::new(),
+            source_database: expected_database.unwrap_or_default().to_owned(),
         };
-        session.open(params, position)?;
+        session.open(config, position)?;
         Ok(session)
     }
 
-    fn open(&mut self, params: &ConnectParams, position: Option<&[u8]>) -> Result<(), StreamError> {
+    fn open(
+        &mut self,
+        config: &OracleSourceConfig,
+        position: Option<&[u8]>,
+    ) -> Result<(), StreamError> {
         let client = Arc::clone(&self.client);
         // SAFETY: every pointer passed below is either null where OCI documents null, or a handle allocated
         // in this function, or a buffer that outlives the call.
@@ -204,7 +233,7 @@ impl Session {
                     });
                 }
             }
-            let connect = params.connect_string.as_bytes();
+            let connect = config.connect_string.as_bytes();
             self.check(
                 (client.server_attach)(
                     self.server,
@@ -218,8 +247,8 @@ impl Session {
             self.server_attached = true;
             self.set_service_attr(self.server, ATTR_SERVER, "OCIAttrSet server")?;
             for (kind, text) in [
-                (ATTR_USERNAME, params.username.as_str()),
-                (ATTR_PASSWORD, params.password.expose_secret()),
+                (ATTR_USERNAME, config.username.as_str()),
+                (ATTR_PASSWORD, config.password.expose_secret()),
             ] {
                 let rc = (client.attr_set)(
                     self.user,
@@ -255,7 +284,7 @@ impl Session {
                 ),
                 "OCIAttrSet call timeout",
             )?;
-            let name = params.outbound_server.as_bytes();
+            let name = config.outbound_server.as_bytes();
             let (position_ptr, position_len) = match position {
                 Some(bytes) => (bytes.as_ptr(), bytes.len() as u16),
                 None => (null(), 0),
@@ -408,9 +437,11 @@ impl Session {
                 command: command.text(),
                 owner: owner.text(),
                 object: object.text(),
-                transaction_id: transaction.text(),
-                position: position.bytes(),
-                source_time: decode_date(&date),
+                pending: PendingDetails {
+                    transaction: *transaction,
+                    position: *position,
+                    date,
+                },
             })
         }
     }
@@ -587,15 +618,11 @@ impl Session {
     fn row_change(
         &mut self,
         table: String,
-        header: Header,
+        operation: Operation,
+        details: Details,
         lcr: Handle,
         more_row_data: bool,
     ) -> Result<RowChange, StreamError> {
-        let operation = match header.command.as_str() {
-            COMMAND_INSERT => Operation::Insert,
-            COMMAND_UPDATE => Operation::Update,
-            _ => Operation::Delete,
-        };
         // OCI rejects the other side: an INSERT has only NEW values and a DELETE only OLD values, whatever the
         // header column counts say.
         let mut old = match operation {
@@ -625,9 +652,9 @@ impl Session {
             table,
             source_database: self.source_database.clone(),
             operation,
-            transaction_id: header.transaction_id,
-            position: header.position,
-            source_time: header.source_time,
+            transaction_id: details.transaction_id,
+            position: details.position,
+            source_time: details.source_time,
             old,
             new,
         })
@@ -677,33 +704,29 @@ impl LcrStream for Session {
             if !forwards_ddl(wanted, &table, &header.command) {
                 return Ok(Received::Skipped);
             }
+            // SAFETY: no OCI call was made since `read_header`.
+            let details = unsafe { header.pending.read() };
             return Ok(Received::Ddl(DdlChange {
                 table,
                 source_database: self.source_database.clone(),
                 command: header.command,
                 statement: self.read_ddl_statement(lcr)?,
-                transaction_id: header.transaction_id,
-                position: header.position,
-                source_time: header.source_time,
+                transaction_id: details.transaction_id,
+                position: details.position,
+                source_time: details.source_time,
             }));
         }
         let more_row_data = flags & MORE_ROW_DATA != 0;
-        match header.command.as_str() {
-            COMMAND_COMMIT => Ok(Received::Commit {
-                position: header.position,
-            }),
-            COMMAND_INSERT | COMMAND_UPDATE | COMMAND_DELETE => {
-                let table = format!("{}.{}", header.owner, header.object);
-                if !wanted(&table) {
-                    // Pending chunks must be received before the next LCR, wanted or not.
-                    if more_row_data {
-                        self.drain_chunks()?;
-                    }
-                    return Ok(Received::Skipped);
-                }
-                self.row_change(table, header, lcr, more_row_data)
-                    .map(Received::Row)
+        let operation = match header.command.as_str() {
+            COMMAND_COMMIT => {
+                return Ok(Received::Commit {
+                    // SAFETY: no OCI call was made since `read_header`.
+                    position: unsafe { header.pending.position.bytes() },
+                });
             }
+            COMMAND_INSERT => Operation::Insert,
+            COMMAND_UPDATE => Operation::Update,
+            COMMAND_DELETE => Operation::Delete,
             other => {
                 let table = format!("{}.{}", header.owner, header.object);
                 // Pending chunks must be received before the next LCR, whatever the command.
@@ -713,12 +736,24 @@ impl LcrStream for Session {
                 if !wanted(&table) {
                     return Ok(Received::Skipped);
                 }
-                Ok(Received::UnsupportedCommand {
+                return Ok(Received::UnsupportedCommand {
                     table,
                     command: other.to_owned(),
-                })
+                });
             }
+        };
+        let table = format!("{}.{}", header.owner, header.object);
+        if !wanted(&table) {
+            // Pending chunks must be received before the next LCR, wanted or not.
+            if more_row_data {
+                self.drain_chunks()?;
+            }
+            return Ok(Received::Skipped);
         }
+        // SAFETY: no OCI call was made since `read_header`.
+        let details = unsafe { header.pending.read() };
+        self.row_change(table, operation, details, lcr, more_row_data)
+            .map(Received::Row)
     }
 
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError> {

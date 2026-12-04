@@ -245,6 +245,45 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
     );
 }
 
+/// SQL: insert one row into a captured table.
+///
+/// A saved state that belongs to another database must stop the source with an error, before it delivers the row.
+#[tokio::test]
+#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+async fn given_state_of_another_database_when_polling_should_stop_without_delivering() {
+    #[derive(serde::Serialize)]
+    struct SavedState {
+        version: u16,
+        server_name: String,
+        last_acked_position: Option<Vec<u8>>,
+        messages_produced: u64,
+        source_database: Option<String>,
+    }
+    let saved = SavedState {
+        version: 1,
+        server_name: setting("ORACLE_XSTREAM_SERVER"),
+        last_acked_position: None,
+        messages_produced: 0,
+        source_database: Some("NOT_THIS_DATABASE".to_owned()),
+    };
+    let state = ConnectorState::serialize(&saved, "Oracle source", 1).expect("serialize");
+    let mut source = OracleSource::new(1, config(None, None), Some(state));
+    source.open().await.expect("open");
+    let (mut delivered, mut stop) = (0, None);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while stop.is_none() && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        delivered += batch.messages.len();
+        stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
+    }
+    let stop = stop.expect("the source did not stop");
+    assert!(
+        matches!(&stop, Error::SchemaMismatch(message) if message.contains("NOT_THIS_DATABASE")),
+        "{stop:?}"
+    );
+    assert_eq!(delivered, 0, "a row of the wrong database was delivered");
+}
+
 /// SQL: insert one row and wait for it, then insert a second row.
 ///
 /// With the state saved after the first row, a restart finds that position below the server's processed low

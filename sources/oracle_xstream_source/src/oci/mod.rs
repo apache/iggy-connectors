@@ -23,4 +23,4 @@ mod session;
 mod value;
 
 pub use loader::Client;
-pub use session::{ConnectParams, Session};
+pub use session::Session;

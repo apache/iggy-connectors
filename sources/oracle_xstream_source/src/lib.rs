@@ -34,14 +34,14 @@ use iggy_connector_sdk::{
 };
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::{sleep, timeout};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Client, ConnectParams, Session};
+use oci::{Client, Session};
 use state::{STATE_VERSION, State};
-use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
+use stream::{Change, Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
 source_connector!(OracleSource);
 
@@ -55,7 +55,7 @@ type BoxedStream = Box<dyn LcrStream>;
 
 pub struct OracleSource {
     id: u32,
-    config: OracleSourceConfig,
+    config: Arc<OracleSourceConfig>,
     settings: Result<Settings, Error>,
     filter: Arc<TableFilter>,
     state: Mutex<State>,
@@ -70,7 +70,6 @@ pub struct OracleSource {
     receive_failures: AtomicU32,
     close_wait: Duration,
     client: Option<Arc<Client>>,
-    params: Option<Arc<ConnectParams>>,
 }
 
 impl std::fmt::Debug for OracleSource {
@@ -88,7 +87,9 @@ impl std::fmt::Debug for OracleSource {
 struct Staged {
     messages: Vec<StagedMessage>,
     candidate: State,
-    persisted: Vec<u8>,
+    /// The state to save, present only when the batch moves the position. A batch that ends inside a transaction
+    /// leaves the saved position where it is, so the runtime has nothing new to write.
+    persisted: Option<Vec<u8>>,
     commit_position: Option<Vec<u8>>,
 }
 
@@ -115,7 +116,7 @@ impl OracleSource {
             settings: config.settings(),
             filter: Arc::new(TableFilter::new(config.tables.as_deref().unwrap_or(&[]))),
             state: Mutex::new(restored.unwrap_or(fresh)),
-            config,
+            config: Arc::new(config),
             staged: Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
             receiving: Arc::new(Mutex::new(())),
@@ -123,7 +124,6 @@ impl OracleSource {
             receive_failures: AtomicU32::new(0),
             close_wait: CLOSE_WAIT_TIMEOUT,
             client: None,
-            params: None,
         }
     }
 
@@ -176,16 +176,27 @@ impl OracleSource {
     /// account.
     async fn connect(&self) -> Result<BoxedStream, Error> {
         let settings = self.settings()?;
-        let (Some(client), Some(params)) = (&self.client, &self.params) else {
+        let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
         };
-        let mut position = self.state.lock().await.last_acked_position.clone();
+        let (mut position, database) = {
+            let state = self.state.lock().await;
+            (
+                state.last_acked_position.clone(),
+                state.source_database.clone(),
+            )
+        };
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let (client, params, from) = (Arc::clone(client), Arc::clone(params), position.clone());
+            let (client, config, from, database) = (
+                Arc::clone(client),
+                Arc::clone(&self.config),
+                position.clone(),
+                database.clone(),
+            );
             let outcome = blocking("attach", move || {
-                Session::connect(client, &params, from.as_deref())
+                Session::connect(client, &config, from.as_deref(), database.as_deref())
             })
             .await?;
             let error = match outcome {
@@ -229,23 +240,60 @@ impl OracleSource {
         if changes.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
-        let messages: Vec<_> = changes.into_iter().map(build_message).collect();
+        let first_database = changes.first().map(|change| match change {
+            Change::Row(row) => row.source_database.clone(),
+            Change::Ddl(ddl) => ddl.source_database.clone(),
+        });
+        let messages = changes
+            .into_iter()
+            .map(build_message)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| Error::Serialization(format!("failed to build a message: {error}")))?;
         let mut candidate = self.state.lock().await.clone();
         candidate.messages_produced += messages.len() as u64;
+        if candidate.source_database.is_none() {
+            candidate.source_database = first_database;
+        }
         if let Some(position) = &last_commit {
             candidate.last_acked_position = Some(position.clone());
         }
-        let persisted = ConnectorState::serialize(&candidate, CONNECTOR_NAME, self.id)
-            .ok_or_else(|| Error::Serialization("failed to serialize source state".to_owned()))?;
+        let persisted = match &last_commit {
+            Some(_) => Some(
+                ConnectorState::serialize(&candidate, CONNECTOR_NAME, self.id)
+                    .ok_or_else(|| {
+                        Error::Serialization("failed to serialize source state".to_owned())
+                    })?
+                    .0,
+            ),
+            None => None,
+        };
         let staged = Staged {
             messages,
             candidate,
-            persisted: persisted.0,
+            persisted,
             commit_position: last_commit,
         };
         let batch = staged.to_produced();
         *self.staged.lock().await = Some(staged);
         Ok(batch)
+    }
+
+    async fn try_open(&mut self) -> Result<(), Error> {
+        self.settings()?;
+        self.validate_state()?;
+        let client = Client::load(self.config.oci_library_path.as_deref())
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        self.client = Some(Arc::new(client));
+        let session = self
+            .connect()
+            .await
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        *self.session.lock().await = Some(session);
+        info!(
+            "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
+            self.id, self.config.outbound_server, self.config.tables
+        );
+        Ok(())
     }
 
     async fn set_low_position(&self, position: Vec<u8>) {
@@ -276,7 +324,7 @@ impl Staged {
     fn to_produced(&self) -> ProducedMessages {
         produced(
             self.messages.iter().map(to_produced_message).collect(),
-            Some(ConnectorState(self.persisted.clone())),
+            self.persisted.clone().map(ConnectorState),
         )
     }
 }
@@ -284,27 +332,11 @@ impl Staged {
 #[async_trait]
 impl Source for OracleSource {
     async fn open(&mut self) -> Result<(), Error> {
-        self.settings()?;
-        self.validate_state()?;
-        let client = Client::load(self.config.oci_library_path.as_deref())
-            .map_err(|error| Error::InitError(error.to_string()))?;
-        self.client = Some(Arc::new(client));
-        self.params = Some(Arc::new(ConnectParams {
-            connect_string: self.config.connect_string.clone(),
-            username: self.config.username.clone(),
-            password: self.config.password.clone(),
-            outbound_server: self.config.outbound_server.clone(),
-        }));
-        let session = self
-            .connect()
-            .await
-            .map_err(|error| Error::InitError(error.to_string()))?;
-        *self.session.lock().await = Some(session);
-        info!(
-            "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
-            self.id, self.config.outbound_server, self.config.tables
-        );
-        Ok(())
+        let opened = self.try_open().await;
+        if let Err(error) = &opened {
+            error!("{CONNECTOR_NAME} ID: {} failed to open: {error}", self.id);
+        }
+        opened
     }
 
     async fn poll(&self) -> Result<ProducedMessages, Error> {
@@ -386,7 +418,7 @@ impl Source for OracleSource {
                         return Ok(produced(Vec::new(), None));
                     }
                 };
-                if batch.state.is_none() {
+                if batch.messages.is_empty() && batch.state.is_none() {
                     sleep(settings.poll_interval).await;
                 }
                 Ok(batch)
@@ -551,6 +583,7 @@ mod tests {
             server_name: server.to_owned(),
             last_acked_position: position,
             messages_produced: produced,
+            source_database: None,
         };
         ConnectorState(rmp_serde::to_vec(&state).expect("serialize state"))
     }
@@ -619,6 +652,41 @@ mod tests {
         source.validate_state().expect("fresh state");
     }
 
+    #[tokio::test]
+    async fn given_first_changes_when_staging_should_bind_the_state_to_their_database() {
+        let (source, _) = source_with(two_row_transaction()).await;
+        let batch = source.poll().await.expect("poll");
+        let staged = batch
+            .state
+            .expect("state")
+            .deserialize::<State>(CONNECTOR_NAME, 1)
+            .expect("state");
+        assert_eq!(staged.source_database.as_deref(), Some("PDB1"));
+    }
+
+    #[test]
+    fn given_state_saved_before_database_binding_when_restoring_should_decode_without_a_database() {
+        #[derive(serde::Serialize)]
+        struct StateWithoutDatabase {
+            version: u16,
+            server_name: String,
+            last_acked_position: Option<Vec<u8>>,
+            messages_produced: u64,
+        }
+        let old = StateWithoutDatabase {
+            version: STATE_VERSION,
+            server_name: "IGGY_XOUT".to_owned(),
+            last_acked_position: Some(vec![1]),
+            messages_produced: 5,
+        };
+        let stored = ConnectorState::serialize(&old, CONNECTOR_NAME, 1).expect("serialize");
+        let restored = stored
+            .deserialize::<State>(CONNECTOR_NAME, 1)
+            .expect("an older state still decodes");
+        assert_eq!(restored.source_database, None);
+        assert_eq!(restored.messages_produced, 5);
+    }
+
     #[test]
     fn given_state_when_serializing_should_round_trip() {
         let original = State {
@@ -626,6 +694,7 @@ mod tests {
             server_name: "IGGY_XOUT".to_owned(),
             last_acked_position: Some(vec![0, 255, 2]),
             messages_produced: 1000,
+            source_database: Some("PDB1".to_owned()),
         };
         let stored = ConnectorState::serialize(&original, CONNECTOR_NAME, 1).expect("serialize");
         assert_eq!(
@@ -671,6 +740,40 @@ mod tests {
             source.open().await,
             Err(Error::InvalidConfigValue(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn given_batch_ending_inside_a_transaction_when_polling_should_return_no_state_until_the_commit()
+     {
+        let mut config = test_config();
+        config.max_batch_events = Some(2);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![
+            Ok(insert("APP.T", "1.1.1", 1)),
+            Ok(insert("APP.T", "1.1.1", 2)),
+            Ok(insert("APP.T", "1.1.1", 3)),
+            Ok(commit(7)),
+        ];
+        let (stream, _) = ScriptedStream::new(script);
+        *source.session.lock().await = Some(Box::new(stream));
+
+        let first = source.poll().await.expect("first poll");
+        assert_eq!(first.messages.len(), 2);
+        assert!(first.state.is_none(), "no commit, so nothing new to save");
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("ack");
+
+        let second = source.poll().await.expect("second poll");
+        assert_eq!(second.messages.len(), 1);
+        let persisted = second
+            .state
+            .expect("the commit moves the position")
+            .deserialize::<State>(CONNECTOR_NAME, 1)
+            .expect("state");
+        assert_eq!(persisted.last_acked_position, Some(vec![7]));
+        assert_eq!(persisted.messages_produced, 3);
     }
 
     #[tokio::test]

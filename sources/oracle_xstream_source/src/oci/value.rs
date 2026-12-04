@@ -53,10 +53,7 @@ pub fn decode_scalar(dtype: u16, bytes: &[u8]) -> Option<Value> {
 }
 
 pub fn is_datetime_descriptor(dtype: u16) -> bool {
-    matches!(
-        dtype,
-        SQLT_TIMESTAMP | SQLT_TIMESTAMP_TZ | SQLT_TIMESTAMP_LTZ
-    )
+    matches!(dtype, SQLT_TIMESTAMP | SQLT_TIMESTAMP_TZ)
 }
 
 /// Oracle `NUMBER` wire format: a length byte, an exponent byte and base-100 digits. Negative numbers invert the
@@ -78,15 +75,13 @@ pub fn decode_number(raw: &[u8]) -> Option<String> {
         (false, Some((&NUMBER_NEGATIVE_TERMINATOR, without))) => without,
         _ => digit_bytes,
     };
-    if digit_bytes
-        .iter()
-        .any(|&byte| base100_pair(positive, byte).is_none())
-    {
-        return None;
-    }
-    let mut pairs = digit_bytes
-        .iter()
-        .map(|&byte| base100_pair(positive, byte).unwrap_or(0));
+    let mut invalid_digit = false;
+    let mut pairs = digit_bytes.iter().map(|&byte| {
+        base100_pair(positive, byte).unwrap_or_else(|| {
+            invalid_digit = true;
+            0
+        })
+    });
 
     let mut text = String::with_capacity(digit_bytes.len() * 2 + 3);
     if !positive {
@@ -111,7 +106,7 @@ pub fn decode_number(raw: &[u8]) -> Option<String> {
     if text.len() == point + 1 {
         text.pop();
     }
-    Some(text)
+    (!invalid_digit).then_some(text)
 }
 
 fn base100_pair(positive: bool, byte: u8) -> Option<u8> {

@@ -44,6 +44,8 @@ journal_mode = "wal"
 
 The example assumes you start the runtime from the repository root. Relative database paths resolve from the runtime's working directory. Give the runtime write access to the database and the directory that holds it.
 
+Before polling Iggy, the sink commits a write of the existing SQLite `user_version` to verify that the journal and commit work. This preserves the version, schema, and rows. If the startup write fails, for example because the database is locked past `busy_timeout`, the sink fails to open.
+
 ### Plugin options
 
 | Option | Type | Default | Description |
@@ -69,7 +71,8 @@ Unknown plugin options fail configuration parsing. Use the lowercase values show
 
 ### Journal mode, durability, and throughput
 
-Set `journal_mode = "wal"` when other processes read the database while the sink writes. In a rollback-journal mode such as `delete`, `COMMIT` waits until no other connection is reading. A reader that stays open longer than `busy_timeout` makes the sink roll back the chunk, and its messages are lost. In WAL mode, readers and the sink's writes don't block each other. WAL requires every process that opens the database to run on the same host, so it does not work on a network filesystem. SQLite keeps `-wal` and `-shm` files next to the database, and the database stays in WAL mode until its journal mode is changed.
+Set `journal_mode = "wal"` when other processes read the database while the sink writes. In a rollback-journal mode such as `delete`, `COMMIT` waits until no other connection is reading. A reader that stays open longer than `busy_timeout` makes the sink roll back the chunk, and its messages are lost.
+In WAL mode, readers and the sink's writes don't block each other. WAL requires every process that opens the database to run on the same host, so it does not work on a network filesystem. SQLite keeps `-wal` and `-shm` files next to the database, and the database stays in WAL mode until its journal mode is changed.
 
 `synchronous` decides what a power loss or an operating system crash can undo. A crash of the runtime alone never loses a committed chunk.
 
@@ -130,7 +133,8 @@ The stream's `batch_length` limits an Iggy poll. The plugin's `batch_size` limit
 
 The sink logs message-level failures with their stream, topic, partition, and offset. Messages that fail payload or metadata validation are skipped before SQLite sees them. If SQLite reports a constraint violation or an oversized value and the transaction remains open, the sink continues with the next row. A custom trigger that raises `FAIL` can leave changes from the failed statement in the transaction. If a conflict clause or trigger rolls back the transaction, the whole chunk fails.
 
-Other write errors fail the current chunk. This covers a locked, full, read-only or failing database, and a table whose schema no longer matches. The sink attempts later chunks and rolls back any leftover transaction before starting a new one. If that rollback fails, the next chunk fails too. The sink logs each failed chunk with its stream, topic, partition, and first and last offset. It reports the last error after processing the call. Successful chunks stay committed. The runtime's processed-message counter excludes all rows from a call that reports an error, including rows from chunks that committed.
+Other write errors fail the current chunk. This covers a locked, full, read-only or failing database, and a table whose schema no longer matches. The sink attempts later chunks and rolls back any leftover transaction before starting a new one. If that rollback fails, the next chunk fails too.
+The sink logs each failed chunk with its stream, topic, partition, and first and last offset. It reports the last error after processing the call. Successful chunks stay committed. The runtime's processed-message counter excludes all rows from a call that reports an error, including rows from chunks that committed.
 
 SQLite applies `busy_timeout` to each lock it waits for, including at startup. In a rollback-journal mode, a chunk can wait at `BEGIN` and again at `COMMIT`. All topics and partitions of a sink share one connection, so a chunk can also wait for the chunks of other topics. When a wait runs out, the chunk fails. The sink adds no retry of its own. A later chunk or call can write once the lock is released.
 

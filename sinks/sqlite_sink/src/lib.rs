@@ -31,7 +31,7 @@ use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, info};
@@ -96,14 +96,20 @@ impl Sink for SqliteSink {
             return Ok(());
         }
 
-        let report = database.write_messages(
+        let mut report = WriteReport::new(messages.len());
+        for failures in database.write_chunks(
             self.config.batch_size,
             topic_metadata,
             &messages_metadata,
             messages,
-        );
+        ) {
+            for failure in failures {
+                self.log_write_failure(&failure, topic_metadata, messages_metadata.partition_id);
+                report.record_failure(failure);
+            }
+        }
 
-        self.record(&report, topic_metadata, messages_metadata.partition_id);
+        self.record_totals(&report);
         report.into_result()
     }
 
@@ -152,6 +158,10 @@ impl SqliteSink {
             .map_err(init_error("Failed to finish SQLite schema validation"))?;
 
         self.configure_durability(&connection)?;
+        verify_database_write(&mut connection).map_err(init_error(format_args!(
+            "Failed to verify SQLite writes to '{}'",
+            self.config.database_path.as_path().display(),
+        )))?;
         Ok(OpenDatabase::new(connection, schema, schema_version))
     }
 
@@ -230,22 +240,28 @@ impl SqliteSink {
         Ok(())
     }
 
-    // Offsets are stored on read, so these lines are the only record of the lost messages.
-    fn record(&self, report: &WriteReport, topic_metadata: &TopicMetadata, partition_id: u32) {
+    // Offsets are stored on read, so this log identifies the lost messages.
+    fn log_write_failure(
+        &self,
+        WriteFailure { scope, error }: &WriteFailure,
+        topic_metadata: &TopicMetadata,
+        partition_id: u32,
+    ) {
         let table = self.config.target_table.as_str();
         let (stream, topic) = (&topic_metadata.stream, &topic_metadata.topic);
-        for WriteFailure { scope, error } in report.failures() {
-            error!(
-                "{scope} for connector ID: {}, stream: {stream}, topic: {topic}, partition_id: {partition_id}, table: {table}, error: {error}",
-                self.id
-            );
-        }
+        error!(
+            "{scope} for connector ID: {}, stream: {stream}, topic: {topic}, partition_id: {partition_id}, table: {table}, error: {error}",
+            self.id
+        );
+    }
 
+    fn record_totals(&self, report: &WriteReport) {
         self.messages_processed
             .fetch_add(report.written() as u64, Ordering::Relaxed);
         self.insertion_errors
             .fetch_add(report.failed() as u64, Ordering::Relaxed);
 
+        let table = self.config.target_table.as_str();
         if self.config.verbose_logging {
             info!(
                 "SQLite sink ID: {} wrote {} messages to table '{table}'",
@@ -260,6 +276,16 @@ impl SqliteSink {
             );
         }
     }
+}
+
+fn verify_database_write(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Writing the current header value exercises the journal without touching user tables.
+    let version: i32 =
+        transaction.pragma_query_value(Some("main"), "user_version", |row| row.get(0))?;
+    transaction.pragma_update(Some("main"), "user_version", version)?;
+    // A rollback can succeed even when SQLite cannot remove an existing journal on commit.
+    transaction.commit()
 }
 
 fn set_journal_mode(connection: &Connection, mode: JournalMode) -> Result<(), Error> {
@@ -292,14 +318,19 @@ fn sqlite_error(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::io::ErrorKind;
     use std::num::NonZeroUsize;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use iggy_connector_sdk::{Payload, Schema, get_runtime};
-    use rusqlite::TransactionBehavior;
     use serde_json::json;
 
     use super::*;
@@ -317,8 +348,8 @@ mod tests {
         .expect("valid SQLite sink config")
     }
 
-    async fn consume(sink: &SqliteSink, records: &[(u128, &[u8])]) -> Result<(), Error> {
-        let messages = records
+    fn test_messages(records: &[(u128, &[u8])]) -> Vec<ConsumedMessage> {
+        records
             .iter()
             .enumerate()
             .map(|(offset, &(id, payload))| ConsumedMessage {
@@ -330,9 +361,11 @@ mod tests {
                 headers: None,
                 payload: Payload::Raw(payload.to_vec()),
             })
-            .collect();
+            .collect()
+    }
 
-        consume_messages(sink, messages).await
+    async fn consume(sink: &SqliteSink, records: &[(u128, &[u8])]) -> Result<(), Error> {
+        consume_messages(sink, test_messages(records)).await
     }
 
     async fn consume_messages(
@@ -403,6 +436,57 @@ mod tests {
                 sink.close().await.expect("close SQLite sink");
             });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_unwritable_parent_without_journal_when_opening_should_fail() {
+        assert_open_rejects_unwritable_journal(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_unwritable_parent_with_existing_journal_when_opening_should_fail() {
+        assert_open_rejects_unwritable_journal(true);
+    }
+
+    #[cfg(unix)]
+    fn assert_open_rejects_unwritable_journal(existing_journal: bool) {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("messages.db");
+        Connection::open(&path)
+            .expect("open SQLite fixture")
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE messages (id TEXT NOT NULL, payload BLOB NOT NULL)",
+            )
+            .expect("create target table in delete mode");
+        if existing_journal {
+            fs::File::create_new(directory.path().join("messages.db-journal"))
+                .expect("create an empty rollback journal");
+        }
+
+        let permissions = fs::metadata(directory.path())
+            .expect("read temporary directory metadata")
+            .permissions();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o500))
+            .expect("make temporary directory unwritable");
+        let permission_check = fs::File::create_new(directory.path().join("permission-check"));
+        let mut sink = SqliteSink::new(1, test_config(&path));
+        let result = if matches!(&permission_check, Err(error) if error.kind() == ErrorKind::PermissionDenied)
+        {
+            Some(get_runtime().block_on(sink.open()))
+        } else {
+            None
+        };
+        fs::set_permissions(directory.path(), permissions).expect("restore directory permissions");
+
+        let Some(result) = result else {
+            // Privileged test runners can write to the directory regardless of its mode.
+            permission_check.expect("check temporary directory permissions");
+            return;
+        };
+        assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
     }
 
     #[test]
@@ -949,6 +1033,63 @@ mod tests {
     }
 
     #[test]
+    fn given_a_chunk_with_a_rejected_row_when_written_should_yield_before_writing_the_next_chunk() {
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("messages.db");
+        Connection::open(&path)
+            .expect("open SQLite fixture")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT NOT NULL CHECK (id <> '2'),
+                    payload BLOB NOT NULL
+                )",
+            )
+            .expect("create table that rejects message 2");
+        let mut sink = SqliteSink::new(1, test_config(&path));
+        get_runtime()
+            .block_on(sink.open())
+            .expect("open SQLite sink");
+
+        let topic = TopicMetadata {
+            stream: "test".to_owned(),
+            topic: "messages".to_owned(),
+        };
+        let metadata = MessagesMetadata {
+            partition_id: 3,
+            current_offset: 2,
+            schema: Schema::Raw,
+        };
+        let database = sink.database.as_ref().expect("open database");
+        let mut chunks = database.write_chunks(
+            NonZeroUsize::new(2).expect("nonzero batch size"),
+            &topic,
+            &metadata,
+            test_messages(&[(1, b"first"), (2, b"rejected"), (3, b"later")]),
+        );
+
+        assert!(read_rows(&path).is_empty());
+        let failures = chunks.next().expect("first chunk");
+        assert!(matches!(
+            failures.as_slice(),
+            [WriteFailure {
+                scope: crate::write::FailureScope::Message { offset: 1 },
+                error: Error::InvalidRecordValue(_),
+            }]
+        ));
+        assert_eq!(read_rows(&path), [("1".to_owned(), b"first".to_vec())]);
+
+        assert!(chunks.next().expect("second chunk").is_empty());
+        assert!(chunks.next().is_none());
+        assert_eq!(
+            read_rows(&path),
+            [
+                ("1".to_owned(), b"first".to_vec()),
+                ("3".to_owned(), b"later".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
     fn given_conflict_clause_rolling_back_the_transaction_when_consuming_should_lose_only_that_chunk()
      {
         let directory = tempfile::tempdir().expect("create temporary directory");
@@ -1003,6 +1144,7 @@ mod tests {
                     payload BLOB NOT NULL,
                     tenant TEXT,
                     imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    tag TEXT NOT NULL DEFAULT (('NULL')),
                     size INTEGER GENERATED ALWAYS AS (length(payload))
                 )",
             )
@@ -1042,14 +1184,34 @@ mod tests {
                 (2, "2".to_owned(), None, true, 6)
             ]
         );
+        let tags: Vec<String> = reader
+            .prepare("SELECT tag FROM messages ORDER BY seq")
+            .expect("prepare query for the quoted default")
+            .query_map([], |row| row.get(0))
+            .expect("query stored defaults")
+            .collect::<rusqlite::Result<_>>()
+            .expect("read stored defaults");
+        assert_eq!(tags, ["NULL", "NULL"]);
     }
 
     #[test]
     fn given_required_custom_columns_or_incompatible_disabled_metadata_when_opening_should_reject_table()
      {
+        let nested_null = format!(
+            "tenant TEXT NOT NULL DEFAULT {}NULL{}",
+            "(".repeat(80),
+            ")".repeat(80),
+        );
         for (name, declaration) in [
             ("tenant", "tenant TEXT NOT NULL"),
             ("tenant", "tenant TEXT NOT NULL DEFAULT NULL"),
+            ("tenant", "tenant TEXT NOT NULL DEFAULT ((NULL))"),
+            (
+                "tenant",
+                "tenant TEXT NOT NULL DEFAULT ((/* comment */ -NULL))",
+            ),
+            ("tenant", "tenant TEXT NOT NULL DEFAULT ((\u{feff}NULL))"),
+            ("tenant", nested_null.as_str()),
             ("tenant", "tenant TEXT NOT NULL PRIMARY KEY"),
             ("iggy_offset", "iggy_offset TEXT"),
             ("iggy_offset", "iggy_offset INTEGER NOT NULL"),

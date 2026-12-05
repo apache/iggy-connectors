@@ -35,6 +35,8 @@ iggy_connector_sdk = { workspace = true }
 rusqlite = { workspace = true, features = ["trace"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+simd-json = { workspace = true }
+sqlparser = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

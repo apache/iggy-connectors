@@ -6304,6 +6304,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "simd-json",
+ "sqlparser 0.64.0",
  "tempfile",
  "tokio",
  "tracing",

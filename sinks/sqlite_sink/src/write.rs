@@ -21,6 +21,7 @@ use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, TopicMetadata
 use rusqlite::types::ToSqlOutput;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params_from_iter};
 use std::fmt::{self, Display};
+use std::iter::from_fn;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::sync::{Mutex, PoisonError};
@@ -42,39 +43,45 @@ impl OpenDatabase {
         }
     }
 
-    pub(super) fn write_messages(
-        &self,
+    /// Each call to `next` processes one chunk and yields its failures after releasing the writer lock.
+    pub(super) fn write_chunks<'a>(
+        &'a self,
         batch_size: NonZeroUsize,
-        topic_metadata: &TopicMetadata,
-        messages_metadata: &MessagesMetadata,
+        topic_metadata: &'a TopicMetadata,
+        messages_metadata: &'a MessagesMetadata,
         messages: Vec<ConsumedMessage>,
-    ) -> WriteReport {
+    ) -> impl Iterator<Item = Vec<WriteFailure>> + 'a {
         let batch_size = batch_size.get();
-        let mut report = WriteReport::new(messages.len());
         let mut messages = messages.into_iter();
         let mut chunk = Chunk::with_capacity(&self.schema, batch_size.min(messages.len()));
 
-        while messages.len() != 0 {
+        from_fn(move || {
+            if messages.as_slice().is_empty() {
+                return None;
+            }
+
             chunk.clear();
-            report.extend(messages.by_ref().take(batch_size).filter_map(|message| {
-                chunk.push(message, topic_metadata, messages_metadata).err()
-            }));
+            let mut failures: Vec<_> = messages
+                .by_ref()
+                .take(batch_size)
+                .filter_map(|message| chunk.push(message, topic_metadata, messages_metadata).err())
+                .collect();
 
             if let Some(offsets) = chunk.offsets() {
-                let rejected = self.write_chunk(&chunk).unwrap_or_else(|error| {
-                    vec![WriteFailure {
+                match self.write_chunk(&chunk) {
+                    Ok(rejected) => failures.extend(rejected),
+                    Err(error) => failures.push(WriteFailure {
                         scope: FailureScope::Chunk {
                             messages: chunk.len(),
                             offsets,
                         },
                         error,
-                    }]
-                });
-                report.extend(rejected);
+                    }),
+                }
             }
-        }
 
-        report
+            Some(failures)
+        })
     }
 
     pub(super) fn close(self) -> rusqlite::Result<()> {
@@ -112,47 +119,43 @@ impl OpenDatabase {
     }
 }
 
-// The write path returns what it could not store instead of logging it, so only `consume`
-// needs the sink's identity, and it logs each call's report once.
 pub(super) struct WriteReport {
-    messages: usize,
-    failures: Vec<WriteFailure>,
+    received: usize,
+    failures: Option<FailedWrites>,
+}
+
+struct FailedWrites {
+    count: usize,
+    last_error: Error,
 }
 
 impl WriteReport {
     // Count the messages reported as successful by the write path.
     pub(super) fn written(&self) -> usize {
-        self.messages - self.failed()
-    }
-
-    pub(super) fn failures(&self) -> &[WriteFailure] {
-        &self.failures
+        self.received - self.failed()
     }
 
     pub(super) fn failed(&self) -> usize {
-        self.failures
-            .iter()
-            .map(|failure| failure.scope.messages())
-            .sum()
+        self.failures.as_ref().map_or(0, |failures| failures.count)
     }
 
-    pub(super) fn into_result(mut self) -> Result<(), Error> {
+    pub(super) fn into_result(self) -> Result<(), Error> {
         self.failures
-            .pop()
-            .map_or(Ok(()), |failure| Err(failure.error))
+            .map_or(Ok(()), |failures| Err(failures.last_error))
     }
 
-    fn new(messages: usize) -> Self {
+    pub(super) fn new(received: usize) -> Self {
         Self {
-            messages,
-            failures: Vec::new(),
+            received,
+            failures: None,
         }
     }
-}
 
-impl Extend<WriteFailure> for WriteReport {
-    fn extend<T: IntoIterator<Item = WriteFailure>>(&mut self, failures: T) {
-        self.failures.extend(failures);
+    pub(super) fn record_failure(&mut self, failure: WriteFailure) {
+        self.failures = Some(FailedWrites {
+            count: self.failed() + failure.scope.messages(),
+            last_error: failure.error,
+        });
     }
 }
 

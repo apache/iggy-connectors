@@ -20,9 +20,10 @@ use super::{init_error, sqlite_error};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Payload, TopicMetadata};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, ErrorCode};
+use sqlparser::dialect::SQLiteDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display};
-use std::str::FromStr;
 
 #[derive(Debug)]
 pub(super) struct TableSchema {
@@ -256,9 +257,6 @@ enum ColumnType {
 }
 
 #[derive(Debug)]
-struct UnknownColumnType;
-
-#[derive(Debug)]
 enum Column {
     Id,
     Offset,
@@ -340,8 +338,6 @@ impl Column {
 }
 
 impl ColumnType {
-    const ALL: [Self; 3] = [Self::Integer, Self::Text, Self::Blob];
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Integer => "INTEGER",
@@ -354,18 +350,6 @@ impl ColumnType {
 impl Display for ColumnType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-// SQLite compares declared types case-insensitively, so the narrowing does too.
-impl FromStr for ColumnType {
-    type Err = UnknownColumnType;
-
-    fn from_str(declared: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|column_type| declared.eq_ignore_ascii_case(column_type.as_str()))
-            .ok_or(UnknownColumnType)
     }
 }
 
@@ -388,15 +372,18 @@ struct TableColumn {
 enum WhenOmitted {
     StoresNull,
     /// A default, a generated value, or the row number of an `INTEGER PRIMARY KEY`.
-    StoresValue,
-    /// The column is NOT NULL without a default. This includes an `INTEGER PRIMARY KEY NOT NULL`,
-    /// although SQLite could number it.
+    UsesColumnDefinition,
+    /// The column is NOT NULL without a usable default. This includes
+    /// `INTEGER PRIMARY KEY NOT NULL`, although SQLite could number a rowid alias.
     RejectsRow,
 }
 
 impl TableColumn {
     fn ensure_type(&self, expected: ColumnDefinition, table_name: &str) -> Result<(), Error> {
-        if self.declared_type.parse().ok() == Some(expected.declared_type) {
+        if self
+            .declared_type
+            .eq_ignore_ascii_case(expected.declared_type.as_str())
+        {
             return Ok(());
         }
 
@@ -404,6 +391,22 @@ impl TableColumn {
             "SQLite table '{table_name}' column '{}' must be declared {}, found '{}'",
             expected.name, expected.declared_type, self.declared_type
         )))
+    }
+}
+
+enum ColumnDefault {
+    Absent,
+    NullConstant,
+    Expression,
+}
+
+impl From<Option<&str>> for ColumnDefault {
+    fn from(sql: Option<&str>) -> Self {
+        match sql {
+            None => Self::Absent,
+            Some(sql) if is_null_constant(sql) => Self::NullConstant,
+            Some(_) => Self::Expression,
+        }
     }
 }
 
@@ -416,22 +419,20 @@ fn read_table_columns(
 
     connection.pragma(Some("main"), "table_xinfo", table_name, |row| {
         let not_null: bool = row.get("notnull")?;
-        let default: Option<String> = row.get("dflt_value")?;
+        let default_sql: Option<String> = row.get("dflt_value")?;
+        let default = ColumnDefault::from(default_sql.as_deref());
         let primary_key = row.get::<_, i32>("pk")? != 0;
         // In an ordinary table, only generated columns are hidden.
         let generated = row.get::<_, i32>("hidden")? != 0;
 
-        let has_default_value = match default.as_deref() {
-            Some(sql) => !sql.eq_ignore_ascii_case("NULL"),
-            None => false,
-        };
-
-        let needs_explicit_value = not_null && !generated && !has_default_value;
-
-        let when_omitted = if needs_explicit_value {
+        let requires_explicit_value = not_null
+            && !generated
+            && matches!(default, ColumnDefault::Absent | ColumnDefault::NullConstant);
+        let has_default = !matches!(default, ColumnDefault::Absent);
+        let when_omitted = if requires_explicit_value {
             WhenOmitted::RejectsRow
-        } else if default.is_some() || generated || primary_key {
-            WhenOmitted::StoresValue
+        } else if has_default || generated || primary_key {
+            WhenOmitted::UsesColumnDefinition
         } else {
             WhenOmitted::StoresNull
         };
@@ -448,6 +449,41 @@ fn read_table_columns(
     })?;
 
     Ok(columns)
+}
+
+fn is_null_constant(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&SQLiteDialect {}, sql).tokenize() else {
+        return false;
+    };
+
+    // SQLite treats a BOM at the start of a token as whitespace.
+    let mut tokens = tokens.into_iter().filter(|token| match token {
+        Token::Whitespace(_) => false,
+        Token::Word(word) if word.quote_style.is_none() => {
+            !word.value.trim_start_matches('\u{feff}').is_empty()
+        }
+        _ => true,
+    });
+
+    let word = loop {
+        match tokens.next() {
+            Some(Token::Plus | Token::Minus) => {}
+            Some(Token::LParen) => {
+                let Some(Token::RParen) = tokens.next_back() else {
+                    return false;
+                };
+            }
+            Some(Token::Word(word)) => break word,
+            _ => return false,
+        }
+    };
+
+    word.quote_style.is_none()
+        && word
+            .value
+            .trim_start_matches('\u{feff}')
+            .eq_ignore_ascii_case("NULL")
+        && tokens.next().is_none()
 }
 
 fn checked_sqlite_integer(
@@ -486,6 +522,7 @@ fn utf8_text(payload: Payload, id: u128) -> Result<String, Error> {
     match payload {
         // A `String` is already valid UTF-8.
         Payload::Text(text) | Payload::Proto(text) => Ok(text),
+        Payload::Json(value) => simd_json::to_string(&value).map_err(|_| Error::InvalidJsonPayload),
         payload => String::from_utf8(payload.try_into_vec()?).map_err(|error| {
             Error::InvalidRecordValue(format!("Invalid UTF-8 payload for message {id}: {error}"))
         }),
@@ -497,19 +534,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn given_declared_type_in_any_case_when_parsing_should_find_the_column_type() {
-        for (declared, expected) in [
-            ("TEXT", ColumnType::Text),
-            ("text", ColumnType::Text),
-            ("Integer", ColumnType::Integer),
-            ("blob", ColumnType::Blob),
+    fn given_declared_type_when_validating_should_require_an_exact_type_ignoring_case() {
+        for (declared, expected, compatible) in [
+            ("TEXT", ColumnType::Text, true),
+            ("text", ColumnType::Text, true),
+            ("Integer", ColumnType::Integer, true),
+            ("blob", ColumnType::Blob, true),
+            ("VARCHAR", ColumnType::Text, false),
+            ("BIGINT", ColumnType::Integer, false),
+            ("BLOB", ColumnType::Text, false),
         ] {
-            assert_eq!(
-                declared.parse::<ColumnType>().ok(),
-                Some(expected),
-                "{declared}"
+            let column = TableColumn {
+                declared_type: declared.to_owned(),
+                when_omitted: WhenOmitted::StoresNull,
+            };
+            let result = column.ensure_type(
+                ColumnDefinition {
+                    name: "payload",
+                    declared_type: expected,
+                    not_null: false,
+                },
+                "messages",
             );
+            assert_eq!(result.is_ok(), compatible, "{declared} against {expected}");
         }
-        assert!("NUMERIC".parse::<ColumnType>().is_err());
     }
 }

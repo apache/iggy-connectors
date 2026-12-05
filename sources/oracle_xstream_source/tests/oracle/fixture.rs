@@ -91,6 +91,13 @@ impl OracleFixture {
         self.sql_in(&self.env.pdb, script);
     }
 
+    /// Runs the script in a DBA session of the CDB root, for statements that act on sessions of every container.
+    pub fn sql_root(&self, script: &str) {
+        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, script) {
+            panic!("SQL failed: {error}");
+        }
+    }
+
     /// Like `sql`, in another PDB. Use it for a PDB that `add_pdb` added.
     pub fn sql_in(&self, pdb: &str, script: &str) {
         let script = format!("ALTER SESSION SET CONTAINER = {pdb};\n{script}");

@@ -18,7 +18,7 @@
 //! Behavior of the source against a real outbound server: order of changes, DDL, and the acknowledgement protocol.
 
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
@@ -27,7 +27,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, settle};
+use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, row_id, settle};
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
     events
@@ -157,5 +157,94 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
         assert!(delivered.insert(Some(id)), "a change arrived twice");
     }
     assert_eq!(delivered.len(), 3);
+    source.close().await.expect("close");
+}
+
+/// The session of the connector is killed on the database side while the connector runs. The connector must attach
+/// again, deliver the next change once, and not deliver the acknowledged one again.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_killed_session_when_polling_should_attach_again_without_replaying_acknowledged_rows()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
+
+    let mut config = fixture.config(None, None);
+    config.reattach_backoff = Some("1s".to_owned());
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let mut state = None;
+    let first = collect(&source, &mut state, 1).await;
+    assert_eq!(first.len(), 1);
+    settle(&source, &mut state).await;
+
+    fixture.sql_root(&format!(
+        "BEGIN\n  FOR s IN (SELECT sid, serial# FROM v$xstream_outbound_server WHERE server_name = '{}') LOOP\n    EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial# || ''' IMMEDIATE';\n  END LOOP;\nEND;\n/\n",
+        fixture.server()
+    ));
+    fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
+
+    let (mut failures, mut rows) = (0, Vec::new());
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while rows.is_empty() && Instant::now() < deadline {
+        match source.poll().await {
+            Ok(batch) => {
+                rows.extend(
+                    batch
+                        .messages
+                        .iter()
+                        .map(|message| row_id(&message.payload)),
+                );
+                acknowledge(&source).await;
+            }
+            Err(_) => failures += 1,
+        }
+    }
+    assert!(
+        failures > 0,
+        "the connector did not notice the killed session"
+    );
+    assert_eq!(rows, [2]);
+    source.close().await.expect("close");
+}
+
+/// One transaction of 300,000 rows must arrive complete, in order and in bounded batches.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_transaction_of_300000_rows_when_polling_should_deliver_every_row_in_order() {
+    const ROWS: i64 = 300_000;
+    const BATCH_EVENTS: usize = 1000;
+    const DEADLINE: Duration = Duration::from_secs(1800);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&format!(
+        "BEGIN\n  FOR i IN 1..{ROWS} LOOP\n    INSERT INTO {} VALUES (i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n",
+        fixture.table("T")
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(Some(BATCH_EVENTS), None), None);
+    source.open().await.expect("open");
+    let (mut next, mut state) = (1, None);
+    let deadline = Instant::now() + DEADLINE;
+    while next <= ROWS && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.len() <= BATCH_EVENTS, "batch over the limit");
+        for message in &batch.messages {
+            assert_eq!(row_id(&message.payload), next, "row out of order or lost");
+            next += 1;
+        }
+        state = batch.state.or(state);
+        acknowledge(&source).await;
+    }
+    assert_eq!(next, ROWS + 1, "rows missing after {DEADLINE:?}");
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
 }

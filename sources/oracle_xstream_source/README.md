@@ -39,13 +39,18 @@ tables = ["APP.ORDERS"]
 
 ## Database setup
 
-Run as a DBA, once. The sketch below is the 19c form.
+Run as a DBA, once. [`scripts/oracle/xstream_setup_19c.sql`](scripts/oracle/xstream_setup_19c.sql) does steps 1 to 3 on a CDB and on a non-CDB. The database must already be in `ARCHIVELOG` mode.
+
+```bash
+sqlplus / as sysdba @scripts/oracle/xstream_setup_19c.sql c##xstrmadmin <password>
+```
+
+1. Turn on `ENABLE_GOLDENGATE_REPLICATION`, set `streams_pool_size` (300M is a start) and add minimal supplemental logging. Oracle requires `ENABLE_GOLDENGATE_REPLICATION` to be `TRUE` for the XStream APIs.
+2. Create the XStream administrator (`c##xstrmadmin` on a CDB) with a default tablespace and quota.
+3. Grant it the capture privilege: `DBMS_XSTREAM_AUTH.GRANT_ADMIN_PRIVILEGE(grantee => 'C##XSTRMADMIN', privilege_type => 'CAPTURE', grant_select_privileges => TRUE, container => 'ALL')`. This is the 19c form. Oracle 26ai Free rejects it with `ORA-26989`, and `GRANT XSTREAM_CAPTURE` replaces it there.
+4. As the administrator, with no long transaction open (`CREATE_OUTBOUND` waits for them), create the outbound server:
 
 ```sql
--- in the CDB root
-ALTER SYSTEM SET streams_pool_size = 300M;
-EXEC DBMS_XSTREAM_AUTH.GRANT_ADMIN_PRIVILEGE(grantee => 'C##XSTRMADMIN', privilege_type => 'CAPTURE', grant_select_privileges => TRUE, container => 'ALL');
--- as C##XSTRMADMIN, with no long transaction open: CREATE_OUTBOUND waits for them
 BEGIN
   DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => 'IGGY_XOUT', source_database => 'PDB1', schema_names => 'APP', include_ddl => TRUE);
 END;
@@ -55,6 +60,14 @@ END;
 The database must be in `ARCHIVELOG` mode, and the captured tables need supplemental logging (`ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` for full before images on updates). A schema rule is required for new tables to be captured: a table rule misses `CREATE TABLE` of new tables and stops following a renamed table.
 
 `include_ddl => TRUE` creates the DDL rule that the `ddl` messages below depend on. On the 19.3 database we tested, the rule also exists when the argument is left out, but set it anyway so that the setup does not depend on the default. To check, run `SELECT rule_type FROM dba_xstream_rules WHERE streams_name = 'IGGY_XOUT'`: both `DML` and `DDL` must appear.
+
+### Several PDBs
+
+One connector reads one PDB. For a CDB with several PDBs, create one outbound server per PDB (`source_database` names the PDB) and run one connector per outbound server. Each connector reports its own PDB in `source_database`.
+
+A new PDB needs a `USERS` tablespace. Without it the PDB opens restricted (`ORA-959`), because the common administrator cannot synchronize. [`scripts/oracle/create_second_pdb.sql`](scripts/oracle/create_second_pdb.sql) shows the steps.
+
+One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the first PDB it sees and stops at the first change of another one, with an error that names both.
 
 ## Delivery
 
@@ -112,6 +125,8 @@ A change from another database ends the stream with an error, also after a recon
 
 These are planned for later PRs.
 
+- The Oracle tests do not run in PR CI, because CI has no licensed Oracle database. Run them by hand before a release.
+- One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
 - The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
@@ -131,15 +146,28 @@ Measured on Oracle 19c Enterprise in Docker on the same host as the connector, w
 
 ## Tests
 
-CI has no Oracle database, so it runs only the unit tests. The `unsafe` OCI code in `src/oci/` is exercised only by the ignored tests below and by manual runs.
+`cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-`cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle. `tests/smoke.rs` runs against a real outbound server and is ignored by default:
+The tests in `tests/oracle/` run against a real database and are ignored by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A run also removes what an earlier killed run left. Do not run two suites against one database at the same time.
 
 ```bash
 ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
-ORACLE_XSTREAM_SERVER=IGGY_XOUT ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so \
-ORACLE_XSTREAM_EXPECT_ROWS=1 \
-cargo test -p iggy_connector_oracle_xstream_source --test smoke -- --ignored
+ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
+ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \
+cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored
 ```
 
-`tests/scenarios.rs` holds six more tests against a real database: a transaction split across batches, a restart in the middle of one, a large excluded transaction, an unsupported column, a saved position below the low position and national character columns. Each test needs an outbound server of its own and SQL run in another session while it waits. The SQL is in the doc comment of the test, and `SCENARIO_ROWS` and `SCENARIO_TABLE` give the row count and the kept table.
+- `ORACLE_XSTREAM_CONNECT`, `_USER`, `_PASSWORD`: the connection of the XStream administrator to the CDB root, as in the connector configuration.
+- `ORACLE_XSTREAM_LIBRARY`: the path of `libclntsh`.
+- `ORACLE_XSTREAM_PDB`: the PDB that holds the test schemas.
+- `ORACLE_XSTREAM_SQLPLUS`: the command that starts `sqlplus` for the DBA session. The password goes to it on standard input.
+- `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
+- `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
+
+A test whose variable is missing prints `skipped: set <name> ...` and passes, so a run with `--ignored` on a machine without Oracle ends green. Read the output for that line.
+
+[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
+
+**Apple silicon.** There is no macOS Instant Client for these tests, and the 19c image is x86_64 and runs under emulation, which is slow: the suite takes about 20 minutes and one test about 2.5 minutes, mostly in the creation and the removal of the outbound server. Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile) and run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
+
+The `unsafe` OCI code in `src/oci/` is exercised only by these tests and by manual runs.

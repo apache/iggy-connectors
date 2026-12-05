@@ -16,6 +16,7 @@ This page is a curated subset of the documentation. The canonical reference, inc
 - An outbound server that a DBA created. The connector never runs DDL.
 - Oracle Instant Client (Basic) on the host that runs the connectors runtime, and `libaio` on Linux.
 - `DIAG_SIGHANDLER_ENABLED=FALSE` in the client's `sqlnet.ora`. Without it, the first OCI call installs signal handlers for `SIGINT`, `SIGQUIT`, `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGFPE`, `SIGXCPU`, `SIGXFSZ` and `SIGSYS` in the runtime process.
+- `ENABLE_GOLDENGATE_REPLICATION` set to `TRUE` (Oracle requires it for the XStream APIs) and a `streams_pool_size` (300M is a start).
 - The database in `ARCHIVELOG` mode, and supplemental logging on the captured tables (`ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` for full before images on updates).
 - An outbound server created with `include_ddl => TRUE`, so that DDL rules exist next to the DML rules. On the 19.3 database we tested, they also exist when the argument is left out.
 - A schema rule on the outbound server if new tables must be captured. A table rule misses `CREATE TABLE` of new tables and stops following a renamed table.
@@ -137,6 +138,8 @@ Measured on Oracle 19c Enterprise in Docker on the same host as the connector, w
 
 These are planned for later PRs.
 
+- One connector reads one PDB. For several PDBs, create one outbound server and run one connector per PDB. One outbound server over two PDBs stops the connector at the first change of the second PDB, with an error that names both.
+- The Oracle tests do not run in PR CI, because CI has no licensed Oracle database.
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
 - The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.

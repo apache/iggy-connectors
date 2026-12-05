@@ -1,0 +1,54 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Helpers that every test uses to drive the source.
+
+use std::time::Duration;
+
+use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_sdk::source::SourceBatchResult;
+use iggy_connector_sdk::{ConnectorState, Source};
+use serde_json::Value;
+
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
+/// Polls in a row that return nothing, which show that the stream has no more records to read.
+const QUIET_POLLS: u32 = 2;
+
+pub async fn acknowledge(source: &OracleSource) {
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("acknowledgement");
+}
+
+/// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
+/// transaction. Polling until the stream is quiet makes the test independent of the row count.
+pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
+    let mut quiet = 0;
+    while quiet < QUIET_POLLS {
+        let batch = source.poll().await.expect("poll");
+        let nothing = batch.messages.is_empty() && batch.state.is_none();
+        quiet = if nothing { quiet + 1 } else { 0 };
+        *state = batch.state.or(state.take());
+        acknowledge(source).await;
+    }
+}
+
+pub fn row_id(payload: &[u8]) -> i64 {
+    let event: Value = serde_json::from_slice(payload).expect("json payload");
+    event["after"]["ID"].as_i64().expect("numeric ID column")
+}

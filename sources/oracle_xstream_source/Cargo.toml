@@ -55,6 +55,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 rmp-serde = { workspace = true }
+serial_test = { workspace = true }
 
 [lints]
 workspace = true

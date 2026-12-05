@@ -15,98 +15,54 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Behavior of the source against a real XStream outbound server that the smoke test does not cover. Every test is
-//! ignored by default: it needs a licensed Oracle database, Instant Client, an outbound server created for that test
-//! alone, and SQL run in another session while the test waits. The SQL and the settings each test needs are in its
-//! doc comment. Connection settings are the `ORACLE_XSTREAM_*` variables of the smoke test.
+//! Behavior of the source against a real XStream outbound server that the smoke test does not cover. The fixture
+//! writes the SQL that the manual scenarios of the README asked a person to run.
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::time::{Duration, Instant};
 
-use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
+use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
-use serde_json::{Value, json};
+use serde_json::Value;
+use serial_test::serial;
 
-const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
+use crate::env::OracleEnv;
+use crate::fixture::OracleFixture;
+use crate::support::{DEFAULT_DEADLINE, acknowledge, row_id, settle};
+
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
 const SPLIT_BATCH_EVENTS: usize = 100;
-/// Polls in a row that return nothing, which show that the stream has no more records to read.
-const QUIET_POLLS: u32 = 2;
+const LARGE_TRANSACTION_ROWS: usize = 350;
+const EXCLUDED_ROWS: usize = 20_000;
 /// A poll that only skips rows must end near its budget, never after the whole excluded transaction.
 const LONGEST_SKIPPING_POLL: Duration = Duration::from_secs(8);
 
-fn setting(name: &str) -> String {
-    env::var(name).unwrap_or_else(|_| panic!("set {name}, see the README"))
+fn insert_rows(table: &str, rows: usize) -> String {
+    format!(
+        "BEGIN\n  FOR i IN 1..{rows} LOOP\n    INSERT INTO {table} VALUES (i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n"
+    )
 }
 
-/// `SCENARIO_ROWS`: number of rows the SQL of the test writes.
-fn expected_rows() -> usize {
-    setting("SCENARIO_ROWS")
-        .parse()
-        .expect("SCENARIO_ROWS is a number")
-}
-
-fn config(max_batch_events: Option<usize>, tables: Option<&[&str]>) -> OracleSourceConfig {
-    let mut value = json!({
-        "connect_string": setting("ORACLE_XSTREAM_CONNECT"),
-        "username": setting("ORACLE_XSTREAM_USER"),
-        "password": setting("ORACLE_XSTREAM_PASSWORD"),
-        "outbound_server": setting("ORACLE_XSTREAM_SERVER"),
-        "oci_library_path": setting("ORACLE_XSTREAM_LIBRARY"),
-        "poll_interval": "50ms",
-        "poll_budget": "1s",
-    });
-    if let Some(max_batch_events) = max_batch_events {
-        value["max_batch_events"] = json!(max_batch_events);
-    }
-    if let Some(tables) = tables {
-        value["tables"] = json!(tables);
-    }
-    serde_json::from_value(value).expect("valid source configuration")
-}
-
-fn row_id(payload: &[u8]) -> i64 {
-    let event: Value = serde_json::from_slice(payload).expect("json payload");
-    event["after"]["ID"].as_i64().expect("numeric ID column")
-}
-
-async fn acknowledge(source: &OracleSource) {
-    source
-        .on_batch_result(SourceBatchResult::Ack)
-        .await
-        .expect("acknowledgement");
-}
-
-/// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
-/// transaction. Polling until the stream is quiet makes the test independent of the row count.
-async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
-    let mut quiet = 0;
-    while quiet < QUIET_POLLS {
-        let batch = source.poll().await.expect("poll");
-        let nothing = batch.messages.is_empty() && batch.state.is_none();
-        quiet = if nothing { quiet + 1 } else { 0 };
-        *state = batch.state.or(state.take());
-        acknowledge(source).await;
-    }
-}
-
-/// One transaction of `SCENARIO_ROWS` rows with a numeric `ID` column, for example 350 rows inserted by a PL/SQL
-/// loop and committed once, into a table the outbound server captures.
-///
-/// The transaction must arrive in order across several batches, each row once. After the last acknowledgement a
-/// restarted source must not deliver any of it again.
+/// One transaction of 350 rows arrives in order across several batches, each row once. After the last acknowledgement
+/// a restarted source must not deliver any of it again.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_row() {
-    let expected = expected_rows();
-    let mut source = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), LARGE_TRANSACTION_ROWS));
+
+    let config = || fixture.config(Some(SPLIT_BATCH_EVENTS), None);
+    let mut source = OracleSource::new(1, config(), None);
     source.open().await.expect("open");
     let (mut ids, mut rows, mut batches) = (HashSet::new(), Vec::new(), 0);
     let mut state = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while ids.len() < expected && Instant::now() < deadline {
+    while ids.len() < LARGE_TRANSACTION_ROWS && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
         batches += usize::from(!batch.messages.is_empty());
         for message in &batch.messages {
@@ -119,7 +75,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
         state = batch.state.or(state);
         acknowledge(&source).await;
     }
-    assert_eq!(ids.len(), expected);
+    assert_eq!(ids.len(), LARGE_TRANSACTION_ROWS);
     settle(&source, &mut state).await;
     assert!(batches > 1, "the transaction was not split across batches");
     assert!(
@@ -128,7 +84,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     );
     source.close().await.expect("close");
 
-    let mut restarted = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), state);
+    let mut restarted = OracleSource::new(1, config(), state);
     restarted.open().await.expect("reopen");
     let until = Instant::now() + NO_REPLAY_OBSERVATION;
     while Instant::now() < until {
@@ -144,16 +100,21 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     restarted.close().await.expect("close");
 }
 
-/// The same transaction as above. The test stops after its first batch and starts again from the saved state, which
-/// is before the open transaction.
-///
-/// Oracle replays the whole transaction. Every row must arrive, and a row delivered before the restart must come
-/// back with the same message id.
+/// The same transaction. The test stops after its first batch and starts again from the saved state, which is before
+/// the open transaction. Oracle replays the whole transaction. Every row must arrive, and a row delivered before the
+/// restart must come back with the same message id.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep_the_message_ids() {
-    let expected = expected_rows();
-    let mut source = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), LARGE_TRANSACTION_ROWS));
+
+    let config = || fixture.config(Some(SPLIT_BATCH_EVENTS), None);
+    let mut source = OracleSource::new(1, config(), None);
     source.open().await.expect("open");
     let mut first = Vec::new();
     let mut state = None;
@@ -169,18 +130,22 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
     assert!(!first.is_empty(), "no batch arrived");
     source.close().await.expect("close");
 
-    let mut restarted = OracleSource::new(1, config(Some(SPLIT_BATCH_EVENTS), None), state);
+    let mut restarted = OracleSource::new(1, config(), state);
     restarted.open().await.expect("reopen");
     let mut second: HashMap<i64, u128> = HashMap::new();
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while second.len() < expected && Instant::now() < deadline {
+    while second.len() < LARGE_TRANSACTION_ROWS && Instant::now() < deadline {
         let batch = restarted.poll().await.expect("poll");
         for message in &batch.messages {
             second.insert(row_id(&message.payload), message.id.expect("message id"));
         }
         acknowledge(&restarted).await;
     }
-    assert_eq!(second.len(), expected, "rows missing after the restart");
+    assert_eq!(
+        second.len(),
+        LARGE_TRANSACTION_ROWS,
+        "rows missing after the restart"
+    );
     for (row, id) in &first {
         assert_eq!(
             second.get(row),
@@ -189,19 +154,38 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
         );
     }
     let distinct: HashSet<&u128> = second.values().collect();
-    assert_eq!(distinct.len(), expected, "two rows share an id");
+    assert_eq!(
+        distinct.len(),
+        LARGE_TRANSACTION_ROWS,
+        "two rows share an id"
+    );
     restarted.close().await.expect("close");
 }
 
-/// Config: `tables = ["APP.KEPT"]`. SQL: insert about 20,000 rows into another table and one row into `APP.KEPT`,
-/// all in one transaction.
-///
+/// Config: `tables = ["KEPT"]`. One transaction writes 20,000 rows into another table and one row into the kept one.
 /// The kept row must arrive, and no poll may last much longer than its budget while the other rows are skipped.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_large_excluded_transaction_when_polling_should_stay_within_the_budget() {
-    let kept_table = setting("SCENARIO_TABLE");
-    let mut source = OracleSource::new(1, config(None, Some(&[kept_table.as_str()])), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("KEPT", "(ID NUMBER PRIMARY KEY)"),
+            ("OTHER", "(ID NUMBER PRIMARY KEY)"),
+        ],
+    );
+    fixture.sql(&format!(
+        "BEGIN\n  FOR i IN 1..{EXCLUDED_ROWS} LOOP\n    INSERT INTO {other} VALUES (i);\n  END LOOP;\n  INSERT INTO {kept} VALUES (1);\n  COMMIT;\nEND;\n/\n",
+        other = fixture.table("OTHER"),
+        kept = fixture.table("KEPT"),
+    ));
+
+    let kept_table = fixture.table("KEPT");
+    let mut source = OracleSource::new(1, fixture.config(None, Some(&[kept_table.as_str()])), None);
     source.open().await.expect("open");
     let mut longest = Duration::ZERO;
     let mut delivered = false;
@@ -218,14 +202,29 @@ async fn given_large_excluded_transaction_when_polling_should_stay_within_the_bu
     source.close().await.expect("close");
 }
 
-/// SQL: insert a row into a table with a CLOB column, then a row into a plain table, in separate transactions, with
-/// the plain row committed first.
-///
-/// The commit before the CLOB row must be delivered, then the source must stop with an error that names the column.
+/// A row with a CLOB column is committed after a plain row. The commit before the CLOB row must be delivered, then the
+/// source must stop with an error that names the column.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_then_stop() {
-    let mut source = OracleSource::new(1, config(None, None), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    fixture.sql(&format!(
+        "INSERT INTO {plain} VALUES (1);\nCOMMIT;\nINSERT INTO {clob} VALUES (1, 'text');\nCOMMIT;\n",
+        plain = fixture.table("PLAIN"),
+        clob = fixture.table("WITH_CLOB"),
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
     let (mut delivered, mut stop) = (0, None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
@@ -245,11 +244,10 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
     );
 }
 
-/// SQL: insert one row into a captured table.
-///
 /// A saved state that belongs to another database must stop the source with an error, before it delivers the row.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_state_of_another_database_when_polling_should_stop_without_delivering() {
     #[derive(serde::Serialize)]
     struct SavedState {
@@ -259,15 +257,24 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
         messages_produced: u64,
         source_database: Option<String>,
     }
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&format!(
+        "INSERT INTO {} VALUES (1);\nCOMMIT;\n",
+        fixture.table("T")
+    ));
+
     let saved = SavedState {
         version: 1,
-        server_name: setting("ORACLE_XSTREAM_SERVER"),
+        server_name: fixture.server().to_owned(),
         last_acked_position: None,
         messages_produced: 0,
         source_database: Some("NOT_THIS_DATABASE".to_owned()),
     };
     let state = ConnectorState::serialize(&saved, "Oracle source", 1).expect("serialize");
-    let mut source = OracleSource::new(1, config(None, None), Some(state));
+    let mut source = OracleSource::new(1, fixture.config(None, None), Some(state));
     source.open().await.expect("open");
     let (mut delivered, mut stop) = (0, None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
@@ -284,17 +291,23 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
     assert_eq!(delivered, 0, "a row of the wrong database was delivered");
 }
 
-/// SQL: insert one row and wait for it, then insert a second row.
-///
-/// With the state saved after the first row, a restart finds that position below the server's processed low
-/// position. It must fail unless `allow_position_reset` is set, and then it must attach.
+/// With the state saved after the first row, a restart finds that position below the server's processed low position.
+/// It must fail unless `allow_position_reset` is set, and then it must attach.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_saved_position_below_the_low_position_when_opening_should_need_allow_position_reset()
 {
-    let mut source = OracleSource::new(1, config(None, None), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
-    let (mut rows, mut first_state) = (0, None);
+    let (mut rows, mut first_state, mut second_inserted) = (0, None, false);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while rows < 2 && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
@@ -303,20 +316,24 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
             first_state = first_state.or(batch.state);
         }
         acknowledge(&source).await;
+        if rows == 1 && !second_inserted {
+            fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
+            second_inserted = true;
+        }
     }
     assert_eq!(rows, 2, "both rows must arrive");
     source.close().await.expect("close");
     let first_state = first_state.expect("state of the first batch");
 
     let saved = || Some(ConnectorState(first_state.0.clone()));
-    let mut refused = OracleSource::new(1, config(None, None), saved());
+    let mut refused = OracleSource::new(1, fixture.config(None, None), saved());
     let error = refused.open().await.expect_err("the position is gone");
     assert!(
         error.to_string().contains("allow_position_reset"),
         "{error}"
     );
 
-    let mut allowed_config = config(None, None);
+    let mut allowed_config = fixture.config(None, None);
     allowed_config.allow_position_reset = Some(true);
     let mut allowed = OracleSource::new(1, allowed_config, saved());
     allowed
@@ -326,15 +343,28 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     allowed.close().await.expect("close");
 }
 
-/// SQL: insert one row into a table with `NVARCHAR2`, `NCHAR` and `VARCHAR2` columns, for example
-/// `INSERT INTO app.names VALUES (1, UNISTR('h\00e9llo \2603 \65e5\672c'), UNISTR('\00e9\00e8\65e5'), UNISTR('na\00efve'))`,
-/// on a database whose national character set is AL16UTF16.
-///
-/// The text of the national columns must arrive as readable UTF-8, with `NCHAR` padded to its length.
+/// A row with `NVARCHAR2`, `NCHAR` and `VARCHAR2` columns, on a database whose national character set is AL16UTF16.
+/// The text of the national columns must arrive as readable UTF-8, with `NCHAR(6)` padded to six characters.
 #[tokio::test]
-#[ignore = "needs a licensed Oracle with an XStream outbound server, see the README"]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_national_character_columns_when_polling_should_deliver_readable_text() {
-    let mut source = OracleSource::new(1, config(None, None), None);
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[(
+            "NAMES",
+            "(ID NUMBER PRIMARY KEY, NV NVARCHAR2(20), NC NCHAR(6), V VARCHAR2(20))",
+        )],
+    );
+    fixture.sql(&format!(
+        "INSERT INTO {} VALUES (1, UNISTR('h\\00e9llo \\2603 \\65e5\\672c'), UNISTR('\\00e9\\00e8\\65e5'), UNISTR('na\\00efve'));\nCOMMIT;\n",
+        fixture.table("NAMES")
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
     let mut after = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
@@ -349,6 +379,6 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
     source.close().await.expect("close");
     let after = after.expect("the row never arrived");
     assert_eq!(after["NV"], "héllo ☃ 日本");
-    assert_eq!(after["NC"], "éè日     ");
+    assert_eq!(after["NC"], "éè日   ");
     assert_eq!(after["V"], "naïve");
 }

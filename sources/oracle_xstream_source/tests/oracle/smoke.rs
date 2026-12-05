@@ -1,0 +1,100 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_sdk::{ConnectorState, Source};
+use serde::Deserialize;
+use serial_test::serial;
+
+use crate::env::OracleEnv;
+use crate::fixture::OracleFixture;
+use crate::support::{DEFAULT_DEADLINE, acknowledge, settle};
+
+const RESTART_OBSERVATION: Duration = Duration::from_secs(20);
+const EXPECTED_CHANGES: usize = 5;
+
+#[derive(Deserialize)]
+struct Event {
+    table: String,
+    op: String,
+}
+
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_captured_changes_when_restarting_should_deliver_them_once() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1, 'one');\nINSERT INTO {table} VALUES (2, 'two');\nCOMMIT;\n\
+         INSERT INTO {table} VALUES (3, 'three');\nCOMMIT;\n\
+         UPDATE {table} SET V = UNISTR('\\00fc\\00f1\\00f6\\4e2d') WHERE ID = 1;\nCOMMIT;\n\
+         DELETE FROM {table} WHERE ID = 2;\nCOMMIT;\n"
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+    source
+        .open()
+        .await
+        .expect("open attaches to the outbound server");
+    let mut ids = HashSet::new();
+    let mut state: Option<ConnectorState> = None;
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while ids.len() < EXPECTED_CHANGES && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        for message in &batch.messages {
+            let event: Event = serde_json::from_slice(&message.payload).expect("JSON payload");
+            assert_eq!(event.table, table);
+            assert!(!event.op.is_empty());
+            assert!(
+                ids.insert(message.id.expect("message id")),
+                "duplicate id inside one run"
+            );
+        }
+        state = batch.state.or(state);
+        acknowledge(&source).await;
+    }
+    assert_eq!(
+        ids.len(),
+        EXPECTED_CHANGES,
+        "expected {EXPECTED_CHANGES} changes within {DEFAULT_DEADLINE:?}"
+    );
+    settle(&source, &mut state).await;
+    source.close().await.expect("close detaches");
+
+    let mut restarted = OracleSource::new(1, fixture.config(None, None), state);
+    restarted.open().await.expect("reopen with the saved state");
+    let observation = Instant::now() + RESTART_OBSERVATION;
+    while Instant::now() < observation {
+        let batch = restarted.poll().await.expect("poll after restart");
+        for message in &batch.messages {
+            assert!(
+                !ids.contains(&message.id.expect("message id")),
+                "an acknowledged change was delivered again: {}",
+                String::from_utf8_lossy(&message.payload)
+            );
+        }
+        acknowledge(&restarted).await;
+    }
+    restarted.close().await.expect("close");
+}

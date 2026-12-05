@@ -17,7 +17,7 @@
 
 //! Helpers that every test uses to drive the source.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
@@ -46,6 +46,27 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
         *state = batch.state.or(state.take());
         acknowledge(source).await;
     }
+}
+
+/// Polls until `count` messages arrived or the deadline passed. Every batch is acknowledged, and `state` keeps the last
+/// checkpoint.
+pub async fn collect(
+    source: &OracleSource,
+    state: &mut Option<ConnectorState>,
+    count: usize,
+) -> Vec<(u128, Value)> {
+    let mut events = Vec::with_capacity(count);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while events.len() < count && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        for message in &batch.messages {
+            let event = serde_json::from_slice(&message.payload).expect("json payload");
+            events.push((message.id.expect("message id"), event));
+        }
+        *state = batch.state.or(state.take());
+        acknowledge(source).await;
+    }
+    events
 }
 
 pub fn row_id(payload: &[u8]) -> i64 {

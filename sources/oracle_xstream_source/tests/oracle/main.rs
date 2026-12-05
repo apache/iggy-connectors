@@ -19,8 +19,10 @@
 //! a message when the `ORACLE_XSTREAM_*` settings of the README are missing. Each test creates its own schema and
 //! outbound server and removes them at the end.
 
+mod cases;
 mod env;
 mod fixture;
+mod multi_pdb;
 mod scenarios;
 mod smoke;
 mod sqlplus;

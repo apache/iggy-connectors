@@ -22,6 +22,7 @@ const USER: &str = "ORACLE_XSTREAM_USER";
 const PASSWORD: &str = "ORACLE_XSTREAM_PASSWORD";
 const LIBRARY: &str = "ORACLE_XSTREAM_LIBRARY";
 const PDB: &str = "ORACLE_XSTREAM_PDB";
+const SECOND_PDB: &str = "ORACLE_XSTREAM_PDB2";
 const SQLPLUS: &str = "ORACLE_XSTREAM_SQLPLUS";
 const ADMIN_CONNECT: &str = "ORACLE_XSTREAM_ADMIN_CONNECT";
 const DEFAULT_ADMIN_CONNECT: &str = "/ as sysdba";
@@ -37,6 +38,7 @@ pub struct OracleEnv {
     pub user: String,
     pub password: String,
     pub library: String,
+    pub second_pdb: Option<String>,
 }
 
 impl OracleEnv {
@@ -51,6 +53,18 @@ impl OracleEnv {
         }
     }
 
+    /// The settings for a test of two PDBs: one for the PDB of `ORACLE_XSTREAM_PDB` and one for `ORACLE_XSTREAM_PDB2`.
+    pub fn require_two_pdbs() -> Option<(Self, Self)> {
+        let first = Self::require()?;
+        let Some(second_pdb) = first.second_pdb.clone() else {
+            eprintln!("skipped: set {SECOND_PDB} to run the tests of two PDBs, see the README");
+            return None;
+        };
+        let mut second = Self::require()?;
+        second.pdb = second_pdb;
+        Some((first, second))
+    }
+
     fn read() -> Result<Self, &'static str> {
         let setting = |name: &'static str| std::env::var(name).map_err(|_| name);
         Ok(Self {
@@ -62,6 +76,7 @@ impl OracleEnv {
             user: setting(USER)?,
             password: setting(PASSWORD)?,
             library: setting(LIBRARY)?,
+            second_pdb: std::env::var(SECOND_PDB).ok(),
         })
     }
 }

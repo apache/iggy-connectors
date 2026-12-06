@@ -6,6 +6,17 @@ The Oracle Source connector streams committed row changes (`INSERT`, `UPDATE`, `
 
 Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
+## Support and verification
+
+XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
+
+- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The run log, with the exact image digest, is attached to the pull request that added the suite (#130).
+- **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
+- **Not measured:** this project publishes no performance figures for the connector.
+- **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
+
+Before you use the connector for an application, test it against your own licensed Oracle with your own tables, row sizes, transaction sizes and failure cases. Run the suite in `tests/oracle` against your database first: it needs no manual SQL.
+
 ## Requirements
 
 - An outbound server created by a DBA (see [Database setup](#database-setup)). The connector never runs DDL.
@@ -125,7 +136,7 @@ A change from another database ends the stream with an error, also after a recon
 
 These are planned for later PRs.
 
-- The Oracle tests do not run in PR CI, because CI has no licensed Oracle database. The `Oracle nightly` workflow runs them every night against the 19c Enterprise image. It needs the repository secrets `ORACLE_REGISTRY_USER` and `ORACLE_REGISTRY_PASSWORD` of an account that accepted the image terms on container-registry.oracle.com.
+- The Oracle tests do not run in PR CI, because the project has no Oracle licence. See [Support and verification](#support-and-verification).
 - One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
@@ -137,11 +148,11 @@ These are planned for later PRs.
 
 ## Performance
 
-Measured on Oracle 19c Enterprise in Docker on the same host as the connector, with small rows of about 10 columns. Your numbers will differ.
+This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message is a few seconds, 3.6 to 4.7 seconds in the measurement. Oracle's capture process sets it. The connector returns the batch about a millisecond after it reads the commit.
-- A poll with no changes lasts about 2 seconds, the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
-- The connector itself handled about 170,000 rows per second in batches of 1000 rows, so Oracle's capture speed is the limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
+- The time from a commit to the message depends on Oracle's capture process. The connector returns the batch right after it reads the commit.
+- A poll with no changes lasts as long as the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
+- Oracle's capture speed, not the connector, is the usual limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
 
 ## Tests
@@ -166,7 +177,15 @@ Run with one test thread: the tests share one database, and the runtime test can
 - `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
 
-A test whose variable is missing prints `skipped: set <name> ...` and passes, so a run with `--ignored` on a machine without Oracle ends green. Read the output for that line.
+A test whose variable is missing prints `skipped: set <name> ...` and passes, so a run with `--ignored` on a machine without Oracle ends green. Read the output for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing.
+
+**Running the suite in GitHub Actions.** The workflow [`oracle-xstream-suite.yml`](../../.github/workflows/oracle-xstream-suite.yml) starts the 19c Enterprise image, creates the XStream administrator and the second PDB, installs the Instant Client, builds the runtime and the plugin, and runs the suite. It has no schedule and starts only by hand. To turn it on, an owner of a licensed Oracle setup does this:
+
+1. Accept the terms of the `database/enterprise` image on container-registry.oracle.com with an Oracle account.
+2. Add the repository secrets `ORACLE_REGISTRY_USER` and `ORACLE_REGISTRY_PASSWORD` for that account.
+3. Run the workflow from the Actions tab. Add a `schedule` trigger to run it regularly.
+
+The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
 

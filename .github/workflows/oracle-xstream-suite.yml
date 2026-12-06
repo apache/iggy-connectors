@@ -17,22 +17,29 @@
 
 # Runs the ignored Oracle XStream source tests against a licensed Oracle 19c
 # Enterprise container. PR CI has no Oracle database, so only this workflow
-# exercises the OCI code and the connector through the runtime. The image
-# needs a login to container-registry.oracle.com (see the README of the source)
-# and the XStream APIs need an Oracle GoldenGate licence.
+# exercises the OCI code and the connector through the runtime.
+#
+# This workflow runs only when someone starts it by hand. It has no schedule,
+# because the project holds no Oracle licence and no registry account. A fork
+# or an organisation that holds them can turn it on:
+#   1. Accept the terms of the database/enterprise image on
+#      container-registry.oracle.com with an Oracle account.
+#   2. Add the repository secrets ORACLE_REGISTRY_USER and
+#      ORACLE_REGISTRY_PASSWORD for that account.
+#   3. Run the workflow from the Actions tab, or add a `schedule` trigger.
+# The XStream APIs need an Oracle GoldenGate licence. See "Support and
+# verification" in the README of the source.
 
-name: Oracle nightly
+name: Oracle XStream suite
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: oracle-nightly
+  group: oracle-xstream-suite
   cancel-in-progress: false
 
 env:
@@ -135,7 +142,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: oracle-nightly-test-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: oracle-xstream-test-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: test_logs/
           if-no-files-found: ignore
           retention-days: 7

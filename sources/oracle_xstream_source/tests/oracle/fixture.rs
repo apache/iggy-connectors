@@ -130,6 +130,19 @@ impl OracleFixture {
         serde_json::from_value(value).expect("valid source configuration")
     }
 
+    /// The connection settings of the plugin as `(field, value)` pairs, for a runtime that reads them from the
+    /// environment. `tables` limits the captured tables.
+    pub fn plugin_settings(&self, tables: &[&str]) -> Vec<(&'static str, String)> {
+        vec![
+            ("CONNECT_STRING", self.env.connect_string.clone()),
+            ("USERNAME", self.env.user.clone()),
+            ("PASSWORD", self.env.password.clone()),
+            ("OUTBOUND_SERVER", self.name.clone()),
+            ("OCI_LIBRARY_PATH", self.env.library.clone()),
+            ("TABLES", format!("[{}]", tables.join(","))),
+        ]
+    }
+
     /// Makes the outbound server read the same schema in a second PDB, with the same tables. This is the DBA step that
     /// the README gives for one connector over several PDBs.
     pub fn add_pdb(&mut self, pdb: &str, tables: &[(&str, &str)]) {

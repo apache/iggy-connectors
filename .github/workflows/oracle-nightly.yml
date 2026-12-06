@@ -1,0 +1,148 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Runs the ignored Oracle XStream source tests against a licensed Oracle 19c
+# Enterprise container. PR CI has no Oracle database, so only this workflow
+# exercises the OCI code and the connector through the runtime. The image
+# needs a login to container-registry.oracle.com (see the README of the source)
+# and the XStream APIs need an Oracle GoldenGate licence.
+
+name: Oracle nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-nightly
+  cancel-in-progress: false
+
+env:
+  ORACLE_DIR: sources/oracle_xstream_source/scripts/oracle
+  ORACLE_CONTAINER: iggy-oracle-19c
+  ORACLE_PORT: "15211"
+  XSTREAM_ADMIN: c##xstrmadmin
+  FIRST_PDB: ORCLPDB1
+  SECOND_PDB: ORCLPDB2
+  INSTANT_CLIENT_URL: https://download.oracle.com/otn_software/linux/instantclient/1933000/instantclient-basic-linux.x64-19.33.0.0.0dbru.zip
+  INSTANT_CLIENT_SHA256: a2fc1f32b776c1b574c231727d067cca522259c5d8854afdc41caf3ea8f7ef0d
+  INSTANT_CLIENT_DIR: instantclient_19_33
+  DATABASE_READY_ATTEMPTS: "120"
+  DATABASE_READY_INTERVAL_SECONDS: "15"
+
+jobs:
+  oracle:
+    name: Oracle 19c XStream suite
+    if: github.repository == 'apache/iggy-connectors'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/utils/setup-rust
+        with:
+          free-disk-space: "true"
+
+      - name: Install the Oracle client
+        run: |
+          set -euo pipefail
+          scripts/ci/apt-install.sh libaio1t64
+          client_root="$RUNNER_TEMP/oracle-client"
+          mkdir "$client_root"
+          curl --fail --silent --show-error --location --output "$client_root/client.zip" "$INSTANT_CLIENT_URL"
+          echo "$INSTANT_CLIENT_SHA256  $client_root/client.zip" | sha256sum --check -
+          unzip -q "$client_root/client.zip" -d "$client_root"
+          echo "ORACLE_CLIENT_LIBRARY_DIR=$client_root/$INSTANT_CLIENT_DIR" >> "$GITHUB_ENV"
+
+      - name: Start Oracle 19c
+        env:
+          REGISTRY_USER: ${{ secrets.ORACLE_REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.ORACLE_REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_PASSWORD" | docker login container-registry.oracle.com --username "$REGISTRY_USER" --password-stdin
+
+          sys_password=$(openssl rand -hex 16)
+          admin_password=$(openssl rand -hex 16)
+          echo "::add-mask::$sys_password"
+          echo "::add-mask::$admin_password"
+          echo "ORACLE_PWD=$sys_password" >> "$GITHUB_ENV"
+          echo "XSTREAM_ADMIN_PASSWORD=$admin_password" >> "$GITHUB_ENV"
+
+          ORACLE_PWD="$sys_password" docker compose --file "$ORACLE_DIR/docker-compose.yml" up --detach
+
+          for attempt in $(seq 1 "$DATABASE_READY_ATTEMPTS"); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$ORACLE_CONTAINER")
+            if [ "$status" = healthy ]; then
+              exit 0
+            fi
+            sleep "$DATABASE_READY_INTERVAL_SECONDS"
+          done
+          docker logs --tail 100 "$ORACLE_CONTAINER"
+          echo "Oracle did not become healthy" >&2
+          exit 1
+
+      - name: Create the XStream administrator and the second PDB
+        run: |
+          set -euo pipefail
+          docker cp "$ORACLE_DIR/xstream_setup_19c.sql" "$ORACLE_CONTAINER:/tmp/xstream_setup_19c.sql"
+          docker cp "$ORACLE_DIR/create_second_pdb.sql" "$ORACLE_CONTAINER:/tmp/create_second_pdb.sql"
+          docker exec "$ORACLE_CONTAINER" sqlplus -S / as sysdba @/tmp/xstream_setup_19c.sql "$XSTREAM_ADMIN" "$XSTREAM_ADMIN_PASSWORD"
+          docker exec "$ORACLE_CONTAINER" sqlplus -S / as sysdba @/tmp/create_second_pdb.sql "$SECOND_PDB" "$XSTREAM_ADMIN_PASSWORD"
+
+      - name: Build test server
+        run: ./scripts/build-test-server.sh
+
+      # The runtime test loads the plugin from target/debug, and a test build does not put it there.
+      - name: Build runtime and plugin
+        run: cargo build --locked -p iggy-connectors -p iggy_connector_oracle_xstream_source
+
+      # One thread: the tests share one database and the runtime test cannot take the #[serial] lock of the others.
+      - name: Run the Oracle suite
+        env:
+          ORACLE_XSTREAM_CONNECT: localhost:${{ env.ORACLE_PORT }}/ORCLCDB
+          ORACLE_XSTREAM_USER: ${{ env.XSTREAM_ADMIN }}
+          ORACLE_XSTREAM_PASSWORD: ${{ env.XSTREAM_ADMIN_PASSWORD }}
+          ORACLE_XSTREAM_LIBRARY: ${{ env.ORACLE_CLIENT_LIBRARY_DIR }}/libclntsh.so
+          ORACLE_XSTREAM_PDB: ${{ env.FIRST_PDB }}
+          ORACLE_XSTREAM_PDB2: ${{ env.SECOND_PDB }}
+          ORACLE_XSTREAM_SQLPLUS: docker exec -i ${{ env.ORACLE_CONTAINER }} sqlplus
+          LD_LIBRARY_PATH: ${{ env.ORACLE_CLIENT_LIBRARY_DIR }}
+        run: cargo test --locked -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: oracle-nightly-test-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test_logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove the container
+        if: always()
+        run: docker compose --file "$ORACLE_DIR/docker-compose.yml" down --volumes
+        env:
+          # Compose refuses to read the file without it, also when the start step failed before setting it.
+          ORACLE_PWD: unused

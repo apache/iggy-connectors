@@ -23,7 +23,10 @@ mod cases;
 mod env;
 mod fixture;
 mod multi_pdb;
+mod runtime;
 mod scenarios;
 mod smoke;
 mod sqlplus;
 mod support;
+
+integration::install_log_capture!();

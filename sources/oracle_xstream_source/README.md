@@ -125,7 +125,7 @@ A change from another database ends the stream with an error, also after a recon
 
 These are planned for later PRs.
 
-- The Oracle tests do not run in PR CI, because CI has no licensed Oracle database. Run them by hand before a release.
+- The Oracle tests do not run in PR CI, because CI has no licensed Oracle database. The `Oracle nightly` workflow runs them every night against the 19c Enterprise image. It needs the repository secrets `ORACLE_REGISTRY_USER` and `ORACLE_REGISTRY_PASSWORD` of an account that accepted the image terms on container-registry.oracle.com.
 - One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
@@ -154,8 +154,10 @@ The tests in `tests/oracle/` run against a real database and are ignored by defa
 ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
 ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \
-cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored
+cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1
 ```
+
+Run with one test thread: the tests share one database, and the runtime test cannot take the lock that the other tests use to run one at a time.
 
 - `ORACLE_XSTREAM_CONNECT`, `_USER`, `_PASSWORD`: the connection of the XStream administrator to the CDB root, as in the connector configuration.
 - `ORACLE_XSTREAM_LIBRARY`: the path of `libclntsh`.
@@ -169,5 +171,7 @@ A test whose variable is missing prints `skipped: set <name> ...` and passes, so
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
 
 **Apple silicon.** There is no macOS Instant Client for these tests, and the 19c image is x86_64 and runs under emulation, which is slow: the suite takes about 20 minutes and one test about 2.5 minutes, mostly in the creation and the removal of the outbound server. Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile) and run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
+
+The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. In a Linux container, `iggy-server` needs `libhwloc` and `libudev`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`.
 
 The `unsafe` OCI code in `src/oci/` is exercised only by these tests and by manual runs.

@@ -53,14 +53,6 @@ impl Compression {
         }
     }
 
-    pub(crate) fn content_encoding(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::Gzip => Some("gzip"),
-            Self::Zstd => Some("zstd"),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn decode(self, data: &[u8]) -> Vec<u8> {
         match self {

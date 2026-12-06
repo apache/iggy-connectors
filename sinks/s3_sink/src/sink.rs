@@ -18,9 +18,8 @@
 use crate::buffer::FileBuffer;
 use crate::formatter;
 use crate::path::{PathContext, render_s3_key};
-use crate::{BufferKey, Compression, S3Sink};
+use crate::{BufferKey, S3Sink};
 use async_trait::async_trait;
-use http::{HeaderMap, HeaderValue, header::CONTENT_ENCODING};
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_backoff};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
 use s3::error::S3Error;
@@ -335,7 +334,7 @@ impl S3Sink {
         // Compress once, outside the buffer lock, so every retry sends the same encoded bytes.
         let result = async {
             let data = self.config.compression.encode(payload.data)?;
-            self.upload_with_retry(bucket, &payload.s3_key, &data, self.config.compression)
+            self.upload_with_retry(bucket, &payload.s3_key, &data)
                 .await?;
             Ok(data.len())
         }
@@ -392,7 +391,7 @@ impl S3Sink {
             "offset_range: {first_offset}-{last_offset}\nmessage_count: {msg_count}\nerror: {error}\n"
         );
         if let Err(e) = self
-            .upload_with_retry(bucket, &marker_key, body.as_bytes(), Compression::None)
+            .upload_with_retry(bucket, &marker_key, body.as_bytes())
             .await
         {
             warn!(
@@ -407,21 +406,14 @@ impl S3Sink {
         bucket: &s3::Bucket,
         s3_key: &str,
         data: &[u8],
-        compression: Compression,
     ) -> Result<(), Error> {
         let resolved = self.resolved();
         let max_attempts = resolved.max_attempts;
         let base_delay = resolved.retry_delay;
         let mut attempt = 0u32;
-        let headers = compression.content_encoding().map(|encoding| {
-            HeaderMap::from_iter([(CONTENT_ENCODING, HeaderValue::from_static(encoding))])
-        });
 
         loop {
-            match bucket
-                .put_object_with_headers(s3_key, data, headers.clone())
-                .await
-            {
+            match bucket.put_object(s3_key, data).await {
                 Ok(response) => {
                     let status = response.status_code();
                     if (200..300).contains(&status) {
@@ -476,8 +468,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        DEFAULT_MAX_FILE_SIZE, DEFAULT_OUTPUT_FORMAT, DEFAULT_PATH_TEMPLATE, FileRotation, S3Sink,
-        S3SinkConfig,
+        Compression, DEFAULT_MAX_FILE_SIZE, DEFAULT_OUTPUT_FORMAT, DEFAULT_PATH_TEMPLATE,
+        FileRotation, S3Sink, S3SinkConfig,
     };
 
     const TEST_UPLOAD_ID: &str = "test-upload-id";
@@ -552,10 +544,10 @@ mod tests {
     fn given_compression_when_rotating_and_closing_should_upload_complete_encoded_files() {
         let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
         runtime.block_on(async {
-            for (compression, suffix, encoding) in [
-                (Compression::None, "", None),
-                (Compression::Gzip, ".gz", Some("gzip")),
-                (Compression::Zstd, ".zst", Some("zstd")),
+            for (compression, suffix) in [
+                (Compression::None, ""),
+                (Compression::Gzip, ".gz"),
+                (Compression::Zstd, ".zst"),
             ] {
                 for (format, extension, expected) in [
                     (
@@ -620,11 +612,13 @@ mod tests {
                     );
                     sink.close().await.unwrap();
                     let requests = server.received_requests().await.unwrap();
-                    let (uploads, others): (Vec<_>, Vec<_>) =
-                        requests.iter().partition(|request| request.method == "PUT");
-                    for request in others {
-                        assert!(!request.headers.contains_key(CONTENT_ENCODING));
+                    for request in &requests {
+                        assert!(!request.headers.contains_key("content-encoding"));
                     }
+                    let uploads: Vec<_> = requests
+                        .iter()
+                        .filter(|request| request.method == "PUT")
+                        .collect();
                     assert_eq!(uploads.len(), 2);
                     for (index, request) in uploads.iter().enumerate() {
                         let (start, end) = if index == 0 { (0, 1) } else { (2, 2) };
@@ -637,13 +631,6 @@ mod tests {
                         assert_eq!(
                             request.url.path(),
                             format!("/test-bucket/data/events/messages/{object}")
-                        );
-                        assert_eq!(
-                            request
-                                .headers
-                                .get(CONTENT_ENCODING)
-                                .map(|value| value.to_str().unwrap()),
-                            encoding
                         );
                         assert_eq!(request.headers["content-type"], "application/octet-stream");
                         assert_eq!(content_length, request.body.len());
@@ -661,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn given_compressed_upload_when_retrying_should_reuse_body_key_and_encoding() {
+    fn given_compressed_upload_when_retrying_should_reuse_body_and_key() {
         let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
         runtime.block_on(async {
             for compression in [Compression::Gzip, Compression::Zstd] {
@@ -711,10 +698,6 @@ mod tests {
                 assert_eq!(uploads[0].body, uploads[1].body);
                 assert_eq!(uploads[0].url.path(), uploads[1].url.path());
                 for request in uploads {
-                    assert_eq!(
-                        request.headers[CONTENT_ENCODING],
-                        compression.content_encoding().unwrap()
-                    );
                     assert_eq!(compression.decode(&request.body), b"{\"value\":0}");
                 }
                 let state = sink.state.lock().await;
@@ -725,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn given_compressed_upload_when_failing_should_write_unencoded_loss_marker() {
+    fn given_compressed_upload_when_failing_should_write_plain_text_loss_marker() {
         let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
         runtime.block_on(async {
             for compression in [Compression::Gzip, Compression::Zstd] {
@@ -773,14 +756,9 @@ mod tests {
                     .collect();
                 assert_eq!(uploads.len(), 2);
                 assert_eq!(
-                    uploads[0].headers[CONTENT_ENCODING],
-                    compression.content_encoding().unwrap()
-                );
-                assert_eq!(
                     uploads[1].url.path(),
                     format!("{}.lost", uploads[0].url.path())
                 );
-                assert!(!uploads[1].headers.contains_key(CONTENT_ENCODING));
                 let marker = std::str::from_utf8(&uploads[1].body).unwrap();
                 assert!(marker.starts_with("offset_range: 0-0\nmessage_count: 1\nerror:"));
                 let state = sink.state.lock().await;
@@ -1210,7 +1188,7 @@ mod tests {
                     .expect("Sink should initialize before uploading");
                 let bucket = sink.bucket.as_ref().expect("S3 client should be available");
                 let result = sink
-                    .upload_with_retry(bucket, "data/message.bin", b"payload", Compression::None)
+                    .upload_with_retry(bucket, "data/message.bin", b"payload")
                     .await;
                 if matches!(status, 403 | 404) {
                     assert!(
@@ -1314,7 +1292,7 @@ mod tests {
             sink.validate_and_parse_config()
                 .expect("Valid configuration");
             let error = sink
-                .upload_with_retry(&bucket, "message.bin", b"payload", Compression::None)
+                .upload_with_retry(&bucket, "message.bin", b"payload")
                 .await
                 .expect_err("The only upload must fail");
             assert!(

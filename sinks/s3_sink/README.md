@@ -91,18 +91,18 @@ The setting applies to JSON Lines, JSON Array, and Raw output, including partial
 Values are lowercase; unsupported values prevent the connector from opening.
 Omitting the setting or using `none` preserves uncompressed output and its existing object keys.
 
-| Compression | Object extensions | `Content-Encoding` |
-| ----------- | ----------------- | ------------------ |
-| `none` | `.jsonl`, `.json`, `.bin` | Not set |
-| `gzip` | `.jsonl.gz`, `.json.gz`, `.bin.gz` | `gzip` |
-| `zstd` | `.jsonl.zst`, `.json.zst`, `.bin.zst` | `zstd` |
+| Compression | Object extensions |
+| ----------- | ----------------- |
+| `none` | `.jsonl`, `.json`, `.bin` |
+| `gzip` | `.jsonl.gz`, `.json.gz`, `.bin.gz` |
+| `zstd` | `.jsonl.zst`, `.json.zst`, `.bin.zst` |
 
+The extension names the codec. The sink sets no `Content-Encoding` header, so HTTP clients download the compressed bytes unchanged.
 Rotation thresholds still count uncompressed formatted record bytes or messages.
 Compression uses the libraries' default levels, runs once per file, and reuses the same compressed bytes on retries.
 zstd frames include a content checksum and the decompressed size.
 Small or incompressible files can grow. Readers must support the selected codec.
-HTTP clients that automatically decode `Content-Encoding` can return decompressed bytes.
-Loss markers remain uncompressed text without `Content-Encoding`, even though their keys follow the data object's suffix,
+Loss markers remain uncompressed text, even though their keys follow the data object's suffix,
 for example `.jsonl.gz.lost`.
 
 Compression runs inside the `consume` or `close` call that flushes the file and temporarily holds both the finalized and encoded bytes.
@@ -124,7 +124,7 @@ can create additional objects.
 **Note:** `{timestamp}`, `{date}`, and `{hour}` are all derived from the first message timestamp in each buffer. They are deterministic across retries within the same process. However, a process restart resets in-memory buffers, so batch boundaries (and therefore timestamps in the key) may differ after recovery.
 
 Stream/topic substitutions keep ASCII letters, digits, `.`, `_` and `-`, replacing other characters with `_`. Ensure names remain distinct after sanitization and keep stream/topic separation in the template. Different inputs can otherwise overwrite the same object key.
-The filename includes partition ID (at least five digits) and first/last offsets (twenty digits each), with `.jsonl`, `.json` or `.bin` extension. Bucket versioning can retain overwritten versions; offset naming is not a global deduplication guarantee.
+The filename includes partition ID (at least five digits) and first/last offsets (twenty digits each), with `.jsonl`, `.json` or `.bin` extension, followed by `.gz` or `.zst` when compression is set. Bucket versioning can retain overwritten versions; offset naming is not a global deduplication guarantee.
 
 ### Credentials
 

@@ -258,10 +258,10 @@ async fn assert_compressed_jsonl(
     fixture: &impl S3SinkOps,
     compression: Compression,
 ) {
-    let (encoding, suffix) = match compression {
-        Compression::None => (None, ".jsonl"),
-        Compression::Gzip => (Some("gzip"), ".jsonl.gz"),
-        Compression::Zstd => (Some("zstd"), ".jsonl.zst"),
+    let suffix = match compression {
+        Compression::None => ".jsonl",
+        Compression::Gzip => ".jsonl.gz",
+        Compression::Zstd => ".jsonl.zst",
     };
     let client = harness.root_client().await.unwrap();
     let expected = create_test_messages(10);
@@ -298,34 +298,13 @@ async fn assert_compressed_jsonl(
         "Message-count rotation should produce two files"
     );
 
-    // Read encoded bytes even if another dependency enables automatic HTTP decompression.
-    let http_client = Client::builder()
-        .no_gzip()
-        .no_zstd()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .unwrap();
     let mut records = Vec::new();
     for key in keys {
         assert!(key.ends_with(suffix), "Unexpected object extension: {key}");
-        let url = fixture
-            .bucket()
-            .presign_get(&key, 60, None)
+        let data = fixture
+            .get_object(&key)
             .await
-            .expect("Sign object download");
-        let response = http_client
-            .get(url)
-            .send()
-            .await
-            .expect("Download compressed object");
-        assert_eq!(response.status(), 200);
-        let content_encoding = response
-            .headers()
-            .get("content-encoding")
-            .map(|value| value.to_str().unwrap().to_owned());
-        assert_eq!(content_encoding.as_deref(), encoding);
-        let data = response.bytes().await.unwrap();
+            .expect("Get compressed object");
         let decoded = decode(compression, &data);
         let content = std::str::from_utf8(&decoded).unwrap();
         let lines: Vec<_> = content.lines().collect();

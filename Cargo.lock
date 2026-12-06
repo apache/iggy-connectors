@@ -6092,7 +6092,6 @@ dependencies = [
  "dashmap",
  "dtor 1.0.7",
  "flate2",
- "http",
  "humantime",
  "iggy",
  "iggy_common",

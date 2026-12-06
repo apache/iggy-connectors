@@ -69,19 +69,19 @@ Each stream/topic/partition has its own buffer, retained across polls. Rotation 
 
 Path templates support `{stream}`, `{topic}`, `{partition}`, `{date}`, `{hour}`, and `{timestamp}`. The time-based variables derive from the first message timestamp in each buffer: date/hour use UTC, and `{timestamp}` is epoch milliseconds. File names embed the partition (zero-padded to 5 digits, to prevent cross-partition collisions) and the offset range (zero-padded to 20 digits), e.g. `application_logs/api_requests/2026-03-16/14/00000-00000000000000000000-00000000000000000999.jsonl` before adding the configured prefix.
 
-Stream/topic substitutions preserve ASCII letters, digits, `.`, `_` and `-`, replacing other characters with `_`. Distinct names can therefore produce the same key. Keep stream/topic separation in the template, use names that remain distinct after replacement, and avoid sharing the same output paths across independent producers. A repeated object key overwrites the current object, subject to bucket versioning. The offset range alone does not provide global deduplication. Extensions are `.jsonl`, `.json` and `.bin` for the three formats.
+Stream/topic substitutions preserve ASCII letters, digits, `.`, `_` and `-`, replacing other characters with `_`. Distinct names can therefore produce the same key. Keep stream/topic separation in the template, use names that remain distinct after replacement, and avoid sharing the same output paths across independent producers. A repeated object key overwrites the current object, subject to bucket versioning. The offset range alone does not provide global deduplication. Extensions are `.jsonl`, `.json` and `.bin` for the three formats, followed by `.gz` or `.zst` when compression is set.
 
 ### Compression
 
 Set `compression = "gzip"` or `compression = "zstd"` to compress each finalized file, including a partial file flushed on close. The default `none` preserves the existing bytes and keys. Compression values are lowercase; unsupported values prevent startup.
 
-| Compression | Object extensions | `Content-Encoding` |
-| ----------- | ----------------- | ------------------ |
-| `none` | `.jsonl`, `.json`, `.bin` | Not set |
-| `gzip` | `.jsonl.gz`, `.json.gz`, `.bin.gz` | `gzip` |
-| `zstd` | `.jsonl.zst`, `.json.zst`, `.bin.zst` | `zstd` |
+| Compression | Object extensions |
+| ----------- | ----------------- |
+| `none` | `.jsonl`, `.json`, `.bin` |
+| `gzip` | `.jsonl.gz`, `.json.gz`, `.bin.gz` |
+| `zstd` | `.jsonl.zst`, `.json.zst`, `.bin.zst` |
 
-File rotation still uses the uncompressed record size or message count. The sink compresses once per file using the libraries' default levels and reuses the same bytes for upload retries. zstd frames include a content checksum and the decompressed size. Small or incompressible files can grow. Choose a codec supported by your downstream reader. Some HTTP clients automatically decompress responses according to `Content-Encoding`; disable that behavior when downloading encoded bytes for manual decompression. Loss markers remain uncompressed text without `Content-Encoding`, for example an object named `.jsonl.gz.lost`.
+The extension names the codec. The sink sets no `Content-Encoding` header, so HTTP clients download the compressed bytes unchanged. File rotation still uses the uncompressed record size or message count. The sink compresses once per file using the libraries' default levels and reuses the same bytes for upload retries. zstd frames include a content checksum and the decompressed size. Small or incompressible files can grow. Choose a codec supported by your downstream reader. Loss markers remain uncompressed text, for example an object named `.jsonl.gz.lost`.
 
 Compression runs inside the `consume` or `close` call that flushes the file and temporarily holds both finalized and encoded bytes. Choose file sizes that fit your CPU and memory budget, with room for format and compression overhead within the single-upload limit. A change of codec changes object keys, so replayed offsets can produce additional objects.
 

@@ -1,0 +1,229 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+mod multi_table;
+mod static_table;
+
+use fluss::metadata::TablePath;
+use iggy_connector_sdk::Error as ConnectorError;
+use thiserror::Error;
+
+use crate::{ResolvedFlussSinkConfig, schema_catalog, writer};
+
+pub(crate) use multi_table::MultiTableRouter;
+pub(crate) use static_table::StaticTableRouter;
+
+#[derive(Debug)]
+pub(crate) enum Router {
+    StaticTable(StaticTableRouter),
+    MultiTable(MultiTableRouter),
+}
+
+impl Router {
+    pub(crate) fn from_config(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Router {
+        if config.dynamic_routing {
+            Router::MultiTable(MultiTableRouter::new(connector_id, config))
+        } else {
+            Router::StaticTable(StaticTableRouter::new(connector_id, config))
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum Error {
+    #[error("Failed to init router because: [{reason}]")]
+    Init { reason: String },
+    #[error(transparent)]
+    WriterError(writer::WriterError),
+    #[error(transparent)]
+    SchemaCatalog(schema_catalog::Error),
+    #[error("Failed to extract string value for [{key}] for message: [{id}] because: [{reason}]")]
+    ExtractStringField {
+        id: u128,
+        key: String,
+        reason: String,
+    },
+    #[error("Failed to create table path: [{reason}]")]
+    FailedToExtractTablePath { reason: String },
+    #[error("Failed to create record batch: [{reason}]")]
+    FailedToCreateRecordBatch { reason: String },
+    #[error("Failed to add record to record batch: [{reason}]")]
+    FailedToAddToRecordBatch { reason: String },
+    #[error("Failed to resolve schema for table [{table_path}]: [{reason}]")]
+    FailedToResolveSchema {
+        table_path: TablePath,
+        reason: String,
+    },
+    #[error("Table [{table_path}] is in a database that allowed_databases does not list")]
+    DatabaseNotAllowed { table_path: TablePath },
+    #[error(
+        "Table [{table_path}] is refused because the sink already routes to max_tables = {max_tables} tables"
+    )]
+    TableLimitReached {
+        table_path: TablePath,
+        max_tables: usize,
+    },
+}
+
+impl From<writer::WriterError> for Error {
+    fn from(error: writer::WriterError) -> Self {
+        Self::WriterError(error)
+    }
+}
+
+impl From<schema_catalog::Error> for Error {
+    fn from(value: schema_catalog::Error) -> Self {
+        match value {
+            schema_catalog::Error::InferSchemaFailed { table_path, reason } => {
+                Self::FailedToResolveSchema { table_path, reason }
+            }
+            _ => Error::SchemaCatalog(value),
+        }
+    }
+}
+
+impl From<Error> for ConnectorError {
+    fn from(error: Error) -> Self {
+        let message = error.to_string();
+        match error {
+            Error::Init { .. } => Self::InitError(message),
+            Error::WriterError(source)
+            | Error::SchemaCatalog(schema_catalog::Error::Writer(source)) => source.into(),
+            Error::SchemaCatalog(_)
+            | Error::FailedToCreateRecordBatch { .. }
+            | Error::FailedToResolveSchema { .. } => Self::SchemaMismatch(message),
+            Error::ExtractStringField { .. }
+            | Error::FailedToExtractTablePath { .. }
+            | Error::FailedToAddToRecordBatch { .. }
+            | Error::DatabaseNotAllowed { .. } => Self::InvalidRecordValue(message),
+            Error::TableLimitReached { .. } => Self::InvalidConfigValue(message),
+        }
+    }
+}
+
+pub(crate) struct RouteOutcome {
+    pub(crate) stat: writer::Stat,
+    pub(crate) last_error: Option<Error>,
+}
+
+#[cfg(test)]
+mod tests {
+    use fluss::{
+        error::{Error as FlussError, RpcError},
+        metadata::TablePath,
+    };
+    use iggy_connector_sdk::Error as ConnectorError;
+
+    use super::{Error, Router};
+    use crate::{ResolvedFlussSinkConfig, schema_catalog, writer::WriterError};
+
+    #[test]
+    fn given_dynamic_routing_when_selecting_should_create_matching_router() {
+        let static_config = ResolvedFlussSinkConfig::default();
+        let multi_config = ResolvedFlussSinkConfig {
+            dynamic_routing: true,
+            ..ResolvedFlussSinkConfig::default()
+        };
+
+        assert!(matches!(
+            Router::from_config(1, &static_config),
+            Router::StaticTable(_)
+        ));
+        assert!(matches!(
+            Router::from_config(1, &multi_config),
+            Router::MultiTable(_)
+        ));
+    }
+
+    #[test]
+    fn given_invalid_table_when_routed_should_return_schema_mismatch_with_context() {
+        let writer_error = WriterError::CreateTable {
+            table_path: TablePath::new("fluss", "orders"),
+            source: Box::new(FlussError::invalid_table("invalid primary key")),
+        };
+        let expected = ConnectorError::SchemaMismatch(writer_error.to_string());
+        let actual = ConnectorError::from(Error::SchemaCatalog(schema_catalog::Error::Writer(
+            writer_error,
+        )));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn given_rpc_failure_when_routed_should_return_connection_error() {
+        let error = Error::WriterError(WriterError::GetTableFailed {
+            table_path: TablePath::new("fluss", "orders"),
+            source: Box::new(FlussError::from(RpcError::ConnectionError(
+                "disconnected".into(),
+            ))),
+        });
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::Connection(_)
+        ));
+    }
+
+    #[test]
+    fn given_schema_conversion_failure_when_routed_should_return_schema_mismatch() {
+        for error in [
+            Error::FailedToCreateRecordBatch {
+                reason: "expected integer".into(),
+            },
+            Error::SchemaCatalog(schema_catalog::Error::FlussToArrowSchemaFailed {
+                reason: "unsupported column type".into(),
+            }),
+            Error::FailedToResolveSchema {
+                table_path: TablePath::new("fluss", "orders"),
+                reason: "missing schema".into(),
+            },
+        ] {
+            assert!(matches!(
+                ConnectorError::from(error),
+                ConnectorError::SchemaMismatch(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn given_table_outside_limits_when_routed_should_return_permanent_errors() {
+        let table_path = TablePath::new("fluss", "orders");
+
+        assert!(matches!(
+            ConnectorError::from(Error::DatabaseNotAllowed {
+                table_path: table_path.clone(),
+            }),
+            ConnectorError::InvalidRecordValue(_)
+        ));
+        assert!(matches!(
+            ConnectorError::from(Error::TableLimitReached {
+                table_path,
+                max_tables: 1,
+            }),
+            ConnectorError::InvalidConfigValue(_)
+        ));
+    }
+
+    #[test]
+    fn given_invalid_route_when_routed_should_return_invalid_record_value() {
+        let error = Error::FailedToExtractTablePath {
+            reason: "missing database".into(),
+        };
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InvalidRecordValue(_)
+        ));
+    }
+}

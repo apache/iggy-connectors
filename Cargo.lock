@@ -8467,7 +8467,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb2e7563dbbdc43a8e98b981b501203af3bd80724516fd8a41e5ef45795e2221"
 dependencies = [
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "percent-encoding",
  "pges-core",
  "postgres-protocol",

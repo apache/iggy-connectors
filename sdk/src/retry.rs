@@ -321,6 +321,9 @@ where
 /// with [`requested_retry_after`] when the error was built. The wait is then
 /// [`retry_after_delay`] over the computed backoff, capped at
 /// `policy.max_delay`. `None` keeps the computed backoff.
+///
+/// The cap is per wait, so the loop waits at most `max_delay` per retry, plus
+/// the time each attempt takes.
 pub async fn retry_async_with_retry_after<T, E, S, R, Op, Fut>(
     policy: RetryPolicy,
     context: &str,
@@ -410,9 +413,7 @@ pub fn requested_retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// The header can only lengthen the backoff, never shorten it, so a
 /// `Retry-After: 0` or a short window keeps the backoff the operator configured.
 /// It is honored up to `cap`, which a connector's own loop sets to its
-/// `max_delay`. The cap is per wait, so a loop can wait up to
-/// `(max_attempts - 1) × max_delay` in total, plus the time each attempt takes.
-/// A value past `cap` is drawn from the jitter window below it, so instances
+/// `max_delay`. A value past `cap` is drawn from the jitter window below it, so instances
 /// throttled together do not retry in lockstep.
 pub fn retry_after_delay(
     requested: Option<Duration>,

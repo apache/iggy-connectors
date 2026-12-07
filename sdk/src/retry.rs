@@ -1017,6 +1017,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_a_retry_after_equal_to_max_delay_should_wait_the_full_max_delay() {
+        let calls = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_async_with_retry_after(
+            policy(2),
+            "test",
+            should_retry,
+            |_| Some(MAX),
+            failing_times(&calls, 1, TestError::Transient),
+        )
+        .await;
+
+        assert_eq!(result.map_err(RetryFailure::into_error), Ok(2));
+        assert_eq!(
+            started.elapsed(),
+            MAX,
+            "a Retry-After at max_delay is within the cap and must not retry early"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_a_retry_after_past_max_delay_should_wait_at_most_max_delay() {
         let calls = Cell::new(0);
         let started = tokio::time::Instant::now();

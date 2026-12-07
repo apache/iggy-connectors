@@ -52,14 +52,6 @@ impl Sqlplus {
         }
     }
 
-    /// Runs `script` and keeps going after an error. For cleanup, which must not hide the failure of a test.
-    pub fn run_lenient(&self, connect: &str, script: &str) -> String {
-        match self.execute(connect, script, false) {
-            Ok(output) => output.text,
-            Err(error) => error,
-        }
-    }
-
     fn execute(&self, connect: &str, script: &str, strict: bool) -> Result<Output, String> {
         let on_error = if strict { "EXIT FAILURE" } else { "CONTINUE" };
         let input = format!(

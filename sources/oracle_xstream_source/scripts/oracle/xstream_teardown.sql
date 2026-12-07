@@ -21,6 +21,7 @@
 --   sqlplus / as sysdba @xstream_teardown.sql c##xstrmadmin ORCLPDB1 [ORCLPDB2]
 -- It needs a CDB. On a non-CDB, drop the IGGYT_ servers, the IGGYT_ users and the administrator by hand.
 -- Outbound servers that you made for real use are not touched, but the administrator cannot be dropped while they exist.
+-- The script stops at the first error and drops no schema before every test server is gone. Fix the error and run it again.
 
 WHENEVER SQLERROR EXIT FAILURE
 SET SERVEROUTPUT ON VERIFY OFF

@@ -36,7 +36,8 @@ const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
-/// A poll that only skips rows must end near its budget, never after the whole excluded transaction.
+/// A poll that only skips rows must not last for the whole excluded transaction. The cap is loose on purpose, because
+/// the longest poll also holds the idle receive of Oracle and the poll that delivers the kept row.
 const LONGEST_SKIPPING_POLL: Duration = Duration::from_secs(8);
 
 fn insert_rows(table: &str, rows: usize) -> String {

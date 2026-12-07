@@ -202,6 +202,6 @@ In one full run the suite took 2431 seconds (about 40 minutes). A small test too
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). Run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
 
-The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. In a Linux container, `iggy-server` needs `libhwloc` and `libudev`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`.
+The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. The runner image has the packages that build and run `iggy-server`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`.
 
 The `unsafe` OCI code in `src/oci/` is exercised only by these tests and by manual runs.

@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Tests of the Oracle source against a real XStream outbound server. Every test is ignored by default and skips with
-//! a message when the `ORACLE_XSTREAM_*` settings of the README are missing. Each test creates its own schema and
+//! Tests of the Oracle source against a real XStream outbound server. Every test is ignored by default. All but the runtime
+//! test skip with a message when the `ORACLE_XSTREAM_*` settings of the README are missing, and the runtime test fails. Each test creates its own schema and
 //! outbound server and removes them at the end.
 
 mod cases;

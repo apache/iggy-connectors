@@ -140,7 +140,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 These are planned for later PRs.
 
-- One connector reads one PDB. For several PDBs, create one outbound server and run one connector per PDB. One outbound server over two PDBs stops the connector at the first change of the second PDB, with an error that names both.
+- One connector reads one PDB. For several PDBs, create one outbound server per PDB and run one connector per outbound server. One outbound server over two PDBs stops the connector at the first change of the second PDB, with an error that names both.
 - The Oracle tests do not run in PR CI, because the project has no Oracle licence. Run them against your own database.
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.

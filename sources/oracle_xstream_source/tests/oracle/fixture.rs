@@ -188,7 +188,8 @@ impl OracleFixture {
         }
     }
 
-    /// Removes what an earlier run left behind because its process was killed. One suite runs per database at a time.
+    /// Removes what an earlier run left behind because its process was killed. It stops at the first error, so a server
+    /// that cannot be dropped keeps its schema, and the next run tries again. One suite runs per database at a time.
     fn drop_leftovers(&self) {
         let keep = format!("{NAME_PREFIX}\\_{}\\_%", self.run);
         let mut script = format!(
@@ -199,12 +200,8 @@ impl OracleFixture {
                 "ALTER SESSION SET CONTAINER = {pdb};\nBEGIN\n  FOR old IN (SELECT username FROM dba_users WHERE username LIKE '{NAME_PREFIX}\\_%' ESCAPE '\\' AND username NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';\n  END LOOP;\nEND;\n/\n"
             ));
         }
-        let output = self
-            .env
-            .sqlplus
-            .run_lenient(&self.env.admin_connect, &script);
-        if output.contains("ORA-") {
-            eprintln!("cleanup of an earlier run reported:\n{output}");
+        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
+            eprintln!("cleanup of an earlier run failed:\n{error}");
         }
     }
 }
@@ -221,12 +218,11 @@ impl Drop for OracleFixture {
                 name = self.name
             ));
         }
-        let output = self
-            .env
-            .sqlplus
-            .run_lenient(&self.env.admin_connect, &script);
-        if output.contains("ORA-") {
-            eprintln!("cleanup of {} reported:\n{output}", self.name);
+        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
+            eprintln!(
+                "cleanup of {} failed, the next run retries it:\n{error}",
+                self.name
+            );
         }
     }
 }

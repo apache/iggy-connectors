@@ -18,7 +18,8 @@
 # Linux container that runs the Oracle tests on a machine that has no Oracle Instant Client, such as an Apple silicon
 # Mac. It holds the Rust toolchain, libaio (the Instant Client needs it) and the Docker CLI, which the tests use to
 # start `sqlplus` inside the database container.
-FROM rust:1-slim-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libaio1 \
+FROM rust:1.100-slim-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libaio1t64 \
+ && ln -s libaio.so.1t64 /lib/$(uname -m)-linux-gnu/libaio.so.1 \
  && curl -fsSL https://download.docker.com/linux/static/stable/$(uname -m)/docker-27.3.1.tgz | tar -xz -C /usr/local/bin --strip-components=1 docker/docker \
  && rm -rf /var/lib/apt/lists/*

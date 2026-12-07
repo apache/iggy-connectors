@@ -80,6 +80,10 @@ jobs:
           curl --fail --silent --show-error --location --output "$client_root/client.zip" "$INSTANT_CLIENT_URL"
           echo "$INSTANT_CLIENT_SHA256  $client_root/client.zip" | sha256sum --check -
           unzip -q "$client_root/client.zip" -d "$client_root"
+          # The Instant Client loads libaio.so.1, and libaio1t64 installs the library under the name libaio.so.1t64.
+          if ! ldconfig -p | grep >/dev/null 'libaio\.so\.1 '; then
+            ln -s "$(ldconfig -p | awk '/libaio\.so\.1t64/ { print $NF; exit }')" "$client_root/$INSTANT_CLIENT_DIR/libaio.so.1"
+          fi
           echo "ORACLE_CLIENT_LIBRARY_DIR=$client_root/$INSTANT_CLIENT_DIR" >> "$GITHUB_ENV"
 
       - name: Start Oracle 19c

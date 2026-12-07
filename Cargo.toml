@@ -44,6 +44,7 @@ members = [
     "sources/http_source",
     "sources/influxdb_source",
     "sources/mqtt_source",
+    "sources/mysql_source",
     "sources/opensearch_source",
     "sources/oracle_xstream_source",
     "sources/postgres_source",
@@ -211,6 +212,7 @@ testcontainers = { version = "0.28.0", features = ["reusable-containers"] }
 # Go back to crates.io when a release supports 0.28.
 testcontainers-modules = { git = "https://github.com/testcontainers/testcontainers-rs-modules-community", rev = "d69e3a09397532accea9d9e907fecc280b1513a8", features = [
     "postgres",
+    "mysql",
     "http_wait",
 ] }
 thiserror = "2.0.21"

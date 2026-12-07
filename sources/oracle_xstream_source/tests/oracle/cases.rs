@@ -161,7 +161,8 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
 }
 
 /// The session of the connector is killed on the database side while the connector runs. The connector must attach
-/// again, deliver the next change once, and not deliver the acknowledged one again.
+/// again, deliver the next change once, and not deliver the acknowledged one again. The connector itself is not
+/// stopped and started again.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -218,7 +219,8 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
     source.close().await.expect("close");
 }
 
-/// One transaction of 300,000 rows must arrive complete, in order and in bounded batches.
+/// One transaction of 300,000 rows must arrive complete, in order and in bounded batches. The test does not restart the
+/// source in the middle of it.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]

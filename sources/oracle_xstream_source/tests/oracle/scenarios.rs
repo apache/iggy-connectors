@@ -101,9 +101,10 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     restarted.close().await.expect("close");
 }
 
-/// The same transaction. The test stops after its first batch and starts again from the saved state, which is before
-/// the open transaction. Oracle replays the whole transaction. Every row must arrive, and a row delivered before the
-/// restart must come back with the same message id.
+/// The same transaction. The test stops after its first batch and starts again with the last checkpoint it saw. The
+/// first batch ends inside the transaction, so a checkpoint is unlikely, and the test does not check whether one
+/// exists. Oracle replays the whole transaction. Every row must arrive, and a row delivered before the restart must
+/// come back with the same message id.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -258,7 +259,8 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
     );
 }
 
-/// A saved state that belongs to another database must stop the source with an error, before it delivers the row.
+/// A saved state that belongs to another database must stop the source with an error, before it delivers the row. The
+/// saved database name is made up. `multi_pdb.rs` uses a real second PDB, without a saved state.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]

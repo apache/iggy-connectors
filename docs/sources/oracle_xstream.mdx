@@ -9,7 +9,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 **Licence.** Oracle documents that the XStream APIs require a license for the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 
-**Verification.** The test suite ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform, and this project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
+**Verification.** The test suite ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform. A restart in the middle of a very large transaction, a restart of the connectors runtime and a saved state of another database with a real second PDB are not tested either. This project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
 
 This page is a curated subset of the documentation. The canonical reference, including the database setup, is the [oracle_xstream_source README](https://github.com/apache/iggy-connectors/tree/master/sources/oracle_xstream_source) in the `apache/iggy-connectors` repository.
 

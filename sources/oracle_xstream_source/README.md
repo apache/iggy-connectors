@@ -179,6 +179,13 @@ Run with one test thread: the tests share one database, and the runtime test can
 
 A test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing. A run with `--ignored` on a machine without Oracle therefore ends red because of that one test, and the others skip.
 
+**What the tests do not cover.** These cases are not tested yet, so test them against your own database if they matter to you:
+
+- A restart in the middle of the 300,000-row transaction. The restart test uses 350 rows and passes the last checkpoint it saw, which is probably none, so it shows that Oracle replays the transaction with the same message ids. It does not show a restart from a saved checkpoint.
+- A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. No test stops the connectors runtime and starts it again.
+- A saved state of another database with a real second PDB. The saved-state test uses a made-up database name. The multi-PDB tests use the real second PDB, without a saved state.
+- Which PDB the connector binds to when two PDBs change. The multi-PDB test shows that it stops at the change of the second one, but the order depends on the order of the changes.
+
 **Running the suite in GitHub Actions.** The workflow [`oracle-xstream-suite.yml`](../../.github/workflows/oracle-xstream-suite.yml) starts the 19c Enterprise image, creates the XStream administrator and the second PDB, installs the Instant Client, builds the runtime and the plugin, and runs the suite. It has no schedule and starts only by hand. To turn it on, an owner of a licensed Oracle setup does this:
 
 1. Accept the terms of the `database/enterprise` image on container-registry.oracle.com with an Oracle account.

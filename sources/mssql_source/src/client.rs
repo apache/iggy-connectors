@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::encode::{ChangeRow, OPERATION_UPDATE_BEFORE, column_value};
+use crate::encode::{ChangeRow, InstanceRows, OPERATION_UPDATE_BEFORE, column_value};
 use crate::error::{ConversionError, MssqlError};
 use crate::lsn::{Lsn, Position};
 use crate::table::{TableName, quote_identifier};
 use chrono::{DateTime, FixedOffset};
+use std::fmt::Write;
 use std::time::Duration;
 use tiberius::{Client, Config, Row, ToSql};
 use tokio::net::TcpStream;
@@ -28,12 +29,13 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 
 const ROW_METADATA_COLUMNS: usize = 5;
-// T-SQL has no row-value comparison, so the position order is written out. ISNULL keeps a NULL
-// command id visible, so reading it fails loudly instead of the row being filtered out.
-const AFTER_FROM: &str = "(__$start_lsn > @P1 OR (__$start_lsn = @P1 AND \
-     (ISNULL(__$command_id, 0) > @P3 OR (ISNULL(__$command_id, 0) = @P3 AND __$seqval > @P4))))";
-const UP_TO_THROUGH: &str = "(__$start_lsn < @P5 OR (__$start_lsn = @P5 AND \
-     (ISNULL(__$command_id, 0) < @P6 OR (ISNULL(__$command_id, 0) = @P6 AND __$seqval <= @P7))))";
+/// The rows of every result set of a batch, in order, moved out of the driver's result sets.
+type BatchRows = std::iter::Flatten<std::vec::IntoIter<Vec<Row>>>;
+// Through the last position of the batch. The seek already ends at @P2, so this only filters
+// rows of that one transaction. ISNULL keeps a NULL command id visible, so reading it fails loudly.
+const UP_TO_THROUGH: &str = "(changes.__$start_lsn < @P2 OR \
+     ISNULL(changes.__$command_id, 0) < @P6 OR \
+     (ISNULL(changes.__$command_id, 0) = @P6 AND changes.__$seqval <= @P7))";
 /// `change_keys` selects `__$command_id` after the start LSN and seqval.
 const KEY_COMMAND_ID_COLUMN: usize = 2;
 const UNKNOWN_BUILT_IN_FUNCTION: u32 = 195;
@@ -53,6 +55,8 @@ pub(crate) struct CdcClient {
 #[derive(Debug)]
 pub(crate) struct DiscoveredInstance {
     pub(crate) name: String,
+    /// The captured table. It survives a rename.
+    pub(crate) source_object_id: i32,
     pub(crate) columns: Vec<CapturedColumn>,
 }
 
@@ -175,9 +179,12 @@ impl CdcClient {
                 .await
                 .map_err(MssqlError::from)
         };
-        let client = timeout(query_timeout, connect)
-            .await
-            .map_err(|_| MssqlError::Timeout)??;
+        let client = timeout(query_timeout, connect).await.map_err(|_| {
+            MssqlError::Connect(format!(
+                "timed out after {} (query_timeout)",
+                humantime::format_duration(query_timeout)
+            ))
+        })??;
         let mut connected = Self {
             client,
             query_timeout,
@@ -265,7 +272,7 @@ impl CdcClient {
         let quoted = table.quoted();
         let rows = self
             .rows(
-                "SELECT capture_instance, object_id FROM cdc.change_tables \
+                "SELECT capture_instance, object_id, source_object_id FROM cdc.change_tables \
                  WHERE source_object_id = OBJECT_ID(@P1) ORDER BY create_date DESC, object_id DESC",
                 &[&quoted],
             )
@@ -281,28 +288,64 @@ impl CdcClient {
             let object_id = row
                 .try_get::<i32, _>(1)?
                 .ok_or(MssqlError::MissingMetadata("cdc.change_tables.object_id"))?;
-            instances.push((name, object_id));
+            let source_object_id = row
+                .try_get::<i32, _>(2)?
+                .ok_or(MssqlError::MissingMetadata(
+                    "cdc.change_tables.source_object_id",
+                ))?;
+            instances.push((name, object_id, source_object_id));
         }
 
         let mut result = Vec::with_capacity(instances.len());
-        for (name, object_id) in instances {
+        for (name, object_id, source_object_id) in instances {
             let columns = self.captured_columns(object_id).await?;
-            result.push(DiscoveredInstance { name, columns });
+            result.push(DiscoveredInstance {
+                name,
+                source_object_id,
+                columns,
+            });
         }
         Ok(result)
     }
 
-    /// Zero when the instance is gone or the login cannot read its change data.
-    pub(crate) async fn min_lsn(&mut self, capture_instance: &str) -> Result<Lsn, MssqlError> {
+    /// The minimum of each named instance, in the given order, in one query. Zero when the instance
+    /// is gone or the login cannot read its change data.
+    pub(crate) async fn min_lsns(
+        &mut self,
+        capture_instances: &[&str],
+    ) -> Result<Vec<Lsn>, MssqlError> {
+        if capture_instances.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=capture_instances.len())
+            .map(|index| format!("@P{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         // fn_cdc_get_min_lsn returns NULL for a new instance with no changes yet. Its start_lsn is the minimum.
-        let lsn = self
-            .single_lsn(
-                "SELECT COALESCE(sys.fn_cdc_get_min_lsn(@P1), \
-                 (SELECT start_lsn FROM cdc.change_tables WHERE capture_instance = @P1))",
-                &[&capture_instance],
-            )
-            .await?;
-        Ok(lsn.unwrap_or(Lsn::ZERO))
+        let sql = format!(
+            "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn) \
+             FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
+        );
+        let params: Vec<&dyn ToSql> = capture_instances
+            .iter()
+            .map(|name| name as &dyn ToSql)
+            .collect();
+        let rows = self.rows(&sql, &params).await?;
+        let mut minimums = vec![Lsn::ZERO; capture_instances.len()];
+        for row in &rows {
+            let name = row
+                .try_get::<&str, _>(0)?
+                .ok_or(MssqlError::MissingMetadata(
+                    "cdc.change_tables.capture_instance",
+                ))?;
+            let Some(index) = capture_instances.iter().position(|wanted| *wanted == name) else {
+                continue;
+            };
+            if let Some(bytes) = row.try_get::<&[u8], _>(1)? {
+                minimums[index] = Lsn::try_from(bytes)?;
+            }
+        }
+        Ok(minimums)
     }
 
     /// `None` on a CDC database that has no changes yet.
@@ -337,84 +380,111 @@ impl CdcClient {
         if from.start_lsn > to {
             return Ok(Vec::new());
         }
-        // NOLOCK as in fn_cdc_get_all_changes. The bound @P2 is the committed max LSN, so rows up to it are complete.
-        let sql = format!(
-            "SELECT TOP ({limit}) WITH TIES __$start_lsn, __$seqval, __$command_id \
-             FROM cdc.{table} WITH (NOLOCK) \
-             WHERE __$operation IN (1, 2, 3, 4) AND __$start_lsn BETWEEN @P1 AND @P2 \
-             AND {after_from} \
-             ORDER BY __$start_lsn, __$command_id, __$seqval",
-            table = change_table(&instance.name),
-            after_from = AFTER_FROM,
-        );
+        let table = change_table(&instance.name);
         let rows = self
-            .rows(
-                &sql,
-                &[
-                    &from.start_lsn.as_bytes(),
-                    &to.as_bytes(),
-                    &from.command_id,
-                    &from.seqval.as_bytes(),
-                ],
-            )
-            .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(ChangeKey {
-                    position: read_position(row, KEY_COMMAND_ID_COLUMN, instance)?,
-                    instance: instance_index,
-                })
+            .rows_after(AfterRange::of(from), from, to, limit, &[], |range| {
+                format!(
+                    "SELECT TOP (@left) WITH TIES changes.__$start_lsn, changes.__$seqval, changes.__$command_id \
+                     FROM cdc.{table} AS changes WITH (NOLOCK) \
+                     WHERE changes.__$operation IN (1, 2, 3, 4) AND {range} \
+                     ORDER BY changes.__$start_lsn, changes.__$command_id, changes.__$seqval"
+                )
             })
-            .collect()
+            .await?;
+        rows.map(|row| {
+            Ok(ChangeKey {
+                position: read_position(&row, KEY_COMMAND_ID_COLUMN, instance)?,
+                instance: instance_index,
+            })
+        })
+        .collect()
     }
 
-    /// Full rows after `from` up to and including `through`.
+    /// The full rows after `from` up to and including `through`, as many as `expected` counts.
     pub(crate) async fn change_rows(
         &mut self,
         instance: &CaptureInstance,
         instance_index: usize,
         from: Position,
         through: Position,
-        to: Lsn,
+        expected: InstanceRows,
     ) -> Result<Vec<ChangeRow>, MssqlError> {
-        if from.start_lsn > to || from >= through {
-            return Ok(Vec::new());
-        }
-        // The command id comes last, so the captured columns keep their indexes after the metadata.
-        let sql = format!(
-            "SELECT changes.__$start_lsn, changes.__$seqval, changes.__$operation, changes.__$update_mask, \
-             {commit_time}, \
-             {columns}, \
-             changes.__$command_id \
-             FROM cdc.{table} AS changes WITH (NOLOCK) \
-             LEFT JOIN cdc.lsn_time_mapping AS times ON times.start_lsn = changes.__$start_lsn \
-             WHERE changes.__$operation IN (1, 2, 3, 4) AND changes.__$start_lsn BETWEEN @P1 AND @P2 \
-             AND {after_from} AND {up_to_through} \
-             ORDER BY changes.__$start_lsn, changes.__$command_id, changes.__$seqval, changes.__$operation",
-            commit_time = self.commit_time,
-            columns = instance.select_list,
-            table = change_table(&instance.name),
-            after_from = AFTER_FROM,
-            up_to_through = UP_TO_THROUGH,
-        );
+        // The keys show where the rows begin, so the ranges before that are not queried.
+        let first = AfterRange::holding(from, expected.first);
+        let ranges = AfterRange::of(from).skip_while(|range| *range < first);
+        let table = change_table(&instance.name);
+        let commit_time = self.commit_time;
+        let columns = &instance.select_list;
         let rows = self
-            .rows(
-                &sql,
-                &[
-                    &from.start_lsn.as_bytes(),
-                    &to.as_bytes(),
-                    &from.command_id,
-                    &from.seqval.as_bytes(),
-                    &through.start_lsn.as_bytes(),
-                    &through.command_id,
-                    &through.seqval.as_bytes(),
-                ],
+            .rows_after(
+                ranges,
+                from,
+                through.start_lsn,
+                // The keys were counted in the same bounds, and rows up to the committed max LSN
+                // are complete, so there are never more rows than keys. Cleanup can leave fewer,
+                // which the minimum check after the queries reports as a gap. The TOP is what
+                // ends the seek inside a large transaction instead of at its end.
+                expected.count,
+                &[&through.command_id, &through.seqval.as_bytes()],
+                |range| {
+                    // The command id comes last, so the captured columns keep their indexes after the metadata.
+                    format!(
+                        "SELECT TOP (@left) changes.__$start_lsn, changes.__$seqval, changes.__$operation, changes.__$update_mask, \
+                         {commit_time}, \
+                         {columns}, \
+                         changes.__$command_id \
+                         FROM cdc.{table} AS changes WITH (NOLOCK) \
+                         LEFT JOIN cdc.lsn_time_mapping AS times ON times.start_lsn = changes.__$start_lsn \
+                         WHERE changes.__$operation IN (1, 2, 3, 4) AND {range} AND {UP_TO_THROUGH} \
+                         ORDER BY changes.__$start_lsn, changes.__$command_id, changes.__$seqval, changes.__$operation"
+                    )
+                },
             )
             .await?;
         // Each driver row is consumed, so its strings move into the event instead of being copied.
-        rows.into_iter()
-            .map(|row| read_change_row(row, instance, instance_index))
+        rows.map(|row| read_change_row(row, instance, instance_index))
             .collect()
+    }
+
+    /// At least `limit` rows after `from` when that many exist. More can come back when `sql` uses
+    /// `TOP ... WITH TIES`. `sql` builds the statement of one range from its predicate, with
+    /// `TOP (@left)`. The statements bind @P1 to @P4 as `AfterRange` describes, and `extra` from @P6.
+    ///
+    /// One batch, one round trip. Each range is its own statement, so each seeks to its first row,
+    /// and asks only for the rows still missing, so a seek inside a large transaction stops there.
+    /// `@left` can drop below zero after a WITH TIES, and a negative TOP is an error, so each later
+    /// statement runs only while rows are still missing.
+    async fn rows_after(
+        &mut self,
+        ranges: impl Iterator<Item = AfterRange>,
+        from: Position,
+        upper: Lsn,
+        limit: usize,
+        extra: &[&dyn ToSql],
+        sql: impl Fn(&str) -> String,
+    ) -> Result<BatchRows, MssqlError> {
+        // NOLOCK as in fn_cdc_get_all_changes. Every bound is at or below the committed max LSN, so rows up to it are complete.
+        let mut batch = String::from("DECLARE @left bigint = @P5;");
+        for range in ranges {
+            let _ = write!(
+                batch,
+                " IF @left > 0 BEGIN {}; SET @left -= @@ROWCOUNT; END;",
+                sql(range.predicate())
+            );
+        }
+        let from_lsn = from.start_lsn.as_bytes();
+        let upper_lsn = upper.as_bytes();
+        let from_seqval = from.seqval.as_bytes();
+        let limit = row_limit(limit);
+        let mut params: Vec<&dyn ToSql> = vec![
+            &from_lsn,
+            &upper_lsn,
+            &from.command_id,
+            &from_seqval,
+            &limit,
+        ];
+        params.extend_from_slice(extra);
+        self.all_rows(&batch, &params).await
     }
 
     async fn captured_columns(
@@ -487,9 +557,87 @@ impl CdcClient {
         let query = async move { client.query(sql, params).await?.into_first_result().await };
         timeout(self.query_timeout, query)
             .await
-            .map_err(|_| MssqlError::Timeout)?
+            .map_err(|_| MssqlError::Timeout(self.query_timeout))?
             .map_err(MssqlError::from)
     }
+
+    /// The rows of every result set of a batch, in order.
+    async fn all_rows(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<BatchRows, MssqlError> {
+        let client = &mut self.client;
+        let query = async move { client.query(sql, params).await?.into_results().await };
+        let results = timeout(self.query_timeout, query)
+            .await
+            .map_err(|_| MssqlError::Timeout(self.query_timeout))??;
+        Ok(results.into_iter().flatten())
+    }
+}
+
+/// One piece of the positions after `from`, in position order.
+///
+/// T-SQL has no row-value comparison, and an OR across the key columns lets SQL Server seek only
+/// on `__$start_lsn`. A resume inside a large transaction would then read it again from its first
+/// row on every poll. Each piece is a prefix range of the clustered index
+/// (`__$start_lsn`, `__$command_id`, `__$seqval`, `__$operation`), so each query seeks to its first row.
+///
+/// Every piece binds @P1 to the start LSN of `from`, @P2 to the upper start LSN, @P3 to the
+/// command id and @P4 to the seqval of `from`.
+/// Declared in position order, so the derived `Ord` is position order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AfterRange {
+    /// Rows with a NULL command id sort first, as command id 0. They are read so that reading
+    /// them fails loudly instead of the row being filtered out.
+    NullCommand,
+    SameCommand,
+    LaterCommand,
+    LaterLsn,
+}
+
+impl AfterRange {
+    /// The pieces that can hold rows after `from`. At the end of a transaction, only `LaterLsn`.
+    fn of(from: Position) -> impl Iterator<Item = Self> {
+        [
+            (from.command_id == 0).then_some(Self::NullCommand),
+            (from.command_id > 0 && from.seqval < Lsn::MAX).then_some(Self::SameCommand),
+            (from.command_id < i32::MAX).then_some(Self::LaterCommand),
+            Some(Self::LaterLsn),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The piece of the positions after `from` that holds `position`, a position after `from`.
+    fn holding(from: Position, position: Position) -> Self {
+        if position.start_lsn > from.start_lsn {
+            Self::LaterLsn
+        } else if position.command_id > from.command_id {
+            Self::LaterCommand
+        } else {
+            // A key never has a NULL command id: reading one fails before the cut.
+            Self::SameCommand
+        }
+    }
+
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::NullCommand => {
+                "changes.__$start_lsn = @P1 AND changes.__$command_id IS NULL AND changes.__$seqval > @P4"
+            }
+            Self::SameCommand => {
+                "changes.__$start_lsn = @P1 AND changes.__$command_id = @P3 AND changes.__$seqval > @P4"
+            }
+            Self::LaterCommand => "changes.__$start_lsn = @P1 AND changes.__$command_id > @P3",
+            Self::LaterLsn => "changes.__$start_lsn > @P1 AND changes.__$start_lsn <= @P2",
+        }
+    }
+}
+
+/// `@left` is a bigint. `batch_size` is a `usize`, so it saturates instead of wrapping.
+fn row_limit(rows: usize) -> i64 {
+    i64::try_from(rows).unwrap_or(i64::MAX)
 }
 
 fn change_table(capture_instance: &str) -> String {
@@ -579,6 +727,66 @@ mod tests {
 
     fn column(sql_type: &str, max_length: Option<i16>) -> CapturedColumn {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    fn ranges(from: Position) -> Vec<AfterRange> {
+        AfterRange::of(from).collect()
+    }
+
+    #[test]
+    fn given_end_of_transaction_should_read_only_later_lsns() {
+        assert_eq!(ranges(Position::end_of(Lsn::ZERO)), [AfterRange::LaterLsn]);
+    }
+
+    #[test]
+    fn given_start_of_transaction_should_read_null_and_every_command_first() {
+        assert_eq!(
+            ranges(Position::start_of(Lsn::ZERO)),
+            [
+                AfterRange::NullCommand,
+                AfterRange::LaterCommand,
+                AfterRange::LaterLsn
+            ]
+        );
+    }
+
+    #[test]
+    fn given_position_inside_transaction_should_resume_at_same_command() {
+        assert_eq!(
+            ranges(Position::new(Lsn::ZERO, 3, Lsn::ZERO)),
+            [
+                AfterRange::SameCommand,
+                AfterRange::LaterCommand,
+                AfterRange::LaterLsn
+            ]
+        );
+    }
+
+    #[test]
+    fn given_key_position_should_name_range_that_holds_it() {
+        let lsn = |byte: u8| {
+            let mut bytes = [0u8; 10];
+            bytes[9] = byte;
+            Lsn::try_from(bytes.as_slice()).expect("lsn")
+        };
+        let from = Position::new(lsn(5), 3, lsn(4));
+
+        assert_eq!(
+            AfterRange::holding(from, Position::new(lsn(5), 3, lsn(6))),
+            AfterRange::SameCommand
+        );
+        assert_eq!(
+            AfterRange::holding(from, Position::new(lsn(5), 4, lsn(1))),
+            AfterRange::LaterCommand
+        );
+        assert_eq!(
+            AfterRange::holding(from, Position::new(lsn(6), 1, lsn(1))),
+            AfterRange::LaterLsn
+        );
+        assert_eq!(
+            AfterRange::holding(Position::start_of(lsn(5)), Position::new(lsn(5), 1, lsn(1))),
+            AfterRange::LaterCommand
+        );
     }
 
     #[test]

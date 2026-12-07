@@ -17,6 +17,7 @@
 
 use crate::lsn::{InvalidLsnLength, Lsn, Position};
 use std::fmt;
+use std::time::Duration;
 
 const INVALID_OBJECT_NAME: u32 = 208;
 /// What `sys.fn_cdc_get_min_lsn` checks before it returns a minimum other than zero.
@@ -25,7 +26,7 @@ const CHANGE_DATA_ACCESS: &str = "SELECT on every captured column of the table a
 #[derive(Debug)]
 pub(crate) enum MssqlError {
     Connect(String),
-    Timeout,
+    Timeout(Duration),
     Server {
         number: u32,
         message: String,
@@ -89,6 +90,12 @@ pub(crate) enum MssqlError {
         reason: String,
     },
     MissingMetadata(&'static str),
+    /// Fewer change rows came back than the key query counted. The batch is read again.
+    MissingRows {
+        table: String,
+        expected: usize,
+        found: usize,
+    },
 }
 
 impl MssqlError {
@@ -98,7 +105,7 @@ impl MssqlError {
             self,
             Self::Connect(_)
                 | Self::Protocol(_)
-                | Self::Timeout
+                | Self::Timeout(_)
                 | Self::Decode(_)
                 | Self::Undecodable { .. }
         )
@@ -160,7 +167,11 @@ impl fmt::Display for MssqlError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect(message) => write!(formatter, "connection failed: {message}"),
-            Self::Timeout => write!(formatter, "query timed out"),
+            Self::Timeout(after) => write!(
+                formatter,
+                "query timed out after {} (query_timeout)",
+                humantime::format_duration(*after)
+            ),
             Self::Server { number, message } => {
                 write!(formatter, "server error {number}: {message}")
             }
@@ -255,7 +266,7 @@ impl fmt::Display for MssqlError {
                 min_lsn,
             } => write!(
                 formatter,
-                "changes of {table} were cleaned up: next needed LSN {next_needed} is below the minimum {min_lsn}. Reset the connector state to resume"
+                "changes of {table} were cleaned up: next needed LSN {next_needed} is below the minimum {min_lsn}. Reset the connector's saved state to resume"
             ),
             Self::MissingMetadata(what) => write!(
                 formatter,
@@ -263,7 +274,15 @@ impl fmt::Display for MssqlError {
             ),
             Self::DatabaseChanged { reason } => write!(
                 formatter,
-                "database no longer matches the checkpoint: {reason}. Reset the connector state to resume"
+                "database no longer matches the checkpoint: {reason}. Reset the connector's saved state to resume"
+            ),
+            Self::MissingRows {
+                table,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "read {found} of {expected} change rows of {table}. The batch is read again"
             ),
         }
     }
@@ -354,7 +373,7 @@ mod tests {
     fn given_io_protocol_or_timeout_should_break_connection() {
         assert!(MssqlError::Connect("reset".to_string()).breaks_connection());
         assert!(MssqlError::Protocol("bad token".to_string()).breaks_connection());
-        assert!(MssqlError::Timeout.breaks_connection());
+        assert!(MssqlError::Timeout(Duration::from_secs(30)).breaks_connection());
         assert!(!server(1205).breaks_connection());
     }
 

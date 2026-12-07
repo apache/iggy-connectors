@@ -27,7 +27,7 @@ pub(crate) struct TableName {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TableNameError {
-    MissingSchema,
+    NotSchemaTable,
     EmptyPart,
     Bracketed,
 }
@@ -35,7 +35,7 @@ pub(crate) enum TableNameError {
 impl fmt::Display for TableNameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingSchema => write!(formatter, "expected exactly one '.' in schema.table"),
+            Self::NotSchemaTable => write!(formatter, "expected exactly one '.' in schema.table"),
             Self::EmptyPart => write!(formatter, "schema and table must not be empty"),
             Self::Bracketed => write!(
                 formatter,
@@ -69,7 +69,7 @@ impl FromStr for TableName {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let mut parts = value.split('.');
         let (Some(schema), Some(table), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(TableNameError::MissingSchema);
+            return Err(TableNameError::NotSchemaTable);
         };
         if schema.is_empty() || table.is_empty() {
             return Err(TableNameError::EmptyPart);
@@ -110,11 +110,11 @@ mod tests {
     fn given_name_without_schema_should_reject() {
         assert_eq!(
             "users".parse::<TableName>(),
-            Err(TableNameError::MissingSchema)
+            Err(TableNameError::NotSchemaTable)
         );
         assert_eq!(
             "db.dbo.users".parse::<TableName>(),
-            Err(TableNameError::MissingSchema)
+            Err(TableNameError::NotSchemaTable)
         );
     }
 

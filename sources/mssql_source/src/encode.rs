@@ -17,7 +17,7 @@
 
 use crate::client::{CaptureInstance, ChangeKey};
 use crate::error::{ConversionError, MssqlError};
-use crate::lsn::Position;
+use crate::lsn::{Lsn, Position};
 use crate::table::TableName;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -25,15 +25,22 @@ use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, SubsecRound,
     Timelike,
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{Number, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use tiberius::{ColumnData, FromSql};
 
 pub(crate) const OPERATION_DELETE: u8 = 1;
 pub(crate) const OPERATION_INSERT: u8 = 2;
 pub(crate) const OPERATION_UPDATE_BEFORE: u8 = 3;
 pub(crate) const OPERATION_UPDATE_AFTER: u8 = 4;
+/// `YYYY-MM-DDTHH:MM:SS.fffffff+HH:MM`, the longest datetime text.
+const DATETIME_TEXT_CAPACITY: usize = 33;
+/// `HH:MM:SS.fffffff`.
+const TIME_TEXT_CAPACITY: usize = 16;
+/// A sign, 39 digits and the decimal point.
+const NUMERIC_TEXT_CAPACITY: usize = 41;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChangeRow {
@@ -56,9 +63,12 @@ pub(crate) struct SourceInfo<'a> {
 pub(crate) struct ChangeEvent<'a> {
     source: SourceInfo<'a>,
     op: &'static str,
-    lsn: String,
+    // As hex text. The derived Serialize of `Lsn` writes bytes, for the saved state.
+    #[serde(serialize_with = "serialize_display")]
+    lsn: Lsn,
     command_id: i32,
-    seqval: String,
+    #[serde(serialize_with = "serialize_display")]
+    seqval: Lsn,
     commit_time: Option<String>,
     before: Option<BTreeMap<&'a str, Value>>,
     after: Option<BTreeMap<&'a str, Value>>,
@@ -77,12 +87,19 @@ pub(crate) struct EncodedEvent<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Cut {
-    /// Instances with keys inside the batch.
-    pub(crate) instances: BTreeSet<usize>,
+    /// The rows of each instance inside the batch, for every instance that has any.
+    pub(crate) instances: BTreeMap<usize, InstanceRows>,
     /// Last position inside the batch. Every row query is bounded by it.
     pub(crate) last: Option<Position>,
     /// Keys were left behind, so the source is not caught up.
     pub(crate) left_behind: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InstanceRows {
+    pub(crate) count: usize,
+    /// The row query starts at the range that holds it.
+    pub(crate) first: Position,
 }
 
 /// Sorts keys by position, takes `limit`, then extends to the end of the last position group.
@@ -96,11 +113,25 @@ pub(crate) fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
             end += 1;
         }
     }
+    let mut instances = BTreeMap::new();
+    for key in &keys[..end] {
+        instances
+            .entry(key.instance)
+            .or_insert(InstanceRows {
+                count: 0,
+                first: key.position,
+            })
+            .count += 1;
+    }
     Cut {
-        instances: keys[..end].iter().map(|key| key.instance).collect(),
+        instances,
         last: end.checked_sub(1).map(|index| keys[index].position),
         left_behind: end < keys.len(),
     }
+}
+
+fn serialize_display<S: Serializer>(value: &Lsn, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
 }
 
 /// Merges rows in commit order and pairs update rows. Deletes and inserts pass through.
@@ -186,19 +217,16 @@ pub(crate) fn column_value(data: ColumnData<'static>) -> Result<Value, Conversio
         data @ ColumnData::Date(_) => from_sql::<NaiveDate>(&data, "date")?
             .map(|value| Value::String(value.format("%Y-%m-%d").to_string())),
         data @ ColumnData::Time(_) => from_sql::<NaiveTime>(&data, "time")?.map(|value| {
-            Value::String(format!(
-                "{}{}",
-                value.format("%H:%M:%S"),
-                fraction(value.nanosecond())
-            ))
+            let mut text = String::with_capacity(TIME_TEXT_CAPACITY);
+            let _ = write!(text, "{}", value.format("%H:%M:%S"));
+            push_fraction(&mut text, value.nanosecond());
+            Value::String(text)
         }),
         data @ ColumnData::DateTimeOffset(_) => {
             from_sql::<DateTime<FixedOffset>>(&data, "datetimeoffset")?.map(|value| {
-                Value::String(format!(
-                    "{}{}",
-                    format_datetime(value.naive_local()),
-                    value.format("%:z")
-                ))
+                let mut text = format_datetime(value.naive_local());
+                let _ = write!(text, "{}", value.format("%:z"));
+                Value::String(text)
             })
         }
     };
@@ -291,9 +319,9 @@ fn build_event<'a>(
                 table: &instance.table.table,
             },
             op,
-            lsn: identity.position.start_lsn.to_string(),
+            lsn: identity.position.start_lsn,
             command_id: identity.position.command_id,
-            seqval: identity.position.seqval.to_string(),
+            seqval: identity.position.seqval,
             commit_time: identity
                 .commit_time
                 .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, false)),
@@ -335,21 +363,25 @@ fn real(value: f32) -> Result<Value, ConversionError> {
 
 /// `YYYY-MM-DDTHH:MM:SS` plus the fraction, without an offset.
 fn format_datetime(value: NaiveDateTime) -> String {
-    format!(
-        "{}{}",
-        value.format("%Y-%m-%dT%H:%M:%S"),
-        fraction(value.nanosecond())
-    )
+    let mut text = String::with_capacity(DATETIME_TEXT_CAPACITY);
+    // Writing to a String cannot fail.
+    let _ = write!(text, "{}", value.format("%Y-%m-%dT%H:%M:%S"));
+    push_fraction(&mut text, value.nanosecond());
+    text
 }
 
 /// SQL Server keeps at most 100 ns, so at most 7 digits, trimmed to no fewer than 3.
-fn fraction(nanos: u32) -> String {
+fn push_fraction(text: &mut String, nanos: u32) {
     if nanos == 0 {
-        return String::new();
+        return;
     }
-    let digits = format!("{:07}", nanos / 100);
-    let trimmed = digits.trim_end_matches('0');
-    format!(".{:0<3}", trimmed)
+    let mut ticks = nanos / 100;
+    let mut digits = 7;
+    while digits > 3 && ticks.is_multiple_of(10) {
+        ticks /= 10;
+        digits -= 1;
+    }
+    let _ = write!(text, ".{ticks:0digits$}");
 }
 
 fn float(value: f64) -> Result<Value, ConversionError> {
@@ -367,15 +399,21 @@ fn from_sql<'a, T: FromSql<'a>>(
 
 /// Writes every digit of the scale. tiberius `Display` writes `5.0` for a `decimal(18,0)` of 5.
 fn format_numeric(value: i128, scale: u8) -> String {
-    let sign = if value < 0 { "-" } else { "" };
-    let digits = value.unsigned_abs().to_string();
-    let scale = usize::from(scale);
-    if scale == 0 {
-        return format!("{sign}{digits}");
+    let magnitude = value.unsigned_abs();
+    // Past 10^38 the divisor overflows, and every u128 is below it, so all digits are fraction.
+    let (integer, fraction) = match 10u128.checked_pow(u32::from(scale)) {
+        Some(divisor) => (magnitude / divisor, magnitude % divisor),
+        None => (0, magnitude),
+    };
+    let mut text = String::with_capacity(NUMERIC_TEXT_CAPACITY);
+    if value < 0 {
+        text.push('-');
     }
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (integer, fraction) = digits.split_at(digits.len() - scale);
-    format!("{sign}{integer}.{fraction}")
+    let _ = write!(text, "{integer}");
+    if scale > 0 {
+        let _ = write!(text, ".{fraction:0width$}", width = usize::from(scale));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -472,7 +510,25 @@ mod tests {
 
         let result = cut(keys, 2);
 
-        assert_eq!(result.instances, BTreeSet::from([0, 1]));
+        assert_eq!(
+            result.instances,
+            BTreeMap::from([
+                (
+                    0,
+                    InstanceRows {
+                        count: 1,
+                        first: position(5, 1, 1)
+                    }
+                ),
+                (
+                    1,
+                    InstanceRows {
+                        count: 1,
+                        first: position(5, 2, 2)
+                    }
+                ),
+            ])
+        );
         assert_eq!(result.last, Some(position(5, 2, 2)));
         assert!(result.left_behind);
     }
@@ -484,6 +540,16 @@ mod tests {
         let result = cut(keys, 1);
 
         assert_eq!(result.last, Some(position(5, 1, 1)));
+        assert_eq!(
+            result.instances,
+            BTreeMap::from([(
+                0,
+                InstanceRows {
+                    count: 2,
+                    first: position(5, 1, 1)
+                }
+            )])
+        );
         assert!(result.left_behind);
     }
 
@@ -795,6 +861,18 @@ mod tests {
     }
 
     #[test]
+    fn given_largest_numerics_should_keep_every_digit() {
+        let max_precision = 10i128.pow(38) - 1;
+
+        assert_eq!(format_numeric(max_precision, 0), "9".repeat(38));
+        assert_eq!(
+            format_numeric(-max_precision, 38),
+            format!("-0.{}", "9".repeat(38))
+        );
+        assert_eq!(format_numeric(5, 39), format!("0.{}5", "0".repeat(38)));
+    }
+
+    #[test]
     fn given_date_and_time_variants_should_convert_to_iso_8601() {
         let datetime2 = NaiveDate::from_ymd_opt(2026, 10, 20)
             .and_then(|date| date.and_hms_milli_opt(22, 42, 52, 530))
@@ -847,6 +925,12 @@ mod tests {
 
     #[test]
     fn given_fraction_should_trim_to_no_fewer_than_three_digits() {
+        let fraction = |nanos| {
+            let mut text = String::new();
+            push_fraction(&mut text, nanos);
+            text
+        };
+
         assert_eq!(fraction(0), "");
         assert_eq!(fraction(530_000_000), ".530");
         assert_eq!(fraction(123_456_700), ".1234567");

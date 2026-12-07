@@ -19,7 +19,7 @@ stream in commit order, and emits one JSON event per insert, update or delete.
                                                           ▼
                                      [ cdc.<capture_instance>_CT change tables ]
                                                           │
-                                                          │ fn_cdc_get_all_changes_<instance>
+                                                          │ SELECT from the change table
                                                           ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                     IGGY CONNECTORS RUNTIME PROCESS                      │
@@ -135,7 +135,7 @@ grants, denied `VIEW ANY DATABASE`.
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
-| `query_timeout` | duration | `"30s"` | Upper bound for one query. The connection is dropped when it expires. |
+| `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
 | `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
 | `verbose_logging` | boolean | `false` | Logs every batch at `info` instead of `debug`. |
 
@@ -150,7 +150,7 @@ before the first start and reads everything after the capture job's position at 
 (`sys.fn_cdc_get_max_lsn`). Changes committed shortly before the start that the capture job has not read yet still
 arrive, so the cutoff trails the start by the capture lag. Both apply only when no checkpoint is saved.
 
-A table read for the first time starts on the newest capture instance that holds every change after the checkpoint,
+A table read for the first time starts on the oldest capture instance that holds every change after the checkpoint,
 or else on the instance with the oldest retained change. With `earliest` and no checkpoint, that is the oldest
 instance.
 
@@ -252,7 +252,7 @@ Each message payload is one JSON object (`schema = "json"`):
 | `lsn` | Commit LSN. Every change in one transaction shares it. |
 | `command_id` | Order of the change inside its transaction, across tables. |
 | `seqval` | Log sequence of the change. The delete and insert of one row in a deferred update can share it. |
-| `commit_time` | Commit time from `sys.fn_cdc_map_lsn_to_time`, with the UTC offset in effect at commit time. |
+| `commit_time` | Commit time from `cdc.lsn_time_mapping`, with the UTC offset in effect at commit time. `null` when that table has no row for the LSN. |
 | `before` | Row before the change. `null` for inserts. |
 | `after` | Row after the change. `null` for deletes. |
 | `unavailable_columns` | Columns SQL Server did not record. They are left out of `before`. |
@@ -265,7 +265,7 @@ Each message payload is one JSON object (`schema = "json"`):
 
 NULL column values are explicit in the images. The connector sets no message headers.
 
-The message id is a hash of the database, table, commit LSN, sequence value and operation. Consumers can use it to
+The message id is a hash of the database, table, commit LSN, command id, sequence value and operation. Consumers can use it to
 drop duplicates after a redelivery.
 
 ### Value mapping
@@ -341,6 +341,7 @@ connector in the `Error` state. The log names the cause.
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
+| Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` and the message id use the new name |
 | CDC disabled on the database | Startup fails, or a running source stops |
 | Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
 | Deadlock, permission error, other server error | Logged. The next poll retries |
@@ -376,8 +377,11 @@ A schema change needs a new capture instance. SQL Server allows two per table. T
 5. Start the connector. It switches to `_v2` at startup.
 
 Dropping `_v1` before step 2 leaves no way to prove that no change was missed, and startup fails. The connector
-switches instances only at startup. Event shapes can change at the switch, because `_v2` can capture other columns.
-A connector first started while both instances exist reads `_v1` until it is dropped and the connector restarts.
+switches instances only at startup, and only once the instance it reads no longer holds every needed change: it was
+dropped, or CDC cleanup moved its minimum past the checkpoint. A restart while both instances exist keeps reading
+`_v1`. Event shapes can change at the switch, because `_v2` can capture other columns. A connector first started while
+both instances exist reads the oldest instance that holds its start position, normally `_v1`, until that instance is
+dropped and the connector restarts.
 
 ---
 
@@ -396,4 +400,4 @@ A connector first started while both instances exist reads `_v1` until it is dro
 - No initial snapshot of existing rows. Only changes captured by CDC are streamed.
 - Azure SQL Database redirects are not supported.
 - A change table that still holds rows from before SQL Server 2012 has no `__$command_id` for them. The connector
-  stops at such a row instead of guessing its order.
+  logs such a row as stuck and waits at it instead of guessing its order. The status stays `Running`.

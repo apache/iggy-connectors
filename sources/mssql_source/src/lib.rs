@@ -64,7 +64,7 @@ pub struct MssqlSourceConfig {
     pub poll_interval: Option<String>,
     /// Target number of change rows in one batch. A batch can exceed it to finish a change.
     pub batch_size: Option<usize>,
-    /// Upper bound for one query. The connection is dropped when it expires.
+    /// Upper bound for connecting and for each query. The connection is dropped when it expires.
     pub query_timeout: Option<String>,
     /// Where to start when there is no saved checkpoint.
     #[serde(default)]
@@ -100,10 +100,15 @@ pub struct MssqlSource {
     rows_emitted: AtomicU64,
     /// The last ACKed batch left changes behind, so the next poll starts without waiting.
     skip_next_sleep: AtomicBool,
+    stuck: Mutex<Stuck>,
+}
+
+#[derive(Debug, Default)]
+struct Stuck {
     /// The stuck position last logged at `error`, and when.
-    last_stuck_log: Mutex<Option<(Position, Instant)>>,
+    last_log: Option<(Position, Instant)>,
     /// While a change is stuck, it is read again only after this. Change-table rows never change.
-    retry_stuck_at: Mutex<Option<Instant>>,
+    retry_at: Option<Instant>,
 }
 
 impl fmt::Debug for MssqlSource {
@@ -147,6 +152,9 @@ struct TableState {
     capture_instance: String,
     /// The instance minimum when the table was first read. No rows are expected below it.
     floor: Lsn,
+    /// The table's `object_id`, which survives a rename. `None` in state saved before it was kept.
+    #[serde(default)]
+    source_object_id: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -187,8 +195,7 @@ impl MssqlSource {
             candidate: Mutex::new(None),
             rows_emitted: AtomicU64::new(0),
             skip_next_sleep: AtomicBool::new(false),
-            last_stuck_log: Mutex::new(None),
-            retry_stuck_at: Mutex::new(None),
+            stuck: Mutex::new(Stuck::default()),
         }
     }
 
@@ -225,7 +232,13 @@ impl MssqlSource {
             });
         }
         let configured: HashSet<String> = canonical.keys().map(TableName::to_string).collect();
-        state.tables.retain(|table, _| configured.contains(table));
+        // A table that is no longer configured may have been renamed. Its state moves to the new
+        // name below, when that table reads the same capture instance.
+        let (kept, mut unconfigured): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut state.tables)
+                .into_iter()
+                .partition(|(table, _)| configured.contains(table));
+        state.tables = kept;
 
         if state.checkpoint.is_none() && self.config.start_position == StartPosition::Latest {
             state.checkpoint = Some(latest_checkpoint(max_lsn));
@@ -234,13 +247,41 @@ impl MssqlSource {
         let mut instances = Vec::with_capacity(resolved_tables.len());
         for resolved in resolved_tables {
             let key = resolved.to_string();
-            let discovered = client.capture_instances(&resolved).await?;
+            let mut discovered = client.capture_instances(&resolved).await?;
             if discovered.is_empty() {
                 return Err(MssqlError::TableNotCaptured { table: key });
             }
-            let mut minimums = Vec::with_capacity(discovered.len());
-            for instance in &discovered {
-                minimums.push((instance.name.clone(), client.min_lsn(&instance.name).await?));
+            let source_object_id = discovered[0].source_object_id;
+            let names: Vec<&str> = discovered
+                .iter()
+                .map(|instance| instance.name.as_str())
+                .collect();
+            let minimums: Vec<(String, Lsn)> = client
+                .min_lsns(&names)
+                .await?
+                .into_iter()
+                .zip(&names)
+                .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
+                .collect();
+            if let Some(entry) = state.tables.get(&key)
+                && let Some(saved_id) = entry.source_object_id
+                && saved_id != source_object_id
+            {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, so it was re-created or swapped names and starts as a new table",
+                    self.id
+                );
+                state.tables.remove(&key);
+            }
+            if !state.tables.contains_key(&key)
+                && let Some((old_key, entry)) =
+                    take_renamed(&mut unconfigured, source_object_id, &names)
+            {
+                info!(
+                    "{CONNECTOR_NAME} connector with ID {}: {key} is {old_key} renamed (object_id {source_object_id}), so it keeps its state",
+                    self.id
+                );
+                state.tables.insert(key.clone(), entry);
             }
             let recorded = state.tables.get(&key);
             let first_read = recorded.is_none();
@@ -283,28 +324,29 @@ impl MssqlSource {
             }
             match state.tables.get_mut(&key) {
                 // The floor stays. A switch needs the new minimum at or below the next needed LSN.
-                Some(entry) if entry.capture_instance != name => {
-                    info!(
-                        "{CONNECTOR_NAME} connector with ID {} switches {key} from capture instance {} to {name}",
-                        self.id, entry.capture_instance
-                    );
-                    entry.capture_instance = name.clone();
+                Some(entry) => {
+                    if entry.capture_instance != name {
+                        info!(
+                            "{CONNECTOR_NAME} connector with ID {} switches {key} from capture instance {} to {name}",
+                            self.id, entry.capture_instance
+                        );
+                        entry.capture_instance = name.clone();
+                    }
+                    entry.source_object_id = Some(source_object_id);
                 }
-                Some(_) => {}
                 None => {
                     state.tables.insert(
                         key.clone(),
                         TableState {
                             capture_instance: name.clone(),
                             floor: min_lsn,
+                            source_object_id: Some(source_object_id),
                         },
                     );
                 }
             }
-            let chosen = discovered
-                .into_iter()
-                .nth(index)
-                .ok_or(MssqlError::MissingMetadata("chosen capture instance"))?;
+            // `index` comes from `minimums`, built one entry per discovered instance.
+            let chosen = discovered.swap_remove(index);
             instances.push(CaptureInstance::new(chosen, resolved)?);
         }
 
@@ -379,13 +421,20 @@ impl MssqlSource {
         let mut keys: Vec<ChangeKey> = Vec::new();
         let mut any_full = false;
         let mut query_error = None;
+        // Once one instance fills a batch, keys above its last start LSN cannot make the cut.
+        let mut upper = to;
         for (index, instance) in readable.iter().enumerate() {
             match client
-                .change_keys(instance, index, needed[index], to, validated.batch_size)
+                .change_keys(instance, index, needed[index], upper, validated.batch_size)
                 .await
             {
                 Ok(instance_keys) => {
-                    any_full |= instance_keys.len() >= validated.batch_size;
+                    if instance_keys.len() >= validated.batch_size {
+                        any_full = true;
+                        upper = instance_keys
+                            .last()
+                            .map_or(upper, |last| upper.min(last.position.start_lsn));
+                    }
                     keys.extend(instance_keys);
                 }
                 Err(error) if error.is_missing_object() => {
@@ -400,16 +449,32 @@ impl MssqlSource {
         }
 
         let batch = cut(keys, validated.batch_size);
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(batch.instances.values().map(|rows| rows.count).sum());
+        let mut missing_rows = None;
         if query_error.is_none()
             && let Some(last) = batch.last
         {
-            for &index in &batch.instances {
+            for (&index, &instance_rows) in &batch.instances {
                 match client
-                    .change_rows(&self.instances[index], index, needed[index], last, to)
+                    .change_rows(
+                        &self.instances[index],
+                        index,
+                        needed[index],
+                        last,
+                        instance_rows,
+                    )
                     .await
                 {
-                    Ok(instance_rows) => rows.extend(instance_rows),
+                    Ok(changes) => {
+                        if changes.len() < instance_rows.count && missing_rows.is_none() {
+                            missing_rows = Some(MssqlError::MissingRows {
+                                table: self.instances[index].table.to_string(),
+                                expected: instance_rows.count,
+                                found: changes.len(),
+                            });
+                        }
+                        rows.extend(changes);
+                    }
                     Err(error) if error.is_missing_object() => {
                         query_error = Some(error);
                         break;
@@ -431,13 +496,23 @@ impl MssqlSource {
         }
 
         // Read after the change queries so a cleanup during the scan is caught too.
-        for (index, instance) in self.instances.iter().enumerate() {
-            let min_lsn = client.min_lsn(&instance.name).await?;
+        let names: Vec<&str> = self
+            .instances
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
+        let minimums = client.min_lsns(&names).await?;
+        for (index, (instance, min_lsn)) in self.instances.iter().zip(minimums).enumerate() {
             if let Some(error) = check_minimum(instance, needed[index], min_lsn) {
                 return Ok((Vec::new(), Candidate::Stop(error)));
             }
         }
         if let Some(error) = query_error {
+            return Err(error);
+        }
+        // After the minimum check, so rows removed by cleanup report as a gap. Any other shortfall
+        // would move the checkpoint past rows never read.
+        if let Some(error) = missing_rows {
             return Err(error);
         }
 
@@ -461,6 +536,8 @@ impl MssqlSource {
         let behind = any_full || batch.left_behind;
         let mut candidate = state.clone();
         candidate.checkpoint = if behind {
+            // `batch.last` is set whenever the source is behind. The fallback keeps the checkpoint
+            // if that ever breaks, as `None` would restart every table from its oldest change.
             batch.last.or(state.checkpoint)
         } else {
             Some(Position::end_of(to))
@@ -515,14 +592,14 @@ impl MssqlSource {
     async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
         let age =
             age_seconds.map_or_else(|| "unknown".to_string(), |seconds| format!("{seconds}s"));
-        let mut last = self.last_stuck_log.lock().await;
+        let mut stuck = self.stuck.lock().await;
         let now = Instant::now();
-        if should_log_stuck(*last, position, now) {
+        if should_log_stuck(stuck.last_log, position, now) {
             error!(
                 "{CONNECTOR_NAME} connector with ID {} is stuck at start_lsn {} (committed {age} ago). Rows are lost once CDC retention passes it. {error}",
                 self.id, position.start_lsn
             );
-            *last = Some((position, now));
+            stuck.last_log = Some((position, now));
         } else {
             debug!(
                 "{CONNECTOR_NAME} connector with ID {} is still stuck at start_lsn {}: {error}",
@@ -625,7 +702,7 @@ impl Source for MssqlSource {
         if !self.skip_next_sleep.swap(false, Ordering::SeqCst) {
             sleep(validated.poll_interval).await;
         }
-        if !stuck_retry_due(*self.retry_stuck_at.lock().await, Instant::now()) {
+        if !stuck_retry_due(self.stuck.lock().await.retry_at, Instant::now()) {
             return self.stuck_batch().await;
         }
 
@@ -657,15 +734,18 @@ impl Source for MssqlSource {
             if matches!(error, MssqlError::Undecodable { .. }) {
                 self.report_stuck(position, None, error).await;
             }
-            *self.retry_stuck_at.lock().await = Some(Instant::now() + STUCK_LOG_INTERVAL);
+            self.stuck.lock().await.retry_at = Some(Instant::now() + STUCK_LOG_INTERVAL);
             return self.stuck_batch().await;
         }
         let (messages, candidate) = outcome?;
-        self.retry_stuck_at.lock().await.take();
+        self.stuck.lock().await.retry_at = None;
         match candidate {
             Candidate::Stop(error) => Ok(self.stage_stop(error).await),
-            Candidate::Batch { ref state, .. } => {
-                let count = messages.len() as u64;
+            Candidate::Batch {
+                ref state,
+                messages: count,
+                ..
+            } => {
                 let serialized = state
                     .as_ref()
                     .map(|state| self.serialize_state(state))
@@ -963,6 +1043,24 @@ fn check_checkpoint(checkpoint: Option<Position>, max_lsn: Lsn) -> Result<(), Ms
     }
 }
 
+/// The state of an unconfigured table that is this table under an old name: the same
+/// `object_id`, which a rename keeps. State saved without the id falls back to the capture
+/// instance, as a rename keeps its name too.
+fn take_renamed(
+    unconfigured: &mut BTreeMap<String, TableState>,
+    source_object_id: i32,
+    names: &[&str],
+) -> Option<(String, TableState)> {
+    let old_key = unconfigured
+        .iter()
+        .find(|(_, entry)| match entry.source_object_id {
+            Some(id) => id == source_object_id,
+            None => names.contains(&entry.capture_instance.as_str()),
+        })
+        .map(|(key, _)| key.clone())?;
+    unconfigured.remove_entry(&old_key)
+}
+
 /// The checkpoint when it is at or above the table's floor, else the floor itself.
 fn next_needed(checkpoint: Option<Position>, floor: Lsn) -> Position {
     match checkpoint {
@@ -971,7 +1069,13 @@ fn next_needed(checkpoint: Option<Position>, floor: Lsn) -> Position {
     }
 }
 
-/// The newest instance whose minimum is at or below `next_needed`. Zero minimums are unusable.
+/// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
+/// at or below `next_needed`. Zero minimums are unusable.
+///
+/// A newer instance misses the rows of a transaction that was open when it was created, and
+/// nothing here can see that. So a table reads the oldest instance that covers it, and moves to a
+/// newer one only when the recorded instance stops covering it: it was dropped, its minimum reads
+/// as zero, or cleanup moved its minimum above `next_needed`.
 ///
 /// Without `next_needed`, an earliest start with no checkpoint, the instance with the lowest
 /// minimum, which retains the most history. A table never read whose `next_needed` is below every
@@ -985,30 +1089,37 @@ fn choose_instance(
     let Some(next_needed) = next_needed else {
         return lowest_minimum(instances);
     };
-    if let Some(index) = instances
-        .iter()
-        .position(|(_, min_lsn)| usable(min_lsn) && *min_lsn <= next_needed)
+    let recorded_minimum = recorded.and_then(|recorded| {
+        instances
+            .iter()
+            .position(|(name, min_lsn)| name == recorded && usable(min_lsn))
+            .map(|index| (index, instances[index].1))
+    });
+    if let Some((index, min_lsn)) = recorded_minimum
+        && min_lsn <= next_needed
     {
         return Choice::Use(index);
     }
-    if recorded.is_none() {
-        return lowest_minimum(instances);
-    }
-    match instances
+    if let Some(index) = instances
         .iter()
-        .find(|(name, min_lsn)| Some(name.as_str()) == recorded && usable(min_lsn))
+        .rposition(|(_, min_lsn)| usable(min_lsn) && *min_lsn <= next_needed)
     {
-        Some((_, min_lsn)) => Choice::Gap { min_lsn: *min_lsn },
-        None => Choice::NoUsable,
+        return Choice::Use(index);
+    }
+    match (recorded, recorded_minimum) {
+        (None, _) => lowest_minimum(instances),
+        (Some(_), Some((_, min_lsn))) => Choice::Gap { min_lsn },
+        (Some(_), None) => Choice::NoUsable,
     }
 }
 
-/// The usable instance with the lowest minimum. The list is newest first, and `min_by_key` keeps
-/// the first of equal minimums, so a tie goes to the newest instance.
+/// The usable instance with the lowest minimum. The list is newest first, it is walked in reverse,
+/// and `min_by_key` keeps the first of equal minimums, so a tie goes to the oldest instance.
 fn lowest_minimum(instances: &[(String, Lsn)]) -> Choice {
     instances
         .iter()
         .enumerate()
+        .rev()
         .filter(|(_, (_, min_lsn))| !min_lsn.is_zero())
         .min_by_key(|(_, (_, min_lsn))| *min_lsn)
         .map_or(Choice::NoUsable, |(index, _)| Choice::Use(index))
@@ -1121,6 +1232,7 @@ mod tests {
                 TableState {
                     capture_instance: "dbo_users".to_string(),
                     floor: lsn(1),
+                    source_object_id: None,
                 },
             )]),
         }
@@ -1129,6 +1241,7 @@ mod tests {
     fn users_instance() -> CaptureInstance {
         let discovered = DiscoveredInstance {
             name: "dbo_users".to_string(),
+            source_object_id: 7,
             columns: vec![CapturedColumn::new(
                 "id".to_string(),
                 1,
@@ -1467,6 +1580,76 @@ mod tests {
         );
     }
 
+    fn table_state(capture_instance: &str, source_object_id: Option<i32>) -> TableState {
+        TableState {
+            capture_instance: capture_instance.to_string(),
+            floor: lsn(3),
+            source_object_id,
+        }
+    }
+
+    #[test]
+    fn given_unconfigured_table_with_same_object_id_should_take_its_state() {
+        let mut unconfigured = BTreeMap::from([
+            (
+                "dbo.accounts".to_string(),
+                table_state("dbo_users", Some(7)),
+            ),
+            ("dbo.orders".to_string(), table_state("dbo_orders", Some(8))),
+        ]);
+
+        let taken = take_renamed(&mut unconfigured, 7, &["dbo_users"]);
+
+        assert_eq!(
+            taken,
+            Some((
+                "dbo.accounts".to_string(),
+                table_state("dbo_users", Some(7))
+            ))
+        );
+        assert_eq!(unconfigured.len(), 1);
+    }
+
+    #[test]
+    fn given_unconfigured_table_with_same_instance_name_but_other_object_id_should_take_nothing() {
+        let mut unconfigured = BTreeMap::from([(
+            "dbo.accounts".to_string(),
+            table_state("dbo_users", Some(7)),
+        )]);
+
+        assert_eq!(take_renamed(&mut unconfigured, 9, &["dbo_users"]), None);
+        assert_eq!(unconfigured.len(), 1);
+    }
+
+    #[test]
+    fn given_unconfigured_table_saved_without_object_id_should_match_on_instance_name() {
+        let mut unconfigured = BTreeMap::from([
+            ("dbo.accounts".to_string(), table_state("dbo_users", None)),
+            ("dbo.orders".to_string(), table_state("dbo_orders", None)),
+        ]);
+
+        let taken = take_renamed(&mut unconfigured, 7, &["dbo_users_v2", "dbo_users"]);
+
+        assert_eq!(
+            taken,
+            Some(("dbo.accounts".to_string(), table_state("dbo_users", None)))
+        );
+        assert_eq!(take_renamed(&mut unconfigured, 7, &["dbo_users"]), None);
+    }
+
+    #[test]
+    fn given_state_with_object_id_should_round_trip() {
+        let mut original = saved_state();
+        if let Some(entry) = original.tables.get_mut("dbo.users") {
+            entry.source_object_id = Some(7);
+        }
+
+        let bytes = rmp_serde::to_vec(&original).expect("serialize");
+        let decoded: State = rmp_serde::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(decoded, original);
+    }
+
     #[test]
     fn given_floor_above_checkpoint_should_start_at_floor() {
         assert_eq!(
@@ -1484,15 +1667,25 @@ mod tests {
     }
 
     #[test]
-    fn given_no_table_state_and_equal_minimums_should_choose_newest() {
+    fn given_no_table_state_and_equal_minimums_should_choose_oldest() {
         let minimums = instances(&[("dbo_users_v2", 3), ("dbo_users", 3)]);
 
-        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(0));
+        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(1));
     }
 
     #[test]
-    fn given_no_table_state_and_newest_covering_checkpoint_should_choose_newest() {
+    fn given_no_table_state_and_both_covering_checkpoint_should_choose_oldest() {
         let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), None),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_and_only_newest_covering_checkpoint_should_choose_newest() {
+        let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 6)]);
 
         assert_eq!(
             choose_instance(&minimums, Some(lsn(5)), None),
@@ -1542,8 +1735,28 @@ mod tests {
     }
 
     #[test]
-    fn given_newer_instance_at_or_below_next_needed_should_switch_to_it() {
+    fn given_newer_instance_at_or_below_next_needed_should_keep_recorded_instance() {
         let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_dropped_and_newer_at_or_below_next_needed_should_switch_to_it() {
+        let minimums = instances(&[("dbo_users_v2", 5)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_cleaned_up_and_newer_at_or_below_next_needed_should_switch_to_it() {
+        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
 
         assert_eq!(
             choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),

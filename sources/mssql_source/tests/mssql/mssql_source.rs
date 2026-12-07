@@ -701,6 +701,45 @@ async fn transaction_larger_than_batch_size_is_split_without_loss(
     assert!(batches >= 4, "expected at least 4 batches, got {batches}");
 }
 
+// One transaction, larger than a batch, with update pairs and a multi-row primary key update, so
+// batches resume inside it after inserts, updates and deletes.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mixed_transaction_larger_than_batch_size_is_split_without_loss(
+    harness: &TestHarness,
+    fixture: MssqlSourceManualScanFixture,
+) {
+    const EVENTS: usize = 43;
+    wait_until_running(harness).await;
+    fixture
+        .execute(
+            "BEGIN TRANSACTION; \
+             WITH numbers AS (SELECT TOP (15) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS id \
+             FROM sys.all_objects) INSERT INTO dbo.orders (id, amount) SELECT id, 1.00 FROM numbers; \
+             UPDATE dbo.orders SET amount = 2.00; \
+             UPDATE dbo.orders SET id = id + 100 WHERE id <= 5; \
+             DELETE FROM dbo.orders WHERE id BETWEEN 6 AND 8; \
+             COMMIT TRANSACTION;",
+        )
+        .await;
+    fixture.scan().await;
+
+    let received = receive_from(harness, "mssql_mixed_split", EVENTS).await;
+
+    assert_eq!(received.len(), EVENTS);
+    assert_unique_ids(&received);
+    assert_eq!(
+        count_by_table_and_op(&received),
+        BTreeMap::from([
+            (("orders".to_string(), "delete".to_string()), 8),
+            (("orders".to_string(), "insert".to_string()), 20),
+            (("orders".to_string(), "update".to_string()), 15),
+        ])
+    );
+}
+
 // The documented rotation: create _v2, commit and ACK a change, then drop _v1.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mssql/source.toml")),

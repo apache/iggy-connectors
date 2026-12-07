@@ -69,7 +69,7 @@ tables = ["APP.ORDERS"]
 | `oci_library_path` | string | platform default | Path of `libclntsh` |
 | `tables` | list | all captured tables | `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart |
 | `poll_interval` | string | `100ms` | Pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once |
-| `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. An idle receive blocks for about 2 seconds on Oracle 19c, which Oracle decides, regardless |
+| `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. An idle receive blocks for as long as Oracle decides, regardless |
 | `max_batch_events` | usize | `1000` | Changes (rows and schema changes) per batch |
 | `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
 | `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |

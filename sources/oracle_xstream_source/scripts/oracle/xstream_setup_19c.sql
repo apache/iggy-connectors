@@ -18,7 +18,8 @@
 -- One-time setup of a 19c database for the Oracle XStream source. Run as SYSDBA in the CDB root (or in a non-CDB):
 --   sqlplus / as sysdba @xstream_setup_19c.sql c##xstrmadmin <password>
 -- Use a name that starts with c## on a CDB, and a plain name on a non-CDB. The script does not restart the database,
--- so the database must already be in ARCHIVELOG mode. It runs again without harm.
+-- so the database must already be in ARCHIVELOG mode. It runs again without harm, and a second run sets the password again.
+-- The password must not contain a quote or an ampersand, because it is substituted into the SQL text.
 
 WHENEVER SQLERROR EXIT FAILURE
 SET SERVEROUTPUT ON VERIFY OFF
@@ -45,6 +46,8 @@ BEGIN
   SELECT COUNT(*) INTO existing FROM dba_users WHERE username = admin;
   IF existing = 0 THEN
     EXECUTE IMMEDIATE 'CREATE USER ' || admin || ' IDENTIFIED BY "&admin_password" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users' || everywhere;
+  ELSE
+    EXECUTE IMMEDIATE 'ALTER USER ' || admin || ' IDENTIFIED BY "&admin_password"' || everywhere;
   END IF;
   EXECUTE IMMEDIATE 'GRANT CREATE SESSION, CONNECT, RESOURCE TO ' || admin || everywhere;
   IF is_cdb = 'YES' THEN

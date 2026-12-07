@@ -35,6 +35,7 @@ const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
 const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
+const UNSUPPORTED_COLUMN: &str = "C";
 /// A poll that only skips rows must end near its budget, never after the whole excluded transaction.
 const LONGEST_SKIPPING_POLL: Duration = Duration::from_secs(8);
 
@@ -188,16 +189,27 @@ async fn given_large_excluded_transaction_when_polling_should_stay_within_the_bu
     let mut source = OracleSource::new(1, fixture.config(None, Some(&[kept_table.as_str()])), None);
     source.open().await.expect("open");
     let mut longest = Duration::ZERO;
-    let mut delivered = false;
+    let mut delivered = Vec::new();
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while !delivered && Instant::now() < deadline {
+    while delivered.is_empty() && Instant::now() < deadline {
         let started = Instant::now();
         let batch = source.poll().await.expect("poll");
         longest = longest.max(started.elapsed());
-        delivered = !batch.messages.is_empty();
+        delivered = batch.messages;
         acknowledge(&source).await;
     }
-    assert!(delivered, "the forwarded row never arrived");
+    assert!(!delivered.is_empty(), "the forwarded row never arrived");
+    assert_eq!(
+        delivered.len(),
+        1,
+        "a row of the excluded table was delivered"
+    );
+    let event: Value = serde_json::from_slice(&delivered[0].payload).expect("json payload");
+    assert_eq!(
+        event["table"], kept_table,
+        "the row is not from the kept table"
+    );
+    assert_eq!(row_id(&delivered[0].payload), 1);
     assert!(longest < LONGEST_SKIPPING_POLL, "a poll lasted {longest:?}");
     source.close().await.expect("close");
 }
@@ -234,8 +246,10 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
         stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
     }
     let stop = stop.expect("the source did not stop");
+    let clob_table = fixture.table("WITH_CLOB");
     assert!(
-        matches!(&stop, Error::SchemaMismatch(message) if message.contains("unsupported column")),
+        matches!(&stop, Error::SchemaMismatch(message)
+            if message.contains("unsupported column") && message.contains(&clob_table) && message.contains(UNSUPPORTED_COLUMN)),
         "{stop:?}"
     );
     assert!(

@@ -39,7 +39,12 @@ pub async fn acknowledge(source: &OracleSource) {
 /// transaction. Polling until the stream is quiet makes the test independent of the row count.
 pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
     let mut quiet = 0;
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
     while quiet < QUIET_POLLS {
+        assert!(
+            Instant::now() < deadline,
+            "the stream was not quiet after {DEFAULT_DEADLINE:?}"
+        );
         let batch = source.poll().await.expect("poll");
         let nothing = batch.messages.is_empty() && batch.state.is_none();
         quiet = if nothing { quiet + 1 } else { 0 };

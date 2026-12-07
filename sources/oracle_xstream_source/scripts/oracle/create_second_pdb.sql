@@ -17,7 +17,7 @@
 
 -- Creates a second pluggable database for the tests of several PDBs, with a USERS tablespace. Without that tablespace
 -- the PDB opens restricted (ORA-959), because the common XStream administrator cannot synchronize. Run as SYSDBA in
--- the CDB root:
+-- the CDB root. The password must not contain a quote or an ampersand, because it is substituted into the SQL text:
 --   sqlplus / as sysdba @create_second_pdb.sql ORCLPDB2 <pdb_admin_password>
 -- The datafiles go to the directory of the seed PDB, with the seed name replaced by the name of the new PDB.
 

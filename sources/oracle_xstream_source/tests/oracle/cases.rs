@@ -200,7 +200,12 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
                         .iter()
                         .map(|message| row_id(&message.payload)),
                 );
-                acknowledge(&source).await;
+                source
+                    .on_batch_result(SourceBatchResult::Ack)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("acknowledgement failed after {failures} failed polls: {error:?}")
+                    });
             }
             Err(_) => failures += 1,
         }

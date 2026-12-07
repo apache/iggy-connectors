@@ -19,7 +19,7 @@
 # Mac. It holds the Rust toolchain, libaio (the Instant Client needs it) and the Docker CLI, which the tests use to
 # start `sqlplus` inside the database container.
 FROM rust:1.100-slim-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libaio1t64 \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libaio1t64 libhwloc15 libudev1 \
  && ln -s libaio.so.1t64 /lib/$(uname -m)-linux-gnu/libaio.so.1 \
  && curl -fsSL https://download.docker.com/linux/static/stable/$(uname -m)/docker-27.3.1.tgz | tar -xz -C /usr/local/bin --strip-components=1 docker/docker \
  && rm -rf /var/lib/apt/lists/*

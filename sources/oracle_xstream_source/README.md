@@ -10,7 +10,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
-- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The run log, with the exact image digest, is attached to the pull request that added the suite (#130).
+- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The run log, with the exact image digest, is attached to the pull request that added the suite (#138, for issue #130).
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
@@ -32,7 +32,7 @@ Before you use the connector for an application, test it against your own licens
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
 - `poll_interval`: pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once. Defaults to `"100ms"`.
-- `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for about 2 seconds on Oracle 19c, which Oracle decides, regardless.
+- `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`. An idle receive blocks for as long as Oracle decides, regardless.
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
@@ -177,7 +177,7 @@ Run with one test thread: the tests share one database, and the runtime test can
 - `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
 
-A test whose variable is missing prints `skipped: set <name> ...` and passes, so a run with `--ignored` on a machine without Oracle ends green. Read the output for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing.
+A test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing. A run with `--ignored` on a machine without Oracle therefore ends red because of that one test, and the others skip.
 
 **Running the suite in GitHub Actions.** The workflow [`oracle-xstream-suite.yml`](../../.github/workflows/oracle-xstream-suite.yml) starts the 19c Enterprise image, creates the XStream administrator and the second PDB, installs the Instant Client, builds the runtime and the plugin, and runs the suite. It has no schedule and starts only by hand. To turn it on, an owner of a licensed Oracle setup does this:
 
@@ -189,7 +189,11 @@ The workflow has not run on GitHub yet, so expect to fix small things on the fir
 
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
 
-**Apple silicon.** There is no macOS Instant Client for these tests, and the 19c image is x86_64 and runs under emulation, which is slow: the suite takes about 20 minutes and one test about 2.5 minutes, mostly in the creation and the removal of the outbound server. Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile) and run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
+**Apple silicon.** There is no macOS Instant Client for these tests, and the 19c image is x86_64 and runs under emulation, which is slow.
+
+In one full run the suite took 2431 seconds (about 40 minutes). A small test took about 2.5 minutes, mostly in the creation and the removal of the outbound server.
+
+Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). Run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
 
 The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. In a Linux container, `iggy-server` needs `libhwloc` and `libudev`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`.
 

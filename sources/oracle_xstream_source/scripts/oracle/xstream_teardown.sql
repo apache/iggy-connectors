@@ -25,6 +25,11 @@
 WHENEVER SQLERROR EXIT FAILURE
 SET SERVEROUTPUT ON VERIFY OFF
 DEFINE admin_name = '&1'
+-- Defines the optional third argument as empty when it is missing. Otherwise SQL*Plus stops and asks for it.
+SET TERMOUT OFF
+COLUMN optional_pdb NEW_VALUE 3 NOPRINT
+SELECT NULL AS optional_pdb FROM dual WHERE 1 = 0;
+SET TERMOUT ON
 COLUMN second_pdb NEW_VALUE second_pdb NOPRINT
 SELECT NVL('&3', '&2') AS second_pdb FROM dual;
 
@@ -52,5 +57,10 @@ END;
 /
 
 ALTER SESSION SET CONTAINER = CDB$ROOT;
-DROP USER &admin_name CASCADE;
+BEGIN
+  FOR old IN (SELECT username FROM dba_users WHERE username = UPPER('&admin_name')) LOOP
+    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';
+  END LOOP;
+END;
+/
 EXIT

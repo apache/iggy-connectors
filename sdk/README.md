@@ -113,7 +113,8 @@ The module documentation in `sdk/src/headers.rs` has the full naming table.
 
 A connector with its own retry loop honors the header with `retry_async_with_retry_after`, given a function that returns the delay its error recorded, or, in a loop written by hand, with `requested_retry_after` and `retry_after_delay`.
 A loop on another HTTP client, such as `rust-s3`, reads the header value itself and parses it with `parse_retry_after`.
-`retry_async_with_retry_after` caps the header at `policy.max_delay`, and `retry_after_delay` at the `cap` it is given, which a loop sets to its own maximum delay. The header never extends a wait past that cap, so the connector's maximum delay bounds how long a server can hold `consume()`, a poll, or a stop, not a fixed hour.
+`retry_async_with_retry_after` caps the header at `policy.max_delay`, and `retry_after_delay` at the `cap` it is given, which a loop sets to its own maximum delay. The header never extends a wait past that cap, so the connector's maximum delay, not a fixed hour, bounds each wait in `consume()`, a poll, or a stop.
+The cap is per wait, not per loop. A loop waits once per retry, so with `retry_async_with_retry_after` the waits add up to at most `(max_attempts - 1) × max_delay`, plus the time each attempt takes.
 A header that asks for less than the cap is waited out in full. Where a connector exposes its maximum delay as a setting, raising it honors longer server windows, but it also raises the cap on the computed backoff. `retry_async` ignores the header.
 
 Two symbols were removed and one field changed meaning, each in a way that breaks out-of-tree plugins, so those plugins must be rebuilt against the current source:

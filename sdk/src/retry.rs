@@ -409,10 +409,10 @@ pub fn requested_retry_after(headers: &HeaderMap) -> Option<Duration> {
 ///
 /// The header can only lengthen the backoff, never shorten it, so a
 /// `Retry-After: 0` or a short window keeps the backoff the operator configured.
-/// It is honored up to `cap`. A connector's own retry loop passes its
-/// `max_delay`, so a server cannot hold `consume()`, a poll, or the stop that
-/// waits for them longer than the operator allows. A value past `cap` is drawn
-/// from the jitter window below it instead of landing on it, so instances
+/// It is honored up to `cap`, which a connector's own loop sets to its
+/// `max_delay`. The cap is per wait, so a loop can wait up to
+/// `(max_attempts - 1) × max_delay` in total, plus the time each attempt takes.
+/// A value past `cap` is drawn from the jitter window below it, so instances
 /// throttled together do not retry in lockstep.
 pub fn retry_after_delay(
     requested: Option<Duration>,

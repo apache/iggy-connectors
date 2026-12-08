@@ -60,8 +60,8 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
     }
 }
 
-/// Polls until `count` messages arrived or the deadline passed. Every batch is acknowledged, and `state` keeps the last
-/// checkpoint.
+/// Polls until `count` messages arrived and fails the test when the deadline passes first. Every batch is acknowledged,
+/// and `state` keeps the last checkpoint.
 pub async fn collect(
     source: &OracleSource,
     state: &mut Option<ConnectorState>,
@@ -72,16 +72,30 @@ pub async fn collect(
     while events.len() < count && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
         for message in &batch.messages {
-            let event = serde_json::from_slice(&message.payload).expect("json payload");
-            events.push((message.id.expect("message id"), event));
+            events.push((message.id.expect("message id"), event(&message.payload)));
         }
         *state = batch.state.or(state.take());
         acknowledge(source).await;
     }
+    assert!(
+        events.len() >= count,
+        "expected {count} events within {DEFAULT_DEADLINE:?}, got {}",
+        events.len()
+    );
     events
 }
 
+pub fn event(payload: &[u8]) -> Value {
+    serde_json::from_slice(payload).unwrap_or_else(|error| {
+        panic!(
+            "payload is not JSON ({error}): {}",
+            String::from_utf8_lossy(payload)
+        )
+    })
+}
+
 pub fn row_id(payload: &[u8]) -> i64 {
-    let event: Value = serde_json::from_slice(payload).expect("json payload");
-    event["after"]["ID"].as_i64().expect("numeric ID column")
+    event(payload)["after"]["ID"]
+        .as_i64()
+        .expect("numeric ID column")
 }

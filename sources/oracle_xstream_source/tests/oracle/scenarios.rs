@@ -94,6 +94,20 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
         );
         acknowledge(&restarted).await;
     }
+
+    let new_row = LARGE_TRANSACTION_ROWS + 1;
+    fixture.sql(&format!(
+        "INSERT INTO {} VALUES ({new_row});\nCOMMIT;\n",
+        fixture.table("T")
+    ));
+    let mut restarted_state = None;
+    let events = collect(&restarted, &mut restarted_state, 1).await;
+    assert_eq!(
+        events[0].1["after"]["ID"], new_row,
+        "the restarted source must deliver the new row first, and it delivered {}",
+        events[0].1
+    );
+    settle(&restarted, &mut restarted_state).await;
     restarted.close().await.expect("close");
 }
 
@@ -186,11 +200,12 @@ async fn given_large_excluded_transaction_when_polling_should_deliver_only_the_k
     let kept_table = fixture.table("KEPT");
     let mut source = OracleSource::new(1, fixture.config(None, Some(&[kept_table.as_str()])), None);
     source.open().await.expect("open");
-    let mut delivered = Vec::new();
+    let (mut delivered, mut state) = (Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while delivered.is_empty() && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
         delivered = batch.messages;
+        state = batch.state.or(state);
         acknowledge(&source).await;
     }
     assert!(!delivered.is_empty(), "the forwarded row never arrived");
@@ -205,6 +220,7 @@ async fn given_large_excluded_transaction_when_polling_should_deliver_only_the_k
         "the row is not from the kept table"
     );
     assert_eq!(row_id(&delivered[0].payload), 1);
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
 
@@ -333,6 +349,8 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 
+    fixture.wait_until_processed(&state.take().expect("checkpoint of the second commit"));
+
     let saved = || Some(ConnectorState(first_state.0.clone()));
     let mut refused = OracleSource::new(1, fixture.config(None, None), saved());
     let error = refused.open().await.expect_err("the position is gone");
@@ -348,6 +366,15 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
         .open()
         .await
         .expect("open with allow_position_reset");
+    fixture.sql(&format!("INSERT INTO {table} VALUES (3);\nCOMMIT;\n"));
+    let mut allowed_state = None;
+    let events = collect(&allowed, &mut allowed_state, 1).await;
+    assert_eq!(
+        events[0].1["after"]["ID"], 3,
+        "after the reset the source must attach at the position of the server and not replay the gap, and it delivered {}",
+        events[0].1
+    );
+    settle(&allowed, &mut allowed_state).await;
     allowed.close().await.expect("close");
 }
 

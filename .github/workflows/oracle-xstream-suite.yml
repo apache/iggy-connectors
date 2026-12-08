@@ -71,6 +71,7 @@ jobs:
           free-disk-space: "true"
 
       - name: Install the Oracle client
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           scripts/ci/apt-install.sh libaio1t64
@@ -84,13 +85,22 @@ jobs:
             ln -s "$(ldconfig -p | awk '/libaio\.so\.1t64/ { print $NF; exit }')" "$client_root/$INSTANT_CLIENT_DIR/libaio.so.1"
           fi
           echo "ORACLE_CLIENT_LIBRARY_DIR=$client_root/$INSTANT_CLIENT_DIR" >> "$GITHUB_ENV"
+          # Without this setting the first OCI call installs signal handlers in the process, see the README.
+          mkdir "$client_root/tns"
+          echo "DIAG_SIGHANDLER_ENABLED=FALSE" > "$client_root/tns/sqlnet.ora"
+          echo "TNS_ADMIN=$client_root/tns" >> "$GITHUB_ENV"
 
       - name: Start Oracle 19c
+        timeout-minutes: 45
         env:
           REGISTRY_USER: ${{ secrets.ORACLE_REGISTRY_USER }}
           REGISTRY_PASSWORD: ${{ secrets.ORACLE_REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "$REGISTRY_USER" ] || [ -z "$REGISTRY_PASSWORD" ]; then
+            echo "::error::Set the repository secrets ORACLE_REGISTRY_USER and ORACLE_REGISTRY_PASSWORD, see the header of this workflow"
+            exit 1
+          fi
           printf '%s' "$REGISTRY_PASSWORD" | docker login container-registry.oracle.com --username "$REGISTRY_USER" --password-stdin
 
           # Oracle 19c accepts at most 30 bytes in a password, and the prefix gives it an upper case letter and a digit.
@@ -108,6 +118,9 @@ jobs:
             if [ "$status" = healthy ]; then
               exit 0
             fi
+            if [ "$status" = unhealthy ] || [ "$(docker inspect --format '{{.State.Running}}' "$ORACLE_CONTAINER")" != true ]; then
+              break
+            fi
             sleep "$DATABASE_READY_INTERVAL_SECONDS"
           done
           docker logs --tail 100 "$ORACLE_CONTAINER"
@@ -115,6 +128,7 @@ jobs:
           exit 1
 
       - name: Create the XStream administrator and the second PDB
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           docker cp "$ORACLE_DIR/xstream_setup_19c.sql" "$ORACLE_CONTAINER:/tmp/xstream_setup_19c.sql"
@@ -123,15 +137,19 @@ jobs:
           docker exec "$ORACLE_CONTAINER" sqlplus -S / as sysdba @/tmp/create_second_pdb.sql "$SECOND_PDB" "$XSTREAM_ADMIN_PASSWORD"
 
       - name: Build test server
+        timeout-minutes: 45
         run: ./scripts/build-test-server.sh
 
       # The runtime test loads the plugin from target/debug, and a test build does not put it there.
       - name: Build runtime and plugin
+        timeout-minutes: 45
         run: cargo build --locked -p iggy-connectors -p iggy_connector_oracle_xstream_source
 
-      # One thread: the tests share one database. --show-output prints the skip messages of tests that pass.
+      # One thread: the tests share one database. REQUIRE_ALL makes a test with a missing setting fail and not skip.
       - name: Run the Oracle suite
+        timeout-minutes: 150
         env:
+          ORACLE_XSTREAM_REQUIRE_ALL: "1"
           ORACLE_XSTREAM_CONNECT: localhost:${{ env.ORACLE_PORT }}/ORCLCDB
           ORACLE_XSTREAM_USER: ${{ env.XSTREAM_ADMIN }}
           ORACLE_XSTREAM_PASSWORD: ${{ env.XSTREAM_ADMIN_PASSWORD }}

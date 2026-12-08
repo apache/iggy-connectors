@@ -49,9 +49,6 @@ const CONSUMER_NAME: &str = "oracle_test_consumer";
 const STATE_FILE: &str = "source_oracle_xstream.state";
 const STATE_CONNECTOR_NAME: &str = "Oracle source";
 const STATE_PRODUCED_FIELD: usize = 3;
-const STATE_ACKED_POSITION_FIELD: usize = 2;
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
-const PROCESSED: &str = "PROCESSED";
 
 struct OracleRuntimeFixture {
     oracle: OracleFixture,
@@ -162,10 +159,10 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
         loop {
             if let Ok(bytes) = fs::read(&state_file)
                 && let Some(state) =
-                    ConnectorState(bytes).deserialize::<Value>(STATE_CONNECTOR_NAME, 0)
+                    ConnectorState(bytes.clone()).deserialize::<Value>(STATE_CONNECTOR_NAME, 0)
                 && state[STATE_PRODUCED_FIELD] == ROW_COUNT
             {
-                return state;
+                return ConnectorState(bytes);
             }
             sleep(RETRY_INTERVAL).await;
         }
@@ -174,28 +171,8 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     .unwrap_or_else(|_| {
         panic!("state file {state_file:?} did not record {ROW_COUNT} acknowledged rows")
     });
-    let position: String = acknowledged[STATE_ACKED_POSITION_FIELD]
-        .as_array()
-        .expect("an acknowledged batch must save the commit position")
-        .iter()
-        .map(|byte| format!("{:02X}", byte.as_u64().expect("position byte")))
-        .collect();
 
     // The runtime saves the checkpoint before it calls the plugin, so the state file alone does not show that Oracle
     // received the acknowledgement.
-    let query = format!(
-        "SELECT CASE WHEN processed_low_position >= HEXTORAW('{position}') THEN '{PROCESSED}' ELSE 'PENDING' END FROM dba_xstream_outbound_progress WHERE server_name = '{}';\n",
-        fixture.oracle.server()
-    );
-    timeout(DELIVERY_DEADLINE, async {
-        while !fixture.oracle.query_root(&query).contains(PROCESSED) {
-            sleep(PROGRESS_INTERVAL).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "Oracle did not reach the saved commit position {position} within {DELIVERY_DEADLINE:?}"
-        )
-    });
+    fixture.oracle.wait_until_processed(&acknowledged);
 }

@@ -119,9 +119,9 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         })
         .collect();
     assert_eq!(
-        databases.len(),
-        1,
-        "the changes of two PDBs were delivered: {databases:?}"
+        databases,
+        std::collections::HashSet::from([first_pdb]),
+        "only the changes of the first PDB must arrive"
     );
     source.close().await.expect("close");
 }

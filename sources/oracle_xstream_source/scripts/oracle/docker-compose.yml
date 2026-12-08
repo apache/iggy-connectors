@@ -20,6 +20,7 @@
 # under emulation, which is slow. The XStream APIs need an Oracle GoldenGate licence, see the README of the connector.
 #
 #   ORACLE_PWD=<sys password> docker compose up -d
+# The database listens on port 15211 of the host. Set ORACLE_PORT to use another port.
 services:
   oracle:
     image: container-registry.oracle.com/database/enterprise:19.3.0.0
@@ -33,4 +34,4 @@ services:
       INIT_SGA_SIZE: "1536"
       INIT_PGA_SIZE: "512"
     ports:
-      - "15211:1521"
+      - "${ORACLE_PORT:-15211}:1521"

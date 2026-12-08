@@ -16,8 +16,9 @@
 // under the License.
 
 //! Tests of the Oracle source against a real XStream outbound server. Every test is ignored by default. All but the runtime
-//! test skip with a message when the `ORACLE_XSTREAM_*` settings of the README are missing, and the runtime test fails. Each test creates its own schema and
-//! outbound server and removes them at the end.
+//! test skip with a message when the `ORACLE_XSTREAM_*` settings of the README are missing, unless
+//! `ORACLE_XSTREAM_REQUIRE_ALL=1` turns a skip into a failure, and the runtime test always fails. Each test creates its
+//! own schema and outbound server and removes them at the end.
 
 mod cases;
 mod env;

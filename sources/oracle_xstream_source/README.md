@@ -10,12 +10,17 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
-- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`, digest `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`. The run log is attached to the pull request that added the suite (#138, for issue #130).
+- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`. The run log is attached to the pull request that added the suite (#138, for issue #130).
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
 
-Before you use the connector for an application, test it against your own licensed Oracle with your own tables, row sizes, transaction sizes and failure cases. Run the suite in `tests/oracle` against your database first. After a DBA runs `xstream_setup_19c.sql`, and `create_second_pdb.sql` for the tests of several PDBs, the suite needs no manual SQL.
+Before you use the connector for an application, test it against your own licensed Oracle with your own tables, row sizes, transaction sizes and failure cases. Run the suite in `tests/oracle` against your database first. The suite needs a CDB, because it switches containers with `ALTER SESSION SET CONTAINER`. After a DBA runs `xstream_setup_19c.sql`, and `create_second_pdb.sql` for the tests of several PDBs, the suite needs no more SQL, if the PDB meets these conditions:
+
+- It has a `USERS` tablespace. The setup script does not create one.
+- The national character set of the database is AL16UTF16, which the test of national character columns needs.
+- The password of the administrator has no `"`, `&` or line break.
+- `ORACLE_XSTREAM_USER`, `ORACLE_XSTREAM_PDB` and `ORACLE_XSTREAM_PDB2` hold only letters, digits, `_`, `#` and `$`. The tests check these values before they run SQL.
 
 ## Requirements
 
@@ -162,11 +167,14 @@ This project publishes no performance figures. The notes below describe how the 
 The tests in `tests/oracle/` run against a real database and are ignored by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A run also removes what an earlier killed run left. Do not run two suites against one database at the same time.
 
 ```bash
-ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
+ORACLE_XSTREAM_CONNECT=localhost:15211/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
-ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" ORACLE_XSTREAM_PDB2=ORCLPDB2 \
+ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" ORACLE_XSTREAM_SQLPLUS_CONNECT=localhost:1521/ORCLCDB \
+ORACLE_XSTREAM_PDB2=ORCLPDB2 ORACLE_XSTREAM_REQUIRE_ALL=1 LD_LIBRARY_PATH=/opt/oracle/instantclient \
 cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
 ```
+
+The example uses the port that [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) publishes (15211, or the value of `ORACLE_PORT`). `sqlplus` runs inside the container, where the listener port is 1521, so it needs its own connect string. Install the client `sqlnet.ora` of [Requirements](#requirements) as well.
 
 Run with one test thread: the tests share one database, and two of them at once would collide. `--show-output` prints the output of tests that pass, so that you can see which tests skipped.
 
@@ -176,9 +184,10 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_SQLPLUS`: the command that starts `sqlplus` for the DBA session. The password goes to it on standard input.
 - `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
 - `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
-- `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it, and without it they skip and report success.
+- `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
+- `ORACLE_XSTREAM_REQUIRE_ALL`: set it to `1` to make a test with a missing variable fail and name the variable. The workflow sets it.
 
-A test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing. A run with `--ignored` on a machine without Oracle therefore ends red because of that one test, and the others skip.
+Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing. A run with `--ignored` on a machine without Oracle therefore ends red because of that one test, and the others skip.
 
 **What the tests do not cover.** These cases are not tested yet, so test them against your own database if they matter to you:
 
@@ -195,7 +204,7 @@ A test whose variable is missing prints `skipped: set <name> ...` and passes, so
 
 The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
-[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
+[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`. It stops at the first error, and it cannot drop the administrator while outbound servers of real use exist.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 

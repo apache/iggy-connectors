@@ -25,7 +25,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, settle};
+use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, settle};
 
 const RESTART_OBSERVATION: Duration = Duration::from_secs(20);
 const EXPECTED_CHANGES: usize = 5;
@@ -97,5 +97,17 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
         );
         acknowledge(&restarted).await;
     }
+
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (4, 'four');\nCOMMIT;\n"
+    ));
+    let mut restarted_state = None;
+    let events = collect(&restarted, &mut restarted_state, 1).await;
+    assert_eq!(
+        events[0].1["after"]["ID"], 4,
+        "the restarted source must deliver the new row first, and it delivered {}",
+        events[0].1
+    );
+    settle(&restarted, &mut restarted_state).await;
     restarted.close().await.expect("close");
 }

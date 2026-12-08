@@ -81,6 +81,14 @@ async fn given_a_column_added_between_two_rows_when_polling_should_deliver_the_d
     let events = collect(&source, &mut state, 3).await;
     assert_eq!(ops(&events), ["insert", "ddl", "insert"]);
     assert_eq!(events[1].1["command"], "ALTER TABLE");
+    assert_eq!(events[1].1["table"], table);
+    assert!(
+        events[1].1["statement"]
+            .as_str()
+            .is_some_and(|statement| statement.contains("ADD (W")),
+        "the DDL event does not carry the statement: {}",
+        events[1].1
+    );
     assert_eq!(events[2].1["after"]["W"], "wide");
     settle(&source, &mut state).await;
     source.close().await.expect("close");
@@ -106,6 +114,14 @@ async fn given_a_table_created_after_the_server_when_polling_should_deliver_the_
     let events = collect(&source, &mut state, 2).await;
     assert_eq!(ops(&events), ["ddl", "insert"]);
     assert_eq!(events[0].1["command"], "CREATE TABLE");
+    assert_eq!(events[0].1["table"], table);
+    assert!(
+        events[0].1["statement"]
+            .as_str()
+            .is_some_and(|statement| statement.contains("LATE")),
+        "the DDL event does not carry the statement: {}",
+        events[0].1
+    );
     assert_eq!(events[1].1["table"], table);
     settle(&source, &mut state).await;
     source.close().await.expect("close");
@@ -158,12 +174,18 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
     assert_eq!(batch_view(&first), batch_view(&second));
     acknowledge(&source).await;
 
+    assert!(
+        second.messages.len() <= 3,
+        "the batch after the nack holds {} messages, but only 3 rows exist",
+        second.messages.len()
+    );
     let mut state: Option<ConnectorState> = None;
     let mut delivered: HashSet<_> = second.messages.iter().map(|message| message.id).collect();
     for (id, _) in collect(&source, &mut state, 3 - delivered.len()).await {
         assert!(delivered.insert(Some(id)), "a change arrived twice");
     }
     assert_eq!(delivered.len(), 3);
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
 
@@ -197,7 +219,7 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
     ));
     fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
 
-    let (mut failures, mut rows) = (0, Vec::new());
+    let (mut failures, mut rows, mut last_error) = (0, Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while rows.is_empty() && Instant::now() < deadline {
         match source.poll().await {
@@ -215,14 +237,21 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
                         panic!("acknowledgement failed after {failures} failed polls: {error:?}")
                     });
             }
-            Err(_) => failures += 1,
+            Err(error) => {
+                failures += 1;
+                last_error = Some(error);
+            }
         }
     }
     assert!(
         failures > 0,
         "the connector did not notice the killed session"
     );
-    assert_eq!(rows, [2]);
+    assert_eq!(
+        rows,
+        [2],
+        "{failures} polls failed, the last error was {last_error:?}"
+    );
     source.close().await.expect("close");
 }
 

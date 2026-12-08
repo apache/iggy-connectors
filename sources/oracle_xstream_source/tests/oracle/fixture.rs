@@ -21,9 +21,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iggy_connector_oracle_xstream_source::OracleSourceConfig;
+use iggy_connector_sdk::ConnectorState;
 use serde_json::{Value, json};
 
 use crate::env::OracleEnv;
@@ -37,6 +38,11 @@ const RUN_ID_MASK: u128 = 0x00FF_FFFF;
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
 const SCHEMA_PASSWORD: &str = "Iggy_test_1";
+const SCRIPT_PREVIEW_CHARS: usize = 300;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+const PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
+const STATE_CONNECTOR_NAME: &str = "Oracle source";
+const STATE_ACKED_POSITION_FIELD: usize = 2;
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static RUN_ID: OnceLock<String> = OnceLock::new();
@@ -99,7 +105,41 @@ impl OracleFixture {
     pub fn query_root(&self, script: &str) -> String {
         match self.env.sqlplus.run(&self.env.admin_connect, script) {
             Ok(output) => output,
-            Err(error) => panic!("SQL failed: {error}"),
+            Err(error) => panic!(
+                "SQL failed for {}: {error}\n--- script ---\n{}",
+                self.name,
+                script
+                    .chars()
+                    .take(SCRIPT_PREVIEW_CHARS)
+                    .collect::<String>()
+            ),
+        }
+    }
+
+    /// Waits until Oracle's processed low position for this server covers the position that `state` saved. The
+    /// acknowledgement reaches Oracle after the checkpoint is saved, so a test that depends on the low position must
+    /// wait for it.
+    pub fn wait_until_processed(&self, state: &ConnectorState) {
+        let saved: serde_json::Value = ConnectorState(state.0.clone())
+            .deserialize(STATE_CONNECTOR_NAME, 0)
+            .expect("a saved state of the Oracle source");
+        let position: String = saved[STATE_ACKED_POSITION_FIELD]
+            .as_array()
+            .expect("an acknowledged batch must save the commit position")
+            .iter()
+            .map(|byte| format!("{:02X}", byte.as_u64().expect("position byte")))
+            .collect();
+        let query = format!(
+            "SELECT COUNT(*) FROM dba_xstream_outbound_progress WHERE server_name = '{}' AND processed_low_position >= HEXTORAW('{position}');\n",
+            self.name
+        );
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        while self.query_root(&query).trim() != "1" {
+            assert!(
+                Instant::now() < deadline,
+                "Oracle did not reach the saved commit position {position} within {PROGRESS_DEADLINE:?}"
+            );
+            std::thread::sleep(PROGRESS_INTERVAL);
         }
     }
 
@@ -217,7 +257,7 @@ impl OracleFixture {
             ));
         }
         if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
-            eprintln!("cleanup of an earlier run failed:\n{error}");
+            panic!("cannot remove what an earlier run left, the next run retries it:\n{error}");
         }
     }
 }
@@ -235,10 +275,15 @@ impl Drop for OracleFixture {
             ));
         }
         if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
-            eprintln!(
+            let message = format!(
                 "cleanup of {} failed, the next run retries it:\n{error}",
                 self.name
             );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
         }
     }
 }

@@ -27,12 +27,15 @@ const SQLPLUS: &str = "ORACLE_XSTREAM_SQLPLUS";
 const ADMIN_CONNECT: &str = "ORACLE_XSTREAM_ADMIN_CONNECT";
 const DEFAULT_ADMIN_CONNECT: &str = "/ as sysdba";
 const SQLPLUS_CONNECT: &str = "ORACLE_XSTREAM_SQLPLUS_CONNECT";
+const REQUIRE_ALL: &str = "ORACLE_XSTREAM_REQUIRE_ALL";
+const IDENTIFIER_SYMBOLS: &str = "_#$";
 
 /// The settings of the tests. `CONNECT`, `USER` and `PASSWORD` name the XStream administrator and the Easy Connect
 /// string of the CDB root, as in the connector configuration. `SQLPLUS` starts `sqlplus` for the DBA session that
 /// creates schemas and runs the SQL of the tests, and `ADMIN_CONNECT` is that session's login. `SQLPLUS_CONNECT` is the
 /// connect string that `sqlplus` itself uses for the XStream administrator. It differs from `CONNECT` when `sqlplus`
-/// runs inside the database container, where the listener port is not the published one.
+/// runs inside the database container, where the listener port is not the published one. A test whose setting is
+/// missing skips, unless `REQUIRE_ALL` is `1`, which turns every skip into a failure.
 #[derive(Clone)]
 pub struct OracleEnv {
     pub sqlplus: Sqlplus,
@@ -50,11 +53,11 @@ impl OracleEnv {
     /// Returns `None` and prints the missing setting, so a run without Oracle skips and does not fail.
     pub fn require() -> Option<Self> {
         match Self::read() {
-            Ok(env) => Some(env),
-            Err(name) => {
-                eprintln!("skipped: set {name} to run the Oracle tests, see the README");
-                None
+            Ok(env) => {
+                env.validate();
+                Some(env)
             }
+            Err(name) => skip(name, "run the Oracle tests"),
         }
     }
 
@@ -62,12 +65,36 @@ impl OracleEnv {
     pub fn require_two_pdbs() -> Option<(Self, Self)> {
         let first = Self::require()?;
         let Some(second_pdb) = first.second_pdb.clone() else {
-            eprintln!("skipped: set {SECOND_PDB} to run the tests of two PDBs, see the README");
-            return None;
+            return skip(SECOND_PDB, "run the tests of two PDBs");
         };
         let mut second = first.clone();
         second.pdb = second_pdb;
         Some((first, second))
+    }
+
+    /// The settings go into SQL text, so a value that would change the statement fails here and names its variable.
+    fn validate(&self) {
+        let names = [
+            (PDB, Some(&self.pdb)),
+            (SECOND_PDB, self.second_pdb.as_ref()),
+            (USER, Some(&self.user)),
+        ];
+        for (name, value) in names
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+        {
+            assert!(
+                !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || IDENTIFIER_SYMBOLS.contains(c)),
+                "{name} must hold only letters, digits and {IDENTIFIER_SYMBOLS}, got {value:?}"
+            );
+        }
+        assert!(
+            !self.password.contains(['"', '\n']),
+            "{PASSWORD} must not hold a double quote or a line break"
+        );
     }
 
     fn read() -> Result<Self, &'static str> {
@@ -87,4 +114,14 @@ impl OracleEnv {
             second_pdb: std::env::var(SECOND_PDB).ok(),
         })
     }
+}
+
+fn skip<T>(name: &str, goal: &str) -> Option<T> {
+    let message = format!("set {name} to {goal}, see the README");
+    assert!(
+        std::env::var(REQUIRE_ALL).as_deref() != Ok("1"),
+        "{message}"
+    );
+    eprintln!("skipped: {message}");
+    None
 }

@@ -68,7 +68,7 @@ END;
 /
 ```
 
-The database must be in `ARCHIVELOG` mode, and the captured tables need supplemental logging (`ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` for full before images on updates). A schema rule is required for new tables to be captured: a table rule misses `CREATE TABLE` of new tables and stops following a renamed table.
+The database must be in `ARCHIVELOG` mode, and the captured tables need supplemental logging (`ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` for full before images on updates). With it, `before` and `after` of an update hold every column, as tested on 19c. Without it, Oracle can log only the changed columns and the key, and `after` then omits the others. A schema rule is required for new tables to be captured: a table rule misses `CREATE TABLE` of new tables and stops following a renamed table.
 
 `include_ddl => TRUE` creates the DDL rule that the `ddl` messages below depend on. On the 19.3 database we tested, the rule also exists when the argument is left out, but set it anyway so that the setup does not depend on the default. To check, run `SELECT rule_type FROM dba_xstream_rules WHERE streams_name = 'IGGY_XOUT'`: both `DML` and `DDL` must appear.
 

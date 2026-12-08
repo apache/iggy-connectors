@@ -158,6 +158,9 @@ pub trait LcrStream: Send {
     /// columns are decoded, because decoding is most of the cost of a row.
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
+    /// The database of the first LCR of this attachment, or the one it was told to expect. Any LCR sets it, also a
+    /// commit or a skipped row.
+    fn source_database(&self) -> Option<&str>;
     /// Receives until the stream is idle, then detaches. A receive that last returned an LCR is still
     /// active, and Oracle refuses to detach it (ORA-03127).
     fn detach(&mut self) -> Result<(), StreamError>;
@@ -178,6 +181,8 @@ pub struct Drained {
     /// another database. `changes` then ends at `last_commit`, so the commits read before it can still be delivered
     /// and acknowledged.
     pub blocked: Option<Unsupported>,
+    /// The database that the stream has bound to. It is set also when the batch holds no forwarded change.
+    pub source_database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -296,6 +301,7 @@ pub fn drain_batch(
             }
         }
     }
+    drained.source_database = stream.source_database().map(str::to_owned);
     Ok(drained)
 }
 
@@ -328,6 +334,14 @@ pub(crate) mod testing {
         processed: ProcessedPositions,
         receive_delay: Duration,
         detached: Arc<AtomicBool>,
+        source_database: Option<String>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for ScriptedStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
     }
 
     impl ScriptedStream {
@@ -338,12 +352,18 @@ pub(crate) mod testing {
                 processed: Arc::clone(&processed),
                 receive_delay: Duration::ZERO,
                 detached: Arc::default(),
+                source_database: None,
+                dropped: Arc::default(),
             };
             (stream, processed)
         }
 
         pub fn detached(&self) -> Arc<AtomicBool> {
             Arc::clone(&self.detached)
+        }
+
+        pub fn dropped(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.dropped)
         }
 
         pub fn with_receive_delay(mut self, delay: Duration) -> Self {
@@ -355,7 +375,11 @@ pub(crate) mod testing {
     impl LcrStream for ScriptedStream {
         fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
             std::thread::sleep(self.receive_delay);
-            match self.script.pop_front().unwrap_or(Ok(Received::Idle)) {
+            let next = self.script.pop_front().unwrap_or(Ok(Received::Idle));
+            if matches!(next, Ok(ref received) if *received != Received::Idle) {
+                self.source_database = Some(TEST_DATABASE.to_owned());
+            }
+            match next {
                 Ok(Received::Row(row)) if !wanted(&row.table) => Ok(Received::Skipped),
                 Ok(Received::UnsupportedCommand { table, .. }) if !wanted(&table) => {
                     Ok(Received::Skipped)
@@ -370,6 +394,10 @@ pub(crate) mod testing {
         fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError> {
             self.processed.lock().expect("lock").push(position.to_vec());
             Ok(())
+        }
+
+        fn source_database(&self) -> Option<&str> {
+            self.source_database.as_deref()
         }
 
         fn detach(&mut self) -> Result<(), StreamError> {
@@ -640,7 +668,8 @@ mod tests {
             budget: Duration::from_millis(30),
         };
         let first = drain_batch(&mut stream, short, &filter).expect("first drain");
-        assert_eq!(first, Drained::default());
+        assert!(first.changes.is_empty() && first.last_commit.is_none() && first.blocked.is_none());
+        assert_eq!(first.source_database.as_deref(), Some("PDB1"));
         let second = drain_batch(&mut stream, short, &filter).expect("second drain");
         let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));

@@ -262,3 +262,57 @@ async fn given_a_transaction_of_300000_rows_when_polling_should_deliver_every_ro
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
+
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_documented_values() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[(
+            "TYPES",
+            "(ID NUMBER PRIMARY KEY, SCALED NUMBER(10,2), NEG NUMBER, BIG NUMBER, D DATE, TS TIMESTAMP(6), TSZ TIMESTAMP(6) WITH TIME ZONE, R RAW(4), BF BINARY_FLOAT, BD BINARY_DOUBLE, V VARCHAR2(20), C CHAR(4), EMPTY VARCHAR2(5))",
+        )],
+    );
+    let table = fixture.table("TYPES");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1, 12345.67, -0.5, 12345678901234567890123456789012345678, TO_DATE('2026-11-25 10:11:12', 'YYYY-MM-DD HH24:MI:SS'), TIMESTAMP '2026-11-25 10:11:12.123456', TIMESTAMP '2026-11-25 10:11:12.5 +05:30', HEXTORAW('DEADBEEF'), 1.5f, -2.25d, UNISTR('calf\\00e9 \\4e2d'), 'ab', NULL);\nCOMMIT;\n"
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 1).await;
+    let after = &events[0].1["after"];
+    assert_eq!(after["ID"], 1);
+    assert_eq!(after["SCALED"], 12345.67);
+    assert_eq!(after["NEG"], -0.5);
+    assert_eq!(after["BIG"], "12345678901234567890123456789012345678");
+    assert_eq!(after["D"], "2026-11-25T10:11:12");
+    assert_eq!(after["TS"], "2026-11-25T10:11:12.123456000");
+    assert_eq!(after["TSZ"], "2026-11-25T10:11:12.500000000+05:30");
+    assert_eq!(after["R"], "3q2+7w==");
+    assert_eq!(after["BF"], 1.5);
+    assert_eq!(after["BD"], -2.25);
+    assert_eq!(after["V"], "calf\u{e9} \u{4e2d}");
+    assert_eq!(after["C"], "ab  ");
+    assert!(after["EMPTY"].is_null());
+    settle(&source, &mut state).await;
+
+    fixture.sql(&format!(
+        "UPDATE {table} SET V = 'changed' WHERE ID = 1;\nCOMMIT;\n"
+    ));
+    let events = collect(&source, &mut state, 1).await;
+    assert_eq!(events[0].1["after"]["V"], "changed");
+    assert_eq!(
+        events[0].1["after"]["BF"], 1.5,
+        "with full supplemental logging, `after` of an update carries the unchanged columns too"
+    );
+    assert_eq!(events[0].1["before"]["V"], "calf\u{e9} \u{4e2d}");
+    assert_eq!(events[0].1["before"]["ID"], 1);
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}

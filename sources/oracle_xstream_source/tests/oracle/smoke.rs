@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::{ConnectorState, Source};
-use serde::Deserialize;
+use serde_json::Value;
 use serial_test::serial;
 
 use crate::env::OracleEnv;
@@ -29,12 +29,6 @@ use crate::support::{DEFAULT_DEADLINE, acknowledge, settle};
 
 const RESTART_OBSERVATION: Duration = Duration::from_secs(20);
 const EXPECTED_CHANGES: usize = 5;
-
-#[derive(Deserialize)]
-struct Event {
-    table: String,
-    op: String,
-}
 
 #[tokio::test]
 #[serial]
@@ -58,18 +52,19 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
         .await
         .expect("open attaches to the outbound server");
     let mut ids = HashSet::new();
+    let mut events: Vec<Value> = Vec::new();
     let mut state: Option<ConnectorState> = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while ids.len() < EXPECTED_CHANGES && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
         for message in &batch.messages {
-            let event: Event = serde_json::from_slice(&message.payload).expect("JSON payload");
-            assert_eq!(event.table, table);
-            assert!(!event.op.is_empty());
+            let event: Value = serde_json::from_slice(&message.payload).expect("JSON payload");
+            assert_eq!(event["table"], table);
             assert!(
                 ids.insert(message.id.expect("message id")),
                 "duplicate id inside one run"
             );
+            events.push(event);
         }
         state = batch.state.or(state);
         acknowledge(&source).await;
@@ -79,6 +74,14 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
         EXPECTED_CHANGES,
         "expected {EXPECTED_CHANGES} changes within {DEFAULT_DEADLINE:?}"
     );
+    let ops: Vec<&str> = events
+        .iter()
+        .map(|event| event["op"].as_str().expect("op"))
+        .collect();
+    assert_eq!(ops, ["insert", "insert", "insert", "update", "delete"]);
+    assert_eq!(events[3]["before"]["V"], "one");
+    assert_eq!(events[3]["after"]["V"], "\u{fc}\u{f1}\u{f6}\u{4e2d}");
+    assert_eq!(events[4]["before"]["ID"], 2);
     settle(&source, &mut state).await;
     source.close().await.expect("close detaches");
 

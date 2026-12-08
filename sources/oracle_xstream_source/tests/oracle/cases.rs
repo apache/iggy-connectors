@@ -111,6 +111,17 @@ async fn given_a_table_created_after_the_server_when_polling_should_deliver_the_
     source.close().await.expect("close");
 }
 
+/// What a batch must repeat after a rejection: the message ids, headers and payloads, and the checkpoint bytes.
+fn batch_view(batch: &iggy_connector_sdk::ProducedMessages) -> String {
+    let messages: Vec<_> = batch
+        .messages
+        .iter()
+        .map(|message| (message.id, &message.headers, &message.payload))
+        .collect();
+    let state = batch.state.as_ref().map(|state| &state.0);
+    format!("{messages:?} {state:?}")
+}
+
 /// A rejected batch must come back unchanged, and the rows must not count as delivered until one batch is acknowledged.
 #[tokio::test]
 #[serial]
@@ -128,31 +139,27 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
     let deadline = Instant::now() + DEFAULT_DEADLINE;
-    let mut first = Vec::new();
-    while first.is_empty() && Instant::now() < deadline {
-        first = source.poll().await.expect("poll").messages;
-        if first.is_empty() {
+    let mut first = None;
+    while first.is_none() && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        if batch.messages.is_empty() {
             acknowledge(&source).await;
+        } else {
+            first = Some(batch);
         }
     }
-    assert!(!first.is_empty(), "no batch arrived");
+    let first = first.expect("no batch arrived");
     source
         .on_batch_result(SourceBatchResult::Nack)
         .await
         .expect("nack");
 
-    let second = source.poll().await.expect("poll after the nack").messages;
-    let ids = |messages: &[iggy_connector_sdk::ProducedMessage]| {
-        messages
-            .iter()
-            .map(|message| message.id)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(ids(&first), ids(&second));
+    let second = source.poll().await.expect("poll after the nack");
+    assert_eq!(batch_view(&first), batch_view(&second));
     acknowledge(&source).await;
 
     let mut state: Option<ConnectorState> = None;
-    let mut delivered: HashSet<_> = ids(&second).into_iter().collect();
+    let mut delivered: HashSet<_> = second.messages.iter().map(|message| message.id).collect();
     for (id, _) in collect(&source, &mut state, 3 - delivered.len()).await {
         assert!(delivered.insert(Some(id)), "a change arrived twice");
     }

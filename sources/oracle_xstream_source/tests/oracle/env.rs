@@ -26,15 +26,20 @@ const SECOND_PDB: &str = "ORACLE_XSTREAM_PDB2";
 const SQLPLUS: &str = "ORACLE_XSTREAM_SQLPLUS";
 const ADMIN_CONNECT: &str = "ORACLE_XSTREAM_ADMIN_CONNECT";
 const DEFAULT_ADMIN_CONNECT: &str = "/ as sysdba";
+const SQLPLUS_CONNECT: &str = "ORACLE_XSTREAM_SQLPLUS_CONNECT";
 
 /// The settings of the tests. `CONNECT`, `USER` and `PASSWORD` name the XStream administrator and the Easy Connect
 /// string of the CDB root, as in the connector configuration. `SQLPLUS` starts `sqlplus` for the DBA session that
-/// creates schemas and runs the SQL of the tests, and `ADMIN_CONNECT` is that session's login.
+/// creates schemas and runs the SQL of the tests, and `ADMIN_CONNECT` is that session's login. `SQLPLUS_CONNECT` is the
+/// connect string that `sqlplus` itself uses for the XStream administrator. It differs from `CONNECT` when `sqlplus`
+/// runs inside the database container, where the listener port is not the published one.
+#[derive(Clone)]
 pub struct OracleEnv {
     pub sqlplus: Sqlplus,
     pub admin_connect: String,
     pub pdb: String,
     pub connect_string: String,
+    pub sqlplus_connect_string: String,
     pub user: String,
     pub password: String,
     pub library: String,
@@ -60,19 +65,22 @@ impl OracleEnv {
             eprintln!("skipped: set {SECOND_PDB} to run the tests of two PDBs, see the README");
             return None;
         };
-        let mut second = Self::require()?;
+        let mut second = first.clone();
         second.pdb = second_pdb;
         Some((first, second))
     }
 
     fn read() -> Result<Self, &'static str> {
         let setting = |name: &'static str| std::env::var(name).map_err(|_| name);
+        let connect_string = setting(CONNECT)?;
         Ok(Self {
             sqlplus: Sqlplus::new(&setting(SQLPLUS)?).ok_or(SQLPLUS)?,
             admin_connect: std::env::var(ADMIN_CONNECT)
                 .unwrap_or_else(|_| DEFAULT_ADMIN_CONNECT.to_owned()),
             pdb: setting(PDB)?,
-            connect_string: setting(CONNECT)?,
+            sqlplus_connect_string: std::env::var(SQLPLUS_CONNECT)
+                .unwrap_or_else(|_| connect_string.clone()),
+            connect_string,
             user: setting(USER)?,
             password: setting(PASSWORD)?,
             library: setting(LIBRARY)?,

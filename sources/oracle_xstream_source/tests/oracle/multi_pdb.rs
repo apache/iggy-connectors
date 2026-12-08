@@ -123,4 +123,5 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         1,
         "the changes of two PDBs were delivered: {databases:?}"
     );
+    source.close().await.expect("close");
 }

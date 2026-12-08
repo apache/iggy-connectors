@@ -58,7 +58,6 @@ env:
 jobs:
   oracle:
     name: Oracle 19c XStream suite
-    if: github.repository == 'apache/iggy-connectors'
     runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
@@ -94,8 +93,9 @@ jobs:
           set -euo pipefail
           printf '%s' "$REGISTRY_PASSWORD" | docker login container-registry.oracle.com --username "$REGISTRY_USER" --password-stdin
 
-          sys_password=$(openssl rand -hex 16)
-          admin_password=$(openssl rand -hex 16)
+          # Oracle 19c accepts at most 30 bytes in a password, and the prefix gives it an upper case letter and a digit.
+          sys_password="Ab1$(openssl rand -hex 10)"
+          admin_password="Ab1$(openssl rand -hex 10)"
           echo "::add-mask::$sys_password"
           echo "::add-mask::$admin_password"
           echo "ORACLE_PWD=$sys_password" >> "$GITHUB_ENV"
@@ -129,7 +129,7 @@ jobs:
       - name: Build runtime and plugin
         run: cargo build --locked -p iggy-connectors -p iggy_connector_oracle_xstream_source
 
-      # One thread: the tests share one database and the runtime test cannot take the #[serial] lock of the others.
+      # One thread: the tests share one database. --show-output prints the skip messages of tests that pass.
       - name: Run the Oracle suite
         env:
           ORACLE_XSTREAM_CONNECT: localhost:${{ env.ORACLE_PORT }}/ORCLCDB
@@ -139,8 +139,10 @@ jobs:
           ORACLE_XSTREAM_PDB: ${{ env.FIRST_PDB }}
           ORACLE_XSTREAM_PDB2: ${{ env.SECOND_PDB }}
           ORACLE_XSTREAM_SQLPLUS: docker exec -i ${{ env.ORACLE_CONTAINER }} sqlplus
+          # sqlplus runs inside the container, where the listener port is 1521 and not the published one.
+          ORACLE_XSTREAM_SQLPLUS_CONNECT: localhost:1521/ORCLCDB
           LD_LIBRARY_PATH: ${{ env.ORACLE_CLIENT_LIBRARY_DIR }}
-        run: cargo test --locked -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1
+        run: cargo test --locked -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
 
       - name: Upload test logs
         if: failure()

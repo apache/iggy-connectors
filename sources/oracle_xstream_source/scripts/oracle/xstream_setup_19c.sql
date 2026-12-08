@@ -32,6 +32,9 @@ DECLARE
   admin        VARCHAR2(128) := UPPER('&admin_name');
   existing     NUMBER;
   everywhere   VARCHAR2(20);
+  pool_size    NUMBER;
+  -- 300M, the smallest streams pool that this setup needs. A larger value that a DBA set stays.
+  pool_minimum CONSTANT NUMBER := 314572800;
 BEGIN
   SELECT log_mode, cdb INTO archive_mode, is_cdb FROM v$database;
   IF archive_mode <> 'ARCHIVELOG' THEN
@@ -41,7 +44,10 @@ BEGIN
 
   EXECUTE IMMEDIATE 'ALTER DATABASE ADD SUPPLEMENTAL LOG DATA';
   EXECUTE IMMEDIATE 'ALTER SYSTEM SET enable_goldengate_replication = TRUE SCOPE = BOTH';
-  EXECUTE IMMEDIATE 'ALTER SYSTEM SET streams_pool_size = 300M SCOPE = BOTH';
+  SELECT TO_NUMBER(value) INTO pool_size FROM v$parameter WHERE name = 'streams_pool_size';
+  IF pool_size < pool_minimum THEN
+    EXECUTE IMMEDIATE 'ALTER SYSTEM SET streams_pool_size = 300M SCOPE = BOTH';
+  END IF;
 
   SELECT COUNT(*) INTO existing FROM dba_users WHERE username = admin;
   IF existing = 0 THEN

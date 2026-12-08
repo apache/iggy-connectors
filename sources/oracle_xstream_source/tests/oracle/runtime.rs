@@ -50,6 +50,8 @@ const STATE_FILE: &str = "source_oracle_xstream.state";
 const STATE_CONNECTOR_NAME: &str = "Oracle source";
 const STATE_PRODUCED_FIELD: usize = 3;
 const STATE_ACKED_POSITION_FIELD: usize = 2;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+const PROCESSED: &str = "PROCESSED";
 
 struct OracleRuntimeFixture {
     oracle: OracleFixture,
@@ -101,9 +103,10 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     let consumer = Consumer::new(CONSUMER_NAME.try_into().expect("consumer id"));
 
     let mut events: Vec<Value> = Vec::new();
+    let mut last_error = None;
     timeout(DELIVERY_DEADLINE, async {
         while events.len() < ROW_COUNT {
-            if let Ok(polled) = client
+            match client
                 .poll_messages(
                     &stream_id,
                     &topic_id,
@@ -118,9 +121,13 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
                 )
                 .await
             {
-                for message in polled.messages {
-                    events.push(serde_json::from_slice(&message.payload).expect("JSON payload"));
+                Ok(polled) => {
+                    for message in polled.messages {
+                        events
+                            .push(serde_json::from_slice(&message.payload).expect("JSON payload"));
+                    }
                 }
+                Err(error) => last_error = Some(error),
             }
             sleep(RETRY_INTERVAL).await;
         }
@@ -128,12 +135,16 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected {ROW_COUNT} events within {DELIVERY_DEADLINE:?}, got {}",
+            "expected {ROW_COUNT} events within {DELIVERY_DEADLINE:?}, got {}, last poll error: {last_error:?}",
             events.len()
         )
     });
 
-    assert_eq!(events.len(), ROW_COUNT, "no event may arrive twice");
+    assert_eq!(
+        events.len(),
+        ROW_COUNT,
+        "expected exactly {ROW_COUNT} events"
+    );
     for (index, event) in events.iter().enumerate() {
         let id = index + 1;
         assert_eq!(event["table"], table);
@@ -163,8 +174,28 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     .unwrap_or_else(|_| {
         panic!("state file {state_file:?} did not record {ROW_COUNT} acknowledged rows")
     });
-    assert!(
-        !acknowledged[STATE_ACKED_POSITION_FIELD].is_null(),
-        "an acknowledged batch must save the commit position"
+    let position: String = acknowledged[STATE_ACKED_POSITION_FIELD]
+        .as_array()
+        .expect("an acknowledged batch must save the commit position")
+        .iter()
+        .map(|byte| format!("{:02X}", byte.as_u64().expect("position byte")))
+        .collect();
+
+    // The runtime saves the checkpoint before it calls the plugin, so the state file alone does not show that Oracle
+    // received the acknowledgement.
+    let query = format!(
+        "SELECT CASE WHEN processed_low_position >= HEXTORAW('{position}') THEN '{PROCESSED}' ELSE 'PENDING' END FROM dba_xstream_outbound_progress WHERE server_name = '{}';\n",
+        fixture.oracle.server()
     );
+    timeout(DELIVERY_DEADLINE, async {
+        while !fixture.oracle.query_root(&query).contains(PROCESSED) {
+            sleep(PROGRESS_INTERVAL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Oracle did not reach the saved commit position {position} within {DELIVERY_DEADLINE:?}"
+        )
+    });
 }

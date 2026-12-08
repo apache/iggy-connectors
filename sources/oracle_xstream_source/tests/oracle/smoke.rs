@@ -87,13 +87,11 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
     let observation = Instant::now() + RESTART_OBSERVATION;
     while Instant::now() < observation {
         let batch = restarted.poll().await.expect("poll after restart");
-        for message in &batch.messages {
-            assert!(
-                !ids.contains(&message.id.expect("message id")),
-                "an acknowledged change was delivered again: {}",
-                String::from_utf8_lossy(&message.payload)
-            );
-        }
+        assert!(
+            batch.messages.is_empty(),
+            "a change was delivered again after the restart: {}",
+            String::from_utf8_lossy(&batch.messages[0].payload)
+        );
         acknowledge(&restarted).await;
     }
     restarted.close().await.expect("close");

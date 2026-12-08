@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Behavior of the source against a real XStream outbound server that the smoke test does not cover. The fixture
-//! writes the SQL that the manual scenarios of the README asked a person to run.
+//! Behavior of the source against a real XStream outbound server that the smoke test does not cover.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -29,16 +28,13 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, row_id, settle};
+use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, row_id, settle};
 
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
 const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
-/// A poll that only skips rows must not last for the whole excluded transaction. The cap is loose on purpose, because
-/// the longest poll also holds the idle receive of Oracle and the poll that delivers the kept row.
-const LONGEST_SKIPPING_POLL: Duration = Duration::from_secs(8);
 
 fn insert_rows(table: &str, rows: usize) -> String {
     format!(
@@ -91,12 +87,11 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     let until = Instant::now() + NO_REPLAY_OBSERVATION;
     while Instant::now() < until {
         let batch = restarted.poll().await.expect("poll");
-        for message in &batch.messages {
-            assert!(
-                !ids.contains(&message.id.expect("message id")),
-                "a row was replayed after the final acknowledgement"
-            );
-        }
+        assert!(
+            batch.messages.is_empty(),
+            "a row was delivered again after the final acknowledgement: {}",
+            String::from_utf8_lossy(&batch.messages[0].payload)
+        );
         acknowledge(&restarted).await;
     }
     restarted.close().await.expect("close");
@@ -166,11 +161,12 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
 }
 
 /// Config: `tables = ["KEPT"]`. One transaction writes 20,000 rows into another table and one row into the kept one.
-/// The kept row must arrive, and no poll may last much longer than its budget while the other rows are skipped.
+/// Only the kept row must arrive. That a poll yields when its budget expires is tested without a database, by
+/// `given_long_excluded_transaction_when_budget_expires_should_yield_and_resume_next_drain` in `src/stream.rs`.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_large_excluded_transaction_when_polling_should_stay_within_the_budget() {
+async fn given_large_excluded_transaction_when_polling_should_deliver_only_the_kept_row() {
     let Some(env) = OracleEnv::require() else {
         return;
     };
@@ -190,13 +186,10 @@ async fn given_large_excluded_transaction_when_polling_should_stay_within_the_bu
     let kept_table = fixture.table("KEPT");
     let mut source = OracleSource::new(1, fixture.config(None, Some(&[kept_table.as_str()])), None);
     source.open().await.expect("open");
-    let mut longest = Duration::ZERO;
     let mut delivered = Vec::new();
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while delivered.is_empty() && Instant::now() < deadline {
-        let started = Instant::now();
         let batch = source.poll().await.expect("poll");
-        longest = longest.max(started.elapsed());
         delivered = batch.messages;
         acknowledge(&source).await;
     }
@@ -212,7 +205,6 @@ async fn given_large_excluded_transaction_when_polling_should_stay_within_the_bu
         "the row is not from the kept table"
     );
     assert_eq!(row_id(&delivered[0].payload), 1);
-    assert!(longest < LONGEST_SKIPPING_POLL, "a poll lasted {longest:?}");
     source.close().await.expect("close");
 }
 
@@ -240,24 +232,29 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
-    let (mut delivered, mut stop) = (0, None);
+    let (mut delivered, mut stop) = (Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while stop.is_none() && Instant::now() < deadline {
         let batch = source.poll().await.expect("poll");
-        delivered += batch.messages.len();
+        delivered.extend(batch.messages);
         stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
     }
     let stop = stop.expect("the source did not stop");
-    let clob_table = fixture.table("WITH_CLOB");
+    let clob_column = format!("{}.{UNSUPPORTED_COLUMN}", fixture.table("WITH_CLOB"));
     assert!(
         matches!(&stop, Error::SchemaMismatch(message)
-            if message.contains("unsupported column") && message.contains(&clob_table) && message.contains(UNSUPPORTED_COLUMN)),
+            if message.contains("unsupported column") && message.contains(&clob_column)),
         "{stop:?}"
     );
-    assert!(
-        delivered > 0,
-        "the commit before the unsupported row was not delivered"
+    assert_eq!(
+        delivered.len(),
+        1,
+        "only the commit before the unsupported row must arrive"
     );
+    let event: Value = serde_json::from_slice(&delivered[0].payload).expect("json payload");
+    assert_eq!(event["table"], fixture.table("PLAIN"));
+    assert_eq!(row_id(&delivered[0].payload), 1);
+    source.close().await.expect("close");
 }
 
 /// A saved state that belongs to another database must stop the source with an error, before it delivers the row. The
@@ -306,10 +303,12 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
         "{stop:?}"
     );
     assert_eq!(delivered, 0, "a row of the wrong database was delivered");
+    source.close().await.expect("close");
 }
 
-/// With the state saved after the first row, a restart finds that position below the server's processed low position.
-/// It must fail unless `allow_position_reset` is set, and then it must attach.
+/// With the checkpoint of the first commit, saved after the first commit was acknowledged, a restart after the second
+/// commit finds that position below the server's processed low position. It must fail unless `allow_position_reset` is
+/// set, and then it must attach.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -324,23 +323,15 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
-    let (mut rows, mut first_state, mut second_inserted) = (0, None, false);
-    let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while rows < 2 && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
-        if !batch.messages.is_empty() {
-            rows += batch.messages.len();
-            first_state = first_state.or(batch.state);
-        }
-        acknowledge(&source).await;
-        if rows == 1 && !second_inserted {
-            fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
-            second_inserted = true;
-        }
-    }
-    assert_eq!(rows, 2, "both rows must arrive");
+    let mut state = None;
+    assert_eq!(collect(&source, &mut state, 1).await.len(), 1);
+    settle(&source, &mut state).await;
+    let first_state = state.take().expect("checkpoint of the first commit");
+
+    fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
+    assert_eq!(collect(&source, &mut state, 1).await.len(), 1);
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
-    let first_state = first_state.expect("state of the first batch");
 
     let saved = || Some(ConnectorState(first_state.0.clone()));
     let mut refused = OracleSource::new(1, fixture.config(None, None), saved());

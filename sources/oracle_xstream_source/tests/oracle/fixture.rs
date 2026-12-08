@@ -19,8 +19,8 @@
 //! The tables exist before the outbound server, so their `CREATE TABLE` never reaches the stream. All SQL runs in a DBA
 //! session of the PDB, which captures the same changes as a session of the table owner.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iggy_connector_oracle_xstream_source::OracleSourceConfig;
@@ -28,14 +28,19 @@ use serde_json::{Value, json};
 
 use crate::env::OracleEnv;
 
-/// Prefix of every schema and outbound server of the tests. A run drops those of a run that did not clean up.
+/// Prefix of every schema and outbound server of the tests.
 const NAME_PREFIX: &str = "IGGYT";
+/// The names that this harness makes: the prefix, the run id in six hex digits and a number. A run drops only names of
+/// this shape from an earlier run, so a schema that has the prefix and belongs to someone else stays.
+const OWN_NAME_PATTERN: &str = "^IGGYT_[0-9A-F]{6}_[0-9]+$";
 const RUN_ID_MASK: u128 = 0x00FF_FFFF;
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
+const SCHEMA_PASSWORD: &str = "Iggy_test_1";
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static RUN_ID: OnceLock<String> = OnceLock::new();
+static LEFTOVERS: Once = Once::new();
 
 pub struct OracleFixture {
     env: OracleEnv,
@@ -60,18 +65,12 @@ impl OracleFixture {
             name,
             extra_pdbs: Vec::new(),
         };
-        fixture.drop_leftovers();
-        let mut script = format!(
-            "CREATE USER {schema} IDENTIFIED BY \"Iggy_test_1\" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users;\n",
-            schema = fixture.name
-        );
-        for (table, columns) in tables {
-            script.push_str(&format!(
-                "CREATE TABLE {schema}.{table} {columns};\nALTER TABLE {schema}.{table} ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;\n",
-                schema = fixture.name
-            ));
-        }
-        fixture.sql(&script);
+        LEFTOVERS.call_once(|| fixture.drop_leftovers());
+        fixture.sql(&format!(
+            "{}{}",
+            fixture.create_user_sql(),
+            fixture.create_tables_sql(tables)
+        ));
         fixture.create_outbound_server();
         fixture
     }
@@ -93,17 +92,20 @@ impl OracleFixture {
 
     /// Runs the script in a DBA session of the CDB root, for statements that act on sessions of every container.
     pub fn sql_root(&self, script: &str) {
-        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, script) {
-            panic!("SQL failed: {error}");
+        self.query_root(script);
+    }
+
+    /// Like `sql_root`, and returns what the script printed.
+    pub fn query_root(&self, script: &str) -> String {
+        match self.env.sqlplus.run(&self.env.admin_connect, script) {
+            Ok(output) => output,
+            Err(error) => panic!("SQL failed: {error}"),
         }
     }
 
     /// Like `sql`, in another PDB. Use it for a PDB that `add_pdb` added.
     pub fn sql_in(&self, pdb: &str, script: &str) {
-        let script = format!("ALTER SESSION SET CONTAINER = {pdb};\n{script}");
-        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
-            panic!("SQL failed: {error}");
-        }
+        self.sql_root(&format!("ALTER SESSION SET CONTAINER = {pdb};\n{script}"));
     }
 
     /// The connector configuration for this fixture's outbound server. `tables` limits the captured tables.
@@ -146,18 +148,9 @@ impl OracleFixture {
     /// Makes the outbound server read the same schema in a second PDB, with the same tables. This is the DBA step that
     /// the README gives for one connector over several PDBs.
     pub fn add_pdb(&mut self, pdb: &str, tables: &[(&str, &str)]) {
-        let mut script = format!(
-            "CREATE USER {schema} IDENTIFIED BY \"Iggy_test_1\" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users;\n",
-            schema = self.name
-        );
-        for (table, columns) in tables {
-            script.push_str(&format!(
-                "CREATE TABLE {schema}.{table} {columns};\nALTER TABLE {schema}.{table} ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;\n",
-                schema = self.name
-            ));
-        }
-        self.sql_in(pdb, &script);
+        self.sql_in(pdb, &self.create_user_sql());
         self.extra_pdbs.push(pdb.to_owned());
+        self.sql_in(pdb, &self.create_tables_sql(tables));
         let rules = format!(
             "DECLARE\n  capture VARCHAR2(128);\n  queue VARCHAR2(128);\nBEGIN\n  SELECT capture_name, queue_name INTO capture, queue FROM dba_xstream_outbound WHERE server_name = '{name}';\n  DBMS_XSTREAM_ADM.ADD_SCHEMA_RULES(schema_name => '{name}', streams_type => 'capture', streams_name => capture, queue_name => queue, include_dml => TRUE, include_ddl => TRUE, source_database => '{pdb}', source_container_name => '{pdb}');\n  DBMS_XSTREAM_ADM.ADD_SCHEMA_RULES(schema_name => '{name}', streams_type => 'apply', streams_name => '{name}', queue_name => queue, include_dml => TRUE, include_ddl => TRUE, source_database => '{pdb}');\nEND;\n/\n",
             name = self.name
@@ -170,10 +163,31 @@ impl OracleFixture {
         }
     }
 
+    fn create_user_sql(&self) -> String {
+        format!(
+            "CREATE USER {schema} IDENTIFIED BY \"{SCHEMA_PASSWORD}\" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users;\n",
+            schema = self.name
+        )
+    }
+
+    fn create_tables_sql(&self, tables: &[(&str, &str)]) -> String {
+        tables
+            .iter()
+            .map(|(table, columns)| {
+                format!(
+                    "CREATE TABLE {schema}.{table} {columns};\nALTER TABLE {schema}.{table} ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;\n",
+                    schema = self.name
+                )
+            })
+            .collect()
+    }
+
+    /// The login of the XStream administrator in the `sqlplus` session. The password is quoted, because SQL*Plus reads
+    /// an unquoted `@` in it as the start of the connect string.
     fn login(&self) -> String {
         format!(
-            "{}/{}@{}",
-            self.env.user, self.env.password, self.env.connect_string
+            "{}/\"{}\"@{}",
+            self.env.user, self.env.password, self.env.sqlplus_connect_string
         )
     }
 
@@ -188,16 +202,18 @@ impl OracleFixture {
         }
     }
 
-    /// Removes what an earlier run left behind because its process was killed. It stops at the first error, so a server
-    /// that cannot be dropped keeps its schema, and the next run tries again. One suite runs per database at a time.
+    /// Removes the servers and schemas that an earlier run made and did not clean up, for example because its process
+    /// was killed. Only names of the shape that this harness makes are touched. It stops at the first error, so a
+    /// server that cannot be dropped keeps its schema, and the next run tries again. One suite runs per database at a
+    /// time.
     fn drop_leftovers(&self) {
         let keep = format!("{NAME_PREFIX}\\_{}\\_%", self.run);
         let mut script = format!(
-            "BEGIN\n  FOR old IN (SELECT server_name FROM dba_xstream_outbound WHERE server_name LIKE '{NAME_PREFIX}\\_%' ESCAPE '\\' AND server_name NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(old.server_name);\n  END LOOP;\nEND;\n/\n",
+            "BEGIN\n  FOR old IN (SELECT server_name FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '{OWN_NAME_PATTERN}') AND server_name NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(old.server_name);\n  END LOOP;\nEND;\n/\n",
         );
         for pdb in std::iter::once(&self.env.pdb).chain(&self.env.second_pdb) {
             script.push_str(&format!(
-                "ALTER SESSION SET CONTAINER = {pdb};\nBEGIN\n  FOR old IN (SELECT username FROM dba_users WHERE username LIKE '{NAME_PREFIX}\\_%' ESCAPE '\\' AND username NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';\n  END LOOP;\nEND;\n/\n"
+                "ALTER SESSION SET CONTAINER = {pdb};\nBEGIN\n  FOR old IN (SELECT username FROM dba_users WHERE REGEXP_LIKE(username, '{OWN_NAME_PATTERN}') AND username NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';\n  END LOOP;\nEND;\n/\n"
             ));
         }
         if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
@@ -209,7 +225,7 @@ impl OracleFixture {
 impl Drop for OracleFixture {
     fn drop(&mut self) {
         let mut script = format!(
-            "BEGIN DBMS_XSTREAM_ADM.DROP_OUTBOUND(server_name => '{name}'); END;\n/\n",
+            "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM dba_xstream_outbound WHERE server_name = '{name}';\n  IF found > 0 THEN\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(server_name => '{name}');\n  END IF;\nEND;\n/\n",
             name = self.name
         );
         for pdb in std::iter::once(&self.env.pdb).chain(&self.extra_pdbs) {

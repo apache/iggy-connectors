@@ -10,12 +10,12 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
-- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The run log, with the exact image digest, is attached to the pull request that added the suite (#138, for issue #130).
+- **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`, digest `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`. The run log is attached to the pull request that added the suite (#138, for issue #130).
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
 
-Before you use the connector for an application, test it against your own licensed Oracle with your own tables, row sizes, transaction sizes and failure cases. Run the suite in `tests/oracle` against your database first: it needs no manual SQL.
+Before you use the connector for an application, test it against your own licensed Oracle with your own tables, row sizes, transaction sizes and failure cases. Run the suite in `tests/oracle` against your database first. After a DBA runs `xstream_setup_19c.sql`, and `create_second_pdb.sql` for the tests of several PDBs, the suite needs no manual SQL.
 
 ## Requirements
 
@@ -164,18 +164,19 @@ The tests in `tests/oracle/` run against a real database and are ignored by defa
 ```bash
 ORACLE_XSTREAM_CONNECT=dbhost:1521/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
-ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \
-cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1
+ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" ORACLE_XSTREAM_PDB2=ORCLPDB2 \
+cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
 ```
 
-Run with one test thread: the tests share one database, and the runtime test cannot take the lock that the other tests use to run one at a time.
+Run with one test thread: the tests share one database, and two of them at once would collide. `--show-output` prints the output of tests that pass, so that you can see which tests skipped.
 
 - `ORACLE_XSTREAM_CONNECT`, `_USER`, `_PASSWORD`: the connection of the XStream administrator to the CDB root, as in the connector configuration.
 - `ORACLE_XSTREAM_LIBRARY`: the path of `libclntsh`.
 - `ORACLE_XSTREAM_PDB`: the PDB that holds the test schemas.
 - `ORACLE_XSTREAM_SQLPLUS`: the command that starts `sqlplus` for the DBA session. The password goes to it on standard input.
+- `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
 - `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
-- `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
+- `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it, and without it they skip and report success.
 
 A test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test is the exception: it cannot skip, and it fails with a message when the variables are missing. A run with `--ignored` on a machine without Oracle therefore ends red because of that one test, and the others skip.
 
@@ -196,11 +197,24 @@ The workflow has not run on GitHub yet, so expect to fix small things on the fir
 
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator.
 
-**Apple silicon.** There is no macOS Instant Client for these tests, and the 19c image is x86_64 and runs under emulation, which is slow.
+**Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In one full run the suite took 2431 seconds (about 40 minutes). A small test took about 2.5 minutes, mostly in the creation and the removal of the outbound server.
+In one full run the suite took 2440 seconds (about 40 minutes). A small test took about 2.5 minutes, mostly in the creation and the removal of the outbound server.
 
-Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). Run the test binary in it with `--network container:iggy-oracle-19c` and the Docker socket mounted.
+Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
+
+```bash
+docker build -t iggy-oracle-test-runner sources/oracle_xstream_source/scripts/oracle/runner
+docker run --rm --network container:iggy-oracle-19c --security-opt seccomp=unconfined \
+  -v "$PWD":/work -w /work -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /path/to/instantclient_19_33:/ic:ro -e LD_LIBRARY_PATH=/ic -e ORACLE_XSTREAM_LIBRARY=/ic/libclntsh.so \
+  -e ORACLE_XSTREAM_CONNECT=localhost:1521/ORCLCDB -e ORACLE_XSTREAM_USER=c##xstrmadmin -e ORACLE_XSTREAM_PASSWORD=... \
+  -e ORACLE_XSTREAM_PDB=ORCLPDB1 -e ORACLE_XSTREAM_PDB2=ORCLPDB2 \
+  -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \
+  iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+```
+
+The container shares the network of the database container, so the connect string is `localhost:1521`.
 
 The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. The runner image has the packages that build and run `iggy-server`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`.
 

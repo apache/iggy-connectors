@@ -36,7 +36,9 @@ pub async fn acknowledge(source: &OracleSource) {
 }
 
 /// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
-/// transaction. Polling until the stream is quiet makes the test independent of the row count.
+/// transaction. Polling until the stream is quiet makes the test independent of the row count. The caller has read
+/// every expected message, so a message here is a duplicate or an extra change, and the test fails. A batch that holds
+/// only a checkpoint is allowed.
 pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
     let mut quiet = 0;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
@@ -46,8 +48,13 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
             "the stream was not quiet after {DEFAULT_DEADLINE:?}"
         );
         let batch = source.poll().await.expect("poll");
-        let nothing = batch.messages.is_empty() && batch.state.is_none();
-        quiet = if nothing { quiet + 1 } else { 0 };
+        assert!(
+            batch.messages.is_empty(),
+            "{} more messages arrived after the expected ones, the first is {}",
+            batch.messages.len(),
+            String::from_utf8_lossy(&batch.messages[0].payload)
+        );
+        quiet = if batch.state.is_none() { quiet + 1 } else { 0 };
         *state = batch.state.or(state.take());
         acknowledge(source).await;
     }

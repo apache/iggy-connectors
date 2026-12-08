@@ -44,7 +44,7 @@ impl Sqlplus {
 
     /// Runs `script` after `connect` and fails on the first Oracle error.
     pub fn run(&self, connect: &str, script: &str) -> Result<String, String> {
-        let output = self.execute(connect, script, true)?;
+        let output = self.execute(connect, script)?;
         match first_error(&output.text) {
             Some(line) => Err(format!("{line}\n--- output ---\n{}", output.text)),
             None if !output.success => Err(format!("sqlplus failed\n{}", output.text)),
@@ -52,10 +52,9 @@ impl Sqlplus {
         }
     }
 
-    fn execute(&self, connect: &str, script: &str, strict: bool) -> Result<Output, String> {
-        let on_error = if strict { "EXIT FAILURE" } else { "CONTINUE" };
+    fn execute(&self, connect: &str, script: &str) -> Result<Output, String> {
         let input = format!(
-            "{SETTINGS}\nWHENEVER SQLERROR {on_error}\nWHENEVER OSERROR EXIT FAILURE\nCONNECT {connect}\n{script}\nEXIT\n"
+            "{SETTINGS}\nWHENEVER SQLERROR EXIT FAILURE\nWHENEVER OSERROR EXIT FAILURE\nCONNECT {connect}\n{script}\nEXIT\n"
         );
         let mut child = Command::new(&self.command[0])
             .args(&self.command[1..])
@@ -78,7 +77,10 @@ impl Sqlplus {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("sqlplus did not finish within {CALL_TIMEOUT:?}"));
+                return Err(format!(
+                    "sqlplus did not finish within {CALL_TIMEOUT:?}. The command that started it is stopped, but a \
+                     `sqlplus` inside a container can keep running its statement"
+                ));
             }
             thread::sleep(WAIT_STEP);
         };

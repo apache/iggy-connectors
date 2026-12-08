@@ -15,8 +15,9 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Removes what the Oracle source tests and the setup left behind: the test outbound servers and schemas (names that
--- start with IGGYT_) and the XStream administrator. Run as SYSDBA in the CDB root, and name the PDBs that hold test
+-- Removes what the Oracle source tests and the setup left behind: the test outbound servers and schemas (names of the
+-- form IGGYT_<six hex digits>_<number>, as the tests make them, so a schema with the prefix and another name stays) and
+-- the XStream administrator. Run as SYSDBA in the CDB root, and name the PDBs that hold test
 -- schemas, one or two:
 --   sqlplus / as sysdba @xstream_teardown.sql c##xstrmadmin ORCLPDB1 [ORCLPDB2]
 -- It needs a CDB. On a non-CDB, drop the IGGYT_ servers, the IGGYT_ users and the administrator by hand.
@@ -35,7 +36,7 @@ COLUMN second_pdb NEW_VALUE second_pdb NOPRINT
 SELECT NVL('&3', '&2') AS second_pdb FROM dual;
 
 BEGIN
-  FOR old IN (SELECT server_name FROM dba_xstream_outbound WHERE server_name LIKE 'IGGYT\_%' ESCAPE '\') LOOP
+  FOR old IN (SELECT server_name FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '^IGGYT_[0-9A-F]{6}_[0-9]+$')) LOOP
     DBMS_XSTREAM_ADM.DROP_OUTBOUND(old.server_name);
   END LOOP;
 END;
@@ -43,7 +44,7 @@ END;
 
 ALTER SESSION SET CONTAINER = &2;
 BEGIN
-  FOR old IN (SELECT username FROM dba_users WHERE username LIKE 'IGGYT\_%' ESCAPE '\') LOOP
+  FOR old IN (SELECT username FROM dba_users WHERE REGEXP_LIKE(username, '^IGGYT_[0-9A-F]{6}_[0-9]+$')) LOOP
     EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';
   END LOOP;
 END;
@@ -51,7 +52,7 @@ END;
 
 ALTER SESSION SET CONTAINER = &second_pdb;
 BEGIN
-  FOR old IN (SELECT username FROM dba_users WHERE username LIKE 'IGGYT\_%' ESCAPE '\') LOOP
+  FOR old IN (SELECT username FROM dba_users WHERE REGEXP_LIKE(username, '^IGGYT_[0-9A-F]{6}_[0-9]+$')) LOOP
     EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';
   END LOOP;
 END;

@@ -325,9 +325,19 @@ impl RedshiftSink {
     }
 
     fn qualified_table(&self, table: &str) -> Result<String, Error> {
+        let schema = self.resolved_schema()?;
+        for (kind, name) in [("Schema", schema), ("Table", table)] {
+            if name.len() > 127 {
+                return Err(Error::InitError(format!(
+                    "{kind} name exceeds Redshift's 127-byte limit ({} bytes): {}",
+                    name.len(),
+                    quote_identifier(name)?
+                )));
+            }
+        }
         Ok(format!(
             "{}.{}",
-            quote_identifier(self.resolved_schema()?)?,
+            quote_identifier(schema)?,
             quote_identifier(table)?
         ))
     }
@@ -366,7 +376,9 @@ impl RedshiftSink {
         let rows = sqlx::query(
             "SELECT column_name AS \"column\", data_type AS \"type\" \
              FROM svv_columns \
-             WHERE table_schema = $1 AND table_name = $2",
+             WHERE table_schema = $1 AND table_name = $2 \
+             AND OCTET_LENGTH(table_schema) = OCTET_LENGTH($1) \
+             AND OCTET_LENGTH(table_name) = OCTET_LENGTH($2)",
         )
         .bind(schema)
         .bind(table)
@@ -1632,6 +1644,44 @@ mod tests {
             .expect("Failed to quote table identifier");
 
         assert_eq!(result, "\"Data Schema\".\"o'brien\"\"events\"");
+    }
+
+    #[test]
+    fn given_schema_byte_limits_when_qualifying_table_should_reject_only_oversized_names() {
+        for name in [
+            "a".repeat(127),
+            format!("{}a", "é".repeat(63)),
+            format!("{}abc", "\u{1f680}".repeat(31)),
+            "\"".repeat(127),
+        ] {
+            let mut sink = RedshiftSink::new(1, test_config(false, false, false));
+            sink.schema = Some(name.clone());
+            assert!(sink.qualified_table("events").is_ok());
+            sink.schema = Some(format!("{name}a"));
+            assert!(
+                matches!(sink.qualified_table("events"), Err(Error::InitError(message))
+                if message.contains("Schema name exceeds Redshift's 127-byte limit"))
+            );
+        }
+    }
+
+    #[test]
+    fn given_staging_byte_limits_when_qualifying_table_should_reserve_prefix_bytes() {
+        let mut sink = RedshiftSink::new(1, test_config(false, false, false));
+        sink.schema = Some("public".to_string());
+        for target in [
+            "a".repeat(119),
+            format!("{}a", "é".repeat(59)),
+            format!("{}abc", "\u{1f680}".repeat(29)),
+            "\"".repeat(119),
+        ] {
+            assert!(sink.qualified_table(&staging_table_name(&target)).is_ok());
+            assert!(
+                matches!(sink.qualified_table(&staging_table_name(&format!("{target}a"))),
+                Err(Error::InitError(message))
+                    if message.contains("Table name exceeds Redshift's 127-byte limit"))
+            );
+        }
     }
 
     #[test]

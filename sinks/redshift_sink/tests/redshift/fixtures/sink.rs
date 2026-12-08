@@ -361,7 +361,7 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>
 {
     pub fn schema_name(&self) -> &str {
         match (EXPLICIT_SCHEMA, CASE_SENSITIVE) {
-            (false, _) => "public",
+            (false, _) => "connection_schema",
             (true, true) => "Connector_Schema",
             (true, false) => "connector_schema",
         }
@@ -412,6 +412,15 @@ impl<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool> TestFixture
                 fixture_type: "RedshiftSinkIdentifierFixture".to_string(),
                 message: error.to_string(),
             })?;
+        if !EXPLICIT_SCHEMA {
+            sqlx::query("ALTER ROLE postgres SET search_path TO connection_schema, public")
+                .execute(&pool)
+                .await
+                .map_err(|error| TestBinaryError::FixtureSetup {
+                    fixture_type: "RedshiftSinkIdentifierFixture".to_string(),
+                    message: error.to_string(),
+                })?;
+        }
         Ok(fixture)
     }
 

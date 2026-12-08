@@ -40,7 +40,7 @@ const REDSHIFT_SINK_KEY: &str = "redshift";
     server(connectors_runtime(config_path = "tests/redshift/sink.toml")),
     seed = seeds::connector_stream
 )]
-async fn quoted_mixed_case_table_in_default_schema_stores_messages(
+async fn quoted_table_without_target_schema_uses_non_public_search_path(
     harness: &TestHarness,
     fixture: RedshiftSinkDefaultSchemaFixture,
 ) {
@@ -127,6 +127,126 @@ async fn assert_missing_columns_not_borrowed<const EXPLICIT_SCHEMA: bool>() {
     .expect("Failed to repair target");
     sink.open().await.expect("Repaired target must open");
     sink.close().await.expect("Failed to close repaired sink");
+}
+
+#[tokio::test]
+async fn trailing_space_table_names_cannot_supply_missing_columns() {
+    assert_trailing_space_names_not_borrowed(false, false).await;
+}
+
+#[tokio::test]
+async fn trailing_space_schema_names_cannot_supply_missing_columns() {
+    assert_trailing_space_names_not_borrowed(true, false).await;
+}
+
+#[tokio::test]
+async fn incomplete_staging_table_rejects_trailing_space_namesake() {
+    assert_trailing_space_names_not_borrowed(false, true).await;
+}
+
+#[tokio::test]
+async fn incomplete_staging_table_in_trailing_space_schema_rejects_namesake() {
+    assert_trailing_space_names_not_borrowed(true, true).await;
+}
+
+async fn assert_trailing_space_names_not_borrowed(vary_schema: bool, staging: bool) {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    for schema in ["data", "data "] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&postgres)
+            .await
+            .expect("Failed to create schema");
+    }
+    // Test both directions: the incomplete target can have the shorter or longer name.
+    for target_has_space in [false, true] {
+        let suffix = if target_has_space { " " } else { "" };
+        let other_suffix = if target_has_space { "" } else { " " };
+        let schema = format!("data{}", if vary_schema { suffix } else { "" });
+        let other_schema = format!("data{}", if vary_schema { other_suffix } else { "" });
+        let table = format!("events{}", if vary_schema { "" } else { suffix });
+        let other_table = format!("events{}", if vary_schema { "" } else { other_suffix });
+        let prefix = if staging { "staging_" } else { "" };
+        let target = format!("\"{schema}\".\"{prefix}{table}\"");
+        let namesake = format!("\"{other_schema}\".\"{prefix}{other_table}\"");
+        for (relation, columns) in [
+            (&target, "id VARCHAR(40), created_at VARCHAR"),
+            (
+                &namesake,
+                "id VARCHAR(40), created_at VARCHAR, payload TEXT",
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE {relation} ({columns})"
+            )))
+            .execute(&postgres)
+            .await
+            .expect("Failed to create catalog collision");
+        }
+        let mut sink = fixture.create_sink(Some(&schema), &table);
+        let result = sink.open().await;
+        sink.close().await.expect("Failed to close sink");
+        assert!(
+            matches!(result, Err(Error::InitError(ref message))
+            if message.contains(&format!("{target}: missing column 'payload'"))),
+            "Expected the target's missing payload error, got: {result:?}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {target} ADD COLUMN payload TEXT"
+        )))
+        .execute(&postgres)
+        .await
+        .expect("Failed to repair target");
+        sink.open()
+            .await
+            .expect("Repaired target must open with trailing-space namesake present");
+        sink.close().await.expect("Failed to close repaired sink");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {target}, {namesake}"
+        )))
+        .execute(&postgres)
+        .await
+        .expect("Failed to remove collision tables");
+    }
+}
+
+#[tokio::test]
+async fn oversized_identifiers_fail_before_creating_tables() {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    for (schema, table, kind) in [
+        ("public".to_string(), "a".repeat(120), "Table"),
+        ("a".repeat(128), "events".to_string(), "Schema"),
+    ] {
+        let mut sink = fixture.create_sink(Some(&schema), &table);
+        let result = sink.open().await;
+        sink.close().await.expect("Failed to close sink");
+        assert!(
+            matches!(result, Err(Error::InitError(ref message))
+            if message.contains(&format!("{kind} name exceeds Redshift's 127-byte limit"))),
+            "Expected length validation before DDL, got: {result:?}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'",
+    )
+    .fetch_one(&postgres)
+    .await
+    .expect("Failed to inspect tables");
+    assert_eq!(
+        count, 0,
+        "Rejected names must not leave target or staging tables behind"
+    );
 }
 
 #[tokio::test]

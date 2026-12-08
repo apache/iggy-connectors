@@ -85,6 +85,16 @@ empty strings and NUL characters. Both preserve spaces, including leading and
 trailing spaces. Supply raw names without SQL quotation marks.
 Names follow Redshift's `enable_case_sensitive_identifier` setting: ASCII
 letters fold to lowercase by default, including inside quoted identifiers.
+Schema names are limited to 127 UTF-8 bytes. Target table names are limited to
+119 UTF-8 bytes to leave room for the `staging_` prefix. Both are checked before
+either table is created, using the raw names before SQL quoting.
+Catalog lookups also compare byte lengths to distinguish trailing spaces.
+
+For schema names such as `123` or `true`, set `target_schema = "123"` or
+`target_schema = "true"` in TOML and leave
+`IGGY_CONNECTORS_SINK_<KEY>_PLUGIN_CONFIG_TARGET_SCHEMA` unset (`<KEY>` is the
+uppercase connector key). The local configuration provider otherwise converts
+these environment values into a number or boolean instead of a string.
 
 Redshift's `COPY` command loads from files, not from a live stream, so every
 batch is first written out as a Parquet file and uploaded to
@@ -172,7 +182,9 @@ CREATE TABLE IF NOT EXISTS "{schema_name}"."{table_name}" (
 ```sql
 SELECT column_name AS "column", data_type AS "type"
 FROM svv_columns
-WHERE table_schema = $1 AND table_name = $2;
+WHERE table_schema = $1 AND table_name = $2
+  AND OCTET_LENGTH(table_schema) = OCTET_LENGTH($1)
+  AND OCTET_LENGTH(table_name) = OCTET_LENGTH($2);
 ```
 
 **pgwire test equivalent:**
@@ -180,11 +192,15 @@ WHERE table_schema = $1 AND table_name = $2;
 ```sql
 SELECT column_name AS "column", data_type AS "type"
 FROM information_schema.columns
-WHERE table_schema = $1 AND table_name = $2;
+WHERE RTRIM(table_schema::text) = RTRIM($1::text)
+  AND RTRIM(table_name::text) = RTRIM($2::text)
+  AND OCTET_LENGTH(table_schema) = OCTET_LENGTH($1)
+  AND OCTET_LENGTH(table_name) = OCTET_LENGTH($2);
 ```
 
-Substitution: `svv_columns` → `information_schema.columns`. The schema and table
-names remain bound parameters in both environments.
+Substitution: `svv_columns` → `information_schema.columns`. The mock trims trailing
+spaces only for equality comparisons to match Redshift. Byte-length comparisons
+use the original names, which remain bound parameters in both environments.
 
 The following examples use the resolved schema `public` and table `iggy_messages`.
 

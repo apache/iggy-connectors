@@ -29,8 +29,8 @@ use pgwire::{
 };
 use sqlparser::{
     ast::{
-        CharacterLength, CreateTable, DataType, Expr, HiveDistributionStyle, Ident, ObjectName,
-        ObjectNamePart, Select, SelectFlavor, SelectItem, SetExpr, SqliteTableOption,
+        BinaryOperator, CharacterLength, CreateTable, DataType, Expr, HiveDistributionStyle, Ident,
+        ObjectName, ObjectNamePart, Select, SelectFlavor, SelectItem, SetExpr, SqliteTableOption,
         Statement as SqlStatement, TableFactor, Value, VisitMut, VisitorMut,
     },
     dialect::{PostgreSqlDialect, RedshiftSqlDialect},
@@ -490,7 +490,39 @@ fn rewrite_svv_columns(select: &mut Select) -> Result<(), String> {
         ObjectNamePart::Identifier(Ident::new("information_schema")),
         ObjectNamePart::Identifier(Ident::new("columns")),
     ]);
+    if let ControlFlow::Break(error) = select.selection.visit(&mut CatalogComparisonRewriter) {
+        return Err(error);
+    }
     Ok(())
+}
+
+struct CatalogComparisonRewriter;
+
+impl VisitorMut for CatalogComparisonRewriter {
+    type Break = String;
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<String> {
+        // Redshift ignores trailing ASCII spaces in VARCHAR equality; PostgreSQL does not.
+        // Leave OCTET_LENGTH operands untouched so they distinguish the original names.
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = expr
+            && matches!(left.as_ref(), Expr::Identifier(name)
+                if matches!(name.value.as_str(), "table_schema" | "table_name"))
+        {
+            let sql = format!("RTRIM({left}::text) = RTRIM({right}::text)");
+            match SqlParser::new(&PostgreSqlDialect {})
+                .try_with_sql(&sql)
+                .and_then(|mut parser| parser.parse_expr())
+            {
+                Ok(comparison) => *expr = comparison,
+                Err(error) => return ControlFlow::Break(error.to_string()),
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn is_unqualified_name(name: &ObjectName, expected: &str) -> bool {
@@ -577,14 +609,14 @@ mod tests {
     }
 
     #[test]
-    fn given_catalog_query_should_preserve_schema_and_table_parameters() {
+    fn given_catalog_query_should_ignore_trailing_spaces_only_in_equality() {
         let result = translate(
-            r#"SELECT column_name AS "column", data_type AS "type" FROM svv_columns WHERE table_schema = $1 AND table_name = $2"#,
+            r#"SELECT column_name AS "column", data_type AS "type" FROM svv_columns WHERE table_schema = $1 AND table_name = $2 AND OCTET_LENGTH(table_schema) = OCTET_LENGTH($1) AND OCTET_LENGTH(table_name) = OCTET_LENGTH($2)"#,
             false,
         );
         assert_eq!(
             result,
-            r#"SELECT column_name AS "column", data_type AS "type" FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2"#
+            r#"SELECT column_name AS "column", data_type AS "type" FROM information_schema.columns WHERE RTRIM(table_schema::TEXT) = RTRIM($1::TEXT) AND RTRIM(table_name::TEXT) = RTRIM($2::TEXT) AND octet_length(table_schema) = octet_length($1) AND octet_length(table_name) = octet_length($2)"#
         );
     }
 

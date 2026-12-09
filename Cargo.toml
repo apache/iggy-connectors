@@ -78,6 +78,7 @@ clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
 # line below ends the group, and `cargo sort --grouped` keeps it in place.
 configs = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f" }
 configs_derive = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f" }
+criterion = "0.8.2"
 crossfire = "3.1.22"
 csv = "1.4.0"
 ctor = "1.0.13"

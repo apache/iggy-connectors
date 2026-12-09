@@ -25,8 +25,14 @@ publish = false
 [package.metadata.cargo-machete]
 ignored = ["rust-s3"]
 
+[features]
+benchmark = ["dep:base64", "dep:criterion", "dep:iggy_connector_sdk"]
+
 [dependencies]
+base64 = { workspace = true, optional = true }
+criterion = { workspace = true, optional = true }
 iggy_common = { workspace = true }
+iggy_connector_sdk = { workspace = true, optional = true }
 integration = { workspace = true }
 reqwest = { workspace = true, features = ["http2", "json"] }
 reqwest-middleware = { workspace = true }

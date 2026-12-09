@@ -25,6 +25,9 @@ pub mod influxdb_v3;
 pub mod postgres;
 pub mod random_source_liveness;
 
+#[cfg(feature = "benchmark")]
+pub mod benchmark;
+
 use iggy_common::IggyTimestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

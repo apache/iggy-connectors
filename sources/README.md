@@ -8,6 +8,10 @@ Source connectors are responsible for ingesting data from external sources into 
 
 The [sources table](../README.md#sources) of the repository README lists every source, with a link to its documentation.
 
+## Source benchmarks
+
+The shared runner, PostgreSQL adapter, run commands, timing boundaries, and instructions for adding another source are documented in [BENCHMARKS.md](BENCHMARKS.md).
+
 The source is represented by the single `Source` trait, which defines the basic interface for all source connectors. It provides methods for initializing the source, reading data from it, and closing the source.
 
 ```rust

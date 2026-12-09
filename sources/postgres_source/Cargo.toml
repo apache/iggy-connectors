@@ -56,16 +56,21 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 iggy = { workspace = true }
 iggy_connector_sdk = { workspace = true, features = ["api"] }
-iggy_connector_testing = { workspace = true }
+iggy_connector_testing = { workspace = true, features = ["benchmark"] }
 integration = { workspace = true }
 reqwest = { workspace = true, features = ["http2", "json"] }
 rmp-serde = { workspace = true }
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "postgres_source"
+harness = false
 
 [lints]
 workspace = true

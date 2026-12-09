@@ -57,6 +57,10 @@ Moreover, it contains both, the `decoders` and `encoders` modules, implementing 
 
 The SDK provides decoders and encoders for JSON, raw bytes, text, Protocol Buffers, FlatBuffers, and Avro. Their supported conversions have format-specific limits; see below and the [transforms guide](https://iggy.apache.org/docs/connectors/transforms).
 
+JSON is parsed with `iggy_connector_sdk::json::to_owned_value`. When an object repeats a key, the last value wins, as in serde_json and most JSON backends. simd-json's `to_owned_value` and `to_borrowed_value` keep every copy in an object of up to 32 keys, so plugins parse JSON with the SDK function as well.
+The `disallowed-methods` entries of the workspace [`clippy.toml`](https://github.com/apache/iggy-connectors/blob/master/clippy.toml) reject the simd-json parsers that keep the copies. A plugin built outside this repository can copy the entries into its own `clippy.toml`.
+simd-json's serde functions, such as `simd_json::from_slice`, stay allowed. A struct that derives `Deserialize` rejects a repeat of a field that it declares and reads directly. By default it ignores other keys, repeated or not, and a map keeps the last value. Parse into `OwnedValue` with `iggy_connector_sdk::json::to_owned_value`, because on deeply nested JSON the serde path can overflow the 2 MiB stack of a tokio worker thread in a debug build.
+
 Last but not least, the different `transforms` are available, to transform (add, update, delete etc.) the particular fields of the data being processed via external configuration. It's as simple as adding a new transform to the `transforms` section of the particular connector configuration file:
 
 ```toml
@@ -110,6 +114,12 @@ The module documentation in `sdk/src/headers.rs` has the full naming table.
 `retry_async` runs an operation that fails with `Err` and retries it while `should_retry` accepts the error. It owns attempt counting, backoff and the per-retry log, and returns `RetryFailure { error, attempts, exhausted }` so the caller logs the terminal failure. `retry_backoff` computes a single delay for a loop that cannot use `retry_async`, such as `HttpRetryMiddleware`, which retries on an `Ok` response rather than an `Err`. Its `retry` argument is 1-based.
 
 `HttpRetryMiddleware` reads a server's `Retry-After` header on every status it retries, which is 429 and any 5xx. The header can lengthen the computed backoff but never shorten it, so a zero or a short value keeps the backoff. `max_delay` bounds only the computed backoff. The header has its own one-hour ceiling, and a value past it is drawn from the jitter window just below it. Only the integer-seconds form is read, so an HTTP-date or unparsable value falls back to the computed backoff.
+
+A connector with its own retry loop honors the header with `retry_async_with_retry_after`, given a function that returns the delay its error recorded, or, in a loop written by hand, with `requested_retry_after` and `retry_after_delay`.
+A loop on another HTTP client, such as `rust-s3`, reads the header value itself and parses it with `parse_retry_after`.
+`retry_async_with_retry_after` caps the header at `policy.max_delay`, and `retry_after_delay` at the `cap` it is given, which a loop sets to its own maximum delay. The header never extends a wait past that cap, so the connector's maximum delay, not a fixed hour, bounds each wait in `consume()`, a poll, or a stop.
+The cap is per wait, not per loop, so a loop waits at most its maximum delay per retry, plus the time each attempt takes.
+A header that asks for less than the cap is waited out in full. Where a connector exposes its maximum delay as a setting, raising it honors longer server windows, but it also raises the cap on the computed backoff. `retry_async` ignores the header.
 
 Two symbols were removed and one field changed meaning, each in a way that breaks out-of-tree plugins, so those plugins must be rebuilt against the current source:
 
@@ -284,7 +294,7 @@ edition = "2024"
 
 [dependencies]
 iggy_connector_sdk = { path = "../sdk" }
-simd-json = { version = "0.18.1", features = ["serde_impl"] }
+simd-json = { version = "0.19.0", features = ["serde_impl"] }
 
 [workspace]
 ```

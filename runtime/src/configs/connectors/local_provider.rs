@@ -936,9 +936,122 @@ mod tests {
             .expect("Source version 1 should be activated");
 
         let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+        let active_configs = provider
+            .get_active_configs()
+            .await
+            .expect("Active configs should load");
+        let pinned_sink = provider
+            .get_sink_config(VERSIONED_KEY, Some(2))
+            .await
+            .expect("Sink config lookup should succeed");
+        let pinned_source = provider
+            .get_source_config(VERSIONED_KEY, Some(2))
+            .await
+            .expect("Source config lookup should succeed");
 
         assert_eq!(sink.map(|config| config.version), Some(0));
         assert_eq!(source.map(|config| config.version), Some(1));
+        assert_eq!(
+            active_configs
+                .sinks()
+                .get(VERSIONED_KEY)
+                .map(|config| config.version),
+            Some(0)
+        );
+        assert_eq!(
+            active_configs
+                .sources()
+                .get(VERSIONED_KEY)
+                .map(|config| config.version),
+            Some(1)
+        );
+        assert_eq!(pinned_sink.map(|config| config.version), Some(2));
+        assert_eq!(pinned_source.map(|config| config.version), Some(2));
+    }
+
+    #[tokio::test]
+    async fn given_unusable_active_versions_when_read_without_version_should_return_highest() {
+        let unparsable = "sinks = 7\n";
+        let other_keys_only = "[sinks]\nother = 0\n\n[sources]\nother = 0\n";
+        for active_versions in [unparsable, other_keys_only] {
+            let dir = TempDir::new().expect("Config directory should be created");
+            write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1]);
+            std::fs::write(dir.path().join(".active_versions.toml"), active_versions)
+                .expect("Active versions should be written");
+            let provider = init_provider(dir.path()).await;
+
+            let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+
+            assert_eq!(
+                sink.map(|config| config.version),
+                Some(1),
+                "{active_versions}"
+            );
+            assert_eq!(
+                source.map(|config| config.version),
+                Some(1),
+                "{active_versions}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_active_version_when_higher_version_created_should_keep_active() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0]);
+        let provider = init_provider(dir.path()).await;
+        provider
+            .set_active_sink_version(VERSIONED_KEY, 0)
+            .await
+            .expect("Sink version 0 should be activated");
+        provider
+            .set_active_source_version(VERSIONED_KEY, 0)
+            .await
+            .expect("Source version 0 should be activated");
+        let key: ConnectorKey = VERSIONED_KEY.parse().expect("Key should be valid");
+        let created_sink = provider
+            .create_sink_config(&key, CreateSinkConfig::default())
+            .await
+            .expect("Sink config should be created");
+        let created_source = provider
+            .create_source_config(&key, CreateSourceConfig::default())
+            .await
+            .expect("Source config should be created");
+
+        let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+
+        assert_eq!(created_sink.version, 1);
+        assert_eq!(created_source.version, 1);
+        assert_eq!(sink.map(|config| config.version), Some(0));
+        assert_eq!(source.map(|config| config.version), Some(0));
+    }
+
+    #[tokio::test]
+    async fn given_deleted_active_version_when_read_without_version_should_return_highest() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1, 2]);
+        let provider = init_provider(dir.path()).await;
+        provider
+            .set_active_sink_version(VERSIONED_KEY, 1)
+            .await
+            .expect("Sink version 1 should be activated");
+        provider
+            .set_active_source_version(VERSIONED_KEY, 1)
+            .await
+            .expect("Source version 1 should be activated");
+        provider
+            .delete_sink_config(VERSIONED_KEY, Some(1))
+            .await
+            .expect("Sink version 1 should be deleted");
+        provider
+            .delete_source_config(VERSIONED_KEY, Some(1))
+            .await
+            .expect("Source version 1 should be deleted");
+
+        let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+
+        assert_eq!(sink.map(|config| config.version), Some(2));
+        assert_eq!(source.map(|config| config.version), Some(2));
     }
 
     #[tokio::test]

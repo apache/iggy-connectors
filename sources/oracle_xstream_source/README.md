@@ -214,9 +214,10 @@ Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](s
 
 ```bash
 docker build -t iggy-oracle-test-runner sources/oracle_xstream_source/scripts/oracle/runner
+mkdir -p /path/to/tns && echo "DIAG_SIGHANDLER_ENABLED=FALSE" > /path/to/tns/sqlnet.ora
 docker run --rm --network container:iggy-oracle-19c --security-opt seccomp=unconfined \
   -v "$PWD":/work -w /work -v /var/run/docker.sock:/var/run/docker.sock \
-  -v /path/to/instantclient_19_33:/ic:ro -e LD_LIBRARY_PATH=/ic -e ORACLE_XSTREAM_LIBRARY=/ic/libclntsh.so \
+  -v /path/to/instantclient_19_33:/ic:ro -v /path/to/tns:/tns:ro -e TNS_ADMIN=/tns -e LD_LIBRARY_PATH=/ic -e ORACLE_XSTREAM_LIBRARY=/ic/libclntsh.so \
   -e ORACLE_XSTREAM_CONNECT=localhost:1521/ORCLCDB -e ORACLE_XSTREAM_USER=c##xstrmadmin -e ORACLE_XSTREAM_PASSWORD=... \
   -e ORACLE_XSTREAM_PDB=ORCLPDB1 -e ORACLE_XSTREAM_PDB2=ORCLPDB2 \
   -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \

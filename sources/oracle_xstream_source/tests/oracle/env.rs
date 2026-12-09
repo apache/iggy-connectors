@@ -92,8 +92,8 @@ impl OracleEnv {
             );
         }
         assert!(
-            !self.password.contains(['"', '\n']),
-            "{PASSWORD} must not hold a double quote or a line break"
+            !self.password.contains(['"', '&', '\n']),
+            "{PASSWORD} must not hold a double quote, an ampersand or a line break"
         );
     }
 

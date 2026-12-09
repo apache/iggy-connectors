@@ -167,10 +167,12 @@ impl OracleSource {
         &self,
         receiving: OwnedMutexGuard<()>,
     ) -> Result<(OwnedMutexGuard<()>, BoxedStream), Error> {
-        let receiving = match self.session.lock().await.take() {
-            Some(session) => return Ok((receiving, session)),
-            None => self.connect(receiving).await?,
-        };
+        let stored = self.session.lock().await.take();
+        if let Some(session) = stored {
+            return Ok((receiving, session));
+        }
+        // The slot lock must be free here: the attach task stores its session in the slot.
+        let receiving = self.connect(receiving).await?;
         match self.session.lock().await.take() {
             Some(session) => Ok((receiving, session)),
             None => Err(Error::Connection(

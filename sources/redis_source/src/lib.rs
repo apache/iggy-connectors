@@ -223,6 +223,10 @@ impl Source for RedisSource {
 
 impl RedisSource {
     async fn connect(&self) -> Result<ConnectionManager, Error> {
+        // With both ring and aws-lc-rs compiled in, rustls panics on the first TLS
+        // connection unless a default provider is set.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
         let client = Client::open(self.config.connection_string.expose_secret())
             .map_err(|error| Error::InvalidConfigValue(format!("connection_string: {error}")))?;
 

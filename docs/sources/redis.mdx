@@ -38,6 +38,8 @@ block_time = "1s"
 batch_size = 100
 ```
 
+The payload is always JSON, so keep `schema = "json"` in the `[[streams]]` section.
+
 For a quick local test, start Redis and add an entry:
 
 ```bash
@@ -54,7 +56,9 @@ docker exec iggy-redis-source redis-cli XADD orders '*' item book qty 1
 | `block_time` | string | `"1s"` | How long one `XREAD` waits when nothing is new, in humantime format such as `"500ms"`. At least 1 ms |
 | `batch_size` | integer | `100` | The most entries one `XREAD` returns (its `COUNT`). Must be greater than zero |
 
-`connection_string` can hold a password. Supply it through an environment override rather than committing it, for example `IGGY_CONNECTORS_SOURCE_REDIS_PLUGIN_CONFIG_CONNECTION_STRING`. The connector never logs it. TLS (`rediss://`) is not supported: such a URL fails at startup.
+`connection_string` can hold a password. Supply it through an environment override rather than committing it, for example `IGGY_CONNECTORS_SOURCE_REDIS_PLUGIN_CONFIG_CONNECTION_STRING`. The connector never logs it.
+
+Use `rediss://` for TLS. The server certificate is checked against the system's trusted authorities. For a private authority, set `SSL_CERT_FILE` to a PEM file containing its certificate in the runtime's environment. The variable replaces the system list for the whole runtime process, so it affects every connector.
 
 An invalid `block_time` or `batch_size`, an empty or oversized `stream_name`, or a malformed URL fails `open()` with the field name before any connection is made. A `block_time` below 1 ms is rejected because `XREAD BLOCK 0` waits forever.
 
@@ -80,7 +84,7 @@ The connection response timeout is `block_time` plus one second, so a Redis that
 
 Each stream entry becomes one Iggy message:
 
-- **Payload**: a JSON object of the entry's fields. Every value is a JSON string, so `qty 1` arrives as `"qty":"1"`. Redis stores untyped bytes, and the connector does not guess types. Field order is not preserved.
+- **Payload**: a JSON object of the entry's fields. Every value is a JSON string, so `qty 1` arrives as `"qty":"1"`. Redis stores untyped bytes, and the connector does not guess types. Field order is not preserved. Redis allows the same field name twice in one entry. The message keeps only one value for that name.
 - **Headers**: `redis.stream` holds the stream name and `redis.entry_id` the entry ID, exactly as Redis wrote it, for example `1795271896222-0`. `redis.entry_id` is the readable form of the message ID below. It can be looked up in Redis directly, and it reaches sinks that store headers but not the message ID.
 - **Message ID**: built from the entry ID, with the milliseconds in the upper 64 bits and the sequence in the lower 64 bits. The same entry always gets the same ID, and later entries get larger IDs. Entry IDs are unique only within one Redis stream, so two sources writing into one topic can produce the same ID.
 
@@ -102,5 +106,5 @@ Entries trimmed from the stream (`MAXLEN`, `XTRIM`) while the connector is stopp
 
 - One stream per connector instance. Configure one source per stream.
 - No consumer groups (`XREADGROUP`). The position is kept by the connector, not by Redis.
-- No TLS.
+- TLS has no `ca_file` option and no client certificates.
 - A first run always starts from the oldest entry. There is no option to start from new entries only.

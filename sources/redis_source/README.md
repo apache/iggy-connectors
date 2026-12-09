@@ -58,7 +58,7 @@ batch_size = 100
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `connection_string` | string | required | Redis URL, for example `redis://user:password@host:6379/0`. TLS (`rediss://`) is not supported |
+| `connection_string` | string | required | Redis URL, for example `redis://user:password@host:6379/0`. Use `rediss://` for TLS |
 | `stream_name` | string | required | Redis stream to read, 1 to 255 bytes |
 | `block_time` | string | `"1s"` | How long one `XREAD` waits for new entries, at least 1 ms |
 | `batch_size` | integer | `100` | The most entries one `XREAD` returns, greater than zero |
@@ -67,11 +67,15 @@ batch_size = 100
 `IGGY_CONNECTORS_SOURCE_REDIS_PLUGIN_CONFIG_CONNECTION_STRING` instead of
 committing it. The connector never logs it.
 
+A private certificate authority is trusted through `SSL_CERT_FILE` in the
+runtime's environment. It applies to the whole runtime process.
+
 ## Messages
 
 Each entry becomes one message whose payload is a JSON object of the entry's
 fields. Every value is a JSON string: `XADD orders * item book qty 1` arrives
-as `{"item":"book","qty":"1"}`. Field order is not preserved. The message ID
+as `{"item":"book","qty":"1"}`. Field order is not preserved. Redis allows the same field name twice in one
+entry. The message keeps only one value for that name. The message ID
 is the entry ID as one number (milliseconds in the upper 64 bits, sequence in
 the lower 64), so an entry read again keeps its ID.
 

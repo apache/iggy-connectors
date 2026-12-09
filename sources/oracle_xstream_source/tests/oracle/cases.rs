@@ -252,6 +252,7 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
         [2],
         "{failures} polls failed, the last error was {last_error:?}"
     );
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
 

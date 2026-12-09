@@ -34,7 +34,7 @@ use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
 use crate::env::OracleEnv;
-use crate::fixture::OracleFixture;
+use crate::fixture::{OracleFixture, STATE_CONNECTOR_NAME};
 
 const ENV_PREFIX: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_PLUGIN_CONFIG";
 const ENV_STREAM: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_STREAMS_0_STREAM";
@@ -47,7 +47,6 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const DELIVERY_DEADLINE: Duration = Duration::from_secs(120);
 const CONSUMER_NAME: &str = "oracle_test_consumer";
 const STATE_FILE: &str = "source_oracle_xstream.state";
-const STATE_CONNECTOR_NAME: &str = "Oracle source";
 const STATE_PRODUCED_FIELD: usize = 3;
 
 struct OracleRuntimeFixture {

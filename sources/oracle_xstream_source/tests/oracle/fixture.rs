@@ -19,8 +19,8 @@
 //! The tables exist before the outbound server, so their `CREATE TABLE` never reaches the stream. All SQL runs in a DBA
 //! session of the PDB, which captures the same changes as a session of the table owner.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iggy_connector_oracle_xstream_source::OracleSourceConfig;
@@ -41,12 +41,12 @@ const SCHEMA_PASSWORD: &str = "Iggy_test_1";
 const SCRIPT_PREVIEW_CHARS: usize = 300;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 const PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
-const STATE_CONNECTOR_NAME: &str = "Oracle source";
+pub const STATE_CONNECTOR_NAME: &str = "Oracle source";
 const STATE_ACKED_POSITION_FIELD: usize = 2;
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static RUN_ID: OnceLock<String> = OnceLock::new();
-static LEFTOVERS: Once = Once::new();
+static LEFTOVERS: OnceLock<Result<(), String>> = OnceLock::new();
 
 pub struct OracleFixture {
     env: OracleEnv,
@@ -71,7 +71,9 @@ impl OracleFixture {
             name,
             extra_pdbs: Vec::new(),
         };
-        LEFTOVERS.call_once(|| fixture.drop_leftovers());
+        if let Err(error) = LEFTOVERS.get_or_init(|| fixture.drop_leftovers()) {
+            panic!("{error}");
+        }
         fixture.sql(&format!(
             "{}{}",
             fixture.create_user_sql(),
@@ -246,7 +248,7 @@ impl OracleFixture {
     /// was killed. Only names of the shape that this harness makes are touched. It stops at the first error, so a
     /// server that cannot be dropped keeps its schema, and the next run tries again. One suite runs per database at a
     /// time.
-    fn drop_leftovers(&self) {
+    fn drop_leftovers(&self) -> Result<(), String> {
         let keep = format!("{NAME_PREFIX}\\_{}\\_%", self.run);
         let mut script = format!(
             "BEGIN\n  FOR old IN (SELECT server_name FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '{OWN_NAME_PATTERN}') AND server_name NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(old.server_name);\n  END LOOP;\nEND;\n/\n",
@@ -256,9 +258,13 @@ impl OracleFixture {
                 "ALTER SESSION SET CONTAINER = {pdb};\nBEGIN\n  FOR old IN (SELECT username FROM dba_users WHERE REGEXP_LIKE(username, '{OWN_NAME_PATTERN}') AND username NOT LIKE '{keep}' ESCAPE '\\') LOOP\n    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';\n  END LOOP;\nEND;\n/\n"
             ));
         }
-        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
-            panic!("cannot remove what an earlier run left, the next run retries it:\n{error}");
-        }
+        self.env
+            .sqlplus
+            .run(&self.env.admin_connect, &script)
+            .map(drop)
+            .map_err(|error| {
+                format!("cannot remove what an earlier run left, the next run retries it:\n{error}")
+            })
     }
 }
 

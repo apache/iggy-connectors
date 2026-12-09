@@ -133,8 +133,11 @@ jobs:
           set -euo pipefail
           docker cp "$ORACLE_DIR/xstream_setup_19c.sql" "$ORACLE_CONTAINER:/tmp/xstream_setup_19c.sql"
           docker cp "$ORACLE_DIR/create_second_pdb.sql" "$ORACLE_CONTAINER:/tmp/create_second_pdb.sql"
-          docker exec "$ORACLE_CONTAINER" sqlplus -S / as sysdba @/tmp/xstream_setup_19c.sql "$XSTREAM_ADMIN" "$XSTREAM_ADMIN_PASSWORD"
-          docker exec "$ORACLE_CONTAINER" sqlplus -S / as sysdba @/tmp/create_second_pdb.sql "$SECOND_PDB" "$XSTREAM_ADMIN_PASSWORD"
+          # The arguments go in on standard input, so that the password is not in the process list.
+          printf "DEFINE 1 = '%s'\nDEFINE 2 = '%s'\n@/tmp/xstream_setup_19c.sql\n" "$XSTREAM_ADMIN" "$XSTREAM_ADMIN_PASSWORD" |
+            docker exec -i "$ORACLE_CONTAINER" sqlplus -S / as sysdba
+          printf "DEFINE 1 = '%s'\nDEFINE 2 = '%s'\n@/tmp/create_second_pdb.sql\n" "$SECOND_PDB" "$XSTREAM_ADMIN_PASSWORD" |
+            docker exec -i "$ORACLE_CONTAINER" sqlplus -S / as sysdba
 
       - name: Build test server
         timeout-minutes: 45

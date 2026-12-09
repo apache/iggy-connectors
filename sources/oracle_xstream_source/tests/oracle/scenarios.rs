@@ -401,18 +401,11 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
-    let mut after = None;
-    let deadline = Instant::now() + DEFAULT_DEADLINE;
-    while after.is_none() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
-        if let Some(message) = batch.messages.first() {
-            let event: Value = serde_json::from_slice(&message.payload).expect("json payload");
-            after = Some(event["after"].clone());
-        }
-        acknowledge(&source).await;
-    }
+    let mut state = None;
+    let events = collect(&source, &mut state, 1).await;
+    settle(&source, &mut state).await;
     source.close().await.expect("close");
-    let after = after.expect("the row never arrived");
+    let after = &events[0].1["after"];
     assert_eq!(after["NV"], "héllo ☃ 日本");
     assert_eq!(after["NC"], "éè日   ");
     assert_eq!(after["V"], "naïve");

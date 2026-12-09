@@ -529,21 +529,12 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .sinks_grouped_by_key()
             .iter()
             .filter_map(|(key, config_files)| {
-                if config_files.is_empty() {
-                    return None;
-                }
-                let active_config = if let Some(&version) = active_versions.sinks.get(key) {
-                    config_files
-                        .iter()
-                        .find(|c| c.config.version == version)
-                        .cloned()
-                } else {
-                    config_files
-                        .iter()
-                        .max_by_key(|c| c.config.version)
-                        .cloned()
-                };
-                active_config.map(|config_file| (key.clone(), config_file.config.clone()))
+                active_config_file(
+                    config_files,
+                    active_versions.sinks.get(key).copied(),
+                    |config_file| config_file.config.version,
+                )
+                .map(|config_file| (key.clone(), config_file.config.clone()))
             })
             .collect();
 
@@ -551,21 +542,12 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .sources_grouped_by_key()
             .iter()
             .filter_map(|(key, config_files)| {
-                if config_files.is_empty() {
-                    return None;
-                }
-                let active_config = if let Some(&version) = active_versions.sources.get(key) {
-                    config_files
-                        .iter()
-                        .find(|c| c.config.version == version)
-                        .cloned()
-                } else {
-                    config_files
-                        .iter()
-                        .max_by_key(|c| c.config.version)
-                        .cloned()
-                };
-                active_config.map(|config_file| (key.clone(), config_file.config.clone()))
+                active_config_file(
+                    config_files,
+                    active_versions.sources.get(key).copied(),
+                    |config_file| config_file.config.version,
+                )
+                .map(|config_file| (key.clone(), config_file.config.clone()))
             })
             .collect();
 
@@ -580,28 +562,16 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .sinks_grouped_by_key()
             .iter()
             .filter_map(|(key, config_files)| {
-                if config_files.is_empty() {
-                    return None;
-                }
-                let latest_version = config_files
-                    .iter()
-                    .map(|c| c.config.version)
-                    .max()
-                    .expect("At least one config version must exist");
-                let active_version = active_versions
-                    .sinks
-                    .get(key)
-                    .copied()
-                    .unwrap_or(latest_version);
-
-                config_files
-                    .iter()
-                    .find(|config_file| config_file.config.version == active_version)
-                    .map(|config_file| ConnectorConfigVersionInfo {
-                        version: config_file.config.version,
-                        created_at: config_file.created_at,
-                    })
-                    .map(|config| (key.clone(), config))
+                active_config_file(
+                    config_files,
+                    active_versions.sinks.get(key).copied(),
+                    |config_file| config_file.config.version,
+                )
+                .map(|config_file| ConnectorConfigVersionInfo {
+                    version: config_file.config.version,
+                    created_at: config_file.created_at,
+                })
+                .map(|config| (key.clone(), config))
             })
             .collect();
 
@@ -609,28 +579,16 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             .sources_grouped_by_key()
             .iter()
             .filter_map(|(key, config_files)| {
-                if config_files.is_empty() {
-                    return None;
-                }
-                let latest_version = config_files
-                    .iter()
-                    .map(|c| c.config.version)
-                    .max()
-                    .expect("At least one config version must exist");
-                let active_version = active_versions
-                    .sources
-                    .get(key)
-                    .copied()
-                    .unwrap_or(latest_version);
-
-                config_files
-                    .iter()
-                    .find(|config_file| config_file.config.version == active_version)
-                    .map(|config_file| ConnectorConfigVersionInfo {
-                        version: config_file.config.version,
-                        created_at: config_file.created_at,
-                    })
-                    .map(|config| (key.clone(), config))
+                active_config_file(
+                    config_files,
+                    active_versions.sources.get(key).copied(),
+                    |config_file| config_file.config.version,
+                )
+                .map(|config_file| ConnectorConfigVersionInfo {
+                    version: config_file.config.version,
+                    created_at: config_file.created_at,
+                })
+                .map(|config| (key.clone(), config))
             })
             .collect();
 
@@ -695,24 +653,23 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         key: &str,
         version: Option<u64>,
     ) -> Result<Option<SinkConfig>, RuntimeError> {
-        if let Some(version) = version {
-            let connector_id = ConnectorId {
-                key: key.to_owned(),
-                version,
-            };
-            Ok(self
-                .state
-                .connectors_config
-                .sinks()
-                .get(&connector_id)
-                .map(|entry| entry.config.clone()))
-        } else {
-            Ok(self
-                .get_sink_configs(key)
-                .await?
-                .into_iter()
-                .max_by_key(|config| config.version))
-        }
+        let sinks = self.state.connectors_config.sinks();
+        let Some(version) = version.or_else(|| {
+            active_version(
+                self.load_active_versions().sinks.get(key).copied(),
+                sinks
+                    .iter()
+                    .filter(|entry| entry.key().key == key)
+                    .map(|entry| entry.key().version),
+            )
+        }) else {
+            return Ok(None);
+        };
+        let connector_id = ConnectorId {
+            key: key.to_owned(),
+            version,
+        };
+        Ok(sinks.get(&connector_id).map(|entry| entry.config.clone()))
     }
 
     async fn get_source_configs(&self, key: &str) -> Result<Vec<SourceConfig>, RuntimeError> {
@@ -733,24 +690,23 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         key: &str,
         version: Option<u64>,
     ) -> Result<Option<SourceConfig>, RuntimeError> {
-        if let Some(version) = version {
-            let connector_id = ConnectorId {
-                key: key.to_owned(),
-                version,
-            };
-            Ok(self
-                .state
-                .connectors_config
-                .sources()
-                .get(&connector_id)
-                .map(|entry| entry.config.clone()))
-        } else {
-            Ok(self
-                .get_source_configs(key)
-                .await?
-                .into_iter()
-                .max_by_key(|config| config.version))
-        }
+        let sources = self.state.connectors_config.sources();
+        let Some(version) = version.or_else(|| {
+            active_version(
+                self.load_active_versions().sources.get(key).copied(),
+                sources
+                    .iter()
+                    .filter(|entry| entry.key().key == key)
+                    .map(|entry| entry.key().version),
+            )
+        }) else {
+            return Ok(None);
+        };
+        let connector_id = ConnectorId {
+            key: key.to_owned(),
+            version,
+        };
+        Ok(sources.get(&connector_id).map(|entry| entry.config.clone()))
     }
 
     async fn delete_sink_config(
@@ -860,6 +816,24 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
     }
 }
 
+/// The config file of the active version in one key group, see `active_version`.
+fn active_config_file<T>(
+    config_files: &[T],
+    saved: Option<u64>,
+    version_of: impl Fn(&T) -> u64,
+) -> Option<&T> {
+    let version = active_version(saved, config_files.iter().map(&version_of))?;
+    config_files
+        .iter()
+        .find(|config_file| version_of(config_file) == version)
+}
+
+/// The version that a start of the runtime and a connector restart both run:
+/// the saved selection, or the highest of `versions` when none is saved.
+fn active_version(saved: Option<u64>, versions: impl Iterator<Item = u64>) -> Option<u64> {
+    saved.or_else(|| versions.max())
+}
+
 #[derive(Debug, Clone)]
 pub enum ConnectorEnvProvider {
     Sink {
@@ -922,6 +896,8 @@ mod tests {
     use super::*;
     use crate::configs::connectors::ConfigFormat;
 
+    const VERSIONED_KEY: &str = "versioned";
+
     #[tokio::test]
     async fn given_valid_key_when_creating_source_config_should_write_prefixed_file() {
         let dir = TempDir::new().unwrap();
@@ -943,6 +919,61 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["source_random_0.toml"]);
+    }
+
+    #[tokio::test]
+    async fn given_older_active_version_when_read_without_version_should_return_active() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1, 2]);
+        let provider = init_provider(dir.path()).await;
+        provider
+            .set_active_sink_version(VERSIONED_KEY, 0)
+            .await
+            .expect("Sink version 0 should be activated");
+        provider
+            .set_active_source_version(VERSIONED_KEY, 1)
+            .await
+            .expect("Source version 1 should be activated");
+
+        let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+
+        assert_eq!(sink.map(|config| config.version), Some(0));
+        assert_eq!(source.map(|config| config.version), Some(1));
+    }
+
+    #[tokio::test]
+    async fn given_no_active_version_when_read_without_version_should_return_highest() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1]);
+        let provider = init_provider(dir.path()).await;
+
+        let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+
+        assert_eq!(sink.map(|config| config.version), Some(1));
+        assert_eq!(source.map(|config| config.version), Some(1));
+    }
+
+    #[tokio::test]
+    async fn given_missing_active_version_when_read_without_version_should_return_none() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1]);
+        std::fs::write(
+            dir.path().join(".active_versions.toml"),
+            format!("[sinks]\n{VERSIONED_KEY} = 5\n\n[sources]\n{VERSIONED_KEY} = 5\n"),
+        )
+        .expect("Active versions should be written");
+        let provider = init_provider(dir.path()).await;
+
+        let (sink, source) = configs_without_version(&provider, VERSIONED_KEY).await;
+        let active_configs = provider
+            .get_active_configs()
+            .await
+            .expect("Active configs should load");
+
+        assert!(sink.is_none(), "{sink:?}");
+        assert!(source.is_none(), "{source:?}");
+        assert!(active_configs.sinks().is_empty());
+        assert!(active_configs.sources().is_empty());
     }
 
     #[test]
@@ -1104,5 +1135,50 @@ content_type = "application/json"
                 }
             }
         });
+    }
+
+    async fn init_provider(dir: &Path) -> LocalConnectorsConfigProvider<Initialized> {
+        LocalConnectorsConfigProvider::new(dir.to_str().expect("Config directory should be UTF-8"))
+            .init()
+            .await
+            .expect("Connector configs should load")
+    }
+
+    /// Writes a sink and a source config file under `key` for each version.
+    fn write_connector_versions(dir: &Path, key: &str, versions: &[u64]) {
+        for connector_type in ["sink", "source"] {
+            for version in versions {
+                std::fs::write(
+                    dir.join(format!("{connector_type}_{key}_{version}.toml")),
+                    format!(
+                        r#"
+type = "{connector_type}"
+key = "{key}"
+enabled = true
+version = {version}
+name = "{key} v{version}"
+path = "unused"
+streams = []
+"#
+                    ),
+                )
+                .expect("Connector config should be written");
+            }
+        }
+    }
+
+    async fn configs_without_version(
+        provider: &LocalConnectorsConfigProvider<Initialized>,
+        key: &str,
+    ) -> (Option<SinkConfig>, Option<SourceConfig>) {
+        let sink = provider
+            .get_sink_config(key, None)
+            .await
+            .expect("Sink config lookup should succeed");
+        let source = provider
+            .get_source_config(key, None)
+            .await
+            .expect("Source config lookup should succeed");
+        (sink, source)
     }
 }

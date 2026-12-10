@@ -376,8 +376,9 @@ overwrites itself instead of duplicating.
   call with both a transient and a permanent failure counts as transient, so
   it is retried until the transient cause clears and then stops at the
   permanent one. A malformed `_bulk` response, such as one with the wrong
-  number of items, also counts as transient, so a proxy that keeps returning
-  one is retried without end unless `retry_max_attempts` is set.
+  number of items or an item without a valid status, also counts as
+  transient, so a proxy that keeps returning one is retried without end
+  unless `retry_max_attempts` is set.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the
@@ -403,18 +404,23 @@ Within a single `consume()` call, a `_bulk` request can return HTTP 200 while
 individual documents fail. This connector parses the per-item `items[]`
 results rather than trusting the top-level status, so a batch with one bad
 document among many still indexes the valid ones. Item failures are
-classified as retryable (HTTP 429/5xx) or permanent (everything else,
-including OpenSearch mapping/parsing errors). Retryable items are resent on
-their own, under the same `max_retries` and backoff bounds that govern a
-whole-request failure, so a `429` from a saturated indexing queue does not
-cost those documents. Permanent item failures are never resent. Anything
-still failing once retries are exhausted is reported as a failed document for
-the batch, with the consequences described above for each delivery guarantee.
+classified as retryable (HTTP 429/5xx, or a 2xx item that carries an error)
+or permanent (everything else, including OpenSearch mapping/parsing
+errors). Retryable items are resent on their own, under the same
+`max_retries` and backoff bounds that govern a whole-request failure, so a
+`429` from a saturated indexing queue does not cost those documents.
+Permanent item failures are never resent. Anything still failing once
+retries are exhausted is reported as a failed document for the batch, with
+the consequences described above for each delivery guarantee.
+When retries run out on a failure of the whole request, such as a timeout, a
+5xx or a malformed response, every document of that request is reported as
+failed, including any that OpenSearch may already have indexed.
 
 **Counters.** The runtime's `/stats` `errors` rises once per failed call. The
 sink's own counters, reported in its close-time log line, count documents:
 `documents_indexed` the successful bulk index operations and `errors` the
-dropped or failed ones, leaving out those not attempted. They count bulk
-operations, not distinct documents, so a redelivered or replayed batch is
-indexed and counted again, and both grow with retries even though the
-document count in OpenSearch does not change.
+dropped or failed ones, leaving out those not attempted. `errors` can
+include documents OpenSearch indexed but did not confirm. Both counters
+count bulk operations, not distinct documents, so a redelivered or replayed
+batch is indexed and counted again, and both grow with retries even though
+the document count in OpenSearch does not change.

@@ -18,6 +18,7 @@
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{NaiveDate, NaiveDateTime};
+use futures::{StreamExt, TryStreamExt};
 use humantime::Duration as HumanDuration;
 use iggy_common::{DateTime, Utc};
 use iggy_connector_sdk::{
@@ -29,7 +30,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::mysql::types::MySqlTime;
 use sqlx::mysql::{MySqlColumn, MySqlDatabaseError, MySqlRow};
 use sqlx::types::BigDecimal;
-use sqlx::{Column, MySql, Pool, Row, Type, TypeInfo, mysql::MySqlPoolOptions};
+use sqlx::{
+    AssertSqlSafe, Column, Connection, Executor, MySql, Pool, Row, SqlSafeStr, Statement, Type,
+    TypeInfo, mysql::MySqlPoolOptions,
+};
+use std::borrow::Cow;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -94,7 +99,7 @@ pub struct MySqlSource {
     poll_interval: Duration,
     last_batch_full: AtomicBool,
     poisoned_tables: Mutex<HashSet<String>>,
-    tracking_kinds: Mutex<HashMap<String, OffsetKind>>,
+    tracking_columns: Mutex<HashMap<String, TrackingColumn>>,
     /// Tables that did not exist at `open()`, so their tracking column is still unjudged.
     deferred_tracking_checks: Mutex<HashSet<String>>,
     polls: AtomicU64,
@@ -151,6 +156,9 @@ enum FetchError {
     /// row is there, so it can clear without a config change.
     CursorRegression(String),
     MissingTrackingColumn(String),
+    /// A name resolves to more than one projected column, so the last match would
+    /// silently win. A property of the query, so it cannot clear.
+    AmbiguousColumns(String),
     /// The result set types the tracking column as something `open()` would have
     /// refused. A property of the query rather than of a row, so it cannot clear.
     UnusableTrackingType(String),
@@ -165,10 +173,24 @@ impl From<Error> for FetchError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrackingColumn {
+    kind: OffsetKind,
+    /// Text under a collation `lexically_decreased` reproduces.
+    verifiable_collation: bool,
+}
+
+impl TrackingColumn {
+    const UNKNOWN: TrackingColumn = TrackingColumn {
+        kind: OffsetKind::Unknown,
+        verifiable_collation: false,
+    };
+}
+
 /// What the schema probe learned about a table's tracking column.
 enum TrackingColumnProbe {
     TableMissing,
-    Resolved(OffsetKind),
+    Resolved(TrackingColumn),
 }
 
 /// Why the schema probe produced no kind.
@@ -239,6 +261,32 @@ fn is_collation_ordered(data_type: &str) -> bool {
         "longtext",
     ];
     TEXT.iter().any(|text| data_type.eq_ignore_ascii_case(text))
+}
+
+/// Whether `lexically_decreased` reproduces the collation's order of ASCII letters
+/// and digits. Locale collations reorder even those (Czech sorts `ch` after `h`,
+/// Danish `aa` after `z`), so a collation not listed here is treated as unknown.
+fn is_verifiable_collation(collation: &str) -> bool {
+    const ROOT_ORDER: &[&str] = &[
+        "bin",
+        "general_ci",
+        "general_cs",
+        "unicode_ci",
+        "unicode_520_ci",
+        "0900_ai_ci",
+        "0900_as_ci",
+        "0900_as_cs",
+        "0900_bin",
+        "uca1400_ai_ci",
+        "uca1400_ai_cs",
+        "uca1400_as_ci",
+        "uca1400_as_cs",
+    ];
+    collation.split_once('_').is_some_and(|(_charset, order)| {
+        ROOT_ORDER
+            .iter()
+            .any(|known| order.eq_ignore_ascii_case(known))
+    })
 }
 
 fn offset_kind_for_type_name(type_name: &str) -> OffsetKind {
@@ -315,34 +363,61 @@ fn leading_statement_token(query: &str) -> Option<String> {
     Some(word.to_uppercase())
 }
 
-/// The order the tracking column sorts in according to the result set that just
-/// came back, or `None` when the query did not project the column under that name.
-fn observed_tracking_kind(row: &MySqlRow, tracking_column: &str) -> Option<OffsetKind> {
-    row.columns()
+fn observed_tracking_kind(columns: &[MySqlColumn], tracking_column: &str) -> Option<OffsetKind> {
+    find_column(columns, tracking_column).and_then(result_column_kind)
+}
+
+fn result_column_kind(column: &MySqlColumn) -> Option<OffsetKind> {
+    let kind = if is_bin_collated_text(column) {
+        OffsetKind::Lexical
+    } else {
+        offset_kind_for_type_name(column.type_info().name())
+    };
+    (kind != OffsetKind::Unknown).then_some(kind)
+}
+
+fn find_column<'a>(columns: &'a [MySqlColumn], name: &str) -> Option<&'a MySqlColumn> {
+    columns
         .iter()
-        .find(|column| column.name().eq_ignore_ascii_case(tracking_column))
-        .map(|column| {
-            if is_bin_collated_text(column) {
-                OffsetKind::Lexical
-            } else {
-                offset_kind_for_type_name(column.type_info().name())
-            }
-        })
-        .filter(|kind| *kind != OffsetKind::Unknown)
+        .find(|column| column.name().eq_ignore_ascii_case(name))
+}
+
+/// Preparing reports column types without running the query, so the kind is known
+/// before any rows exist.
+async fn prepared_tracking_kind(
+    pool: &Pool<MySql>,
+    query: &str,
+    tracking_column: &str,
+) -> Option<OffsetKind> {
+    let mut connection = match pool.acquire().await {
+        Ok(connection) => connection,
+        Err(error) => {
+            debug!("Could not acquire a connection to prepare the polling query: {error}");
+            return None;
+        }
+    };
+    let prepared = (&mut *connection)
+        .prepare(AssertSqlSafe(query).into_sql_str())
+        .await;
+    // The text embeds the offset, so the statement sqlx caches would never be reused.
+    if let Err(error) = connection.clear_cached_statements().await {
+        debug!("Could not close the prepared polling query: {error}");
+    }
+    match prepared {
+        Ok(statement) => observed_tracking_kind(statement.columns(), tracking_column),
+        Err(error) => {
+            debug!("Could not prepare the polling query to read the tracking column type: {error}");
+            None
+        }
+    }
 }
 
 /// Refuses a tracking column the result set types as `open()` would have refused it
 /// in `information_schema`. A table created after startup and a `custom_query`
 /// computing the column both reach the first batch with nothing else having judged
 /// the type, and the cursor must not be taken from it.
-fn ensure_tracking_type_usable(row: &MySqlRow, tracking_column: &str) -> Result<(), FetchError> {
-    let Some(column) = row
-        .columns()
-        .iter()
-        .find(|column| column.name().eq_ignore_ascii_case(tracking_column))
-    else {
-        return Ok(());
-    };
+fn ensure_tracking_type_usable(column: &MySqlColumn) -> Result<(), FetchError> {
+    let tracking_column = column.name();
     match unusable_result_type(column) {
         Some(reason) => Err(FetchError::UnusableTrackingType(format!(
             "tracking_column '{tracking_column}' has type '{}' in the result set: {reason}",
@@ -382,6 +457,105 @@ fn ensure_tracking_column_projected<'a>(
     )))
 }
 
+/// Every row of a result set shares its columns, so the first row settles them for
+/// the batch.
+#[derive(Default)]
+struct ResultColumns {
+    published_names: Vec<String>,
+    observed_kind: Option<OffsetKind>,
+    /// False for `_bin` text, which reports a binary type name and sorts by bytes.
+    collated_text: bool,
+}
+
+fn inspect_result_columns(
+    first: &MySqlRow,
+    config: &RowProcessingConfig,
+) -> Result<ResultColumns, FetchError> {
+    let columns = first.columns();
+    let projected: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+    ensure_tracking_column_projected(projected.iter().copied(), config.tracking_column)?;
+    ensure_bound_columns_unique(
+        &projected,
+        &[
+            ("tracking_column", config.tracking_column),
+            ("primary_key_column", config.pk_column),
+            ("payload_column", config.payload_col),
+        ],
+    )?;
+    let published_names: Vec<String> = projected
+        .iter()
+        .map(|name| {
+            if config.snake_case_columns {
+                to_snake_case(name)
+            } else {
+                name.to_string()
+            }
+        })
+        .collect();
+    // Payload mode publishes no column names.
+    if config.payload_col.is_empty() {
+        ensure_output_names_unique(&projected, &published_names)?;
+    }
+    let tracking = find_column(columns, config.tracking_column);
+    if let Some(column) = tracking {
+        ensure_tracking_type_usable(column)?;
+    }
+    Ok(ResultColumns {
+        published_names,
+        observed_kind: tracking.and_then(result_column_kind),
+        collated_text: tracking
+            .is_some_and(|column| is_collation_ordered(column.type_info().name())),
+    })
+}
+
+/// Rows are read by name with the last match winning, so a second `id` from a join
+/// would become the cursor or the cleanup key and skip or delete unread rows.
+fn ensure_bound_columns_unique(
+    projected: &[&str],
+    bound: &[(&str, &str)],
+) -> Result<(), FetchError> {
+    for &(option, column) in bound {
+        if column.is_empty() {
+            continue;
+        }
+        let matches = projected
+            .iter()
+            .filter(|name| name.eq_ignore_ascii_case(column))
+            .count();
+        if matches > 1 {
+            return Err(FetchError::AmbiguousColumns(format!(
+                "{option} '{column}' matches {matches} columns of the result set [{}]; alias \
+                 all but one",
+                projected.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A collision would let one value overwrite another in the JSON object. JSON keys
+/// are case-sensitive, so only exact matches collide.
+fn ensure_output_names_unique(projected: &[&str], published: &[String]) -> Result<(), FetchError> {
+    let mut first_index: HashMap<&str, usize> = HashMap::with_capacity(published.len());
+    for (index, name) in published.iter().enumerate() {
+        let Some(&earlier) = first_index.get(name.as_str()) else {
+            first_index.insert(name, index);
+            continue;
+        };
+        let cause = if projected[earlier] == projected[index] {
+            "the query projects that name twice"
+        } else {
+            "snake_case_columns maps both to it"
+        };
+        return Err(FetchError::AmbiguousColumns(format!(
+            "columns '{}' and '{}' are both published as '{name}' ({cause}), so one value \
+             would overwrite the other; alias one of them",
+            projected[earlier], projected[index]
+        )));
+    }
+    Ok(())
+}
+
 fn unusable_tracking_value(tracking_column: &str, pk: &str) -> FetchError {
     FetchError::UnusableTrackingValue(format!(
         "row (pk {pk}) has no usable value for tracking_column '{tracking_column}': it is NULL \
@@ -396,6 +570,9 @@ fn unusable_tracking_value(tracking_column: &str, pk: &str) -> FetchError {
 struct OrderingGuard<'a> {
     tracking_column: &'a str,
     kind: OffsetKind,
+    /// False for text under a collation `lexically_decreased` cannot reproduce, where
+    /// a reported decrease could be a correctly ordered pair.
+    check_order: bool,
     last: Option<String>,
     /// True while `last` still holds the cursor carried in from the previous poll
     /// rather than a value from this batch. Distinguishes the two violations, and
@@ -409,17 +586,24 @@ enum OrderingViolation {
 }
 
 impl<'a> OrderingGuard<'a> {
-    fn new(tracking_column: &'a str, kind: OffsetKind, cursor: Option<String>) -> Self {
+    fn new(
+        tracking_column: &'a str,
+        kind: OffsetKind,
+        check_order: bool,
+        cursor: Option<String>,
+    ) -> Self {
         OrderingGuard {
             tracking_column,
             kind,
+            check_order,
             at_cursor: cursor.is_some(),
             last: cursor,
         }
     }
 
     fn accept(&mut self, value: String) -> Result<(), OrderingViolation> {
-        if let Some(previous) = &self.last
+        if self.check_order
+            && let Some(previous) = &self.last
             && offset_decreased(previous, &value, self.kind)
         {
             let column = self.tracking_column;
@@ -673,8 +857,8 @@ impl Source for MySqlSource {
 
         self.validate_pending_cleanup()?;
         self.connect().await?;
-        let (kinds, deferred) = self.resolve_tracking_columns().await?;
-        *self.tracking_kinds.get_mut() = kinds;
+        let (columns, deferred) = self.resolve_tracking_columns().await?;
+        *self.tracking_columns.get_mut() = columns;
         *self.deferred_tracking_checks.get_mut() = deferred;
         self.validate_cleanup_keys().await?;
 
@@ -871,7 +1055,7 @@ impl MySqlSource {
             poll_interval,
             last_batch_full: AtomicBool::new(false),
             poisoned_tables: Mutex::new(HashSet::new()),
-            tracking_kinds: Mutex::new(HashMap::new()),
+            tracking_columns: Mutex::new(HashMap::new()),
             deferred_tracking_checks: Mutex::new(HashSet::new()),
             polls: AtomicU64::new(0),
             cursor_regressions: Mutex::new(HashMap::new()),
@@ -923,16 +1107,16 @@ impl MySqlSource {
     /// columns `poll_tables` probes once they appear.
     async fn resolve_tracking_columns(
         &self,
-    ) -> Result<(HashMap<String, OffsetKind>, HashSet<String>), Error> {
+    ) -> Result<(HashMap<String, TrackingColumn>, HashSet<String>), Error> {
         let pool = self.get_pool()?;
         let tracking_column = self.tracking_column();
-        let mut kinds = HashMap::with_capacity(self.config.tables.len());
+        let mut columns = HashMap::with_capacity(self.config.tables.len());
         let mut deferred = HashSet::new();
 
         for table in &self.config.tables {
             match self.probe_tracking_column(pool, table).await? {
-                TrackingColumnProbe::Resolved(kind) => {
-                    kinds.insert(table.clone(), kind);
+                TrackingColumnProbe::Resolved(column) => {
+                    columns.insert(table.clone(), column);
                 }
                 // A table created after the connector starts is legitimate, so its
                 // validation waits for the table rather than disabling the source.
@@ -941,12 +1125,12 @@ impl MySqlSource {
                         "table '{table}' does not exist yet; deferring tracking_column \
                          '{tracking_column}' validation until the table is created"
                     );
-                    kinds.insert(table.clone(), OffsetKind::Unknown);
+                    columns.insert(table.clone(), TrackingColumn::UNKNOWN);
                     deferred.insert(table.clone());
                 }
             }
         }
-        Ok((kinds, deferred))
+        Ok((columns, deferred))
     }
 
     async fn probe_tracking_column(
@@ -984,7 +1168,7 @@ impl MySqlSource {
         }
 
         let row = sqlx::query(
-            "SELECT is_nullable, data_type, column_type \
+            "SELECT is_nullable, data_type, column_type, collation_name \
              FROM information_schema.columns \
              WHERE table_schema = IF(? = '', DATABASE(), ?) \
                AND table_name = ? AND column_name = ?",
@@ -1016,11 +1200,29 @@ impl MySqlSource {
 
             warn!(
                 "tracking_column '{tracking_column}' is not a column of table '{table}'; \
-                 assuming custom_query projects it. Its comparison order is resolved from \
-                 the first result set instead."
+                 assuming custom_query projects it. Its comparison order is resolved at poll \
+                 time instead."
             );
-            return Ok(TrackingColumnProbe::Resolved(OffsetKind::Unknown));
+            return Ok(TrackingColumnProbe::Resolved(TrackingColumn::UNKNOWN));
         };
+
+        // The built-in query selects these by name, so a missing one would fail every poll.
+        if strict {
+            for (option, column) in self.projected_bound_columns() {
+                let exists = column_exists(pool, schema, table_name, column)
+                    .await
+                    .map_err(|e| {
+                        ProbeError::Query(format!(
+                            "failed to probe {option} '{column}' on table '{table}': {e}"
+                        ))
+                    })?;
+                if !exists {
+                    return Err(ProbeError::Rejected(format!(
+                        "{option} '{column}' not found on table '{table}'"
+                    )));
+                }
+            }
+        }
 
         // Read by position: MySQL returns information_schema column names
         // uppercased (IS_NULLABLE, ...), so try_get by lowercase name misses.
@@ -1035,6 +1237,12 @@ impl MySqlSource {
         let column_type: String = row.try_get(2).map_err(|e| {
             ProbeError::Query(format!(
                 "failed to read column_type for table '{table}': {e}"
+            ))
+        })?;
+        // NULL for every type that is not text.
+        let collation_name: Option<String> = row.try_get(3).map_err(|e| {
+            ProbeError::Query(format!(
+                "failed to read collation_name for table '{table}': {e}"
             ))
         })?;
 
@@ -1069,17 +1277,28 @@ impl MySqlSource {
             );
         }
 
-        if is_collation_ordered(&data_type) {
+        let collation_ordered = is_collation_ordered(&data_type);
+        let collation = collation_name.as_deref().unwrap_or("");
+        let verifiable_collation = collation_ordered && is_verifiable_collation(collation);
+        if collation_ordered {
             warn!(
                 "tracking_column '{tracking_column}' on table '{table}' has type \
                  '{column_type}': values must be unique and increase in its collation order \
                  (zero-pad numbers, prefer a _bin collation)"
             );
         }
+        if collation_ordered && !verifiable_collation && self.config.custom_query.is_some() {
+            warn!(
+                "tracking_column '{tracking_column}' on table '{table}' uses collation \
+                 '{collation}', whose order the connector cannot reproduce, so rows a \
+                 custom_query returns out of order are not detected for this table"
+            );
+        }
 
-        Ok(TrackingColumnProbe::Resolved(offset_kind_for_data_type(
-            &data_type,
-        )))
+        Ok(TrackingColumnProbe::Resolved(TrackingColumn {
+            kind: offset_kind_for_data_type(&data_type),
+            verifiable_collation,
+        }))
     }
 
     fn payload_format(&self) -> PayloadFormat {
@@ -1269,7 +1488,7 @@ impl MySqlSource {
                             "payload column '{column_name}' as json_direct (invalid JSON?): {e}"
                         ))
                     })?;
-                simd_json::to_vec(&json_value.unwrap_or(serde_json::Value::Null)).map_err(|e| {
+                serde_json::to_vec(&json_value.unwrap_or(serde_json::Value::Null)).map_err(|e| {
                     Error::InvalidRecordValue(format!(
                         "payload column '{column_name}': failed to serialize JSON: {e}"
                     ))
@@ -1292,25 +1511,33 @@ impl MySqlSource {
         }
         match self.probe_tracking_column(pool, table).await? {
             TrackingColumnProbe::TableMissing => Ok(false),
-            TrackingColumnProbe::Resolved(kind) => {
-                self.tracking_kinds
+            TrackingColumnProbe::Resolved(column) => {
+                self.tracking_columns
                     .lock()
                     .await
-                    .insert(table.to_string(), kind);
+                    .insert(table.to_string(), column);
                 self.deferred_tracking_checks.lock().await.remove(table);
                 Ok(true)
             }
         }
     }
 
-    /// Best current knowledge of how a table's tracking values compare.
-    async fn tracking_kind(&self, table: &str) -> OffsetKind {
-        self.tracking_kinds
+    async fn known_tracking_column(&self, table: &str) -> TrackingColumn {
+        self.tracking_columns
             .lock()
             .await
             .get(table)
             .copied()
-            .unwrap_or(OffsetKind::Unknown)
+            .unwrap_or(TrackingColumn::UNKNOWN)
+    }
+
+    async fn set_tracking_kind(&self, table: &str, kind: OffsetKind) {
+        self.tracking_columns
+            .lock()
+            .await
+            .entry(table.to_string())
+            .or_insert(TrackingColumn::UNKNOWN)
+            .kind = kind;
     }
 
     /// Whether the stored cursor is what limits the rows a poll can see. The built
@@ -1419,6 +1646,22 @@ impl MySqlSource {
         Ok(())
     }
 
+    fn polling_query(
+        &self,
+        table: &str,
+        tracking_column: &str,
+        last_offset: &Option<String>,
+        batch_size: u32,
+        kind: OffsetKind,
+    ) -> Result<String, Error> {
+        match &self.config.custom_query {
+            Some(custom_query) => {
+                self.substitute_query_params(custom_query, table, last_offset, batch_size, kind)
+            }
+            None => self.build_polling_query(table, tracking_column, last_offset, batch_size, kind),
+        }
+    }
+
     fn build_polling_query(
         &self,
         table: &str,
@@ -1430,7 +1673,7 @@ impl MySqlSource {
         let quoted_table = quote_qualified_identifier(table)?;
         let quoted_tracking = quote_identifier(tracking_column)?;
 
-        let base_query = format!("SELECT * FROM {quoted_table}");
+        let base_query = format!("SELECT {} FROM {quoted_table}", self.projection()?);
 
         let mut conditions = Vec::new();
 
@@ -1458,6 +1701,49 @@ impl MySqlSource {
         Ok(format!(
             "{base_query}{where_clause}{order_clause}{limit_clause}"
         ))
+    }
+
+    /// Must match `projection()`, since the startup probe checks these exist.
+    fn projected_bound_columns(&self) -> Vec<(&'static str, &str)> {
+        let payload_column = self.config.payload_column.as_deref().unwrap_or("");
+        if payload_column.is_empty() {
+            return Vec::new();
+        }
+        let tracking_column = self.tracking_column();
+        [
+            ("payload_column", payload_column),
+            ("primary_key_column", self.primary_key_column()),
+        ]
+        .into_iter()
+        .filter(|(_, column)| !column.eq_ignore_ascii_case(tracking_column))
+        .collect()
+    }
+
+    /// A payload column replaces the row, so fetching the other columns would only
+    /// cost network and batch memory.
+    fn projection(&self) -> Result<Cow<'static, str>, Error> {
+        let payload_column = self.config.payload_column.as_deref().unwrap_or("");
+        if payload_column.is_empty() {
+            return Ok(Cow::Borrowed("*"));
+        }
+        let mut columns: Vec<&str> = Vec::with_capacity(3);
+        for column in [
+            payload_column,
+            self.tracking_column(),
+            self.primary_key_column(),
+        ] {
+            if !columns
+                .iter()
+                .any(|selected| selected.eq_ignore_ascii_case(column))
+            {
+                columns.push(column);
+            }
+        }
+        let quoted = columns
+            .into_iter()
+            .map(quote_identifier)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Cow::Owned(quoted.join(", ")))
     }
 
     fn get_max_retries(&self) -> u32 {
@@ -1566,7 +1852,7 @@ impl MySqlSource {
             Some(bound) => format!(
                 " AND {} <= {}",
                 quote_identifier(&bound.column)?,
-                format_offset_value(&bound.offset, self.tracking_kind(table).await)
+                format_offset_value(&bound.offset, self.known_tracking_column(table).await.kind)
             ),
             None => String::new(),
         };
@@ -1601,8 +1887,7 @@ impl MySqlSource {
         // bound and the IN list length make the SQL text unique per batch.
         with_retry(
             || {
-                let mut prepared =
-                    sqlx::query(sqlx::AssertSqlSafe(query.as_str())).persistent(false);
+                let mut prepared = sqlx::query(AssertSqlSafe(query.as_str())).persistent(false);
                 for id in ids {
                     prepared = match id {
                         PkValue::Text(text) => prepared.bind(text),
@@ -1705,6 +1990,7 @@ impl MySqlSource {
                 Err(
                     FetchError::Ordering(reason)
                     | FetchError::MissingTrackingColumn(reason)
+                    | FetchError::AmbiguousColumns(reason)
                     | FetchError::UnusableTrackingType(reason),
                 ) => {
                     error!(
@@ -1885,34 +2171,43 @@ impl MySqlSource {
             ..*row_config
         };
 
-        let query_kind = self.tracking_kind(table).await;
-        let query = if let Some(custom_query) = &self.config.custom_query {
-            self.substitute_query_params(custom_query, table, last_offset, batch_size, query_kind)?
-        } else {
-            self.build_polling_query(table, tracking_column, last_offset, batch_size, query_kind)?
-        };
+        let known = self.known_tracking_column(table).await;
+        let mut query_kind = known.kind;
+        let mut query =
+            self.polling_query(table, tracking_column, last_offset, batch_size, query_kind)?;
+        // An aliased cursor has no information_schema row, and a filter written for an
+        // unknown type (`code > 0` on a VARCHAR) may return no rows to learn it from.
+        if query_kind == OffsetKind::Unknown
+            && let Some(prepared) = prepared_tracking_kind(pool, &query, tracking_column).await
+        {
+            self.set_tracking_kind(table, prepared).await;
+            query_kind = prepared;
+            query =
+                self.polling_query(table, tracking_column, last_offset, batch_size, query_kind)?;
+        }
 
-        // Database I/O without holding the lock. Cache Not persistent
+        // A custom_query may omit LIMIT, and reading its whole result would hold the
+        // backlog in memory and overflow the cleanup's `IN (...)`. Not persistent: the
+        // offset makes every query text unique.
+        let row_limit = batch_size as usize;
         let rows = with_retry(
             || {
-                sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+                sqlx::query(AssertSqlSafe(query.as_str()))
                     .persistent(false)
-                    .fetch_all(pool)
+                    .fetch(pool)
+                    .take(row_limit)
+                    .try_collect::<Vec<_>>()
             },
             self.get_max_retries(),
             self.retry_delay.as_millis() as u64,
         )
         .await?;
 
-        // Settled once for the whole batch rather than per row, since the column list
-        // is a property of the result set.
-        if let Some(first) = rows.first() {
-            ensure_tracking_column_projected(
-                first.columns().iter().map(|column| column.name()),
-                tracking_column,
-            )?;
-            ensure_tracking_type_usable(first, tracking_column)?;
-        }
+        let result_columns = rows
+            .first()
+            .map(|first| inspect_result_columns(first, &table_config))
+            .transpose()?
+            .unwrap_or_default();
 
         let resume_from = if self.cursor_gates_query() {
             self.effective_offset(last_offset)
@@ -1923,14 +2218,12 @@ impl MySqlSource {
         // The result set describes what this query actually returned, so it outranks
         // whatever `information_schema` said at startup and is the only answer
         // available for a computed column.
-        let kind = match rows.first().and_then(|row| {
-            observed_tracking_kind(row, tracking_column).filter(|observed| *observed != query_kind)
-        }) {
+        let kind = match result_columns
+            .observed_kind
+            .filter(|observed| *observed != query_kind)
+        {
             Some(observed) => {
-                self.tracking_kinds
-                    .lock()
-                    .await
-                    .insert(table.to_string(), observed);
+                self.set_tracking_kind(table, observed).await;
                 // The query was already sent with the stale kind, so its offset literal
                 // may be quoted for the wrong type.
                 if let Some(offset) = &resume_from
@@ -1954,27 +2247,11 @@ impl MySqlSource {
             processed_ids: Vec::new(),
             max_offset: None,
         };
-        // Every row of a result set shares its columns, so the published key names are
-        // derived once per batch instead of once per row.
-        let column_names: Vec<String> = rows
-            .first()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .map(|column| {
-                        if table_config.snake_case_columns {
-                            to_snake_case(column.name())
-                        } else {
-                            column.name().to_string()
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut ordering = OrderingGuard::new(tracking_column, kind, resume_from);
+        let check_order = !result_columns.collated_text || known.verifiable_collation;
+        let mut ordering = OrderingGuard::new(tracking_column, kind, check_order, resume_from);
         for row in rows {
             let processed = self
-                .process_row(&row, &table_config, &column_names)
+                .process_row(&row, &table_config, &result_columns.published_names)
                 .map_err(|e| {
                     error!(
                         "Failed to decode row in table '{table}' (pk {}): {e}",
@@ -2050,12 +2327,7 @@ impl MySqlSource {
                 ))
             })?;
 
-            return Ok(build_processed_row(
-                config.table,
-                payload,
-                tracking_value,
-                row_pk,
-            ));
+            return Ok(build_processed_row(config, payload, tracking_value, row_pk));
         }
 
         let mut data = serde_json::Map::new();
@@ -2071,6 +2343,8 @@ impl MySqlSource {
             data.insert(column_name.clone(), value);
         }
 
+        // Not simd_json: other workspace crates enable serde_json's `arbitrary_precision`,
+        // whose numbers only serde_json writes as numbers.
         let payload = if config.include_metadata {
             let record = DatabaseRecord {
                 table_name: config.table.to_string(),
@@ -2079,14 +2353,14 @@ impl MySqlSource {
                 data: serde_json::Value::Object(data),
                 old_data: None,
             };
-            simd_json::to_vec(&record).map_err(|e| {
+            serde_json::to_vec(&record).map_err(|e| {
                 Error::InvalidRecordValue(format!(
                     "table '{}': failed to serialize row to JSON: {e}",
                     config.table
                 ))
             })?
         } else {
-            simd_json::to_vec(&data).map_err(|e| {
+            serde_json::to_vec(&data).map_err(|e| {
                 Error::InvalidRecordValue(format!(
                     "table '{}': failed to serialize row to JSON: {e}",
                     config.table
@@ -2094,12 +2368,7 @@ impl MySqlSource {
             })?
         };
 
-        Ok(build_processed_row(
-            config.table,
-            payload,
-            tracking_value,
-            row_pk,
-        ))
+        Ok(build_processed_row(config, payload, tracking_value, row_pk))
     }
 }
 
@@ -2389,18 +2658,20 @@ fn timestamp_cursor(timestamp: DateTime<Utc>) -> String {
 }
 
 fn build_processed_row(
-    table: &str,
+    config: &RowProcessingConfig,
     payload: Vec<u8>,
     tracking_value: Option<String>,
     row_pk: Option<PkValue>,
 ) -> ProcessedRow {
     let now = Utc::now().timestamp_micros() as u64;
-    // The key is the pk's string form, so changing how a column type renders re-keys
-    // every row of that type. Once connectors are in the field that breaks dedup for
-    // any row replayed across the change, so weigh it before touching
-    // `column_value_as_string`.
+    // Changing how `column_value_as_string` renders a type re-keys its rows and breaks
+    // dedup for rows replayed across the upgrade.
     let pk_key = row_pk.as_ref().map(PkValue::as_key);
-    let id = message_id(table, pk_key.as_deref().or(tracking_value.as_deref()));
+    let pk_is_tracking = config
+        .pk_column
+        .eq_ignore_ascii_case(config.tracking_column);
+    let key = message_key(pk_key.as_deref(), tracking_value.as_deref(), pk_is_tracking);
+    let id = message_id(config.table, key.as_deref());
     ProcessedRow {
         message: ProducedMessage {
             id: Some(id),
@@ -2415,12 +2686,24 @@ fn build_processed_row(
     }
 }
 
+/// Keyed by the pk alone, a row reusing a delivered key (`REPLACE INTO`) would get
+/// its predecessor's id and an id-deduplicating sink would drop it. The tracking
+/// value differs for the new row but not on a replay.
+fn message_key(
+    pk_key: Option<&str>,
+    tracking_value: Option<&str>,
+    pk_is_tracking: bool,
+) -> Option<String> {
+    match (pk_key, tracking_value) {
+        (Some(pk), Some(tracking)) if !pk_is_tracking => Some(format!("{pk}\0{tracking}")),
+        (pk, tracking) => pk.or(tracking).map(str::to_owned),
+    }
+}
+
 /// Deterministic message id so a row replayed after a restart keeps the same id
-/// and downstream can dedup it. Derived from the table plus the row's stable key
-/// (its primary key, or the unique/monotonic tracking value). The random branch
-/// is unreachable for a contract-compliant tracking column - it only avoids a
-/// panic if a row yields no usable key, at the cost of that one row not being
-/// idempotent on replay.
+/// and downstream can dedup it. The random branch is unreachable for a
+/// contract-compliant tracking column - it only avoids a panic if a row yields no
+/// usable key, at the cost of that one row not being idempotent on replay.
 fn message_id(table: &str, key: Option<&str>) -> u128 {
     match key {
         Some(key) => {
@@ -2468,6 +2751,26 @@ fn redact_connection_string(conn_str: &str) -> String {
     }
     let preview: String = conn_str.chars().take(3).collect();
     format!("{preview}***")
+}
+
+async fn column_exists(
+    pool: &Pool<MySql>,
+    schema: &str,
+    table_name: &str,
+    column: &str,
+) -> Result<bool, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT 1 FROM information_schema.columns \
+         WHERE table_schema = IF(? = '', DATABASE(), ?) \
+           AND table_name = ? AND column_name = ?",
+    )
+    .bind(schema)
+    .bind(schema)
+    .bind(table_name)
+    .bind(column)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
 }
 
 /// Whether `key_column` alone backs a unique index on `table`. A composite unique
@@ -2688,16 +2991,22 @@ fn offset_decreased(previous: &str, next: &str, kind: OffsetKind) -> bool {
     }
 }
 
-/// Whether a collation-ordered value decreased. Reported only when case-sensitive
-/// and case-insensitive comparisons agree, because the column's collation is not
-/// known here: `utf8mb4_0900_ai_ci` orders 'a' before 'B', `utf8mb4_bin` orders 'B'
-/// first, and one of those readings would disable a correctly ordered table.
-///
-/// Non-ASCII values are always treated as ambiguous. Accent-insensitive and
-/// language-specific collations sort them in ways no byte comparison reproduces
-/// (under `utf8mb4_0900_ai_ci`, 'é' precedes 'f' while its bytes do not).
+/// Reports only a decrease every collation `is_verifiable_collation` accepts agrees
+/// on, since a wrong report disables a correctly ordered table. They disagree on case
+/// (`0900_ai_ci` puts 'a' before 'B', `_bin` after), on non-ASCII ('é' before 'f'
+/// under `0900_ai_ci`, not in bytes) and on punctuation (`_` before digits under
+/// `0900_ai_ci`, after in bytes).
 fn lexically_decreased(previous: &str, next: &str) -> bool {
     if !previous.is_ascii() || !next.is_ascii() {
+        return false;
+    }
+    let first_difference = previous
+        .bytes()
+        .zip(next.bytes())
+        .find(|(left, right)| !left.eq_ignore_ascii_case(right));
+    if let Some((left, right)) = first_difference
+        && !(left.is_ascii_alphanumeric() && right.is_ascii_alphanumeric())
+    {
         return false;
     }
     let case_sensitive = previous.cmp(next);
@@ -3926,7 +4235,16 @@ mod tests {
     #[test]
     fn given_produced_row_should_stamp_timestamps_in_microseconds() {
         let before = Utc::now().timestamp_micros() as u64;
-        let row = build_processed_row("users", b"{}".to_vec(), Some("1".to_owned()), None);
+        let config = RowProcessingConfig {
+            table: "users",
+            tracking_column: "id",
+            pk_column: "id",
+            payload_format: PayloadFormat::Json,
+            payload_col: "",
+            snake_case_columns: false,
+            include_metadata: true,
+        };
+        let row = build_processed_row(&config, b"{}".to_vec(), Some("1".to_owned()), None);
         let after = Utc::now().timestamp_micros() as u64;
 
         let timestamp = row.message.timestamp.expect("timestamp should be set");
@@ -3958,7 +4276,7 @@ mod tests {
         cursor: Option<&str>,
         values: &[&str],
     ) -> Result<Option<String>, String> {
-        let mut guard = OrderingGuard::new(tracking_column, kind, cursor.map(str::to_string));
+        let mut guard = OrderingGuard::new(tracking_column, kind, true, cursor.map(str::to_string));
         for value in values {
             guard
                 .accept((*value).to_string())

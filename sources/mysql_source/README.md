@@ -53,7 +53,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing (see [Tracking Column Requirements](#tracking-column-requirements)) |
 | `initial_offset` | string | none | Starting value for tracking column |
 | `max_connections` | u32 | `10` | Max database connections |
-| `snake_case_columns` | bool | `false` | Convert column names to snake_case |
+| `snake_case_columns` | bool | `false` | Convert column names to snake_case (see [Column names must stay distinct](#column-names-must-stay-distinct)) |
 | `include_metadata` | bool | `true` | Wrap results with metadata envelope |
 | `payload_column` | string | none | Column to extract directly as payload |
 | `payload_format` | string | `json` (invalid if `payload_column` is set — `payload_format` is required in that case) | Format of payload_column: `bytea`, `text`, or `json_direct` |
@@ -84,7 +84,7 @@ Every row the connector publishes has to carry a usable value for that column, b
 - **The result set does not contain the column.** A query that never projects it, or projects it under another name — `SELECT id AS row_id` returns `row_id`, not `id` — leaves no row able to move the cursor, so the same result set would be published on every poll forever. The batch is rejected before anything is published and the table is **disabled until the connector restarts**: the query cannot start returning the column on its own. The error lists the columns the query did return.
 - **A row's value is NULL, or has no ordered scalar form.** Past the startup type gate below, the second reaches you only via a `custom_query` whose aliased expression yields a boolean or a JSON document, invisible to `information_schema`. The batch is rejected the same way, but the table **stays enabled**, since an `UPDATE` can repair the row and the next poll will then pick it up. Until that happens the table publishes nothing and the error repeats every poll — it is a stall, not a transient.
 
-Neither of the two loses anything: nothing is published, no row is marked or deleted, and the stored offset does not move.
+Neither of the two loses anything: nothing is published, no row is marked or deleted, and the stored offset does not move. A query that returns the column twice is refused too, see [Column names must stay distinct](#column-names-must-stay-distinct).
 
 The name is matched the way MySQL matches identifiers, case-insensitively, so `tracking_column = "ID"` and a column declared `id` are the same column. An alias still is not. `primary_key_column` and `payload_column` are matched the same way.
 
@@ -132,7 +132,7 @@ The collation decides uniqueness too. The default `utf8mb4_0900_ai_ci` is case- 
 
 The connector cannot tell a safe column from an unsafe one without reading the data, so it warns at startup for every `CHAR`, `VARCHAR` or `TEXT` tracking column, naming the table, the column and its type. `DATE`, `DATETIME` and `TIMESTAMP` columns are compared as text too but are not warned about: their rendering is fixed-width, so their text order is their chronological order whatever the collation is. `TIME` is not, and is refused (see above).
 
-The warning is only raised for a column the connector can find in `information_schema`. A `custom_query` projecting a computed or aliased tracking column has no such row, so its comparison order is settled from the first result set at poll time and no startup warning is possible. Such a column cannot be combined with `delete_after_read` or `processed_column` (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)).
+The warning is only raised for a column the connector can find in `information_schema`. A `custom_query` projecting a computed or aliased tracking column has no such row, so its comparison order is settled at poll time, from the prepared query or the first result set, and no startup warning is possible. Such a column cannot be combined with `delete_after_read` or `processed_column` (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)).
 
 ## Output Modes
 
@@ -166,9 +166,19 @@ When `include_metadata = false`, the envelope is omitted and the row columns are
 }
 ```
 
+### Column names must stay distinct
+
+Each column becomes a key of the JSON object, and `tracking_column`, `primary_key_column` and `payload_column` are read by name. A name that appears twice would drop a value or read the wrong column. That happens when:
+
+- a join returns a bound column twice, such as the two `id` columns of `SELECT o.*, c.id`. These names are matched case-insensitively, like the options.
+- `snake_case_columns` maps two columns to one key (`userId` and `user_id`).
+- a query projects a name twice (`SELECT *, name`).
+
+The batch is rejected before anything is published, and the table is **disabled until the connector restarts**, with an error naming the columns. Rename all but one with an alias, for example `c.id AS customer_id`. JSON keys are case-sensitive, so `Name` and `name` are two keys and both are published. With `payload_column` no column names are published, so only the first case applies.
+
 ### Payload Column Extraction
 
-When `payload_column` is set, the connector extracts that column directly as the Iggy message payload. The `payload_format` option determines how the column is read:
+When `payload_column` is set, the connector extracts that column directly as the Iggy message payload. The built-in query then selects only the payload, `tracking_column` and `primary_key_column`, so other wide columns are not fetched. A table that lacks one of them is refused at startup, or when it is created. A `custom_query` selects what it projects, so list only the columns it needs. The `payload_format` option determines how the column is read:
 
 | Format | Column Type | Schema | Description |
 | ------ | ----------- | ------ | ----------- |
@@ -289,49 +299,30 @@ The third check verifies that a consuming mode is configured, not that it works.
 
 If the query uses `$offset`, it must return rows ordered ascending by the tracking column (`ORDER BY <tracking_column>`; MySQL sorts ascending by default, so `ASC` doesn't need to be spelled out). The connector takes the tracking value of the *last row returned* as the next `$offset`, which is only the maximum when the batch is ascending.
 
-Startup checks that an `ORDER BY` is there at all, and nothing more. The connector never parses your
-SQL, so which column it orders by and in which direction are judged on the rows instead. If a row's
-tracking value is lower than the previous row's, the poll for that table is abandoned: no messages
-are published, no rows are marked or deleted, and the stored offset is not advanced.
+Startup only checks that an `ORDER BY` is there. The connector never parses your SQL, so it judges the
+order on the rows instead. If a row's tracking value is lower than the previous row's, the poll for
+that table is abandoned: nothing is published, no rows are marked or deleted, and the offset does not
+move. The same query returns the same rows every cycle, so the table is **disabled until the
+connector restarts**, and the error names the table, the tracking column and the two values. Other
+tables keep running. A disabled table is skipped silently, so the set of disabled tables is logged
+again every 60 polls for as long as any remain.
 
-Because the same query returns the same misordered rows every cycle, the table is then **disabled
-until the connector is restarted**, and the error names the table, the tracking column, and the two
-offending values. Other configured tables keep running.
+A batch that is ascending but reaches back behind its own cursor is logged and the cycle skipped,
+and the table stays enabled, since that can come from the data and resolve on its own. This applies
+only when the cursor limits the rows: the built-in query, or a `custom_query` that interpolates
+`$offset`. From the third consecutive poll it is logged at error level. When the cause is the query,
+such as an `$offset` filter on a column other than the tracking column, it repeats until the query
+is fixed.
 
-A disabled table is skipped before anything is logged, so that one error is the only evidence it
-happened. To keep a connector that has gone dark from looking healthy, the full set of disabled
-tables is logged again every 60 polls (ten minutes at the default `poll_interval`) for as long as
-any of them are disabled.
+A one-row batch can only be judged against the cursor, so a descending `$offset` query at
+`batch_size = 1` would walk the cursor to the table's maximum and skip every row in between. The
+connector therefore refuses `batch_size = 1` with a `custom_query` that contains `$offset`. A query
+that writes `LIMIT 1` itself has the same failure at any `batch_size` and is not detected, so
+interpolate `$limit`. A query with no `LIMIT` is still read only up to `batch_size` rows, but MySQL
+computes the whole result and the connection drains the rest, so `LIMIT $limit` stays the efficient
+choice.
 
-The check also covers the gap between polls. A batch is compared against the offset it resumed from,
-so a batch that is ascending within itself but reaches back behind its own cursor is caught too. That
-case is logged and the cycle skipped, but the table stays enabled, because unlike a misordered query
-it can come from the data rather than the SQL and resolve on its own. It is only applied when the
-cursor is what limits the rows a poll can see: the built-in query always filters on it, a
-`custom_query` only if it interpolates `$offset`. It repeats every poll until it does resolve, and
-from the third consecutive one it is logged at error rather than warning level: a table that has not
-recovered in three polls is stalled, and it has published nothing since the first.
-
-That comparison against the resume cursor is the whole of what a batch of one row can be judged on,
-and it only catches a row reaching *behind* the cursor. A row above it is indistinguishable from
-progress. So a `$offset` query ordered descending at `batch_size = 1` accepts the highest row on
-every poll, walks the cursor to the table's maximum, and skips every row in between with nothing
-reporting it. No row-level check can see that, so the connector refuses the combination at startup:
-`batch_size = 1` together with a `custom_query` containing `$offset` is an `InitError`. An ascending
-query is rejected the same way, since the connector never parses the SQL and cannot tell the two
-apart. The built-in query is unaffected, because the connector writes its `ORDER BY` itself, and
-`batch_size = 1` there is safe.
-
-That startup check can only see the limit the connector supplies. A `custom_query` that writes
-`LIMIT 1` itself instead of interpolating `$limit` has the same failure at any `batch_size`, and
-nothing detects it — the query text is substituted, never parsed. Interpolate `$limit` so the
-configured `batch_size` is the one that applies.
-
-When the cause *is* the query — an `$offset` filter applied to a column other than the tracking
-column, say — the warning repeats every poll and the table publishes nothing until the query is
-corrected. It is a stall, not a transient.
-
-Checking the rows rather than the query text matters, because these all *look* ordered and are not:
+These all *look* ordered and are not:
 
 ```sql
 -- ORDER BY inside a derived table; MySQL discards it when the outer query doesn't need it
@@ -349,36 +340,28 @@ SELECT * FROM $table WHERE id > $offset ORDER BY created_at ASC LIMIT $limit
 
 The column you order by is your effective tracking column, so the same [Tracking Column Requirements](#tracking-column-requirements) apply: it must be unique and monotonically increasing, or rows sharing a value can be skipped across a batch boundary.
 
-How ordering is judged depends on the tracking column's SQL type. Offsets are carried as strings, so
-an `INT` `10` and a `VARCHAR` `"10"` are indistinguishable by content, while MySQL sorts them
-differently: numeric columns order by value (`9` before `10`), string and temporal columns order by
-collation (`"10"` before `"5"`).
+The tracking column's type decides the order. Numeric columns order by value (`9` before `10`),
+string and temporal columns by collation (`"10"` before `"5"`). The type comes from
+`information_schema` at startup. For a computed or aliased column, or a table created later, the
+connector prepares the query before its first run to read the type, and failing that takes it from
+the first result set. If that result set shows the `$offset` literal was written for the wrong type,
+the batch is discarded and read again on the next poll with the corrected filter.
 
-The type is read from the result set the query returns, which also settles it for a `custom_query`
-projecting a computed column that has no `information_schema` row of its own, and for a table that
-did not exist when the connector started. `information_schema` is still consulted at startup, for the
-`NOT NULL` and column-type checks above.
+A collation-ordered column always gets a quoted literal, even when its values look numeric. MySQL
+comparing a string column against a bare number converts both sides to a double, which filters
+numerically while `ORDER BY` sorts by collation, and keeps the index from being used.
 
-The result set only arrives after the query has run, so when startup could not resolve the column the
-first poll is built from that unresolved answer. If the type the result set reports would have
-written the `$offset` literal differently — a bare `200` against what turns out to be a `VARCHAR`
-column, which MySQL compares numerically while `ORDER BY` compares by collation — that batch is
-discarded: nothing is published, no row is marked or deleted, and the offset does not advance. The
-corrected type is already stored, so the next poll rebuilds the query and reads the same rows under a
-filter that agrees with its own ordering. It is logged once per occurrence and does not repeat.
+For a text column, a decrease is reported only when the connector can be sure of it:
 
-For collation-ordered columns a decrease is only reported when case-sensitive and case-insensitive
-comparisons agree, since the collation itself is not known (`utf8mb4_0900_ai_ci` orders `a` before
-`B`, `utf8mb4_bin` orders `B` first). Non-ASCII values are always treated as ambiguous, because
-accent-insensitive and language-specific collations sort them in ways a byte comparison cannot
-reproduce.
-
-The type also decides how the offset is written into the query. A collation-ordered column always
-gets a quoted literal, even when its values look numeric: MySQL comparing a string column against a
-bare number converts both sides to a double, which would filter numerically while `ORDER BY` sorts by
-collation. A cursor picked from a collation-ordered batch and fed back into a numeric filter strands
-every row below the numeric high-water mark permanently, and the implicit conversion also stops the
-column's index from being used.
+- The collation is a `_bin`, `general_ci`, `general_cs`, `unicode_ci`, `unicode_520_ci`, `0900` or
+  `uca1400` root collation. Locale collations reorder even ASCII (`utf8mb4_cs_0900_ai_ci` sorts `ch`
+  after `h`), so under them, and for a computed or aliased text column, the order is not checked and
+  a `custom_query` must get its `ORDER BY` right. The connector warns at startup about such a
+  collation when it finds the column in `information_schema`.
+- Both values are ASCII, and case-sensitive and case-insensitive comparison agree.
+- The values first differ at a letter or a digit. Collations place punctuation differently
+  (`utf8mb4_0900_ai_ci` sorts `_` before the digits), so `ORD-0002` then `ORD-0001` is reported,
+  while `a_b` then `a1` is not.
 
 Example:
 
@@ -390,19 +373,11 @@ ORDER BY id
 LIMIT $limit
 ```
 
-A `TIMESTAMP` column is the one case where the value the connector puts back into SQL is not
-rendered the way the published payload is. It is the only temporal type that arrives as a zoned
-instant, so its natural rendering ends in a `UTC` suffix, and MySQL reads that literal only by
-parsing the part it recognises and complaining about the rest. In a `SELECT` that is a warning; in
-the `DELETE` or `UPDATE` that
-[delete_after_read / processed_column](#delete-after-read--mark-as-processed) issues it is an
-**error** under the default `STRICT_TRANS_TABLES`, which aborts the statement. So the cursor and the
-primary-key binding are both written as `YYYY-MM-DD HH:MM:SS.ffffff`, which MySQL parses exactly and
-which compares correctly as text at fixed width. Only the payload carries the zoned rendering.
-
-This is reachable whenever `primary_key_column` is left unset, since it then defaults to
-`tracking_column`: a `TIMESTAMP` tracking column with `delete_after_read` or `processed_column` is
-exactly the shape that binds a timestamp into that predicate.
+A `TIMESTAMP` cursor and primary-key binding are written as `YYYY-MM-DD HH:MM:SS.ffffff`, without the
+`UTC` suffix the payload carries. MySQL reads that suffix with a warning in a `SELECT`, but under the
+default `STRICT_TRANS_TABLES` it aborts the `DELETE` or `UPDATE` that
+[delete_after_read / processed_column](#delete-after-read--mark-as-processed) issues. This matters
+whenever `primary_key_column` is unset, since it then defaults to `tracking_column`.
 
 ## Delete After Read / Mark as Processed
 
@@ -565,7 +540,9 @@ The per-cycle error log identifies the table, the resume offset, the offending c
 
 ### Message IDs and Idempotent Replay
 
-Each message id is deterministic — a UUID v5 derived from the table name and the row's stable key (its primary key, or the unique/monotonic tracking value). The same source row therefore always produces the same message id.
+Each message id is deterministic: a UUID v5 derived from the table name, the row's primary key and its tracking value. When `primary_key_column` is the tracking column, the value is used once. The same source row therefore always produces the same message id.
+
+The tracking value is part of the id so that a row reusing a delivered key gets a new one. After `delete_after_read`, or with `REPLACE INTO`, a new row can carry the key of a row already published. Its tracking value is new, so its id is new too, and an id-deduplicating sink does not drop its payload as a replay.
 
 This matters because offset tracking narrows but does not fully close the duplicate window: if the connector crashes after a batch reaches Iggy but before its offset is persisted, those rows are re-polled and re-emitted on restart. Because the replayed messages carry the *same* ids as the originals, a downstream consumer or an idempotent sink can recognize and drop them. A random id per message would make those replays indistinguishable from new data.
 

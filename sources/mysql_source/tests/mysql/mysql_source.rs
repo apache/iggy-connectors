@@ -1261,19 +1261,13 @@ async fn text_tracking_column_keeps_reading_values_below_the_numeric_maximum(
     server(connectors_runtime(config_path = "tests/mysql/source.toml")),
     seed = seeds::connector_stream
 )]
-async fn first_fetch_on_an_unresolved_table_discards_a_batch_its_filter_disagreed_with(
+async fn first_fetch_on_an_aliased_text_cursor_filters_by_the_prepared_type(
     harness: &TestHarness,
     fixture: MySqlSourceAliasedTextTrackingFixture,
 ) {
-    // The tracking column is a custom_query alias the table does not declare, so
-    // `information_schema` cannot type it and the first poll builds its filter from
-    // the unresolved kind: `code > 0`, bare.
-    // MySQL coerces the column to a double for that comparison, which drops '0abc',
-    // while ORDER BY sorts by collation, where '0abc' precedes '500'. The result set
-    // then reports VARCHAR, so the filter that ran is not the one the corrected kind
-    // would have written and the batch cannot be trusted: publishing it would take
-    // the cursor to '500' and strand '0abc' below it permanently. Both codes
-    // arriving is what separates discarding the batch from publishing it.
+    // The alias has no information_schema row. Filtered as a number, `code > 0`
+    // would drop '0abc' while ORDER BY sorts it before '500', stranding it below the
+    // cursor. Both codes arriving shows the first filter was quoted.
     //
     // There is a filter on the first poll at all only because the connector's sample
     // config.toml, which source.toml points config_dir at, sets initial_offset = "0";
@@ -1340,18 +1334,18 @@ async fn first_fetch_on_an_unresolved_table_discards_a_batch_its_filter_disagree
          its query from the type the result set reported. Saw {seen:?}"
     );
 
-    // Which poll published them matters: the second one, after the discarded batch
-    // resolved the kind. Only the discard names the two literals that disagreed.
+    // The discard fallback would also deliver both rows, so only its absence shows
+    // the prepared query resolved the type first.
     let (stdout, stderr) = harness
         .connectors_runtime()
         .expect("connectors runtime should be running")
         .collect_logs();
     let logs = format!("{stdout}{stderr}");
     assert!(
-        logs.contains(
+        !logs.contains(
             "tracking_column 'cursor_code' type differs from the one detected at startup"
         ),
-        "Expected the first batch to be discarded for filtering on a stale comparison order"
+        "Expected the prepared query to resolve the type before the first filter"
     );
 }
 

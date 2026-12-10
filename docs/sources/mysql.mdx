@@ -85,7 +85,7 @@ After a polling cycle, read the produced records:
 | `batch_size` | u32 | `1000` | Rows per table per poll. Must be greater than 0, greater than 1 when `custom_query` uses `$offset`, and at most 65535 with `delete_after_read` or `processed_column` |
 | `initial_offset` | string | none | Exclusive starting value when a table has no saved offset |
 | `max_connections` | u32 | `10` | Max database connections |
-| `snake_case_columns` | bool | `false` | Convert column names to snake_case |
+| `snake_case_columns` | bool | `false` | Convert column names to snake_case. Two columns that map to one name disable the table |
 | `include_metadata` | bool | `true` | Wrap each row in the metadata envelope. `false` emits the bare column map |
 | `payload_column` | string | none | Column to extract directly as the message payload |
 | `payload_format` | string | none | `bytea` (or `raw`), `text`, or `json_direct` (or `jsonb`). Required when `payload_column` is set |
@@ -105,9 +105,9 @@ The connector checks the tracking column at startup and refuses types that canno
 
 Rows are only read in order when tracking values become visible in the order they are assigned. With concurrent writers, an `AUTO_INCREMENT` id can commit after a higher id has moved the cursor, and that row is never read. Use a single writer or writers that serialize insert and commit.
 
-A `custom_query` can use the placeholders `$table`, `$offset`, `$limit`, `$now` (RFC3339 UTC) and `$now_unix` (seconds). It must be a read. With `$offset` it needs an `ORDER BY`, and without `$offset` it needs `delete_after_read` or `processed_column`. With more than one table it must contain `$table`. The query must project `tracking_column` under that exact name. The connector does not parse the query, so it checks the order on the rows instead. A batch that arrives out of order publishes nothing and disables that table until restart, while the other tables keep running.
+A `custom_query` can use the placeholders `$table`, `$offset`, `$limit`, `$now` (RFC3339 UTC) and `$now_unix` (seconds). It must be a read. With `$offset` it needs an `ORDER BY`, and without `$offset` it needs `delete_after_read` or `processed_column`. With more than one table it must contain `$table`. Include `LIMIT $limit`: without it the source still stops reading at `batch_size` rows, but MySQL computes the whole result. The query must project `tracking_column` under that exact name, and only once: a join such as `SELECT o.*, c.id` returns two `id` columns, so alias all but one. The same applies to `primary_key_column` and `payload_column`. The connector does not parse the query, so it checks the order on the rows instead. For a text tracking column it checks only under a collation whose order it can reproduce, such as `utf8mb4_0900_ai_ci`, `utf8mb4_general_ci` or a `_bin` collation. Under a locale collation, or for an aliased text column, the order is not checked. A batch that arrives out of order, a bound column projected twice, or two columns published under one name all publish nothing and disable that table until restart, while the other tables keep running.
 
-The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once, and each message ID is a UUID v5 derived from the table name and the row's key, so a replay carries the same IDs as the original.
+The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once, and each message ID is a UUID v5 derived from the table name, the row's key and its tracking value, so a replay carries the same IDs as the original. A new row that reuses a delivered key, for example through `REPLACE INTO`, has a new tracking value and so a new ID.
 
 `delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart.
 
@@ -137,7 +137,7 @@ The stream config should use `schema = "json"`. With `include_metadata = false` 
 
 ### Payload Column Extraction
 
-An existing `payload_column` bypasses the envelope. The `payload_format` decides how it is read:
+A `payload_column` bypasses the envelope. The built-in query then reads only the payload, the tracking column and the primary key column, and a table that lacks one of them is refused. The `payload_format` decides how it is read:
 
 | Format | Column type | Stream schema |
 | ------ | ----------- | ------------- |

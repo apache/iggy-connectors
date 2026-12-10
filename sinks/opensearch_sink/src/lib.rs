@@ -735,16 +735,7 @@ impl OpenSearchSink {
             );
         }
 
-        // Serialized once here, so chunking can measure it and every bulk
-        // body and retry reuses the same bytes.
-        let source = serde_json::to_vec(&document).map_err(|error| {
-            Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
-        })?;
-        Ok(PreparedDocument {
-            id,
-            offset: message.offset,
-            source: Bytes::from(source),
-        })
+        PreparedDocument::new(&self.config.index, id, message.offset, &document)
     }
 
     fn log_invalid_record(&self, reason: &str) {
@@ -834,7 +825,6 @@ impl OpenSearchSink {
 
         let chunks = BulkChunks {
             documents: &documents,
-            index_len: self.config.index.len(),
             max_documents: self.config.batch_size,
             max_bytes: self.config.max_bulk_bytes,
         };
@@ -885,7 +875,7 @@ impl OpenSearchSink {
         let mut pending: Vec<&PreparedDocument> = documents.iter().collect();
         // Rebuilt only when `pending` shrinks; `Bytes` clones are a refcount
         // bump, so a whole-request retry resends without re-serializing.
-        let mut body = build_bulk_body(&self.config.index, &pending)?;
+        let mut body = build_bulk_body(&pending);
         let mut outcome = BulkOutcome::default();
         let mut retries = 0u32;
 
@@ -965,7 +955,7 @@ impl OpenSearchSink {
                                     let unchanged = rejected == pending.len();
                                     pending = retry_set;
                                     if !unchanged {
-                                        body = build_bulk_body(&self.config.index, &pending)?;
+                                        body = build_bulk_body(&pending);
                                     }
                                     format!(
                                         "{rejected} document(s) rejected with a transient status, first: {}",
@@ -1244,20 +1234,46 @@ impl Sink for OpenSearchSink {
     }
 }
 
+/// A document serialized once as its two bulk lines, so chunking measures the
+/// exact bytes every bulk body and retry then reuses.
 #[derive(Debug)]
 struct PreparedDocument {
+    /// Also inside `lines`, but kept apart for the per-batch dedup by `_id`.
     id: String,
     offset: u64,
-    /// The serialized document body.
-    source: Bytes,
+    /// The `index` action line and the document source, each ending in a newline.
+    lines: Bytes,
 }
 
 impl PreparedDocument {
-    /// Bytes this document adds to a bulk body: its action line and source,
-    /// each with a newline. Exact unless the `_id` needs JSON escaping, which
-    /// adds up to 5 bytes per escaped character.
-    fn bulk_bytes(&self, index_len: usize) -> usize {
-        ACTION_LINE_SKELETON_BYTES + index_len + self.id.len() + self.source.len() + 1
+    fn new(index: &str, id: String, offset: u64, document: &impl Serialize) -> Result<Self, Error> {
+        let mut lines = Vec::new();
+        serde_json::to_writer(
+            &mut lines,
+            &BulkActionLine {
+                index: BulkActionTarget { index, id: &id },
+            },
+        )
+        .map_err(|error| {
+            Error::Serialization(format!(
+                "Failed to serialize OpenSearch bulk action: {error}"
+            ))
+        })?;
+        lines.push(b'\n');
+        serde_json::to_writer(&mut lines, document).map_err(|error| {
+            Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
+        })?;
+        lines.push(b'\n');
+        Ok(Self {
+            id,
+            offset,
+            lines: Bytes::from(lines),
+        })
+    }
+
+    /// Bytes this document adds to a bulk body.
+    fn bulk_bytes(&self) -> usize {
+        self.lines.len()
     }
 }
 
@@ -1267,7 +1283,6 @@ impl PreparedDocument {
 /// than `max_bytes` goes alone.
 struct BulkChunks<'a> {
     documents: &'a [PreparedDocument],
-    index_len: usize,
     max_documents: usize,
     max_bytes: usize,
 }
@@ -1283,7 +1298,7 @@ impl<'a> Iterator for BulkChunks<'a> {
         let mut end = 0;
         // At least one document per chunk, or a zero limit would loop forever.
         for document in self.documents.iter().take(self.max_documents.max(1)) {
-            let size = document.bulk_bytes(self.index_len);
+            let size = document.bulk_bytes();
             if end > 0 && bytes + size > self.max_bytes {
                 break;
             }
@@ -1430,10 +1445,6 @@ impl std::fmt::Display for OffsetRanges<'_> {
     }
 }
 
-// Exact size of `{"index":{"_index":"","_id":""}}` plus the trailing `\n` -
-// the minimum this line will always take, regardless of document content.
-const ACTION_LINE_SKELETON_BYTES: usize = r#"{"index":{"_index":"","_id":""}}"#.len() + 1;
-
 #[derive(Serialize)]
 struct BulkActionLine<'a> {
     index: BulkActionTarget<'a>,
@@ -1447,35 +1458,16 @@ struct BulkActionTarget<'a> {
     id: &'a str,
 }
 
-/// Serializes the `_bulk` NDJSON payload (alternating `index` action line and
-/// document line per document) into one `Bytes` buffer. Takes references so a
-/// retry can rebuild just the rejected subset without cloning documents.
-fn build_bulk_body(index: &str, documents: &[&PreparedDocument]) -> Result<Bytes, Error> {
-    let capacity: usize = documents
-        .iter()
-        .map(|document| document.bulk_bytes(index.len()))
-        .sum();
+/// Concatenates the `_bulk` NDJSON payload (alternating `index` action line
+/// and document line per document) into one `Bytes` buffer. Takes references
+/// so a retry can rebuild just the rejected subset without cloning documents.
+fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
+    let capacity: usize = documents.iter().map(|document| document.bulk_bytes()).sum();
     let mut buffer = BytesMut::with_capacity(capacity);
     for document in documents {
-        serde_json::to_writer(
-            (&mut buffer).writer(),
-            &BulkActionLine {
-                index: BulkActionTarget {
-                    index,
-                    id: &document.id,
-                },
-            },
-        )
-        .map_err(|error| {
-            Error::Serialization(format!(
-                "Failed to serialize OpenSearch bulk action: {error}"
-            ))
-        })?;
-        buffer.put_u8(b'\n');
-        buffer.put_slice(&document.source);
-        buffer.put_u8(b'\n');
+        buffer.put_slice(&document.lines);
     }
-    Ok(buffer.freeze())
+    buffer.freeze()
 }
 
 /// Keeps only the last document for each `_id`. A per-item retry resends just
@@ -2045,6 +2037,8 @@ mod tests {
     use wiremock::matchers::{body_bytes, body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const TEST_INDEX: &str = "iggy_messages";
+
     /// Counts the warnings logged under its subscriber.
     struct Warnings(Arc<AtomicUsize>);
 
@@ -2080,13 +2074,28 @@ mod tests {
     }
 
     impl PreparedDocument {
+        fn line(&self, position: usize) -> Value {
+            let line = self
+                .lines
+                .split(|&byte| byte == b'\n')
+                .nth(position)
+                .expect("prepared line");
+            serde_json::from_slice(line).expect("prepared line is JSON")
+        }
+
+        fn action(&self) -> Value {
+            self.line(0)
+        }
+
         fn document(&self) -> Value {
-            serde_json::from_slice(&self.source).expect("prepared source is JSON")
+            self.line(1)
         }
     }
 
-    fn source(document: Value) -> Bytes {
-        Bytes::from(serde_json::to_vec(&document).expect("serialize test document"))
+    /// A document prepared for `TEST_INDEX`, the index of `base_config`.
+    fn prepared_document(id: &str, offset: u64, document: Value) -> PreparedDocument {
+        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, &document)
+            .expect("prepare test document")
     }
 
     fn topic_metadata() -> TopicMetadata {
@@ -2119,7 +2128,7 @@ mod tests {
     fn base_config() -> OpenSearchSinkConfig {
         OpenSearchSinkConfig {
             url: "http://localhost:9200".to_string(),
-            index: "iggy_messages".to_string(),
+            index: TEST_INDEX.to_string(),
             ..Default::default()
         }
     }
@@ -2616,6 +2625,8 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
+        assert_eq!(prepared.action()["index"]["_index"], TEST_INDEX);
+        assert_eq!(prepared.action()["index"]["_id"], expected_id);
         assert_eq!(prepared.document()["name"], "Alice");
         assert_eq!(prepared.document()["iggy_offset"], 11);
         assert_eq!(prepared.document()["iggy_stream"], "orders.stream");
@@ -3324,11 +3335,7 @@ mod tests {
         fn into_outcome_at_offsets(self) -> BulkOutcome {
             let count = self.indexed + self.permanent.len() + self.retryable.len();
             let documents: Vec<PreparedDocument> = (0..count as u64)
-                .map(|offset| PreparedDocument {
-                    id: offset.to_string(),
-                    offset,
-                    source: source(json!({})),
-                })
+                .map(|offset| prepared_document(&offset.to_string(), offset, json!({})))
                 .collect();
             let sent: Vec<&PreparedDocument> = documents.iter().collect();
             self.into_outcome(&sent)
@@ -3694,19 +3701,11 @@ mod tests {
     }
 
     fn prepared(id: &str) -> PreparedDocument {
-        PreparedDocument {
-            id: id.to_string(),
-            offset: 0,
-            source: source(json!({ "id": id })),
-        }
+        prepared_document(id, 0, json!({ "id": id }))
     }
 
     fn versioned(id: &str, version: u32) -> PreparedDocument {
-        PreparedDocument {
-            id: id.to_string(),
-            offset: 0,
-            source: source(json!({ "id": id, "version": version })),
-        }
+        prepared_document(id, 0, json!({ "id": id, "version": version }))
     }
 
     #[test]
@@ -3742,8 +3741,7 @@ mod tests {
         let sink = sink_with_config(config);
         let client = mock_client(&sink);
         let documents = vec![versioned("a", 1), versioned("b", 1), versioned("a", 2)];
-        let expected_body = build_bulk_body(&sink.config.index, &[&documents[1], &documents[2]])
-            .expect("build expected body");
+        let expected_body = build_bulk_body(&[&documents[1], &documents[2]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -3810,13 +3808,11 @@ mod tests {
     #[test]
     fn given_document_id_with_json_special_characters_should_be_escaped_not_corrupted() {
         let index = "iggy_probe";
-        let document = PreparedDocument {
-            id: "a\"b\\c\nd".to_string(),
-            offset: 0,
-            source: source(json!({ "value": 1 })),
-        };
+        let document =
+            PreparedDocument::new(index, "a\"b\\c\nd".to_string(), 0, &json!({ "value": 1 }))
+                .expect("prepare document");
 
-        let body = build_bulk_body(index, &[&document]).expect("build body");
+        let body = build_bulk_body(&[&document]);
         let mut lines = std::str::from_utf8(&body).expect("valid utf8").lines();
 
         let action_line: Value = serde_json::from_str(lines.next().expect("action line"))
@@ -4243,10 +4239,8 @@ mod tests {
         let sink = mock_bulk_sink(&server, 2);
         let client = mock_client(&sink);
         let documents = [prepared("a"), prepared("b")];
-        let full_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build initial body");
-        let retry_body =
-            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build retry body");
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4292,13 +4286,8 @@ mod tests {
         let sink = mock_bulk_sink(&server, 2);
         let client = mock_client(&sink);
         let documents = [at_offset("a", 40), at_offset("b", 41), at_offset("c", 42)];
-        let full_body = build_bulk_body(
-            &sink.config.index,
-            &[&documents[0], &documents[1], &documents[2]],
-        )
-        .expect("build initial body");
-        let retry_body =
-            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build retry body");
+        let full_body = build_bulk_body(&[&documents[0], &documents[1], &documents[2]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4452,8 +4441,7 @@ mod tests {
         let sink = mock_bulk_sink(&server, 2);
         let client = mock_client(&sink);
         let documents = [prepared("a"), prepared("b")];
-        let full_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build body");
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4499,7 +4487,7 @@ mod tests {
         let sink = sink_with_config(config);
         let client = mock_client(&sink);
         let documents = [prepared("a")];
-        let body = build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build body");
+        let body = build_bulk_body(&[&documents[0]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4600,10 +4588,8 @@ mod tests {
         let sink = mock_bulk_sink(&server, 2);
         let client = mock_client(&sink);
         let documents = [prepared("a"), prepared("b")];
-        let full_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build initial body");
-        let retry_body =
-            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build retry body");
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4767,12 +4753,9 @@ mod tests {
             .into_iter()
             .map(prepared)
             .collect();
-        let chunk1_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build chunk 1 body");
-        let chunk2_body = build_bulk_body(&sink.config.index, &[&documents[2], &documents[3]])
-            .expect("build chunk 2 body");
-        let chunk3_body =
-            build_bulk_body(&sink.config.index, &[&documents[4]]).expect("build chunk 3 body");
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
+        let chunk3_body = build_bulk_body(&[&documents[4]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4835,10 +4818,8 @@ mod tests {
         let client = mock_client(&sink);
         let documents: Vec<PreparedDocument> =
             ["a", "b", "c", "d"].into_iter().map(prepared).collect();
-        let chunk1_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build chunk 1 body");
-        let chunk2_body = build_bulk_body(&sink.config.index, &[&documents[2], &documents[3]])
-            .expect("build chunk 2 body");
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4894,10 +4875,8 @@ mod tests {
             .into_iter()
             .map(|(id, offset)| at_offset(id, offset))
             .collect();
-        let chunk1_body = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build chunk 1 body");
-        let chunk2_body = build_bulk_body(&sink.config.index, &[&documents[2], &documents[3]])
-            .expect("build chunk 2 body");
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -4939,10 +4918,8 @@ mod tests {
             .into_iter()
             .map(|(id, offset)| at_offset(id, offset))
             .collect();
-        let chunk1_body =
-            build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build chunk 1 body");
-        let chunk2_body =
-            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build chunk 2 body");
+        let chunk1_body = build_bulk_body(&[&documents[0]]);
+        let chunk2_body = build_bulk_body(&[&documents[1]]);
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
@@ -5014,7 +4991,6 @@ mod tests {
     ) -> Vec<usize> {
         BulkChunks {
             documents,
-            index_len: 5,
             max_documents,
             max_bytes,
         }
@@ -5045,17 +5021,14 @@ mod tests {
     fn given_documents_over_max_bulk_bytes_should_split_by_size() {
         let documents: Vec<PreparedDocument> =
             ["a", "b", "c", "d"].into_iter().map(prepared).collect();
-        let two_documents = documents[0].bulk_bytes(5) + documents[1].bulk_bytes(5);
+        let two_documents = documents[0].bulk_bytes() + documents[1].bulk_bytes();
 
         assert_eq!(chunk_sizes(&documents, 10, two_documents), [2, 2]);
     }
 
     #[test]
     fn given_both_limits_should_close_each_chunk_at_whichever_comes_first() {
-        let big = PreparedDocument {
-            source: source(json!({ "pad": "x".repeat(100) })),
-            ..prepared("big")
-        };
+        let big = prepared_document("big", 0, json!({ "pad": "x".repeat(100) }));
         let documents = vec![
             prepared("a"),
             prepared("b"),
@@ -5063,7 +5036,7 @@ mod tests {
             prepared("c"),
             prepared("d"),
         ];
-        let two_small = documents[0].bulk_bytes(5) + documents[1].bulk_bytes(5);
+        let two_small = documents[0].bulk_bytes() + documents[1].bulk_bytes();
 
         // Count closes [a, b], size closes [big] alone, count closes [c, d].
         assert_eq!(chunk_sizes(&documents, 2, two_small), [2, 1, 2]);
@@ -5088,16 +5061,25 @@ mod tests {
         assert!(chunk_sizes(&[], 10, usize::MAX).is_empty());
     }
 
+    // Counting the raw `_id` would put both escaped documents in one request,
+    // but escaping makes them too large together.
     #[test]
-    fn given_bulk_body_should_measure_exactly_what_bulk_bytes_predicts() {
-        let documents = [prepared("a"), prepared("b")];
-        let index = "iggy_probe";
+    fn given_ids_that_grow_when_escaped_should_split_where_plain_ids_fit() {
+        let plain = [
+            prepared_document(&"a".repeat(100), 0, json!({})),
+            prepared_document(&"b".repeat(100), 1, json!({})),
+        ];
+        let escaped = [
+            prepared_document(&"\u{1}".repeat(100), 0, json!({})),
+            prepared_document(&"\u{2}".repeat(100), 1, json!({})),
+        ];
+        let max_bytes = plain[0].bulk_bytes() + plain[1].bulk_bytes();
 
-        let body = build_bulk_body(index, &[&documents[0], &documents[1]]).expect("build body");
-
+        assert_eq!(chunk_sizes(&plain, 10, max_bytes), [2]);
+        assert_eq!(chunk_sizes(&escaped, 10, max_bytes), [1, 1]);
         assert_eq!(
-            body.len(),
-            documents[0].bulk_bytes(index.len()) + documents[1].bulk_bytes(index.len())
+            build_bulk_body(&[&escaped[0], &escaped[1]]).len(),
+            escaped[0].bulk_bytes() + escaped[1].bulk_bytes()
         );
     }
 
@@ -5107,15 +5089,11 @@ mod tests {
         let documents = vec![at_offset("a", 1), at_offset("b", 2), at_offset("c", 3)];
         let mut config = fast_retry_config(1);
         config.url = server.uri();
-        let index_len = config.index.trim().len();
-        config.max_bulk_bytes =
-            Some(documents[0].bulk_bytes(index_len) + documents[1].bulk_bytes(index_len));
+        config.max_bulk_bytes = Some(documents[0].bulk_bytes() + documents[1].bulk_bytes());
         let sink = sink_with_config(config);
         let client = mock_client(&sink);
-        let first = build_bulk_body(&sink.config.index, &[&documents[0], &documents[1]])
-            .expect("build first body");
-        let second =
-            build_bulk_body(&sink.config.index, &[&documents[2]]).expect("build second body");
+        let first = build_bulk_body(&[&documents[0], &documents[1]]);
+        let second = build_bulk_body(&[&documents[2]]);
 
         for (body, ids) in [(first, vec!["a", "b"]), (second, vec!["c"])] {
             let items: Vec<Value> = ids
@@ -5152,8 +5130,8 @@ mod tests {
         let client = mock_client(&sink);
         let documents = vec![at_offset("a", 1), at_offset("b", 2)];
         let bodies = [
-            build_bulk_body(&sink.config.index, &[&documents[0]]).expect("build body a"),
-            build_bulk_body(&sink.config.index, &[&documents[1]]).expect("build body b"),
+            build_bulk_body(&[&documents[0]]),
+            build_bulk_body(&[&documents[1]]),
         ];
 
         for (body, id) in bodies.into_iter().zip(["a", "b"]) {

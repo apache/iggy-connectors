@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 
-use super::connection::{Connection, OCI_DEFAULT, OCI_SUCCESS, succeeded};
+use super::connection::{Connection, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS, succeeded};
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
     DateTimeParts, SQLT_TIMESTAMP_LTZ, SQLT_TIMESTAMP_TZ, decode_date, decode_scalar,
@@ -32,7 +32,6 @@ use crate::stream::{
     Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
 };
 
-const OCI_NO_DATA: Sword = 100;
 const OCI_STILL_EXECUTING: Sword = -3123;
 const LCR_XDDL: u8 = 4;
 const COLUMN_VALUE_OLD: u16 = 0;

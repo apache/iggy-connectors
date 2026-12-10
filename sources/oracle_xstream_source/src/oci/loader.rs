@@ -86,6 +86,18 @@ oci_functions! {
         Handle, Handle, Handle, *mut u8, *mut u8, *mut u8, *mut u32) -> Sword;
     date_time_get_offset: "OCIDateTimeGetTimeZoneOffset", unsafe extern "C" fn(
         Handle, Handle, Handle, *mut i8, *mut i8) -> Sword;
+    attr_get: "OCIAttrGet", unsafe extern "C" fn(Handle, u32, *mut c_void, *mut u32, u32, Handle) -> Sword;
+    stmt_prepare: "OCIStmtPrepare2", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, *const u8, u32, *const u8, u32, u32, u32) -> Sword;
+    stmt_release: "OCIStmtRelease", unsafe extern "C" fn(Handle, Handle, *const u8, u32, u32) -> Sword;
+    stmt_execute: "OCIStmtExecute", unsafe extern "C" fn(
+        Handle, Handle, Handle, u32, u32, Handle, Handle, u32) -> Sword;
+    stmt_fetch: "OCIStmtFetch2", unsafe extern "C" fn(Handle, Handle, u32, u16, u32, u32) -> Sword;
+    bind_by_pos: "OCIBindByPos", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32, *mut u32,
+        u32) -> Sword;
+    define_by_pos: "OCIDefineByPos", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32) -> Sword;
 }
 
 /// `name` ends with a NUL byte, as `libloading` expects for a C symbol.

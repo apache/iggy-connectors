@@ -23,6 +23,7 @@ use crate::stream::StreamError;
 
 pub(super) const OCI_SUCCESS: Sword = 0;
 pub(super) const OCI_SUCCESS_WITH_INFO: Sword = 1;
+pub(super) const OCI_NO_DATA: Sword = 100;
 pub(super) const OCI_DEFAULT: u32 = 0;
 const OCI_THREADED: u32 = 1;
 const OCI_OBJECT: u32 = 2;

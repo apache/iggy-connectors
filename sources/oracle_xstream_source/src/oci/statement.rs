@@ -1,0 +1,380 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Read-only SQL on a [`Connection`]: constant `SELECT` text, text binds, text columns. Nothing from the configuration
+//! or from the database can become statement text, because a [`Select`] is built from a `&'static str` only.
+//!
+//! The layer cannot prove that a statement writes nothing: a `SELECT` can call a function that does, and
+//! `SELECT ... FOR UPDATE` locks rows. The database account of the connector must not hold privileges that make this
+//! matter.
+
+use std::ptr::{null, null_mut};
+
+use super::connection::{Connection, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS};
+use super::loader::Handle;
+use crate::stream::StreamError;
+
+const HTYPE_STMT: u32 = 4;
+const ATTR_STMT_TYPE: u32 = 24;
+const STMT_SELECT: u16 = 1;
+const NTV_SYNTAX: u32 = 1;
+const FETCH_NEXT: u16 = 2;
+const SQLT_CHR: u16 = 1;
+/// The VARCHAR2 limit without extended data types. Every dictionary column that the checks read is shorter.
+const TEXT_CAPACITY: usize = 4000;
+const INDICATOR_NULL: i16 = -1;
+const INDICATOR_OK: i16 = 0;
+const RETURN_CODE_OK: u16 = 0;
+
+/// The text of one `SELECT`. It cannot be built from a runtime string.
+#[derive(Clone, Copy)]
+pub(super) struct Select(&'static str);
+
+impl Select {
+    pub(super) const fn new(text: &'static str) -> Self {
+        Self(text)
+    }
+}
+
+/// One output column. OCI writes the value, the indicator, the length and the column return code on every fetch.
+struct Define {
+    value: Box<[u8]>,
+    indicator: Box<i16>,
+    length: Box<u16>,
+    return_code: Box<u16>,
+}
+
+impl Define {
+    fn new() -> Self {
+        Self {
+            value: vec![0; TEXT_CAPACITY].into_boxed_slice(),
+            indicator: Box::new(INDICATOR_OK),
+            length: Box::new(0),
+            return_code: Box::new(RETURN_CODE_OK),
+        }
+    }
+
+    /// `None` is a NULL. A value that did not fit the buffer is an error, never a shortened name.
+    fn read(&self) -> Result<Option<String>, StreamError> {
+        if *self.indicator == INDICATOR_NULL {
+            return Ok(None);
+        }
+        if *self.indicator != INDICATOR_OK || *self.return_code != RETURN_CODE_OK {
+            return Err(StreamError::Protocol(format!(
+                "a database value does not fit {TEXT_CAPACITY} bytes (indicator {}, column return code {})",
+                *self.indicator, *self.return_code
+            )));
+        }
+        let length = usize::from(*self.length).min(self.value.len());
+        Ok(Some(
+            String::from_utf8_lossy(&self.value[..length]).into_owned(),
+        ))
+    }
+}
+
+/// A prepared and executed `SELECT`. It borrows the connection, so it is released before the connection ends.
+pub(super) struct Statement<'connection> {
+    connection: &'connection Connection,
+    handle: Handle,
+    // OCI keeps pointers into these until the release, so they are dropped after `Drop::drop` has released the handle.
+    _binds: Vec<Box<[u8]>>,
+    columns: Vec<Define>,
+}
+
+impl Connection {
+    /// Runs `select` with `binds` as text values for `:1`, `:2` and so on, and prepares `columns` text columns.
+    pub(super) fn query(
+        &self,
+        select: Select,
+        binds: &[&str],
+        columns: usize,
+    ) -> Result<Statement<'_>, StreamError> {
+        let mut statement = Statement {
+            connection: self,
+            handle: null_mut(),
+            _binds: Vec::with_capacity(binds.len()),
+            columns: (0..columns).map(|_| Define::new()).collect(),
+        };
+        statement.prepare(select)?;
+        statement.bind(binds)?;
+        statement.define()?;
+        statement.execute()?;
+        Ok(statement)
+    }
+}
+
+impl Statement<'_> {
+    /// The next row, or `None` after the last one.
+    pub(super) fn fetch(&mut self) -> Result<Option<Vec<Option<String>>>, StreamError> {
+        let connection = self.connection;
+        // SAFETY: the statement and error handles are live, and the define buffers are owned by `self`.
+        let rc = unsafe {
+            (connection.client.stmt_fetch)(
+                self.handle,
+                connection.error,
+                1,
+                FETCH_NEXT,
+                0,
+                OCI_DEFAULT,
+            )
+        };
+        if rc == OCI_NO_DATA {
+            return Ok(None);
+        }
+        connection.check(rc, "OCIStmtFetch2")?;
+        self.columns
+            .iter()
+            .map(Define::read)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    fn prepare(&mut self, select: Select) -> Result<(), StreamError> {
+        let connection = self.connection;
+        let text = select.0.as_bytes();
+        // SAFETY: the service and error handles are live, `text` outlives the call and OCI copies it.
+        let rc = unsafe {
+            (connection.client.stmt_prepare)(
+                connection.service,
+                &mut self.handle,
+                connection.error,
+                text.as_ptr(),
+                text.len() as u32,
+                null(),
+                0,
+                NTV_SYNTAX,
+                OCI_DEFAULT,
+            )
+        };
+        connection.check(rc, "OCIStmtPrepare2")?;
+        let mut statement_type = 0u16;
+        let mut size = size_of::<u16>() as u32;
+        // SAFETY: the statement handle is live and `statement_type` is a writable `ub2`.
+        let rc = unsafe {
+            (connection.client.attr_get)(
+                self.handle,
+                HTYPE_STMT,
+                (&raw mut statement_type).cast(),
+                &mut size,
+                ATTR_STMT_TYPE,
+                connection.error,
+            )
+        };
+        connection.check(rc, "OCIAttrGet statement type")?;
+        require_select(statement_type)
+    }
+
+    fn bind(&mut self, values: &[&str]) -> Result<(), StreamError> {
+        let connection = self.connection;
+        for (index, value) in values.iter().enumerate() {
+            let mut value: Box<[u8]> = value.as_bytes().into();
+            let mut handle: Handle = null_mut();
+            // SAFETY: the statement and error handles are live. The value buffer moves into `self` below and is
+            // neither moved nor freed before the release, which is when OCI stops reading it.
+            let rc = unsafe {
+                (connection.client.bind_by_pos)(
+                    self.handle,
+                    &mut handle,
+                    connection.error,
+                    index as u32 + 1,
+                    value.as_mut_ptr().cast(),
+                    value.len() as i32,
+                    SQLT_CHR,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    OCI_DEFAULT,
+                )
+            };
+            connection.check(rc, "OCIBindByPos")?;
+            self._binds.push(value);
+        }
+        Ok(())
+    }
+
+    fn define(&mut self) -> Result<(), StreamError> {
+        let connection = self.connection;
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            let mut handle: Handle = null_mut();
+            // SAFETY: the statement and error handles are live. The buffers are owned by `self` and are neither moved
+            // nor freed before the release, which is when OCI stops writing them.
+            let rc = unsafe {
+                (connection.client.define_by_pos)(
+                    self.handle,
+                    &mut handle,
+                    connection.error,
+                    index as u32 + 1,
+                    column.value.as_mut_ptr().cast(),
+                    column.value.len() as i32,
+                    SQLT_CHR,
+                    (&raw mut *column.indicator).cast(),
+                    &mut *column.length,
+                    &mut *column.return_code,
+                    OCI_DEFAULT,
+                )
+            };
+            connection.check(rc, "OCIDefineByPos")?;
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self) -> Result<(), StreamError> {
+        let connection = self.connection;
+        // SAFETY: the service, statement and error handles are live. Zero iterations only runs the query, and the
+        // fetch reads the rows.
+        let rc = unsafe {
+            (connection.client.stmt_execute)(
+                connection.service,
+                self.handle,
+                connection.error,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                OCI_DEFAULT,
+            )
+        };
+        connection.check(rc, "OCIStmtExecute")
+    }
+}
+
+impl Drop for Statement<'_> {
+    fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        let connection = self.connection;
+        // SAFETY: the statement handle was prepared on this connection and is released once, before the connection.
+        let rc = unsafe {
+            (connection.client.stmt_release)(self.handle, connection.error, null(), 0, OCI_DEFAULT)
+        };
+        debug_assert_eq!(rc, OCI_SUCCESS);
+    }
+}
+
+fn require_select(statement_type: u16) -> Result<(), StreamError> {
+    if statement_type == STMT_SELECT {
+        return Ok(());
+    }
+    Err(StreamError::Protocol(format!(
+        "the statement layer runs SELECT only, OCI reports statement type {statement_type}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::loader::Client;
+    use super::*;
+
+    fn filled(text: &str, indicator: i16, return_code: u16) -> Define {
+        let mut define = Define::new();
+        define.value[..text.len()].copy_from_slice(text.as_bytes());
+        *define.length = text.len() as u16;
+        *define.indicator = indicator;
+        *define.return_code = return_code;
+        define
+    }
+
+    fn live_connection() -> Connection {
+        let variable =
+            |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let client = Client::load(Some(&variable("ORACLE_XSTREAM_LIBRARY"))).unwrap();
+        Connection::login(
+            Arc::new(client),
+            &variable("ORACLE_XSTREAM_CONNECT"),
+            &variable("ORACLE_XSTREAM_USER"),
+            &variable("ORACLE_XSTREAM_PASSWORD"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs an Oracle database, see the README"]
+    fn given_select_from_dual_with_binds_when_fetching_should_return_the_bound_values() {
+        let connection = live_connection();
+        let mut rows = connection
+            .query(
+                Select::new("SELECT :1, :2, NULL FROM dual"),
+                &["ORCLPDB1", "own\u{e9}"],
+                3,
+            )
+            .unwrap();
+        assert_eq!(
+            rows.fetch().unwrap(),
+            Some(vec![
+                Some("ORCLPDB1".to_owned()),
+                Some("own\u{e9}".to_owned()),
+                None
+            ])
+        );
+        assert_eq!(rows.fetch().unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "needs an Oracle database, see the README"]
+    fn given_a_failing_statement_when_querying_should_return_the_oracle_error() {
+        let connection = live_connection();
+        let error = connection
+            .query(Select::new("SELECT 1 FROM no_such_table_131"), &[], 1)
+            .err()
+            .unwrap();
+        assert_eq!(error.ora_code(), Some(942));
+    }
+
+    #[test]
+    fn given_a_select_when_checking_the_statement_type_should_accept() {
+        assert!(require_select(STMT_SELECT).is_ok());
+    }
+
+    #[test]
+    fn given_a_statement_type_other_than_select_when_checking_should_refuse() {
+        let insert = 3;
+        assert!(matches!(
+            require_select(insert),
+            Err(StreamError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn given_a_value_when_reading_a_column_should_return_its_text() {
+        assert_eq!(
+            filled("ORCLPDB1", INDICATOR_OK, RETURN_CODE_OK)
+                .read()
+                .unwrap(),
+            Some("ORCLPDB1".to_owned())
+        );
+    }
+
+    #[test]
+    fn given_a_null_indicator_when_reading_a_column_should_return_none() {
+        assert_eq!(filled("", INDICATOR_NULL, 1405).read().unwrap(), None);
+    }
+
+    #[test]
+    fn given_a_value_larger_than_the_buffer_when_reading_a_column_should_return_an_error_not_a_shortened_value()
+     {
+        let truncated_indicator = 5000;
+        assert!(matches!(
+            filled("ORCL", truncated_indicator, 1406).read(),
+            Err(StreamError::Protocol(_))
+        ));
+    }
+}

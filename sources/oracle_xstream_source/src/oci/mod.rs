@@ -21,6 +21,7 @@
 mod connection;
 mod loader;
 mod session;
+mod statement;
 mod value;
 
 pub use loader::Client;

@@ -229,8 +229,19 @@ the generated ID is stable for a given stream, topic, partition, offset, and
 message ID, and the natural-key ID is stable for a given `document_id_field`
 value.
 
+Either way, an `_id` is unique only within one concrete index. When `index`
+is an alias and its write index changes between two writes of the same
+`_id`, for example on rollover, the second write creates a new document in
+the new write index instead of replacing the first. This covers a replayed
+message and an ordinary update to the same `document_id_field` value alike,
+and a search over the alias can return both copies while the old index stays
+in it. Where that matters, write to a concrete index, or deduplicate at query
+time on a keyword field that holds the key, since `_id` cannot be collapsed
+on.
+
 If a user-provided `document_id_field` value collides across otherwise
-distinct messages, those messages will collapse into a single document.
+distinct messages, those messages will collapse into a single document in
+one concrete index.
 Operators choosing this field are responsible for its uniqueness. Within one
 batch the last message for an `_id` wins and earlier ones are not sent, so a
 per-item retry can never overwrite a newer copy with an older one. Superseded
@@ -367,7 +378,8 @@ The sink writes inside `consume()` and fails the call whenever any document of
 it was not indexed, and after the first failed chunk it sends nothing more of
 that call, since the runtime hands the batch over again from its first
 unflushed message. Document IDs are deterministic, so a redelivered document
-overwrites itself instead of duplicating.
+overwrites itself instead of duplicating, as long as it lands in the same
+concrete index (see [Document ID](#document-id)).
 
 - A transient failure (HTTP 429 or 5xx, a client-side `timeout`, a refused
   connection, an unreadable response) that outlasts `max_retries` is retried
@@ -423,4 +435,4 @@ dropped or failed ones, leaving out those not attempted. `errors` can
 include documents OpenSearch indexed but did not confirm. Both counters
 count bulk operations, not distinct documents, so a redelivered or replayed
 batch is indexed and counted again, and both grow with retries even though
-the document count in OpenSearch does not change.
+the document count in one concrete index does not change.

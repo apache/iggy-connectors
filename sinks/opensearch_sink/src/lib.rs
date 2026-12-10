@@ -1531,7 +1531,7 @@ impl std::fmt::Display for BulkResponseError {
                 "response `items` array has {actual} entries, expected {expected}"
             ),
             Self::MalformedItem { position } => {
-                write!(f, "item at position {position} has no recognizable result")
+                write!(f, "item at position {position} has no recognizable outcome")
             }
         }
     }
@@ -1562,8 +1562,15 @@ fn parse_bulk_response(
             return Err(BulkResponseError::MalformedItem { position });
         };
 
-        let status = result.status.unwrap_or(0);
-        if result.error.is_none() && (200..300).contains(&status) {
+        // Without a valid status the item's outcome is unknown, like a missing
+        // `index` object, so the whole response counts as transient.
+        let Some(status) = result
+            .status
+            .and_then(|code| StatusCode::from_u16(code).ok())
+        else {
+            return Err(BulkResponseError::MalformedItem { position });
+        };
+        if result.error.is_none() && status.is_success() {
             attempt.indexed += 1;
             continue;
         }
@@ -1579,7 +1586,7 @@ fn parse_bulk_response(
                 .as_ref()
                 .and_then(|error| error.reason.as_deref())
                 .unwrap_or("unknown error");
-            format!("status {status}: {}", ErrorBody(reason))
+            format!("status {}: {}", status.as_u16(), ErrorBody(reason))
         };
 
         // A 2xx status reaching here always means `error` was present (the
@@ -1587,9 +1594,7 @@ fn parse_bulk_response(
         // contradictory shape the `errors: false` check above treats as untrusted.
         // Retryable, not permanent: OpenSearch may have indexed the document
         // already, and a resend is safe (idempotent by `_id`).
-        if (200..300).contains(&status)
-            || StatusCode::from_u16(status).is_ok_and(is_transient_status)
-        {
+        if status.is_success() || is_transient_status(status) {
             attempt.retryable.push(position);
             attempt.first_retryable_failure.get_or_insert_with(failure);
             continue;
@@ -3603,6 +3608,73 @@ mod tests {
     }
 
     #[test]
+    fn given_bulk_response_with_item_missing_status_should_be_rejected_as_unparsable() {
+        let items_without_status = [
+            json!({ "index": { "_id": "b", "error": { "reason": "bad field" } } }),
+            json!({ "index": { "_id": "b" } }),
+        ];
+        for errors in [json!(true), Value::Null] {
+            for item in &items_without_status {
+                let response = json!({
+                    "errors": errors,
+                    "items": [
+                        { "index": { "_id": "a", "status": 201, "result": "created" } },
+                        item
+                    ]
+                });
+
+                assert!(
+                    matches!(
+                        parsed(&response, 2),
+                        Err(BulkResponseError::MalformedItem { position: 1 })
+                    ),
+                    "errors: {errors}, item: {item}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_bulk_response_with_item_invalid_status_should_be_rejected_as_unparsable() {
+        for status in [0, 99, 1000] {
+            let response = json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            assert!(
+                matches!(
+                    parsed(&response, 1),
+                    Err(BulkResponseError::MalformedItem { position: 0 })
+                ),
+                "status: {status}"
+            );
+        }
+    }
+
+    // 100 and 999 bound the codes `StatusCode` accepts, so they are valid
+    // statuses that are neither successful nor transient.
+    #[test]
+    fn given_bulk_item_status_100_or_999_should_fail_permanently() {
+        for status in [100, 999] {
+            let response = json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            let attempt = parsed(&response, 1).expect("well-formed response");
+
+            assert_eq!(attempt.permanent, [0], "status: {status}");
+            assert!(attempt.retryable.is_empty(), "status: {status}");
+            // The bare code, not `StatusCode`'s `Display`, which reads "100 Continue".
+            assert_eq!(
+                attempt.first_permanent_failure.as_deref(),
+                Some(format!("status {status}: unknown error").as_str())
+            );
+        }
+    }
+
+    #[test]
     fn given_clean_flag_bulk_response_with_malformed_item_should_be_rejected_as_unparsable() {
         let response = json!({
             "errors": false,
@@ -4693,6 +4765,46 @@ mod tests {
             .index_chunk(&client, &documents)
             .await
             .expect("a response missing `items` should be retried, not silently dropped");
+
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    // Unlike a body without `items`, which fails to deserialize, this reaches
+    // the branch where `parse_bulk_response` rejects the items.
+    #[tokio::test]
+    async fn given_bulk_item_without_status_should_be_retried_as_transient() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a" } }]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("an item without a status should be retried, not failed");
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);

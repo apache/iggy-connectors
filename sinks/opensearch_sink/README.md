@@ -116,15 +116,13 @@ text option. Set such values in the TOML file as quoted strings instead.
   `batch_size` above `batch_length` has no effect.
 - `max_bulk_bytes`: Maximum size in bytes of one `_bulk` request body.
   Defaults to `5242880` (5 MiB), and a value of `0` is raised to `1`. A
-  request closes at whichever of
-  `batch_size` and `max_bulk_bytes` it reaches first, and a document larger
-  than the limit is sent on its own. The size counts an `_id` before JSON
-  escaping, so ids with quotes or control characters can take a request a
-  little over the limit. OpenSearch rejects a body over its
-  `http.max_content_length` (100 MiB by default, 10 MiB on some managed
-  clusters) with a 413, which fails every document of the request
-  permanently, so keep the limit below the cluster's. A single document
-  larger than the cluster's limit fails on its own whatever this is set to.
+  request closes at whichever of `batch_size` and `max_bulk_bytes` it
+  reaches first, and a document larger than the limit is sent on its own.
+  OpenSearch rejects a body over its `http.max_content_length` (100 MiB by
+  default, 10 MiB on some managed clusters) with a 413, which fails every
+  document of the request permanently, so keep the limit below the
+  cluster's. A single document larger than the cluster's limit fails on its
+  own whatever this is set to.
 - `timeout`: Per-request timeout as a humantime string, for example `30s`.
   Defaults to `30s`, and values under 1s are raised to 1s. Applies to every
   request the connector makes, including reading the response body. A value

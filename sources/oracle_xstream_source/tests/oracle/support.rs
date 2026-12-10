@@ -1,0 +1,101 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Helpers that every test uses to drive the source.
+
+use std::time::{Duration, Instant};
+
+use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_sdk::source::SourceBatchResult;
+use iggy_connector_sdk::{ConnectorState, Source};
+use serde_json::Value;
+
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
+/// Polls in a row that return nothing, which show that the stream has no more records to read.
+const QUIET_POLLS: u32 = 2;
+
+pub async fn acknowledge(source: &OracleSource) {
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("acknowledgement");
+}
+
+/// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
+/// transaction. Polling until the stream is quiet makes the test independent of the row count. The caller has read
+/// every expected message, so a message here is a duplicate or an extra change, and the test fails. A batch that holds
+/// only a checkpoint is allowed.
+pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
+    let mut quiet = 0;
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while quiet < QUIET_POLLS {
+        assert!(
+            Instant::now() < deadline,
+            "the stream was not quiet after {DEFAULT_DEADLINE:?}"
+        );
+        let batch = source.poll().await.expect("poll");
+        assert!(
+            batch.messages.is_empty(),
+            "{} more messages arrived after the expected ones, the first is {}",
+            batch.messages.len(),
+            String::from_utf8_lossy(&batch.messages[0].payload)
+        );
+        quiet = if batch.state.is_none() { quiet + 1 } else { 0 };
+        *state = batch.state.or(state.take());
+        acknowledge(source).await;
+    }
+}
+
+/// Polls until `count` messages arrived and fails the test when the deadline passes first. Every batch is acknowledged,
+/// and `state` keeps the last checkpoint.
+pub async fn collect(
+    source: &OracleSource,
+    state: &mut Option<ConnectorState>,
+    count: usize,
+) -> Vec<(u128, Value)> {
+    let mut events = Vec::with_capacity(count);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while events.len() < count && Instant::now() < deadline {
+        let batch = source.poll().await.expect("poll");
+        for message in &batch.messages {
+            events.push((message.id.expect("message id"), event(&message.payload)));
+        }
+        *state = batch.state.or(state.take());
+        acknowledge(source).await;
+    }
+    assert!(
+        events.len() >= count,
+        "expected {count} events within {DEFAULT_DEADLINE:?}, got {}",
+        events.len()
+    );
+    events
+}
+
+pub fn event(payload: &[u8]) -> Value {
+    serde_json::from_slice(payload).unwrap_or_else(|error| {
+        panic!(
+            "payload is not JSON ({error}): {}",
+            String::from_utf8_lossy(payload)
+        )
+    })
+}
+
+pub fn row_id(payload: &[u8]) -> i64 {
+    event(payload)["after"]["ID"]
+        .as_i64()
+        .expect("numeric ID column")
+}

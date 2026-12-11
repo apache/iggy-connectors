@@ -226,6 +226,8 @@ async fn assert_no_more_messages(harness: &TestHarness, consumer: &str) {
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
     let consumer = Consumer::new(Identifier::named(consumer).unwrap());
 
+    let mut successful_polls = 0;
+    let mut last_error = None;
     let deadline = tokio::time::Instant::now() + QUIET_WINDOW;
     while tokio::time::Instant::now() < deadline {
         let polled = client
@@ -242,19 +244,29 @@ async fn assert_no_more_messages(harness: &TestHarness, consumer: &str) {
                 },
             )
             .await;
-        if let Ok(polled) = polled {
-            assert!(
-                polled.messages.is_empty(),
-                "unexpected messages: {:?}",
-                polled
-                    .messages
-                    .iter()
-                    .map(|message| String::from_utf8_lossy(&message.payload).to_string())
-                    .collect::<Vec<_>>()
-            );
+        match polled {
+            Ok(polled) => {
+                successful_polls += 1;
+                assert!(
+                    polled.messages.is_empty(),
+                    "unexpected messages: {:?}",
+                    polled
+                        .messages
+                        .iter()
+                        .map(|message| String::from_utf8_lossy(&message.payload).to_string())
+                        .collect::<Vec<_>>()
+                );
+            }
+            Err(error) => last_error = Some(error),
         }
         sleep(POLL_INTERVAL).await;
     }
+
+    // Every poll failing would otherwise pass as "no messages".
+    assert!(
+        successful_polls > 0,
+        "topic could not be read during the quiet window, last error: {last_error:?}"
+    );
 }
 
 async fn wait_for_source_status(harness: &TestHarness, expected_status: &str) -> Value {

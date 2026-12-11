@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::fixtures::{
-    OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture, POLL_ATTEMPTS,
-    POLL_INTERVAL,
+    OpenSearchAliasSinkFixture, OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture,
+    POLL_ATTEMPTS, POLL_INTERVAL,
 };
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
@@ -556,4 +556,82 @@ async fn given_id_as_document_id_field_when_sink_consumes_should_index_under_tha
     assert_eq!(hit["_id"], "mongo-1");
     assert_eq!(hit["_source"]["name"], "Alice");
     assert!(hit["_source"].get("_id").is_none());
+}
+
+// A rollover must take effect without a restart: the sink keeps writing to
+// the alias name, so documents sent after it land in the new write index
+// while earlier ones stay in the first.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_alias_when_it_rolls_over_should_index_later_documents_into_new_write_index(
+    harness: &TestHarness,
+    fixture: OpenSearchAliasSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+
+    let send = |orders: &[(&str, u128)]| {
+        let mut messages: Vec<IggyMessage> = orders
+            .iter()
+            .map(|&(order_id, message_id)| {
+                IggyMessage::builder()
+                    .id(message_id)
+                    .payload(Bytes::from(
+                        serde_json::to_vec(&serde_json::json!({ "order_id": order_id }))
+                            .expect("serialize"),
+                    ))
+                    .build()
+                    .expect("build message")
+            })
+            .collect();
+        let client = &client;
+        let stream_id = &stream_id;
+        let topic_id = &topic_id;
+        async move {
+            client
+                .send_messages(
+                    stream_id,
+                    topic_id,
+                    &Partitioning::partition_id(0),
+                    &mut messages,
+                )
+                .await
+                .expect("send messages");
+        }
+    };
+
+    send(&[("A-1", 1), ("A-2", 2)]).await;
+    fixture
+        .wait_for_document_count(2)
+        .await
+        .expect("wait for documents before the rollover");
+
+    let new_write_index = fixture
+        .rollover(fixture.index())
+        .await
+        .expect("roll over the alias");
+
+    send(&[("A-3", 3)]).await;
+    fixture
+        .wait_for_document_count(3)
+        .await
+        .expect("wait for the document sent after the rollover");
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search through the alias");
+    let hits = documents["hits"]["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    for hit in hits {
+        let expected_index = match hit["_id"].as_str() {
+            Some("A-1" | "A-2") => fixture.backing_index(),
+            Some("A-3") => new_write_index.as_str(),
+            other => panic!("unexpected document {other:?}"),
+        };
+        assert_eq!(hit["_index"], expected_index, "{hit}");
+    }
 }

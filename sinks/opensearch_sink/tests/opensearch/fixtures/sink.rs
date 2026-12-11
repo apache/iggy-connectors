@@ -33,6 +33,8 @@ const ENV_SINK_URL: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_URL";
 const ENV_SINK_INDEX: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_INDEX";
 const ENV_SINK_DOCUMENT_ID_FIELD: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_DOCUMENT_ID_FIELD";
+const ENV_SINK_CREATE_INDEX_IF_NOT_EXISTS: &str =
+    "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_CREATE_INDEX_IF_NOT_EXISTS";
 // Without this, a write is not visible to `_search`/`_count` until the next
 // index refresh (default ~1s), which makes read-after-write assertions
 // flaky. `wait_for` blocks the bulk response until the write is visible,
@@ -60,6 +62,7 @@ const ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_RETRY_MAX_BACKOFF";
 
 const SINK_INDEX_PREFIX: &str = "iggy_messages";
+const FIRST_BACKING_INDEX_SUFFIX: &str = "-000001";
 
 pub struct OpenSearchSinkFixture {
     container: OpenSearchContainer,
@@ -230,6 +233,74 @@ impl TestFixture for OpenSearchAtLeastOnceSinkFixture {
                 "300ms".to_string(),
             ),
         ]);
+        envs
+    }
+}
+
+/// The default sink fixture, writing through an alias. The alias exists over
+/// one backing index marked as its write index, and
+/// `create_index_if_not_exists = false`, following the README's "Aliases and
+/// Rollover" section but without its index template, so backing indices get
+/// default mappings. `index()` is the alias name.
+pub struct OpenSearchAliasSinkFixture {
+    inner: OpenSearchSinkFixture,
+    backing_index: String,
+}
+
+impl Deref for OpenSearchAliasSinkFixture {
+    type Target = OpenSearchSinkFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl OpenSearchAliasSinkFixture {
+    pub fn backing_index(&self) -> &str {
+        &self.backing_index
+    }
+}
+
+#[async_trait]
+impl TestFixture for OpenSearchAliasSinkFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let inner = OpenSearchSinkFixture::setup().await?;
+        let backing_index = format!("{}{FIRST_BACKING_INDEX_SUFFIX}", inner.index());
+        let body = serde_json::json!({
+            "aliases": { inner.index(): { "is_write_index": true } }
+        });
+
+        let response = inner
+            .http_client()
+            .put(format!("{}/{backing_index}", inner.container().base_url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| TestBinaryError::FixtureSetup {
+                fixture_type: "OpenSearchAliasSinkFixture".to_string(),
+                message: format!("Failed to create backing index: {error}"),
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(TestBinaryError::FixtureSetup {
+                fixture_type: "OpenSearchAliasSinkFixture".to_string(),
+                message: format!("Failed to create backing index: status={status}, body={body}"),
+            });
+        }
+
+        Ok(Self {
+            inner,
+            backing_index,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.insert(
+            ENV_SINK_CREATE_INDEX_IF_NOT_EXISTS.to_string(),
+            "false".to_string(),
+        );
         envs
     }
 }

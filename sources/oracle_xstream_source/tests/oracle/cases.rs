@@ -304,12 +304,12 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
         env,
         &[(
             "TYPES",
-            "(ID NUMBER PRIMARY KEY, SCALED NUMBER(10,2), NEG NUMBER, BIG NUMBER, D DATE, TS TIMESTAMP(6), TSZ TIMESTAMP(6) WITH TIME ZONE, R RAW(4), BF BINARY_FLOAT, BD BINARY_DOUBLE, V VARCHAR2(20), C CHAR(4), EMPTY VARCHAR2(5))",
+            "(ID NUMBER PRIMARY KEY, SCALED NUMBER(10,2), NEG NUMBER, BIG NUMBER, D DATE, TS TIMESTAMP(6), TSZ TIMESTAMP(6) WITH TIME ZONE, R RAW(4), BF BINARY_FLOAT, BD BINARY_DOUBLE, V VARCHAR2(20), C CHAR(4), EMPTY VARCHAR2(5), FLT FLOAT)",
         )],
     );
     let table = fixture.table("TYPES");
     fixture.sql(&format!(
-        "INSERT INTO {table} VALUES (1, 12345.67, -0.5, 12345678901234567890123456789012345678, TO_DATE('2026-11-25 10:11:12', 'YYYY-MM-DD HH24:MI:SS'), TIMESTAMP '2026-11-25 10:11:12.123456', TIMESTAMP '2026-11-25 10:11:12.5 +05:30', HEXTORAW('DEADBEEF'), 1.5f, -2.25d, UNISTR('calf\\00e9 \\4e2d'), 'ab', NULL);\nCOMMIT;\n"
+        "INSERT INTO {table} VALUES (1, 12345.67, -0.5, 12345678901234567890123456789012345678, TO_DATE('2026-11-25 10:11:12', 'YYYY-MM-DD HH24:MI:SS'), TIMESTAMP '2026-11-25 10:11:12.123456', TIMESTAMP '2026-11-25 10:11:12.5 +05:30', HEXTORAW('DEADBEEF'), 1.5f, -2.25d, UNISTR('calf\\00e9 \\4e2d'), 'ab', NULL, 2.5);\nCOMMIT;\n"
     ));
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
@@ -330,6 +330,7 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
     assert_eq!(after["V"], "calf\u{e9} \u{4e2d}");
     assert_eq!(after["C"], "ab  ");
     assert!(after["EMPTY"].is_null());
+    assert_eq!(after["FLT"], 2.5);
     settle(&source, &mut state).await;
 
     fixture.sql(&format!(

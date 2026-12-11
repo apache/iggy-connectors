@@ -441,3 +441,62 @@ async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_
         started.elapsed()
     );
 }
+
+/// A configured table with a column that the connector cannot decode is a setup error: `open` must name the table,
+/// the column and the type, and must not retry.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_configured_table_with_unsupported_column_when_opening_should_name_the_column() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let clob_table = fixture.table("WITH_CLOB");
+    let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &clob_table]));
+
+    let started = Instant::now();
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains(&format!("column {UNSUPPORTED_COLUMN} of {clob_table} has type CLOB"))),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < SETUP_REFUSAL_LIMIT,
+        "the refusal was retried: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Configured tables of decodable types, listed by name and by schema wildcard, must open.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_configured_tables_of_supported_types_when_opening_should_succeed() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)")]);
+    let schema_wildcard = format!(
+        "{}.*",
+        fixture.table("PLAIN").split('.').next().unwrap_or_default()
+    );
+
+    for tables in [vec![fixture.table("PLAIN")], vec![schema_wildcard]] {
+        let entries: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
+        source.open().await.expect("open");
+        source.close().await.expect("close");
+    }
+}

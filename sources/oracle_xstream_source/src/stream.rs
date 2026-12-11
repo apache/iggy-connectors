@@ -165,6 +165,20 @@ pub enum SetupError {
          Database setup"
     )]
     MissingPrivilege { view: &'static str, code: i32 },
+    #[error(
+        "table {table} is not supported by XStream Out (support mode NONE). Remove it from `tables` or see \
+         CDB_XSTREAM_OUT_SUPPORT_MODE for the reason"
+    )]
+    UnsupportedTable { table: String },
+    #[error(
+        "column {column} of {table} has type {data_type}, which the connector cannot decode. Remove the table \
+         from `tables` or drop the column from the captured table"
+    )]
+    UnsupportedColumn {
+        table: String,
+        column: String,
+        data_type: String,
+    },
 }
 
 impl StreamError {
@@ -247,7 +261,7 @@ pub enum Unsupported {
 /// DDL that changes neither the shape of a row nor which rows exist. Anything else, including statements not in
 /// this list, is forwarded so that nothing is dropped silently.
 const HARMLESS_DDL: [&str; 3] = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"];
-const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
+pub(crate) const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
 
 /// Whether a DDL record is forwarded: its table is wanted and it is not one of the harmless statements. `receive` asks
 /// this before it reads the statement text.

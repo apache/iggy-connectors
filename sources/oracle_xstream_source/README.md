@@ -85,6 +85,15 @@ A new PDB needs a `USERS` tablespace. Without it the PDB opens restricted (`ORA-
 
 One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the first PDB it sees and stops at the first change of another one, with an error that names both.
 
+## Checks at open
+
+At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
+
+- The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
+- Every `tables` entry is checked in the PDB that the outbound server captures: a table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE`, or with a column type that is not listed under [Limits](#limits), is refused. An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under Limits.
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. On 19.3 the setup above leaves the administrator with `SELECT_CATALOG_ROLE`, which covers them. Without the grant, `open` fails with the name of the view.
+- With no `tables`, only the outbound server is checked.
+
 ## Delivery
 
 - The runtime requires `persisted` durability on the destination topic. It creates a missing topic that way and refuses to start with a topic created with another durability, so create a topic ahead of time with `persisted`.
@@ -126,7 +135,7 @@ A change from another database ends the stream with an error, also after a recon
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops.
+- `NUMBER`, `FLOAT`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a configured table with such a column is refused at `open`, see [Checks at open](#checks-at-open)). The commits read before it are delivered and acknowledged, then the connector stops.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. Rows of tables excluded by `tables` are skipped and never stop the connector: list the tables you want without the offending one, then restart.
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.

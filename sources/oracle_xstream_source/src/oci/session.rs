@@ -158,6 +158,11 @@ impl Session {
             if source_database.is_empty() {
                 source_database = server_database.unwrap_or_default();
             }
+            checks::tables(
+                &connection,
+                config.tables.as_deref().unwrap_or(&[]),
+                &source_database,
+            )?;
         }
         let mut session = Self {
             connection,

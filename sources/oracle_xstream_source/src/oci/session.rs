@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 
+use super::checks;
 use super::connection::{Connection, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS, succeeded};
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
@@ -136,12 +137,14 @@ impl PendingDetails {
 impl Session {
     /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
     /// server derive the start from its processed low position. `expected_database` is the database that the saved
-    /// state belongs to: a change from any other database ends the stream with an error.
+    /// state belongs to: a change from any other database ends the stream with an error. `check` runs the open-time
+    /// checks first, and the database of the outbound server becomes the expected one when none was passed in.
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
         position: Option<&[u8]>,
         expected_database: Option<&str>,
+        check: bool,
     ) -> Result<Self, StreamError> {
         let connection = Connection::login(
             client,
@@ -149,10 +152,17 @@ impl Session {
             &config.username,
             config.password.expose_secret(),
         )?;
+        let mut source_database = expected_database.unwrap_or_default().to_owned();
+        if check {
+            let server_database = checks::outbound_server(&connection, &config.outbound_server)?;
+            if source_database.is_empty() {
+                source_database = server_database.unwrap_or_default();
+            }
+        }
         let mut session = Self {
             connection,
             buffers: ColumnBuffers::new(),
-            source_database: expected_database.unwrap_or_default().to_owned(),
+            source_database,
         };
         session.open(config, position)?;
         Ok(session)

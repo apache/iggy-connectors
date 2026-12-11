@@ -25,6 +25,8 @@ use thiserror::Error;
 /// succeed and can lock the account.
 const ORA_REJECTED_LOGIN: [i32; 4] = [1017, 1045, 28000, 28001];
 pub const ORA_POSITION_BELOW_LOW_POSITION: i32 = 21560;
+/// ORA-00942 and ORA-01031: the account cannot read a dictionary view. A grant does not appear by itself.
+const ORA_MISSING_PRIVILEGE: [i32; 2] = [942, 1031];
 
 /// One decoded column value, owned so that no OCI memory escapes the `oci` module.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +134,37 @@ pub enum StreamError {
     },
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("{0}")]
+    Setup(SetupError),
+}
+
+/// A database setup that the connector refuses at `open`. Retrying cannot change the setup, so none is retried.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SetupError {
+    #[error(
+        "outbound server {name} does not exist in the database of the connection. A DBA creates it with \
+         DBMS_XSTREAM_ADM.CREATE_OUTBOUND (see the README, Database setup). The connector never creates it"
+    )]
+    MissingServer { name: String },
+    #[error(
+        "outbound server {name} is ABORTED, which means that Oracle disabled it after an error. Read the alert log \
+         of the database, fix the cause and start the server again"
+    )]
+    AbortedServer { name: String },
+    #[error(
+        "the login user {user} is not the connect user {connect_user} of outbound server {name}. Log in as \
+         {connect_user} or change the connect user of the server"
+    )]
+    OtherConnectUser {
+        name: String,
+        user: String,
+        connect_user: String,
+    },
+    #[error(
+        "the login user cannot read {view} (ORA-{code:05}). Grant SELECT on {view} to the user, see the README, \
+         Database setup"
+    )]
+    MissingPrivilege { view: &'static str, code: i32 },
 }
 
 impl StreamError {
@@ -145,6 +178,20 @@ impl StreamError {
     pub fn is_login_rejected(&self) -> bool {
         self.ora_code()
             .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
+    }
+
+    pub fn is_setup_refusal(&self) -> bool {
+        matches!(self, StreamError::Setup(_))
+    }
+
+    /// Turns the Oracle error of a read of `view` into a [`SetupError::MissingPrivilege`] when a grant is missing.
+    pub fn or_missing_privilege(self, view: &'static str) -> Self {
+        match self.ora_code() {
+            Some(code) if ORA_MISSING_PRIVILEGE.contains(&code) => {
+                StreamError::Setup(SetupError::MissingPrivilege { view, code })
+            }
+            _ => self,
+        }
     }
 
     pub fn is_position_below_low_position(&self) -> bool {
@@ -762,6 +809,30 @@ mod tests {
         };
         let drained = drain_batch(&mut stream, unlimited, &TableFilter::default()).expect("drain");
         assert_eq!(drained.last_commit, Some(vec![7]));
+    }
+
+    #[test]
+    fn given_a_missing_grant_when_reading_a_view_should_become_a_setup_refusal() {
+        for code in ORA_MISSING_PRIVILEGE {
+            let error = StreamError::Oci {
+                operation: "OCIStmtExecute",
+                code,
+                message: String::new(),
+            };
+            let refusal = error.or_missing_privilege("DBA_XSTREAM_OUTBOUND");
+            assert!(refusal.is_setup_refusal());
+            assert!(refusal.to_string().contains("DBA_XSTREAM_OUTBOUND"));
+        }
+    }
+
+    #[test]
+    fn given_another_oracle_error_when_reading_a_view_should_stay_retryable() {
+        let timeout = StreamError::Oci {
+            operation: "OCIStmtExecute",
+            code: 3156,
+            message: String::new(),
+        };
+        assert!(!timeout.or_missing_privilege("V").is_setup_refusal());
     }
 
     #[test]

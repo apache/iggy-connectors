@@ -172,7 +172,7 @@ impl OracleSource {
             return Ok((receiving, session));
         }
         // The slot lock must be free here: the attach task stores its session in the slot.
-        let receiving = self.connect(receiving).await?;
+        let receiving = self.connect(receiving, false).await?;
         match self.session.lock().await.take() {
             Some(session) => Ok((receiving, session)),
             None => Err(Error::Connection(
@@ -185,10 +185,12 @@ impl OracleSource {
     /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
-    /// account. The attached session is stored in `self.session`, and the `receiving` guard comes back with it.
+    /// account, and so is a refused setup. The attached session is stored in `self.session`, and the `receiving` guard
+    /// comes back with it. `check` runs the open-time checks, which only `open` wants.
     async fn connect(
         &self,
         mut receiving: OwnedMutexGuard<()>,
+        check: bool,
     ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
@@ -214,7 +216,7 @@ impl OracleSource {
             let (reply, result) = oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let outcome =
-                    Session::connect(client, &config, from.as_deref(), database.as_deref())
+                    Session::connect(client, &config, from.as_deref(), database.as_deref(), check)
                         .map(|session| *slot.blocking_lock() = Some(Box::new(session)));
                 let _ = reply.send((receiving, outcome));
             });
@@ -242,7 +244,10 @@ impl OracleSource {
                 position = None;
                 continue;
             }
-            if !error.is_login_rejected() && attempt < settings.max_reattach_attempts {
+            if !error.is_login_rejected()
+                && !error.is_setup_refusal()
+                && attempt < settings.max_reattach_attempts
+            {
                 warn!(
                     "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
                     self.id, settings.reattach_backoff
@@ -309,14 +314,33 @@ impl OracleSource {
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
         let receiving = Arc::clone(&self.receiving).lock_owned().await;
-        self.connect(receiving)
+        self.connect(receiving, true)
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
+        self.remember_source_database().await;
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
             self.id, self.config.outbound_server, self.config.tables
         );
         Ok(())
+    }
+
+    /// The attach binds the database of the outbound server when the state has none, so a reconnect before the first
+    /// acknowledgement still rejects a change from another database.
+    async fn remember_source_database(&self) {
+        let database = self
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|session| session.source_database().map(str::to_owned));
+        if let Some(database) = database {
+            self.state
+                .lock()
+                .await
+                .source_database
+                .get_or_insert(database);
+        }
     }
 
     async fn set_low_position(&self, position: Vec<u8>) {

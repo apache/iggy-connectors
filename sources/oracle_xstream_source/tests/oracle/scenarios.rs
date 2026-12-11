@@ -35,6 +35,7 @@ const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
+const SETUP_REFUSAL_LIMIT: Duration = Duration::from_secs(3);
 
 fn insert_rows(table: &str, rows: usize) -> String {
     format!(
@@ -409,4 +410,34 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
     assert_eq!(after["NV"], "héllo ☃ 日本");
     assert_eq!(after["NC"], "éè日   ");
     assert_eq!(after["V"], "naïve");
+}
+
+/// A missing outbound server is a setup error. The connector must name the fix and stop at once, not retry the attach.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_hint() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.outbound_server = format!("{}_MISSING", fixture.server());
+
+    let started = Instant::now();
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains("does not exist") && message.contains("CREATE_OUTBOUND")),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < SETUP_REFUSAL_LIMIT,
+        "the refusal was retried: {:?}",
+        started.elapsed()
+    );
 }

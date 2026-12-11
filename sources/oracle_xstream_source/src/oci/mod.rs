@@ -18,6 +18,7 @@
 //! The only place with `unsafe`: a runtime-loaded binding to the Oracle Call Interface functions that XStream Out
 //! needs. Nothing here links against Oracle, so the crate builds without an Oracle installation.
 
+mod checks;
 mod connection;
 mod loader;
 mod session;

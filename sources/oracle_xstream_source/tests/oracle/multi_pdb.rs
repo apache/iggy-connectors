@@ -74,8 +74,9 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
     second_source.close().await.expect("close");
 }
 
-/// The known limit until the connector accepts a list of PDBs: the connector binds to the PDB of the first change, and
-/// the first change of the other PDB stops it with the names of both. No change of the other PDB is delivered.
+/// The known limit until the connector accepts a list of PDBs: the connector binds to the source database of the
+/// outbound server, and the first change of the other PDB stops it with the names of both. No change of the other PDB
+/// is delivered, and the PDB that the server names may deliver nothing when the other one comes first.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator and a second PDB, see the README"]
@@ -107,21 +108,14 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         matches!(&stop, Error::SchemaMismatch(message) if message.contains(&first_pdb) && message.contains(&second_pdb)),
         "{stop:?}"
     );
-    let databases: std::collections::HashSet<_> = delivered
-        .iter()
-        .map(|message| {
-            let event: serde_json::Value =
-                serde_json::from_slice(&message.payload).expect("json payload");
-            event["source_database"]
-                .as_str()
-                .expect("source")
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(
-        databases.len(),
-        1,
-        "the changes of two PDBs were delivered: {databases:?}"
+    let delivered_from_other_pdb = delivered.iter().any(|message| {
+        let event: serde_json::Value =
+            serde_json::from_slice(&message.payload).expect("json payload");
+        event["source_database"] != first_pdb.as_str()
+    });
+    assert!(
+        !delivered_from_other_pdb,
+        "a change of the other PDB was delivered"
     );
     source.close().await.expect("close");
 }

@@ -249,9 +249,8 @@ impl RedisSource {
         let client = Client::open(self.config.connection_string.expose_secret())
             .map_err(|error| Error::InvalidConfigValue(format!("connection_string: {error}")))?;
 
-        // Longer than block_time, or a healthy XREAD with nothing new would time out.
         let connection_config = ConnectionManagerConfig::new()
-            .set_response_timeout(Some(self.settings.block_time + RESPONSE_TIMEOUT_MARGIN));
+            .set_response_timeout(Some(self.settings.response_timeout));
         ConnectionManager::new_with_config(client, connection_config)
             .await
             .map_err(|error| Error::Connection(format!("Failed to connect to Redis: {error}")))
@@ -379,6 +378,7 @@ struct Settings {
     source: String,
     stream_name: String,
     block_time: Duration,
+    response_timeout: Duration,
     batch_size: usize,
 }
 
@@ -388,6 +388,7 @@ impl Default for Settings {
             source: String::new(),
             stream_name: String::new(),
             block_time: DEFAULT_BLOCK_TIME,
+            response_timeout: DEFAULT_BLOCK_TIME + RESPONSE_TIMEOUT_MARGIN,
             batch_size: DEFAULT_BATCH_SIZE,
         }
     }
@@ -428,6 +429,14 @@ impl TryFrom<&RedisSourceConfig> for Settings {
             }
         };
 
+        // Longer than block_time, or a healthy XREAD with nothing new would time out.
+        let response_timeout =
+            block_time
+                .checked_add(RESPONSE_TIMEOUT_MARGIN)
+                .ok_or_else(|| {
+                    Error::InvalidConfigValue(format!("block_time: {block_time:?} is too large"))
+                })?;
+
         let batch_size = config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
         // XREAD COUNT 0 means no limit.
         if batch_size == 0 {
@@ -440,6 +449,7 @@ impl TryFrom<&RedisSourceConfig> for Settings {
             source,
             stream_name: config.stream_name.clone(),
             block_time,
+            response_timeout,
             batch_size,
         })
     }
@@ -780,6 +790,7 @@ mod tests {
         };
         let settings = Settings::try_from(&config).expect("config should be valid");
         assert_eq!(settings.block_time, Duration::from_millis(250));
+        assert_eq!(settings.response_timeout, Duration::from_millis(1250));
         assert_eq!(settings.batch_size, 7);
     }
 
@@ -902,6 +913,23 @@ mod tests {
         let config = RedisSourceConfig {
             connection_string: SecretString::from("redis://127.0.0.1:1"),
             stream_name: String::new(),
+            ..test_config()
+        };
+        let mut source = RedisSource::new(1, config, None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(source.open());
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+        assert!(source.connection.is_none());
+    }
+
+    // The largest block time humantime accepts. Adding the response timeout
+    // margin overflows Duration, which would panic in connect().
+    #[test]
+    fn given_block_time_too_large_for_response_timeout_when_opening_should_reject_config() {
+        let config = RedisSourceConfig {
+            connection_string: SecretString::from("redis://127.0.0.1:1"),
+            block_time: Some("18446744073709551615s".to_string()),
             ..test_config()
         };
         let mut source = RedisSource::new(1, config, None);

@@ -6599,7 +6599,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
- "zstd 0.14.4",
+ "zstd 0.14.5",
 ]
 
 [[package]]

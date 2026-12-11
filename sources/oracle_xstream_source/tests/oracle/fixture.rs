@@ -210,15 +210,17 @@ impl OracleFixture {
         }
     }
 
-    /// Creates the schema and records it as owned in one DBA script, then creates the tables. `CREATE USER` comes first,
-    /// so a name that already exists fails before anything is recorded and `Drop` never removes a user that this fixture
-    /// did not create. Creation and record share one session, so only the death of that session between the two
-    /// statements leaves an unrecorded schema, which `xstream_teardown.sql` does not find: drop it by hand.
+    /// Records the schema as owned and creates it in one PL/SQL block, then creates the tables. The block checks that the
+    /// name is free before it records anything, so a name that exists fails first and `Drop` never removes a user that
+    /// this fixture did not create. The record comes before `CREATE USER`, so a session that dies in between leaves a
+    /// row with no user, which cleanup skips because it looks for the user first, and never a user without a row. A
+    /// block can switch into a PDB once and not back, so the root registry is written before the switch.
     fn create_schema(&mut self, pdb: &str, tables: &[(&str, &str)]) {
         self.sql_root(&format!(
-            "ALTER SESSION SET CONTAINER = {pdb};\n{}ALTER SESSION SET CONTAINER = CDB$ROOT;\n{}",
-            self.create_user_sql(),
-            self.record_sql(SCHEMA_KIND, pdb)
+            "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE u.username = '{name}' AND p.pdb_name = '{pdb}';\n  IF found > 0 THEN\n    RAISE_APPLICATION_ERROR(-20010, 'user {name} already exists in {pdb}');\n  END IF;\n{record}  EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n  EXECUTE IMMEDIATE '{create_user}';\nEND;\n/\n",
+            name = self.name,
+            record = self.record_sql(SCHEMA_KIND, pdb),
+            create_user = self.create_user_statement()
         ));
         self.schema_pdbs.push(pdb.to_owned());
         self.sql_in(pdb, &self.create_tables_sql(tables));
@@ -238,9 +240,9 @@ impl OracleFixture {
         )
     }
 
-    fn create_user_sql(&self) -> String {
+    fn create_user_statement(&self) -> String {
         format!(
-            "CREATE USER {schema} IDENTIFIED BY \"{SCHEMA_PASSWORD}\" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users;\n",
+            "CREATE USER {schema} IDENTIFIED BY \"{SCHEMA_PASSWORD}\" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users",
             schema = self.name
         )
     }
@@ -266,10 +268,11 @@ impl OracleFixture {
         )
     }
 
-    /// Creates the server and records it in one script, for the same reason as `create_schema`.
+    /// Records the server as owned and creates it in one PL/SQL block, with the name checked first, for the same reasons
+    /// as `create_schema`.
     fn create_outbound_server(&mut self) {
         let script = format!(
-            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n{record}",
+            "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM dba_xstream_outbound WHERE server_name = '{name}';\n  IF found > 0 THEN\n    RAISE_APPLICATION_ERROR(-20011, 'outbound server {name} already exists');\n  END IF;\n{record}  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
             name = self.name,
             pdb = self.env.pdb,
             record = self.record_sql(SERVER_KIND, &self.env.pdb)

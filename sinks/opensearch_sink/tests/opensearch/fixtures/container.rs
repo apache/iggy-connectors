@@ -20,7 +20,7 @@ use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use reqwest_retry::RetryTransientMiddleware;
 use reqwest_retry::policies::ExponentialBackoff;
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -28,7 +28,7 @@ use testcontainers_modules::testcontainers::{
     ContainerAsync, GenericImage, ImageExt, ReuseDirective,
 };
 use tokio::time::sleep;
-use tracing::info;
+use tracing::{info, warn};
 
 const OPENSEARCH_IMAGE: &str = "opensearchproject/opensearch";
 // Pinned rather than a floating major tag: verified against this exact tag
@@ -45,6 +45,13 @@ const OPENSEARCH_HEALTH_ENDPOINT: &str = "/_cluster/health";
 // name, not image, so the name differs from the OpenSearch source fixture,
 // which runs another OpenSearch version.
 const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch-sink";
+// Indices from earlier runs older than this are leftovers. Under nextest a
+// live test's index is at most about 5 minutes old (terminate-after), so
+// the sweep cannot race it. Under plain `cargo test`, or with a test paused
+// in a debugger past this age, another run can delete a live index.
+const STALE_INDEX_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+// Every index the fixtures create starts with this, so the sweep never touches others.
+const STALE_INDEX_PATTERN: &str = "iggy_*";
 
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
 pub const DEFAULT_TEST_TOPIC: &str = "test_topic";
@@ -142,10 +149,100 @@ impl OpenSearchContainer {
         let base_url = format!("http://127.0.0.1:{mapped_port}");
         info!("OpenSearch container available at {base_url}");
 
-        Ok(Self {
+        let started = Self {
             container,
             base_url,
-        })
+        };
+        started.sweep_stale_indices().await;
+        Ok(started)
+    }
+
+    /// Deletes test indices left by earlier runs, so their shards do not pile
+    /// up in the reused container until index creation hits the cluster's
+    /// shard limit. Only indices older than [`STALE_INDEX_MAX_AGE`] go, which
+    /// keeps the sweep safe against tests running in other processes.
+    /// Best-effort: a failure is logged and never fails the fixture.
+    async fn sweep_stale_indices(&self) {
+        #[derive(Deserialize)]
+        struct CatIndexEntry {
+            index: String,
+            #[serde(rename = "creation.date")]
+            creation_date: Option<String>,
+        }
+
+        // Short timeout and no retries, so the sweep cannot stall setup.
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        else {
+            warn!("Skipping stale index sweep, failed to build HTTP client");
+            return;
+        };
+        let cat_url = format!(
+            "{}/_cat/indices/{STALE_INDEX_PATTERN}?format=json&h=index,creation.date",
+            self.base_url
+        );
+
+        let entries = match client.get(&cat_url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Vec<CatIndexEntry>>().await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        warn!("Skipping stale index sweep, unparsable _cat response: {error}");
+                        return;
+                    }
+                }
+            }
+            Ok(response) => {
+                warn!(
+                    "Skipping stale index sweep, _cat/indices returned {}",
+                    response.status()
+                );
+                return;
+            }
+            Err(error) => {
+                warn!("Skipping stale index sweep, _cat/indices failed: {error}");
+                return;
+            }
+        };
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis());
+        let max_age_ms = STALE_INDEX_MAX_AGE.as_millis();
+        let stale: Vec<String> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let created_ms = entry.creation_date.as_deref()?.parse::<u128>().ok()?;
+                (now_ms.saturating_sub(created_ms) > max_age_ms).then_some(entry.index)
+            })
+            .collect();
+
+        // Chunked so the URL stays well under length limits with many leftovers.
+        for chunk in stale.chunks(20) {
+            // Another run's sweep may delete some of these first, and one missing
+            // index would otherwise fail the whole request.
+            let delete_url = format!(
+                "{}/{}?ignore_unavailable=true",
+                self.base_url,
+                chunk.join(",")
+            );
+            match client.delete(&delete_url).send().await {
+                Ok(response) if response.status().is_success() => {
+                    info!("Deleted {} stale OpenSearch test indices", chunk.len());
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    warn!(
+                        "Failed to delete stale OpenSearch test indices: status={status}, body={body}"
+                    );
+                }
+                Err(error) => {
+                    warn!("Failed to delete stale OpenSearch test indices: {error}");
+                }
+            }
+        }
     }
 }
 

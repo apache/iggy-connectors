@@ -24,8 +24,12 @@
 -- Outbound servers that you made for real use are not touched, but the administrator cannot be dropped while they exist.
 -- Test objects from a version of the tests that did not record them are not removed. Drop them by hand.
 -- The script stops when a recorded object is younger than 6 hours (STALE_AFTER_SECONDS in tests/oracle/fixture.rs),
--- because a suite may still be running. If the run that made it is dead, delete its rows from IGGYT_OWNED and run the
--- script again. It also stops when a recorded schema is in a PDB that you did not name.
+-- because a suite may still be running. If the run that made it is dead, set created_at of its rows to 0 and run the
+-- script again: UPDATE <administrator>.IGGYT_OWNED SET created_at = 0 WHERE name = '<name>'. Do not delete the rows,
+-- because the script finds the servers and schemas only through them. The script drops only rows older than the cutoff
+-- that it takes once at the start, so a suite that starts during the run loses nothing, and the script then stops before
+-- it drops the administrator. It also stops when a recorded schema is in a PDB that you did not name.
+-- Do not start a suite while the script runs.
 -- The script stops at the first other error and drops no schema before every test server is gone. Fix the error and run
 -- it again.
 
@@ -39,6 +43,8 @@ SELECT NULL AS optional_pdb FROM dual WHERE 1 = 0;
 SET TERMOUT ON
 COLUMN second_pdb NEW_VALUE second_pdb NOPRINT
 SELECT NVL('&3', '&2') AS second_pdb FROM dual;
+COLUMN cutoff NEW_VALUE cutoff NOPRINT
+SELECT ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE '1970-01-01') * 86400) - 21600 AS cutoff FROM dual;
 
 DECLARE
   registry VARCHAR2(300) := DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.IGGYT_OWNED';
@@ -49,24 +55,24 @@ BEGIN
   IF found = 0 THEN
     RETURN;
   END IF;
-  EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || registry || ' WHERE created_at >= ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE ''1970-01-01'') * 86400) - 21600' INTO found;
+  EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || registry || ' WHERE created_at >= &cutoff' INTO found;
   IF found > 0 THEN
     RAISE_APPLICATION_ERROR(-20001, found || ' recorded test objects are younger than 6 hours, a suite may be running');
   END IF;
-  EXECUTE IMMEDIATE 'SELECT name FROM ' || registry || ' WHERE kind = ''SERVER''' BULK COLLECT INTO names;
+  EXECUTE IMMEDIATE 'SELECT name FROM ' || registry || ' WHERE kind = ''SERVER'' AND created_at < &cutoff' BULK COLLECT INTO names;
   FOR i IN 1 .. names.COUNT LOOP
     SELECT COUNT(*) INTO found FROM dba_xstream_outbound WHERE server_name = names(i);
     IF found > 0 THEN
       DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));
     END IF;
   END LOOP;
-  EXECUTE IMMEDIATE 'DELETE FROM ' || registry || ' WHERE kind = ''SERVER''';
+  EXECUTE IMMEDIATE 'DELETE FROM ' || registry || ' WHERE kind = ''SERVER'' AND created_at < &cutoff';
   COMMIT;
 END;
 /
 
-@@xstream_teardown_pdb.sql &admin_name &2
-@@xstream_teardown_pdb.sql &admin_name &second_pdb
+@@xstream_teardown_pdb.sql &admin_name &2 &cutoff
+@@xstream_teardown_pdb.sql &admin_name &second_pdb &cutoff
 
 DECLARE
   found NUMBER;
@@ -77,7 +83,7 @@ BEGIN
     EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.IGGYT_OWNED' INTO remaining;
   END IF;
   IF remaining > 0 THEN
-    RAISE_APPLICATION_ERROR(-20002, remaining || ' recorded test schemas are in a PDB that was not named, name it and run the script again');
+    RAISE_APPLICATION_ERROR(-20002, remaining || ' recorded test objects remain: a schema is in a PDB that was not named (name it and run the script again), or a suite started during the run (wait for it, then run the script again)');
   END IF;
 END;
 /

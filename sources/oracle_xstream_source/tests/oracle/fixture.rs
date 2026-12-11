@@ -210,23 +210,32 @@ impl OracleFixture {
         }
     }
 
-    /// Creates the schema, records it as owned, then creates the tables. The record comes between the two, so a failed
-    /// `CREATE TABLE` still gets the schema removed, and a failed `CREATE USER` leaves nothing to remove.
+    /// Creates the schema and records it as owned in one DBA script, then creates the tables. `CREATE USER` comes first,
+    /// so a name that already exists fails before anything is recorded and `Drop` never removes a user that this fixture
+    /// did not create. Creation and record share one session, so only the death of that session between the two
+    /// statements leaves an unrecorded schema, which `xstream_teardown.sql` does not find: drop it by hand.
     fn create_schema(&mut self, pdb: &str, tables: &[(&str, &str)]) {
-        self.sql_in(pdb, &self.create_user_sql());
+        self.sql_root(&format!(
+            "ALTER SESSION SET CONTAINER = {pdb};\n{}ALTER SESSION SET CONTAINER = CDB$ROOT;\n{}",
+            self.create_user_sql(),
+            self.record_sql(SCHEMA_KIND, pdb)
+        ));
         self.schema_pdbs.push(pdb.to_owned());
-        self.record(SCHEMA_KIND, pdb);
         self.sql_in(pdb, &self.create_tables_sql(tables));
     }
 
-    fn record(&self, kind: &str, pdb: &str) {
-        let script = format!(
-            "INSERT INTO {REGISTRY} (kind, name, pdb) VALUES ('{kind}', '{}', '{pdb}');\nCOMMIT;\n",
+    fn record_sql(&self, kind: &str, pdb: &str) -> String {
+        format!(
+            "INSERT INTO {}.{REGISTRY} (kind, name, pdb) VALUES ('{kind}', '{}', '{pdb}');\nCOMMIT;\n",
+            self.env.user, self.name
+        )
+    }
+
+    fn forget_sql(&self, kind: &str, pdb: &str) -> String {
+        format!(
+            "DELETE FROM {REGISTRY} WHERE kind = '{kind}' AND name = '{}' AND pdb = '{pdb}';\n",
             self.name
-        );
-        if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
-            panic!("cannot record {kind} {} as owned: {error}", self.name);
-        }
+        )
     }
 
     fn create_user_sql(&self) -> String {
@@ -257,18 +266,18 @@ impl OracleFixture {
         )
     }
 
+    /// Creates the server and records it in one script, for the same reason as `create_schema`.
     fn create_outbound_server(&mut self) {
         let script = format!(
-            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
+            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n{record}",
             name = self.name,
-            pdb = self.env.pdb
+            pdb = self.env.pdb,
+            record = self.record_sql(SERVER_KIND, &self.env.pdb)
         );
         if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
             panic!("cannot create the outbound server {}: {error}", self.name);
         }
         self.server_created = true;
-        let pdb = self.env.pdb.clone();
-        self.record(SERVER_KIND, &pdb);
     }
 
     /// Removes the servers and schemas that a dead run recorded and did not remove, for example because its process was
@@ -323,10 +332,15 @@ impl Drop for OracleFixture {
                 name = self.name
             ));
         }
-        let forget = format!(
-            "DELETE FROM {REGISTRY} WHERE name = '{}';\nCOMMIT;\n",
-            self.name
-        );
+        let mut forget: String = self
+            .schema_pdbs
+            .iter()
+            .map(|pdb| self.forget_sql(SCHEMA_KIND, pdb))
+            .collect();
+        if self.server_created {
+            forget.push_str(&self.forget_sql(SERVER_KIND, &self.env.pdb));
+        }
+        forget.push_str("COMMIT;\n");
         let result = self
             .env
             .sqlplus

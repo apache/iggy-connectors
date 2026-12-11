@@ -35,6 +35,10 @@ const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
+const ATTACH_CANCEL_AFTER: Duration = Duration::from_millis(100);
+const STATUS_ATTACHED: &str = "ATTACHED";
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 
 fn insert_rows(table: &str, rows: usize) -> String {
     format!(
@@ -409,4 +413,47 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
     assert_eq!(after["NV"], "héllo ☃ 日本");
     assert_eq!(after["NC"], "éè日   ");
     assert_eq!(after["V"], "naïve");
+}
+
+/// Cancelling `open` while the attach runs in the blocking task must not lose the session: the task still attaches, and
+/// `close` waits for it and detaches what it stored. Without that, the outbound server stays attached to a client that
+/// no longer exists, and the next start cannot attach.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+
+    let cancelled = tokio::time::timeout(ATTACH_CANCEL_AFTER, source.open()).await;
+    assert!(
+        cancelled.is_err(),
+        "the attach finished before the cancellation, so the test checks nothing"
+    );
+    wait_for_attached(&fixture, true);
+    source.close().await.expect("close");
+    wait_for_attached(&fixture, false);
+}
+
+fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
+    let deadline = Instant::now() + STATUS_DEADLINE;
+    loop {
+        let status = fixture.query_root(&format!(
+            "SELECT status FROM dba_xstream_outbound WHERE server_name = '{}';\n",
+            fixture.server()
+        ));
+        let attached = status.trim() == STATUS_ATTACHED;
+        if attached == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server status is {:?}, expected attached = {expected}",
+            status.trim()
+        );
+        std::thread::sleep(STATUS_POLL_INTERVAL);
+    }
 }

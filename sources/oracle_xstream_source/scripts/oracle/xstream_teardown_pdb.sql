@@ -18,7 +18,8 @@
 -- Helper of xstream_teardown.sql. Drops the test schemas that IGGYT_OWNED records for one PDB and deletes their rows.
 -- A PL/SQL block can switch the session into one PDB, and a second switch fails with ORA-01031, so each PDB has a block,
 -- and a plain statement returns to the root.
---   @xstream_teardown_pdb.sql <administrator> <pdb>
+--   @xstream_teardown_pdb.sql <administrator> <pdb> <cutoff>
+-- Only rows with created_at below the cutoff (seconds since the epoch) are dropped and deleted.
 
 WHENEVER SQLERROR EXIT FAILURE
 SET VERIFY OFF
@@ -31,9 +32,9 @@ BEGIN
   IF found = 0 THEN
     RETURN;
   END IF;
-  EXECUTE IMMEDIATE 'SELECT name FROM ' || registry || ' WHERE kind = ''SCHEMA'' AND pdb = :1' BULK COLLECT INTO names USING '&2';
+  EXECUTE IMMEDIATE 'SELECT name FROM ' || registry || ' WHERE kind = ''SCHEMA'' AND pdb = :1 AND created_at < &3' BULK COLLECT INTO names USING UPPER('&2');
   IF names.COUNT > 0 THEN
-    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = ' || DBMS_ASSERT.SIMPLE_SQL_NAME('&2');
+    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&2'));
     FOR i IN 1 .. names.COUNT LOOP
       SELECT COUNT(*) INTO found FROM dba_users WHERE username = names(i);
       IF found > 0 THEN
@@ -49,7 +50,7 @@ DECLARE
 BEGIN
   SELECT COUNT(*) INTO found FROM dba_tables WHERE owner = UPPER('&1') AND table_name = 'IGGYT_OWNED';
   IF found > 0 THEN
-    EXECUTE IMMEDIATE 'DELETE FROM ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&1')) || '.IGGYT_OWNED WHERE kind = ''SCHEMA'' AND pdb = :1' USING '&2';
+    EXECUTE IMMEDIATE 'DELETE FROM ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&1')) || '.IGGYT_OWNED WHERE kind = ''SCHEMA'' AND pdb = :1 AND created_at < &3' USING UPPER('&2');
     COMMIT;
   END IF;
 END;

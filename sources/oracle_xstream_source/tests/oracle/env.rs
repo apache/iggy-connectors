@@ -104,14 +104,14 @@ impl OracleEnv {
             sqlplus: Sqlplus::new(&setting(SQLPLUS)?).ok_or(SQLPLUS)?,
             admin_connect: std::env::var(ADMIN_CONNECT)
                 .unwrap_or_else(|_| DEFAULT_ADMIN_CONNECT.to_owned()),
-            pdb: setting(PDB)?,
+            pdb: setting(PDB)?.to_uppercase(),
             sqlplus_connect_string: std::env::var(SQLPLUS_CONNECT)
                 .unwrap_or_else(|_| connect_string.clone()),
             connect_string,
             user: setting(USER)?,
             password: setting(PASSWORD)?,
             library: setting(LIBRARY)?,
-            second_pdb: std::env::var(SECOND_PDB).ok(),
+            second_pdb: std::env::var(SECOND_PDB).ok().map(|pdb| pdb.to_uppercase()),
         })
     }
 }

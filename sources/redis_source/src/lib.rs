@@ -23,13 +23,14 @@ use iggy_connector_sdk::{
 };
 use redis::AsyncCommands;
 use redis::{
-    Client, ErrorKind, IntoConnectionInfo, ValueType,
+    Client, ErrorKind, IntoConnectionInfo, Value, ValueType,
     aio::{ConnectionManager, ConnectionManagerConfig},
     from_redis_value_ref,
     streams::{StreamId, StreamReadOptions, StreamReadReply},
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
@@ -320,7 +321,17 @@ impl RedisSource {
         let mut fields = HashMap::with_capacity(entry.map.len());
 
         for (field, value) in &entry.map {
-            let text: String = match from_redis_value_ref(value) {
+            let text = match value {
+                // Borrow the bytes Redis sent, so only the UTF-8 check runs.
+                Value::BulkString(bytes) => std::str::from_utf8(bytes)
+                    .map(Cow::Borrowed)
+                    .map_err(|error| error.to_string()),
+                // Integers and doubles have no stored text to borrow.
+                other => from_redis_value_ref::<String>(other)
+                    .map(Cow::Owned)
+                    .map_err(|error| error.to_string()),
+            };
+            let text = match text {
                 Ok(text) => text,
                 Err(error) => {
                     warn!(
@@ -503,7 +514,6 @@ impl From<EntryId> for u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::Value;
 
     // The source of test_config()'s connection string.
     const TEST_SOURCE: &str = "127.0.0.1:6379/0";
@@ -1052,5 +1062,25 @@ mod tests {
 
         let result = source.entry_to_message(&stream_header, &entry);
         assert!(matches!(result, Ok(None)));
+    }
+
+    // Only a BulkString is borrowed. Other value types are converted to text.
+    #[test]
+    fn given_integer_field_should_become_json_string() {
+        let source = RedisSource::new(1, test_config(), None);
+        let stream_header = HeaderValue::try_from("orders").expect("valid header value");
+        let mut entry = test_entry("1795271805964-0", &[("item", b"book")]);
+        entry.map.insert("qty".to_string(), Value::Int(42));
+
+        let message = source
+            .entry_to_message(&stream_header, &entry)
+            .expect("entry should convert")
+            .expect("entry should not be skipped");
+
+        let mut payload = message.payload.clone();
+        let fields: HashMap<String, String> =
+            simd_json::from_slice(&mut payload).expect("payload should be JSON");
+        assert_eq!(fields["item"], "book");
+        assert_eq!(fields["qty"], "42");
     }
 }

@@ -29,5 +29,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub use container::OpenSearchOps;
 pub use failure::OpenSearchFailureFixture;
 pub use sink::{
-    OpenSearchAtLeastOnceSinkFixture, OpenSearchIdFieldSinkFixture, OpenSearchSinkFixture,
+    OpenSearchAliasSinkFixture, OpenSearchAtLeastOnceSinkFixture, OpenSearchIdFieldSinkFixture,
+    OpenSearchSinkFixture,
 };

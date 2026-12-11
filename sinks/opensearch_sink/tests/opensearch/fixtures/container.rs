@@ -62,6 +62,12 @@ pub struct OpenSearchCountResponse {
     pub count: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct RolloverResponse {
+    rolled_over: bool,
+    new_index: String,
+}
+
 pub struct OpenSearchContainer {
     // Held so testcontainers' Drop runs on test exit; ReuseDirective::Always
     // makes that Drop leave the container running for the next test to attach.
@@ -366,6 +372,47 @@ pub trait OpenSearchOps: Sync {
                 });
             }
             Ok(())
+        }
+    }
+
+    /// Rolls `alias` over to a new write index and returns its name.
+    fn rollover(
+        &self,
+        alias: &str,
+    ) -> impl std::future::Future<Output = Result<String, TestBinaryError>> + Send {
+        async move {
+            let url = format!("{}/{}/_rollover", self.container().base_url, alias);
+
+            let response = self
+                .http_client()
+                .post(&url)
+                .send()
+                .await
+                .map_err(|error| TestBinaryError::InvalidState {
+                    message: format!("Failed to roll over OpenSearch alias: {error}"),
+                })?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(TestBinaryError::InvalidState {
+                    message: format!(
+                        "Failed to roll over OpenSearch alias: status={status}, body={body}"
+                    ),
+                });
+            }
+
+            let rollover = response.json::<RolloverResponse>().await.map_err(|error| {
+                TestBinaryError::InvalidState {
+                    message: format!("Failed to parse OpenSearch rollover response: {error}"),
+                }
+            })?;
+            if !rollover.rolled_over {
+                return Err(TestBinaryError::InvalidState {
+                    message: format!("OpenSearch did not roll over alias '{alias}'"),
+                });
+            }
+            Ok(rollover.new_index)
         }
     }
 }

@@ -23,7 +23,7 @@ use iggy_connector_sdk::{
 };
 use redis::AsyncCommands;
 use redis::{
-    Client, ErrorKind, ValueType,
+    Client, ErrorKind, IntoConnectionInfo, ValueType,
     aio::{ConnectionManager, ConnectionManagerConfig},
     from_redis_value_ref,
     streams::{StreamId, StreamReadOptions, StreamReadReply},
@@ -77,13 +77,18 @@ pub struct RedisSource {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    source: String,
     stream_name: String,
     last_id: String,
 }
 
 impl RedisSource {
     fn new(id: u32, config: RedisSourceConfig, state: Option<ConnectorState>) -> Self {
-        let last_id = Self::restore_last_id(id, &config.stream_name, state);
+        let last_id = match config.source() {
+            Ok(source) => Self::restore_last_id(id, &source, &config.stream_name, state),
+            // open() rejects the same URL, so this position is never read.
+            Err(_) => START_ID.to_string(),
+        };
 
         Self {
             id,
@@ -95,11 +100,24 @@ impl RedisSource {
         }
     }
 
-    fn restore_last_id(id: u32, stream_name: &str, state: Option<ConnectorState>) -> String {
+    fn restore_last_id(
+        id: u32,
+        source: &str,
+        stream_name: &str,
+        state: Option<ConnectorState>,
+    ) -> String {
         match state {
             None => START_ID.to_string(),
             Some(state) => match state.deserialize::<State>(CONNECTOR_NAME, id) {
                 None => START_ID.to_string(),
+                // The same stream name in another server or database is another stream.
+                Some(saved) if saved.source != source => {
+                    warn!(
+                        "{CONNECTOR_NAME} connector with ID: {id}. Saved state is for Redis {}, not {}, starting from 0",
+                        saved.source, source
+                    );
+                    START_ID.to_string()
+                }
                 Some(saved) if saved.stream_name != stream_name => {
                     warn!(
                         "{CONNECTOR_NAME} connector with ID: {id}. Saved state is for stream {}, not {}, starting from 0",
@@ -184,6 +202,7 @@ impl Source for RedisSource {
         }
 
         let pending_state = State {
+            source: self.settings.source.clone(),
             stream_name: self.settings.stream_name.clone(),
             last_id: last_entry.id.clone(),
         };
@@ -357,6 +376,7 @@ impl RedisSource {
 
 #[derive(Debug)]
 struct Settings {
+    source: String,
     stream_name: String,
     block_time: Duration,
     batch_size: usize,
@@ -365,6 +385,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            source: String::new(),
             stream_name: String::new(),
             block_time: DEFAULT_BLOCK_TIME,
             batch_size: DEFAULT_BATCH_SIZE,
@@ -390,6 +411,8 @@ impl TryFrom<&RedisSourceConfig> for Settings {
             )));
         }
 
+        let source = config.source()?;
+
         let block_time = match config.block_time.as_deref() {
             None => DEFAULT_BLOCK_TIME,
             Some(block_time_text) => {
@@ -414,10 +437,27 @@ impl TryFrom<&RedisSourceConfig> for Settings {
         }
 
         Ok(Self {
+            source,
             stream_name: config.stream_name.clone(),
             block_time,
             batch_size,
         })
+    }
+}
+
+impl RedisSourceConfig {
+    // Server and database without credentials, so the state file never holds a password.
+    fn source(&self) -> Result<String, Error> {
+        let connection_info = self
+            .connection_string
+            .expose_secret()
+            .into_connection_info()
+            .map_err(|error| Error::InvalidConfigValue(format!("connection_string: {error}")))?;
+        Ok(format!(
+            "{}/{}",
+            connection_info.addr(),
+            connection_info.redis_settings().db()
+        ))
     }
 }
 
@@ -454,6 +494,9 @@ impl From<EntryId> for u128 {
 mod tests {
     use super::*;
     use redis::Value;
+
+    // The source of test_config()'s connection string.
+    const TEST_SOURCE: &str = "127.0.0.1:6379/0";
 
     // The production config with nothing optional set. Tests change only the
     // field they are about.
@@ -495,6 +538,7 @@ mod tests {
     #[test]
     fn given_persisted_state_should_restore_last_id() {
         let state = State {
+            source: TEST_SOURCE.to_string(),
             stream_name: "orders".to_string(),
             last_id: "1795271805964-0".to_string(),
         };
@@ -535,11 +579,13 @@ mod tests {
     #[test]
     fn state_should_be_serializable_and_deserializable() {
         let original = State {
+            source: TEST_SOURCE.to_string(),
             stream_name: "orders".to_string(),
             last_id: "1795271805964-3".to_string(),
         };
         let bytes = rmp_serde::to_vec(&original).expect("Failed to serialize state");
         let restored: State = rmp_serde::from_slice(&bytes).expect("Failed to deserialize state");
+        assert_eq!(original.source, restored.source);
         assert_eq!(original.stream_name, restored.stream_name);
         assert_eq!(original.last_id, restored.last_id);
     }
@@ -549,12 +595,56 @@ mod tests {
     #[test]
     fn given_state_for_another_stream_should_start_fresh() {
         let state = State {
+            source: TEST_SOURCE.to_string(),
             stream_name: "payments".to_string(),
             last_id: "1795271805964-0".to_string(),
         };
         let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
-        let last_id = RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+        let last_id = RedisSource::restore_last_id(
+            1,
+            TEST_SOURCE,
+            "orders",
+            Some(ConnectorState(serialized)),
+        );
         assert_eq!(last_id, START_ID);
+    }
+
+    // Same stream name in another database: the saved ID would skip every
+    // entry at or below it there.
+    #[test]
+    fn given_state_for_another_database_should_start_fresh() {
+        let state = State {
+            source: TEST_SOURCE.to_string(),
+            stream_name: "orders".to_string(),
+            last_id: "1795271805964-0".to_string(),
+        };
+        let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
+        let config = RedisSourceConfig {
+            connection_string: SecretString::from("redis://127.0.0.1:6379/2"),
+            ..test_config()
+        };
+        let source = RedisSource::new(1, config, Some(ConnectorState(serialized)));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            assert_eq!(*source.last_id.lock().await, START_ID);
+        });
+    }
+
+    #[test]
+    fn given_connection_string_should_build_source_without_credentials() {
+        let cases = [
+            ("redis://127.0.0.1:6379", "127.0.0.1:6379/0"),
+            ("redis://user:secret-password@cache:6380/2", "cache:6380/2"),
+            ("rediss://cache:6380/2", "cache:6380/2"),
+        ];
+        for (connection_string, expected) in cases {
+            let config = RedisSourceConfig {
+                connection_string: SecretString::from(connection_string),
+                ..test_config()
+            };
+            assert_eq!(config.source().unwrap(), expected, "{connection_string}");
+        }
     }
 
     // An ID that XREAD rejects would make every poll fail.
@@ -562,12 +652,17 @@ mod tests {
     fn given_state_with_invalid_last_id_should_start_fresh() {
         for last_id in ["hello", "12-abc", "-1", ""] {
             let state = State {
+                source: TEST_SOURCE.to_string(),
                 stream_name: "orders".to_string(),
                 last_id: last_id.to_string(),
             };
             let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
-            let restored =
-                RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+            let restored = RedisSource::restore_last_id(
+                1,
+                TEST_SOURCE,
+                "orders",
+                Some(ConnectorState(serialized)),
+            );
             assert_eq!(restored, START_ID, "last_id {last_id:?}");
         }
     }
@@ -577,11 +672,17 @@ mod tests {
     #[test]
     fn given_state_with_milliseconds_only_should_restore_it() {
         let state = State {
+            source: TEST_SOURCE.to_string(),
             stream_name: "orders".to_string(),
             last_id: "1795271805964".to_string(),
         };
         let serialized = rmp_serde::to_vec(&state).expect("Failed to serialize state");
-        let last_id = RedisSource::restore_last_id(1, "orders", Some(ConnectorState(serialized)));
+        let last_id = RedisSource::restore_last_id(
+            1,
+            TEST_SOURCE,
+            "orders",
+            Some(ConnectorState(serialized)),
+        );
         assert_eq!(last_id, "1795271805964");
     }
 
@@ -590,6 +691,7 @@ mod tests {
     #[test]
     fn given_state_in_poll_format_should_restore_last_id() {
         let state = State {
+            source: TEST_SOURCE.to_string(),
             stream_name: "orders".to_string(),
             last_id: "1795271805964-0".to_string(),
         };

@@ -10,9 +10,10 @@ entry Iggy accepted and resumes after it on restart.
   stream costs one request per `block_time`.
 - **At-least-once delivery**: the position moves only after the batch reaches
   Iggy and its checkpoint is saved. A failed batch is read again.
-- **Restart recovery**: the checkpoint holds the stream name and the last
-  entry ID. State for another stream, or an ID `XREAD` would reject, starts
-  from the oldest entry with a warning.
+- **Restart recovery**: the checkpoint holds the Redis server and database
+  (host, port and database number, without credentials), the stream name and
+  the last entry ID. State for another server, database or stream, or an ID
+  `XREAD` would reject, starts from the oldest entry with a warning.
 - **Traceable messages**: the message ID is built from the Redis entry ID,
   and every message carries the `redis.stream` and `redis.entry_id` headers,
   so consumers can drop duplicates.

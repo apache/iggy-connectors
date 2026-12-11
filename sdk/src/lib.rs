@@ -41,6 +41,7 @@ pub mod convert;
 pub mod decoders;
 pub mod encoders;
 pub mod headers;
+pub mod json;
 pub mod log;
 pub mod retry;
 pub mod sink;
@@ -109,6 +110,8 @@ impl ConnectorState {
 #[async_trait]
 pub trait Source: Send + Sync {
     /// Invoked when the source is initialized, allowing it to perform any necessary setup.
+    /// The SDK logs a returned error with the connector ID, so the source does not need
+    /// to log it before returning it.
     async fn open(&mut self) -> Result<(), Error>;
 
     /// Controls whether repeated NACKs stop this source.
@@ -144,6 +147,8 @@ pub trait Source: Send + Sync {
 #[async_trait]
 pub trait Sink: Send + Sync {
     /// Invoked when the sink is initialized, allowing it to perform any necessary setup.
+    /// The SDK logs a returned error with the connector ID, so the sink does not need
+    /// to log it before returning it.
     async fn open(&mut self) -> Result<(), Error>;
 
     /// Invoked for each run of messages polled from the configured stream(s) and topic(s).
@@ -159,6 +164,10 @@ pub trait Sink: Send + Sync {
         messages_metadata: MessagesMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error>;
+
+    fn requires_at_least_once(&self) -> bool {
+        false
+    }
 
     /// Called once after [`Sink::open`] when the sink is configured for at-least-once delivery.
     ///
@@ -242,7 +251,7 @@ impl Payload {
     pub fn try_from_schema(schema: Schema, mut value: Vec<u8>) -> Result<Self, Error> {
         match schema {
             Schema::Json => Ok(Payload::Json(
-                simd_json::to_owned_value(&mut value).map_err(|_| Error::InvalidJsonPayload)?,
+                crate::json::to_owned_value(&mut value).map_err(|_| Error::InvalidJsonPayload)?,
             )),
             Schema::Raw => Ok(Payload::Raw(value)),
             Schema::Text => Ok(Payload::Text(
@@ -272,7 +281,7 @@ impl Payload {
             Payload::Json(value) => Some(Cow::Borrowed(value)),
             Payload::Proto(text) => {
                 let mut bytes = text.as_bytes().to_vec();
-                simd_json::to_owned_value(&mut bytes).ok().map(Cow::Owned)
+                crate::json::to_owned_value(&mut bytes).ok().map(Cow::Owned)
             }
             _ => None,
         }
@@ -383,15 +392,8 @@ impl Schema {
     /// protobuf wire bytes and is read as a `prost_types::Any`. Use
     /// `Payload::try_from_schema` to invert a tag that came from
     /// `Payload::schema` instead.
-    pub fn try_into_payload(self, mut value: Vec<u8>) -> Result<Payload, Error> {
+    pub fn try_into_payload(self, value: Vec<u8>) -> Result<Payload, Error> {
         match self {
-            Schema::Json => Ok(Payload::Json(
-                simd_json::to_owned_value(&mut value).map_err(|_| Error::InvalidJsonPayload)?,
-            )),
-            Schema::Raw => Ok(Payload::Raw(value)),
-            Schema::Text => Ok(Payload::Text(
-                String::from_utf8(value).map_err(|_| Error::InvalidTextPayload)?,
-            )),
             Schema::Proto => match prost_types::Any::decode(value.as_slice()) {
                 Ok(any) => {
                     let json_value = simd_json::json!({
@@ -402,8 +404,7 @@ impl Schema {
                 }
                 Err(_) => Ok(Payload::Raw(value)),
             },
-            Schema::FlatBuffer => Ok(Payload::FlatBuffer(value)),
-            Schema::Avro => Ok(Payload::Avro(value)),
+            schema => Payload::try_from_schema(schema, value),
         }
     }
 

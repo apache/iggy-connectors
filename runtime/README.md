@@ -143,9 +143,11 @@ At least once, the runtime behaves as follows:
 
 The guarantee needs a plugin that supports it, and a sink configured for it
 with a plugin that does not refuses to start. Of the bundled sinks, `http`,
-`iceberg` and `opensearch` support it. It covers only messages the server
-still holds: use topic `durability = "persisted"` and a retention longer than
-the longest expected sink outage.
+`iceberg` and `opensearch` support it, and `postgres` supports it with
+`write_mode` set to `ignore`, `upsert` or `cdc`. The `cdc` mode requires it.
+It covers only messages the server still holds: use topic
+`durability = "persisted"` and a retention longer than the longest expected
+sink outage.
 
 An older runtime ignores the `[delivery]` table, so after a rollback the server
 stores the offset of each sink poll when it answers it again, and the sink

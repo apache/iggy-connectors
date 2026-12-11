@@ -9,7 +9,8 @@ entry Iggy accepted and resumes after it on restart.
 - **Blocking reads**: `XREAD COUNT batch_size BLOCK block_time`, so an idle
   stream costs one request per `block_time`.
 - **At-least-once delivery**: the position moves only after the batch reaches
-  Iggy and its checkpoint is saved. A failed batch is read again.
+  Iggy and its checkpoint is saved. A failed batch is sent again
+  from memory.
 - **Restart recovery**: the checkpoint holds the Redis server and database
   (host, port and database number, without credentials), the stream name and
   the last entry ID. State for another server, database or stream, or an ID
@@ -91,7 +92,8 @@ every read until that entry is removed from Redis.
 - One stream per connector instance, no consumer groups (`XREADGROUP`).
 - A first run reads the stream from its oldest entry.
 - Entries trimmed (`MAXLEN`, `XTRIM`) while the connector is stopped are not
-  read, and the gap is not reported.
+  read, and the gap is not reported. The same holds after the SDK stops the
+  connector on repeated `Nack` results, which drops the batch held in memory.
 
 The [Redis source page](https://iggy.apache.org/docs/connectors/sources/redis/)
 covers polling, delivery and state in detail.

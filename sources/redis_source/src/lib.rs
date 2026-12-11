@@ -70,10 +70,17 @@ pub struct RedisSource {
     config: RedisSourceConfig,
     connection: Option<ConnectionManager>,
     last_id: Mutex<String>,
-    // Moved into last_id only on Ack, which the runtime sends after the batch
-    // and its state are saved.
-    pending_last_id: Mutex<Option<String>>,
+    // Kept until Ack, which the runtime sends after the batch and its state are
+    // saved. A Nack sends it again, because Redis may have trimmed its entries.
+    pending_batch: Mutex<Option<PendingBatch>>,
     settings: Settings,
+}
+
+#[derive(Debug)]
+struct PendingBatch {
+    stream_key: String,
+    entries: Vec<StreamId>,
+    last_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,7 +103,7 @@ impl RedisSource {
             config,
             connection: None,
             last_id: Mutex::new(last_id),
-            pending_last_id: Mutex::new(None),
+            pending_batch: Mutex::new(None),
             settings: Settings::default(),
         }
     }
@@ -165,11 +172,9 @@ impl Source for RedisSource {
     }
 
     async fn poll(&self) -> Result<ProducedMessages, Error> {
-        let mut batch = ProducedMessages {
-            schema: Schema::Json,
-            messages: vec![],
-            state: None,
-        };
+        if let Some(pending) = self.pending_batch.lock().await.as_ref() {
+            return self.build_batch(pending);
+        }
 
         let last_id = self.last_id.lock().await.clone();
 
@@ -182,50 +187,29 @@ impl Source for RedisSource {
                 return Err(error);
             }
         };
-        let Some(stream) = reply.keys.first() else {
-            return Ok(batch);
+        let Some(stream) = reply.keys.into_iter().next() else {
+            return Ok(Self::empty_batch());
         };
         let Some(last_entry) = stream.ids.last() else {
-            return Ok(batch);
+            return Ok(Self::empty_batch());
         };
 
-        let stream_header = HeaderValue::try_from(stream.key.as_str()).map_err(|error| {
-            Error::Serialization(format!(
-                "{STREAM_HEADER} header for stream {}: {error}",
-                stream.key
-            ))
-        })?;
-
-        batch.messages.reserve(stream.ids.len());
-        for entry in &stream.ids {
-            if let Some(message) = self.entry_to_message(&stream_header, entry)? {
-                batch.messages.push(message);
-            }
-        }
-
-        let pending_state = State {
-            source: self.settings.source.clone(),
-            stream_name: self.settings.stream_name.clone(),
+        let pending = PendingBatch {
             last_id: last_entry.id.clone(),
+            stream_key: stream.key,
+            entries: stream.ids,
         };
-
-        let pending_state = ConnectorState::serialize(&pending_state, CONNECTOR_NAME, self.id)
-            .ok_or_else(|| {
-                Error::Serialization("Failed to serialize Redis source state".to_string())
-            })?;
-
-        batch.state = Some(pending_state);
-        *self.pending_last_id.lock().await = Some(last_entry.id.clone());
+        let batch = self.build_batch(&pending)?;
+        *self.pending_batch.lock().await = Some(pending);
 
         Ok(batch)
     }
 
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
-        let pending_last_id = self.pending_last_id.lock().await.take();
         if result == SourceBatchResult::Ack
-            && let Some(pending_last_id) = pending_last_id
+            && let Some(pending) = self.pending_batch.lock().await.take()
         {
-            *self.last_id.lock().await = pending_last_id;
+            *self.last_id.lock().await = pending.last_id;
         }
         Ok(())
     }
@@ -341,6 +325,45 @@ impl RedisSource {
                 })
         };
         Ok(parse(last_id)? > parse(last_generated_id)?)
+    }
+
+    fn empty_batch() -> ProducedMessages {
+        ProducedMessages {
+            schema: Schema::Json,
+            messages: vec![],
+            state: None,
+        }
+    }
+
+    fn build_batch(&self, pending: &PendingBatch) -> Result<ProducedMessages, Error> {
+        let stream_header =
+            HeaderValue::try_from(pending.stream_key.as_str()).map_err(|error| {
+                Error::Serialization(format!(
+                    "{STREAM_HEADER} header for stream {}: {error}",
+                    pending.stream_key
+                ))
+            })?;
+
+        let mut batch = Self::empty_batch();
+        batch.messages.reserve(pending.entries.len());
+        for entry in &pending.entries {
+            if let Some(message) = self.entry_to_message(&stream_header, entry)? {
+                batch.messages.push(message);
+            }
+        }
+
+        let state = State {
+            source: self.settings.source.clone(),
+            stream_name: self.settings.stream_name.clone(),
+            last_id: pending.last_id.clone(),
+        };
+        batch.state = Some(
+            ConnectorState::serialize(&state, CONNECTOR_NAME, self.id).ok_or_else(|| {
+                Error::Serialization("Failed to serialize Redis source state".to_string())
+            })?,
+        );
+
+        Ok(batch)
     }
 
     async fn read_entries(&self, last_id: &str) -> Result<StreamReadReply, Error> {
@@ -635,7 +658,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             assert_eq!(*source.last_id.lock().await, START_ID);
-            assert!(source.pending_last_id.lock().await.is_none());
+            assert!(source.pending_batch.lock().await.is_none());
         });
     }
 
@@ -779,11 +802,23 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             assert_eq!(*source.last_id.lock().await, "1795271805964-0");
-            assert!(source.pending_last_id.lock().await.is_none());
+            assert!(source.pending_batch.lock().await.is_none());
         });
     }
 
-    // on_batch_result: the pending ID becomes `last_id` only on Ack.
+    // on_batch_result: the pending batch moves `last_id` only on Ack.
+
+    fn pending_batch(entries: &[(&str, &str)]) -> PendingBatch {
+        let entries: Vec<StreamId> = entries
+            .iter()
+            .map(|(id, item)| test_entry(id, &[("item", item.as_bytes())]))
+            .collect();
+        PendingBatch {
+            stream_key: "orders".to_string(),
+            last_id: entries.last().expect("batch has entries").id.clone(),
+            entries,
+        }
+    }
 
     #[test]
     fn given_ack_should_commit_pending_last_id() {
@@ -791,33 +826,87 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            *source.pending_last_id.lock().await = Some("1795271805964-0".to_string());
+            *source.pending_batch.lock().await = Some(pending_batch(&[
+                ("1795271805963-0", "first"),
+                ("1795271805964-0", "second"),
+            ]));
             source
                 .on_batch_result(SourceBatchResult::Ack)
                 .await
                 .expect("on_batch_result should succeed");
 
             assert_eq!(*source.last_id.lock().await, "1795271805964-0");
-            assert!(source.pending_last_id.lock().await.is_none());
+            assert!(source.pending_batch.lock().await.is_none());
         });
     }
 
-    // A Nack means the batch did not reach Iggy, so the next poll() must read
-    // the same entries again from the unchanged `last_id`.
+    // A Nack means the batch did not reach Iggy. Redis may trim its entries
+    // before the next poll(), so the batch is sent again from memory.
     #[test]
-    fn given_nack_should_keep_last_id_and_drop_pending() {
+    fn given_nack_should_keep_last_id_and_pending_batch() {
         let source = RedisSource::new(1, test_config(), None);
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            *source.pending_last_id.lock().await = Some("1795271805964-0".to_string());
+            *source.pending_batch.lock().await =
+                Some(pending_batch(&[("1795271805964-0", "first")]));
             source
                 .on_batch_result(SourceBatchResult::Nack)
                 .await
                 .expect("on_batch_result should succeed");
 
             assert_eq!(*source.last_id.lock().await, START_ID);
-            assert!(source.pending_last_id.lock().await.is_none());
+            assert!(source.pending_batch.lock().await.is_some());
+        });
+    }
+
+    // The source has no Redis connection here, so a poll() that reads Redis fails.
+    #[test]
+    fn given_nack_when_polling_again_should_resend_the_same_batch() {
+        let source = RedisSource::new(1, test_config(), None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            *source.pending_batch.lock().await = Some(pending_batch(&[
+                ("1795271805963-0", "first"),
+                ("1795271805964-0", "second"),
+            ]));
+
+            let first = source.poll().await.expect("poll should succeed");
+            source
+                .on_batch_result(SourceBatchResult::Nack)
+                .await
+                .expect("on_batch_result should succeed");
+            let second = source.poll().await.expect("poll should succeed");
+
+            let ids = |batch: &ProducedMessages| -> Vec<Option<u128>> {
+                batch.messages.iter().map(|message| message.id).collect()
+            };
+            assert_eq!(ids(&first).len(), 2);
+            assert_eq!(ids(&first), ids(&second));
+            assert_eq!(
+                first.state.expect("batch has state").0,
+                second.state.expect("batch has state").0
+            );
+        });
+    }
+
+    #[test]
+    fn given_ack_when_polling_again_should_read_redis_not_the_old_batch() {
+        let mut source = RedisSource::new(1, test_config(), None);
+        source.settings.block_time = Duration::ZERO;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            *source.pending_batch.lock().await =
+                Some(pending_batch(&[("1795271805964-0", "first")]));
+            source.poll().await.expect("poll should succeed");
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("on_batch_result should succeed");
+
+            assert!(source.poll().await.is_err());
         });
     }
 

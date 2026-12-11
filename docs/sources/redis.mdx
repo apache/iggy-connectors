@@ -94,7 +94,7 @@ An entry with a field value that is not valid UTF-8 cannot become JSON. The conn
 
 ## Delivery and state
 
-The source is at-least-once. Each batch with entries carries a MessagePack checkpoint with the Redis server and database, the stream name and the ID of its last entry. The runtime saves it only after the batch reaches Iggy, then reports `Ack`, and the connector moves past the batch. On `Nack`, the connector keeps its position and reads the same entries again. A skipped entry still moves the position. Empty polls save nothing.
+The source is at-least-once. Each batch with entries carries a MessagePack checkpoint with the Redis server and database, the stream name and the ID of its last entry. The runtime saves it only after the batch reaches Iggy, then reports `Ack`, and the connector moves past the batch. On `Nack`, the connector keeps its position and sends the same batch again from memory, so entries that Redis trimmed in the meantime are not lost. A skipped entry still moves the position. Empty polls save nothing.
 
 With the default file state backend, the checkpoint is `source_redis.state` under the runtime's `[state]` path. On restart, the connector resumes after the saved ID. Without a state file, or with an empty one, it starts from `0`. It also starts from `0`, with a warning, when the state is not valid MessagePack, belongs to another server, database or `stream_name`, or holds an ID that `XREAD` would reject. The server and database are the host, port and database number from `connection_string`, without the user name or password. A stream with the same name in another database is a different stream, so its saved ID would skip entries there. Changing the host, port or database in `connection_string` therefore reads the stream again from the start, even when the new address reaches the same data. To reread the stream from the start, stop the runtime and delete the state file.
 
@@ -104,7 +104,7 @@ A state file that exists but cannot be read, for example because of its permissi
 
 Duplicates are possible. If Iggy accepts a batch but saving its checkpoint fails, the batch is read and sent again. A re-read entry keeps its message ID and its `redis.entry_id` header, so consumers can drop the duplicate. Iggy itself does not remove it. A sink that stores the message ID as a primary key, such as the PostgreSQL sink, sees the duplicate as a key conflict.
 
-Entries trimmed from the stream (`MAXLEN`, `XTRIM`) while the connector is stopped are not read, and nothing reports the gap. After five consecutive `Nack` results, the SDK stops the connector. The entries stay in Redis, so a restart reads them again.
+Entries trimmed from the stream (`MAXLEN`, `XTRIM`) while the connector is stopped are not read, and nothing reports the gap. After five consecutive `Nack` results, the SDK stops the connector and the batch held in memory is lost. A restart reads the entries from Redis again, so any that were trimmed in the meantime are not delivered.
 
 ## Limitations
 

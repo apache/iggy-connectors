@@ -1,0 +1,148 @@
+---
+title: MySQL Source
+description: "Stream rows from MySQL into Iggy topics by incremental table polling with a tracking-column cursor."
+---
+
+The MySQL source connector fetches rows from MySQL tables and streams them to Iggy topics. It polls each table incrementally with a tracking column, and can extract a single column as the message payload.
+
+Only polling is available. Polling captures inserts, not updates or deletes. The source README covers the tracking-column contract, custom query checks and the full type mapping. [MySQL source README](https://github.com/apache/iggy-connectors/tree/master/sources/mysql_source).
+
+## Features
+
+- **Table Polling**: Incrementally fetch rows using a unique, increasing tracking column
+- **Payload Column Extraction**: Emit a single BLOB, TEXT or JSON column directly as the message payload
+- **Custom Queries**: Use custom SQL with parameter substitution instead of the built-in query
+- **Delete / Mark Processed**: Optionally delete rows or flag them in a boolean column after delivery
+- **Offset Tracking**: Per-table offsets are persisted as connector state and survive restarts
+- **Deterministic Message IDs**: A replayed row carries the same message ID, so downstream can drop duplicates
+- **Automatic Retries**: Transient database errors are retried with a linear backoff
+
+## Configuration
+
+Use the broker credentials and main runtime configuration from the [source guide](/docs/connectors/sources/source#configuration). Build the plugin from the root of the connectors repository.
+
+```bash
+cargo build --release -p iggy_connector_mysql_source
+```
+
+The example uses an existing MySQL database named `shop`, with an `iggy` user and password. Run this SQL in that database:
+
+```sql
+CREATE TABLE orders (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    customer TEXT NOT NULL,
+    amount DECIMAL(10, 2) NOT NULL
+);
+INSERT INTO orders (customer, amount) VALUES ('John Doe', 42.50);
+```
+
+Save this entry in the runtime's connector directory and start the runtime from the checkout root:
+
+```toml
+type = "source"
+key = "mysql"
+enabled = true
+version = 0
+name = "MySQL source"
+path = "target/release/libiggy_connector_mysql_source"
+plugin_config_format = "toml"
+
+[[streams]]
+stream = "database_changes"
+topic = "orders"
+schema = "json"
+batch_length = 100
+
+[plugin_config]
+connection_string = "mysql://iggy:iggy@localhost:3306/shop"
+tables = ["orders"]
+poll_interval = "5s"
+batch_size = 1000
+tracking_column = "id"
+```
+
+Create the destination before starting the runtime:
+
+```bash
+./target/release/iggy --username iggy --password iggy stream create database_changes
+./target/release/iggy --username iggy --password iggy topic create database_changes orders 1 none 1d --durability persisted
+```
+
+After a polling cycle, read the produced records:
+
+```bash
+./target/release/iggy --username iggy --password iggy message poll --offset 0 database_changes orders 0
+```
+
+### Plugin config options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`) |
+| `tables` | array | required | Tables to poll, one after another each cycle. An empty list polls none |
+| `tracking_column` | string | required | Column used by the strict `>` polling cursor. Must be unique and increase in MySQL's sort order for its type |
+| `poll_interval` | string | `10s` | Delay between polling cycles |
+| `batch_size` | u32 | `1000` | Rows per table per poll. Must be greater than 0, greater than 1 when `custom_query` uses `$offset`, and at most 65535 with `delete_after_read` or `processed_column` |
+| `initial_offset` | string | none | Exclusive starting value when a table has no saved offset |
+| `max_connections` | u32 | `10` | Max database connections |
+| `snake_case_columns` | bool | `false` | Convert column names to snake_case. Two columns that map to one name disable the table |
+| `include_metadata` | bool | `true` | Wrap each row in the metadata envelope. `false` emits the bare column map |
+| `payload_column` | string | none | Column to extract directly as the message payload |
+| `payload_format` | string | none | `bytea` (or `raw`), `text`, or `json_direct` (or `jsonb`). Required when `payload_column` is set |
+| `delete_after_read` | bool | `false` | Delete delivered rows. Takes precedence over marking |
+| `processed_column` | string | none | Boolean column set on delivered rows. The built-in query also filters on it |
+| `primary_key_column` | string | `tracking_column` | Key for delete and mark. Must back a single-column `PRIMARY KEY` or `UNIQUE` index |
+| `custom_query` | string | none | Custom SQL with parameter substitution |
+| `verbose_logging` | bool | `false` | Log at info level instead of debug |
+| `max_retries` | u32 | `3` | Retries after the first attempt for transient errors, so `3` makes 4 attempts |
+| `retry_delay` | string | `1s` | Linear delay: this duration times the failed attempt number |
+
+## Polling and Delivery
+
+The built-in query selects rows with `tracking_column > last_offset`, orders that column ascending and applies `batch_size` to each table. The next offset is the tracking value of the last row. An `AUTO_INCREMENT` primary key is the canonical tracking column.
+
+The connector checks the tracking column at startup and refuses types that cannot carry a cursor: `JSON`, the `TINYINT` family, `BINARY`, `VARBINARY` and `BLOB` types, `ENUM`, `SET` and `TIME`. It warns for `CHAR`, `VARCHAR` and `TEXT` columns, because MySQL orders text by collation, so `'17'` sorts below `'9'`. Use zero-padded values, ULIDs or another scheme whose text order is its generation order.
+
+Rows are only read in order when tracking values become visible in the order they are assigned. With concurrent writers, an `AUTO_INCREMENT` id can commit after a higher id has moved the cursor, and that row is never read. Use a single writer or writers that serialize insert and commit.
+
+A `custom_query` can use the placeholders `$table`, `$offset`, `$limit`, `$now` (RFC3339 UTC) and `$now_unix` (seconds). It must be a read. With `$offset` it needs an `ORDER BY`, and without `$offset` it needs `delete_after_read` or `processed_column`. With more than one table it must contain `$table`. Include `LIMIT $limit`: without it the source still stops reading at `batch_size` rows, but MySQL computes the whole result. The query must project `tracking_column` under that exact name, and only once: a join such as `SELECT o.*, c.id` returns two `id` columns, so alias all but one. The same applies to `primary_key_column` and `payload_column`. The connector does not parse the query, so it checks the order on the rows instead. For a text tracking column it checks only under a collation whose order it can reproduce, such as `utf8mb4_0900_ai_ci`, `utf8mb4_general_ci` or a `_bin` collation. Under a locale collation, or for an aliased text column, the order is not checked. A batch that arrives out of order, a bound column projected twice, or two columns published under one name all publish nothing and disable that table until restart, while the other tables keep running.
+
+The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once, and each message ID is a UUID v5 derived from the table name, the row's key and its tracking value, so a replay carries the same IDs as the original. A new row that reuses a delivered key, for example through `REPLACE INTO`, has a new tracking value and so a new ID.
+
+`delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart.
+
+The file state backend stores `source_mysql.state` under the runtime's state path. A row that cannot be decoded fails that table's poll without advancing its offset, so the table stalls instead of losing the row. The error names the table, the column and the key, so the row can be fixed.
+
+## Output Format
+
+By default (no `payload_column`), each row is wrapped in a JSON envelope:
+
+```json
+{
+  "table_name": "orders",
+  "operation_type": "SELECT",
+  "timestamp": "2024-01-15T10:30:00Z",
+  "data": {
+    "id": 1,
+    "customer": "John Doe",
+    "amount": "42.50"
+  },
+  "old_data": null
+}
+```
+
+The stream config should use `schema = "json"`. With `include_metadata = false` the source emits the `data` object alone. Flat-schema sinks such as Iceberg can also use the `unwrap_envelope` transform to extract the `data` field. See the [transforms documentation](/docs/connectors/transforms).
+
+`DECIMAL` values arrive as JSON strings with the exact value. `BINARY`, `VARBINARY` and `BLOB` values arrive as base64 strings. `TIMESTAMP` values carry a ` UTC` suffix, and `DATETIME` values do not.
+
+### Payload Column Extraction
+
+A `payload_column` bypasses the envelope. The built-in query then reads only the payload, the tracking column and the primary key column, and a table that lacks one of them is refused. The `payload_format` decides how it is read:
+
+| Format | Column type | Stream schema |
+| ------ | ----------- | ------------- |
+| `bytea` / `raw` | `BLOB`, `BINARY`, `VARBINARY` | `raw` |
+| `text` | `TEXT`, `VARCHAR` | `text` |
+| `json_direct` / `jsonb` | `JSON` | `json` |
+
+The column must be in every result set. If it is missing, the source fails that table each cycle and logs the table and column instead of publishing whole-row JSON that would contradict the stream schema. The rows stay in MySQL until the configuration is corrected.

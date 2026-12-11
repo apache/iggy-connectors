@@ -12,12 +12,15 @@
     "meilisearch",
     "mongodb",
     "postgres",
+    "questdb",
     "quickwit",
     "s3",
+    "sqlite",
     "stdout",
     "surrealdb",
     "bigquery",
     "rabbitmq",
-    "redshift"
+    "redshift",
+    "scopedb"
   ]
 }

@@ -183,6 +183,71 @@ async fn wrong_key_type_source_fails_initialization(
     assert_no_more_messages(harness, "redis_wrong_type_consumer").await;
 }
 
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/redis/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn recreated_stream_with_lower_ids_source_refuses_to_start(
+    harness: &mut TestHarness,
+    fixture: RedisSourceFixture,
+) {
+    wait_for_source_status(harness, "running").await;
+    fixture
+        .add_entry_with_id("2000-0", &[("item", b"old")])
+        .await
+        .expect("XADD should succeed");
+    let before = poll_messages(harness, "redis_recreated_consumer", 1).await;
+    assert_eq!(before.len(), 1);
+
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("Failed to stop connectors");
+    fixture.delete_stream().await.expect("DEL should succeed");
+    fixture
+        .add_entry_with_id("5-0", &[("item", b"new")])
+        .await
+        .expect("XADD should succeed");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("Failed to restart connectors");
+
+    wait_for_source_status(harness, "error").await;
+    assert_no_more_messages(harness, "redis_recreated_consumer").await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/redis/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn deleted_stream_source_refuses_to_start(
+    harness: &mut TestHarness,
+    fixture: RedisSourceFixture,
+) {
+    wait_for_source_status(harness, "running").await;
+    fixture
+        .add_entry(&[("item", b"old")])
+        .await
+        .expect("XADD should succeed");
+    let before = poll_messages(harness, "redis_deleted_consumer", 1).await;
+    assert_eq!(before.len(), 1);
+
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("Failed to stop connectors");
+    fixture.delete_stream().await.expect("DEL should succeed");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("Failed to restart connectors");
+
+    wait_for_source_status(harness, "error").await;
+}
+
 // Polls until `count` messages have arrived, committing as it reads.
 async fn poll_messages(harness: &TestHarness, consumer: &str, count: usize) -> Vec<IggyMessage> {
     let client = harness.root_client().await.unwrap();

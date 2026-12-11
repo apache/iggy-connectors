@@ -110,6 +110,26 @@ impl RedisSourceFixture {
     pub async fn add_entry(&self, fields: &[(&str, &[u8])]) -> Result<String, String> {
         self.0.add_entry(fields).await
     }
+
+    pub async fn delete_stream(&self) -> Result<(), String> {
+        let mut connection = self.0.connection().await?;
+        connection
+            .del(STREAM_NAME)
+            .await
+            .map_err(|error| format!("DEL failed: {error}"))
+    }
+
+    pub async fn add_entry_with_id(
+        &self,
+        id: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<String, String> {
+        let mut connection = self.0.connection().await?;
+        connection
+            .xadd(STREAM_NAME, id, fields)
+            .await
+            .map_err(|error| format!("XADD failed: {error}"))
+    }
 }
 
 #[async_trait]

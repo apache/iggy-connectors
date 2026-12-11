@@ -26,7 +26,7 @@ use redis::{
     Client, ErrorKind, IntoConnectionInfo, Value, ValueType,
     aio::{ConnectionManager, ConnectionManagerConfig},
     from_redis_value_ref,
-    streams::{StreamId, StreamReadOptions, StreamReadReply},
+    streams::{StreamId, StreamInfoStreamReply, StreamReadOptions, StreamReadReply},
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,8 @@ impl Source for RedisSource {
         self.settings = Settings::try_from(&self.config)?;
 
         let mut connection = self.connect().await?;
-        self.validate_stream_key(&mut connection).await?;
+        let last_id = self.last_id.get_mut().clone();
+        self.validate_stream_key(&mut connection, &last_id).await?;
 
         self.connection = Some(connection);
         info!(
@@ -257,7 +258,11 @@ impl RedisSource {
             .map_err(|error| Error::Connection(format!("Failed to connect to Redis: {error}")))
     }
 
-    async fn validate_stream_key(&self, connection: &mut ConnectionManager) -> Result<(), Error> {
+    async fn validate_stream_key(
+        &self,
+        connection: &mut ConnectionManager,
+        last_id: &str,
+    ) -> Result<(), Error> {
         let key_type: ValueType = connection
             .key_type(&self.settings.stream_name)
             .await
@@ -268,7 +273,14 @@ impl RedisSource {
                 ))
             })?;
         match key_type {
-            ValueType::Stream => {}
+            ValueType::Stream => self.validate_checkpoint(connection, last_id).await?,
+            ValueType::None if last_id != START_ID => {
+                return Err(Error::InitError(format!(
+                    "Redis stream {} does not exist, but the saved position is {last_id}. \
+                     Delete the connector state to start from the beginning",
+                    self.settings.stream_name
+                )));
+            }
             ValueType::None => {
                 warn!(
                     "{CONNECTOR_NAME} connector with ID: {}. Stream {} does not exist yet, waiting for the first XADD",
@@ -284,6 +296,51 @@ impl RedisSource {
             }
         }
         Ok(())
+    }
+
+    // XREAD returns only entries above the saved position and gives no error when
+    // there are none. A stream that was deleted and recreated, or restored from an
+    // older copy, can hold only lower IDs, and every new entry would be skipped.
+    async fn validate_checkpoint(
+        &self,
+        connection: &mut ConnectionManager,
+        last_id: &str,
+    ) -> Result<(), Error> {
+        if last_id == START_ID {
+            return Ok(());
+        }
+
+        let info: StreamInfoStreamReply = connection
+            .xinfo_stream(&self.settings.stream_name)
+            .await
+            .map_err(|error| {
+                Error::Connection(format!(
+                    "Failed to read the info of Redis stream {}: {error}",
+                    self.settings.stream_name
+                ))
+            })?;
+
+        if Self::is_ahead_of_stream(last_id, &info.last_generated_id)? {
+            return Err(Error::InitError(format!(
+                "Saved position {last_id} is ahead of {}, the last ID Redis stream {} has issued. \
+                 The stream was deleted, recreated or restored from an older copy. \
+                 Delete the connector state to start from the beginning",
+                info.last_generated_id, self.settings.stream_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_ahead_of_stream(last_id: &str, last_generated_id: &str) -> Result<bool, Error> {
+        let parse = |entry_id: &str| {
+            entry_id
+                .parse::<EntryId>()
+                .map(u128::from)
+                .map_err(|error| {
+                    Error::InitError(format!("Redis entry ID {entry_id} is not valid: {error}"))
+                })
+        };
+        Ok(parse(last_id)? > parse(last_generated_id)?)
     }
 
     async fn read_entries(&self, last_id: &str) -> Result<StreamReadReply, Error> {
@@ -1037,6 +1094,25 @@ mod tests {
             .collect();
         assert!(message_ids.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(message_ids[0], 1);
+    }
+
+    #[test]
+    fn given_position_above_last_generated_id_should_be_ahead_of_stream() {
+        assert!(RedisSource::is_ahead_of_stream("2000-0", "6-0").unwrap());
+        assert!(RedisSource::is_ahead_of_stream("6-3", "6-2").unwrap());
+    }
+
+    #[test]
+    fn given_position_at_or_below_last_generated_id_should_not_be_ahead_of_stream() {
+        assert!(!RedisSource::is_ahead_of_stream("6-2", "6-2").unwrap());
+        assert!(!RedisSource::is_ahead_of_stream("6-1", "6-2").unwrap());
+        assert!(!RedisSource::is_ahead_of_stream("5-9", "6-0").unwrap());
+    }
+
+    #[test]
+    fn given_invalid_entry_id_when_comparing_with_stream_should_fail() {
+        assert!(RedisSource::is_ahead_of_stream("abc", "6-0").is_err());
+        assert!(RedisSource::is_ahead_of_stream("6-0", "abc").is_err());
     }
 
     #[test]

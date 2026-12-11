@@ -13,7 +13,9 @@ entry Iggy accepted and resumes after it on restart.
 - **Restart recovery**: the checkpoint holds the Redis server and database
   (host, port and database number, without credentials), the stream name and
   the last entry ID. State for another server, database or stream, or an ID
-  `XREAD` would reject, starts from the oldest entry with a warning.
+  `XREAD` would reject, starts from the oldest entry with a warning. A saved
+  ID ahead of the stream, or a missing stream, fails the start: delete the
+  state to reread it.
 - **Traceable messages**: the message ID is built from the Redis entry ID,
   and every message carries the `redis.stream` and `redis.entry_id` headers,
   so consumers can drop duplicates.

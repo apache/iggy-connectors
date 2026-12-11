@@ -1,0 +1,139 @@
+---
+title: OpenSearch Sink
+description: "Index messages from Iggy streams into an OpenSearch index or alias with the bulk API, at most once or at least once."
+---
+
+The OpenSearch sink connector consumes messages from Iggy streams and indexes them into an OpenSearch index or alias with the `_bulk` API. Document IDs are deterministic, so a replayed message overwrites itself in the same concrete index. The sink supports both of the runtime's delivery guarantees. It is tested against OpenSearch 3.8. This page is a summary. The [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink) is the full reference.
+
+## Configuration
+
+Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration). From the repository root, build the plugin:
+
+```bash
+cargo build --release -p iggy_connector_opensearch_sink
+```
+
+For a local OpenSearch without security, for testing only:
+
+```bash
+docker run -d --name iggy-opensearch -p 127.0.0.1:9200:9200 \
+  -e discovery.type=single-node \
+  -e DISABLE_SECURITY_PLUGIN=true \
+  -e DISABLE_INSTALL_DEMO_CONFIG=true \
+  opensearchproject/opensearch:3.8.0
+curl --fail http://localhost:9200/_cluster/health
+```
+
+Save this connector file in the runtime's connector directory:
+
+```toml
+type = "sink"
+key = "opensearch"
+enabled = true
+version = 0
+name = "OpenSearch sink"
+path = "target/release/libiggy_connector_opensearch_sink"
+
+[[streams]]
+stream = "example_stream"
+topics = ["example_topic"]
+schema = "json"
+batch_length = 1000
+consumer_group = "opensearch_sink_connector"
+
+[plugin_config]
+url = "http://localhost:9200"
+index = "iggy_messages"
+create_index_if_not_exists = true
+include_metadata = true
+```
+
+Unknown keys and values of the wrong type fail config parsing, so a misspelled option is not silently ignored. A duration that does not parse is the exception: `timeout`, `retry_delay` or `max_retry_delay` then becomes `1s`, and the sink only logs a warning.
+
+For a cluster with the security plugin, use `https://` and Basic authentication. `tls_ca_cert_path` is needed only when the cluster's certificate is signed by a private CA:
+
+```toml
+[plugin_config]
+url = "https://opensearch.example.com:9200"
+index = "iggy_messages"
+username = "iggy_sink"
+password = "change-me"
+tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"
+```
+
+### Plugin config options
+
+| Option | Default | Description |
+| ------ | ------- | ----------- |
+| `url` | required | Base URL. A path is kept as the base for every request, so a reverse-proxy subpath works. A URL without a scheme is treated as `http://`. Credentials in the URL are rejected |
+| `index` | required | Target index or alias. Wildcards, comma lists and date math fail validation. A data stream is not supported |
+| `username` / `password` | none | HTTP Basic authentication. Both or neither. An environment override parses a password that looks like a number, so `0123` becomes `123`: set such a password in the TOML file as a quoted string. AWS SigV4, as used by Amazon OpenSearch Service and OpenSearch Serverless, is not supported |
+| `tls_ca_cert_path` | none | PEM file of extra CA certificates to trust for an `https://` URL. The hostname is still verified, and OpenSearch's demo certificates often do not include it. There is no option to accept any certificate |
+| `document_id_field` | none | Top-level payload field that supplies the document `_id`. Without it, the `_id` is generated |
+| `create_index_if_not_exists` | `true` | Create a missing index at startup. When `false`, a missing index or alias fails startup |
+| `index_mapping` | none | Body of the create-index request (`mappings`, `settings`). Applies only to an index the sink creates |
+| `include_metadata` | `true` | Add `iggy_*` provenance fields to each document |
+| `batch_size` | `1000` | Maximum documents per `_bulk` request |
+| `max_bulk_bytes` | `5242880` | Maximum bytes per `_bulk` request. Keep it below the cluster's `http.max_content_length` |
+| `timeout` | `"30s"` | Timeout per request, including reading the response. Values under 1s become 1s |
+| `refresh` | unset (OpenSearch's default, `false`) | Bulk `refresh` parameter: `"false"`, `"true"` or `"wait_for"` |
+| `max_retries` | `3` | Transient retries for a bulk request after the first attempt |
+| `retry_delay` / `max_retry_delay` | `"500ms"` / `"5s"` | Exponential backoff bounds for bulk and startup retries |
+| `max_open_retries` | `5` | Transient retries for each startup request after the first attempt |
+| `verbose_logging` | `false` | Log per-batch counts at info instead of debug |
+
+A request closes at whichever of `batch_size` and `max_bulk_bytes` it reaches first, and the stream's `batch_length` caps it too. With the defaults, an unreachable cluster can hold startup for about 3 minutes and each bulk request for about 2 minutes, and the runtime opens its sinks one at a time.
+
+With the security plugin enabled, the user needs `cluster_composite_ops` at cluster scope, plus `crud`, `create_index` and `indices:admin/get` on the index pattern. For an alias, the pattern should cover the alias and its backing indices, for example `orders*`. `cluster:monitor/health` is not required: a 403 on the startup health check only logs a warning, while a 401 fails startup.
+
+## Payload handling
+
+| Payload | Document |
+| ------- | -------- |
+| JSON object | The object itself |
+| JSON array or scalar | `{"value": ...}` |
+| Raw bytes that parse as JSON | As for JSON |
+| Other raw bytes | `{"data": "<base64>", "data_type": "raw", "data_encoding": "base64"}` |
+| Proto text holding a JSON document | As for JSON |
+| Text, or other Proto text | `{"text": "...", "data_type": "text"}` |
+
+FlatBuffer and Avro payloads are dropped and counted as errors, as is a record whose `document_id_field` value is `null`, an array, an object, empty, only whitespace or over 512 bytes. The rest of the batch is still indexed.
+
+With `include_metadata = true`, the sink writes `iggy_message_id`, `iggy_offset`, `iggy_stream`, `iggy_topic`, `iggy_partition`, `iggy_checksum`, `iggy_timestamp`, `iggy_origin_timestamp` and `iggy_ingested_at`, replacing payload fields of the same name. `iggy_timestamp` and `iggy_origin_timestamp` are microseconds since the Unix epoch, while `iggy_ingested_at` is milliseconds. Message headers go under `iggy_headers`. When the sink creates the index, it adds two dynamic templates that map header values as `keyword`, so a date-like header value does not break later ones.
+
+## Document IDs
+
+With `document_id_field`, the field's value becomes the `_id`. Otherwise the sink hashes the stream, topic, partition, offset and message ID into a fixed-length `_id` prefixed `iggy_`. Bulk `index` replaces a document with the same `_id`, so a replayed or redelivered message overwrites itself instead of duplicating. Within one batch, the last message for an `_id` wins.
+
+An `_id` is unique only within one concrete index. When the write index of an alias changes between two writes of the same `_id`, the alias can return both copies.
+
+## Aliases and rollover
+
+`index` can name an alias. The sink writes through it but never creates an alias or its backing indices. With `create_index_if_not_exists = true` and no alias yet, it creates a plain index under that name, which cannot be rolled over. To use a rolling alias:
+
+- Create an index template for the backing indices before the first one exists. It must carry what `index_mapping` would, plus the two header templates shown in the [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#metadata), since the sink applies them only to an index it creates.
+- Create the first backing index, for example `orders-000001`, with the alias marked `"is_write_index": true`.
+- Set `create_index_if_not_exists = false`, so that a missing alias fails startup.
+
+Without a write index, OpenSearch rejects every document while startup still succeeds. The [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#aliases-and-rollover) has the full steps, including ISM rollover, moving an existing index behind an alias, and deduplicating at query time.
+
+## Delivery semantics
+
+The sink reads the per-document results of every `_bulk` response, so one bad document does not cost the rest. HTTP 429, 5xx, client-side timeouts, refused connections and malformed responses are transient and retried up to `max_retries`, with only the documents still failing resent. Other failures, such as a mapping conflict, an index write block, 401, 403 or 413, are permanent and not retried.
+
+**At most once (the default), a failed batch is lost.** The runtime has already committed the offset. The failed call counts in the runtime's `/stats` `errors`, the connector keeps running, and the sink logs one error with the stream, topic, partition and the offsets it did not index. Alert on `/stats` `errors`.
+
+**At least once, no message is skipped.** Add a `[delivery]` table to the connector file:
+
+```toml
+[delivery]
+guarantee = "at_least_once"
+```
+
+The sink then fails the call whenever any document was not indexed, and the runtime hands the batch over again. A transient failure is retried until it clears. When `retry_max_attempts` is set and runs out, the delivery of that topic stops. A call with both a transient and a permanent failure counts as transient, so it is retried until only the permanent one is left. A malformed `_bulk` response, such as a misbehaving proxy may return, is transient too, so it is retried without end unless `retry_max_attempts` is set. A permanent failure, or a record the sink cannot index, stops the delivery of that topic.
+
+Delivery does not resume on its own. Fix the cause and restart the sink, for example with `POST /sinks/{key}/restart`. A record the sink can never index stops it again at the same message, and `invalid_messages = "skip"` does not cover it, since that covers only messages the runtime cannot hand over. Move the consumer offset past such a record with `iggy consumer-offset set`, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
+
+A failure at startup, such as an unreachable cluster or a missing index with `create_index_if_not_exists = false`, puts the connector in the `Error` state in both modes. The sink logs the cause as `Failed to open OpenSearch sink connector with ID: <id>: <cause>`.
+
+Use HTTPS when credentials must be protected in transit. The sink warns when credentials are configured with `http://` for a host other than loopback.

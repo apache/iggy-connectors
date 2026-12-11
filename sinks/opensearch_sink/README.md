@@ -54,7 +54,8 @@ text option. Set such values in the TOML file as quoted strings instead.
   expressions fail config validation, since `_bulk` rejects every document
   sent to them. A data stream is not supported: it passes `open()`, but the
   sink writes with the bulk `index` action, which data streams reject, so
-  every document fails.
+  every document fails. An alias works when set up as [Aliases and
+  Rollover](#aliases-and-rollover) describes.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
   set together, or neither, and setting only one fails config validation.
   `password` is a `SecretString` and is never logged. A number or boolean is
@@ -94,14 +95,15 @@ text option. Set such values in the TOML file as quoted strings instead.
   `_primary_term`, `_ignored`, `_field_names`) fail config validation. See
   [Behavior](#behavior) below for what each mode buys you.
 - `create_index_if_not_exists`: Create the index during `open()` when
-  missing. Defaults to `true`. When `false` and the index does not exist,
-  `open()` fails.
+  missing. Defaults to `true`. When `false` and no index or alias of that
+  name exists, `open()` fails.
 - `index_mapping`: Optional body of the create-index request (with `mappings`
   and, if wanted, `settings` at its top level), sent when the index is
   created. With `include_metadata = true` the sink adds its header
   templates to it, so it must be a table, and its `mappings` and
   `mappings.dynamic_templates`, when present, must be a table and an array,
-  or `open()` fails config validation. For example:
+  or `open()` fails config validation. It applies only to an index the sink
+  creates (see [Aliases and Rollover](#aliases-and-rollover)). For example:
 
   ```toml
   [plugin_config.index_mapping.mappings.properties.count]
@@ -172,7 +174,9 @@ text option. Set such values in the TOML file as quoted strings instead.
 
 With the security plugin enabled, the configured user needs
 `cluster_composite_ops` (for `_bulk`) at cluster scope, plus `crud`,
-`create_index`, and `indices:admin/get` on the target index pattern.
+`create_index`, and `indices:admin/get` on the target index pattern. For an
+alias, make the pattern cover the alias and its backing indices, for example
+`orders*` (see [Aliases and Rollover](#aliases-and-rollover)).
 
 `open()` also probes `GET /_cluster/health`, which needs the cluster-scoped
 `cluster:monitor/health` privilege. That privilege is deliberately *not*
@@ -229,15 +233,9 @@ the generated ID is stable for a given stream, topic, partition, offset, and
 message ID, and the natural-key ID is stable for a given `document_id_field`
 value.
 
-Either way, an `_id` is unique only within one concrete index. When `index`
-is an alias and its write index changes between two writes of the same
-`_id`, for example on rollover, the second write creates a new document in
-the new write index instead of replacing the first. This covers a replayed
-message and an ordinary update to the same `document_id_field` value alike,
-and a search over the alias can return both copies while the old index stays
-in it. Where that matters, write to a concrete index, or deduplicate at query
-time on a keyword field that holds the key, since `_id` cannot be collapsed
-on.
+Either way, an `_id` is unique only within one concrete index, so an alias
+whose write index changes can hold two copies of one `_id` (see [Aliases and
+Rollover](#aliases-and-rollover)).
 
 If a user-provided `document_id_field` value collides across otherwise
 distinct messages, those messages will collapse into a single document in
@@ -323,6 +321,9 @@ these two would delete the index's own templates.
 ]
 ```
 
+A rolling alias needs them in an index template instead (see [Aliases and
+Rollover](#aliases-and-rollover)).
+
 Two hazards remain, both inherent to using header keys as field names:
 
 - A header key containing a `.` is read as a path. A key `a.b` alongside a key
@@ -332,8 +333,8 @@ Two hazards remain, both inherent to using header keys as field names:
   `index.mapping.total_fields.limit` (1000 by default). Past that limit,
   documents introducing a new header key fail with
   `illegal_argument_exception`. Set `include_metadata = false`, or raise the
-  limit through `index_mapping`, if messages carry high-cardinality header
-  keys.
+  limit through `index_mapping` (or the index template of a rolling alias),
+  if messages carry high-cardinality header keys.
 
 Both are permanent per-item failures: at most once the document is lost, and
 at least once the delivery of its topic stops at it (see [Delivery
@@ -345,6 +346,130 @@ Semantics](#delivery-semantics)).
 connector and is **milliseconds**, matching the `meilisearch_sink`
 convention. All three are indexed as `long`, so subtracting
 one from another without converting first is off by a factor of 1000.
+
+### Aliases and Rollover
+
+`index` can name an alias, and the sink writes through it like an index. The
+sink does not create an alias or its backing indices: with
+`create_index_if_not_exists = true` and no alias yet, it creates a plain
+index under that name, which cannot be rolled over. Moving such an index
+behind an alias is covered after the setup steps. If the alias is removed
+later, `_bulk` creates the same plain index on the next write, unless
+`action.auto_create_index` forbids it, and that index matches no backing
+index template either.
+
+`index_mapping` and the header templates from [Metadata](#metadata) apply
+only to an index the sink creates, so the backing indices get them only from
+an index template. Set up an alias `orders` before the sink first starts, in
+OpenSearch Dashboards Dev Tools syntax:
+
+1. Create the index template, before any backing index exists:
+
+   ```text
+   PUT _index_template/orders
+   {
+     "index_patterns": ["orders-*"],
+     "priority": 100,
+     "template": {
+       "settings": {
+         "index.mapping.total_fields.limit": 2000,
+         "plugins.index_state_management.rollover_alias": "orders"
+       },
+       "mappings": {
+         "dynamic_templates": [
+           {"iggy_header_data": {"path_match": "iggy_headers.*.data", "match_mapping_type": "string", "mapping": {"type": "keyword"}}},
+           {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}}
+         ]
+       }
+     }
+   }
+   ```
+
+   It holds what `index_mapping` would, under its `template` object. The
+   field limit stands in for any setting of your own and is optional. Its
+   `priority` must be higher than that of any other template matching
+   `orders-*`, or that other template applies instead. The two header
+   templates come first in `dynamic_templates`, since OpenSearch applies the
+   first one that matches. The alias goes on the first index in step 3,
+   never in the `aliases` of this template or of its component templates, or
+   OpenSearch refuses to roll it over. A template that sets `data_stream`
+   cannot be used: it only creates data streams, which the sink cannot write
+   to. `POST _index_template/_simulate_index/orders-000002` shows what each
+   backing index will get.
+2. For rollover by ISM, create a policy, say `orders-rollover`, with an
+   `ism_template` for `orders-*` and a `rollover` action that has a
+   condition, such as `min_index_age` or `min_primary_shard_size`. A
+   `rollover` action without one rolls over on every ISM run. The
+   `ism_template` attaches the policy to each backing index as rollover
+   creates it, and ISM reads the alias from the template's
+   `plugins.index_state_management.rollover_alias`. Without ISM, roll over
+   by hand with `POST orders/_rollover`.
+3. Create the first backing index with the alias as its write index. The
+   name ends in `-` and a number, which rollover increments:
+
+   ```text
+   PUT orders-000001
+   {"aliases": {"orders": {"is_write_index": true}}}
+   ```
+
+   If the policy was created after this index, attach it once with
+   `POST _plugins/_ism/add/orders-000001` and the body
+   `{"policy_id": "orders-rollover"}`.
+4. Check that `GET _alias/orders` shows `orders-000001` with
+   `"is_write_index": true`. Without a write index, `_bulk` rejects every
+   document with `no write index is defined for alias [orders]...` once the
+   alias spans several indices, while `open()` only checks that the name
+   exists. That failure is permanent: at most once every document is lost,
+   and at least once the delivery of the topic stops at it (see [Delivery
+   Semantics](#delivery-semantics)). An alias over a single unmarked index
+   does accept writes, but a rollover then moves the alias to the new index,
+   and searches through it lose the older documents.
+5. Point the sink at the alias, so that a missing alias fails `open()`:
+
+   ```toml
+   [plugin_config]
+   index = "orders"
+   create_index_if_not_exists = false
+   ```
+
+The sink needs no restart or config change on rollover.
+
+To move a plain `orders` index that the sink already created behind the
+alias, stop the sink first, so that no write is lost or re-creates the index
+mid-move. Do steps 1 and 2. In step 3, create `orders-000001` without the
+alias, since `orders` is still an index name, and copy the documents into it
+with `POST _reindex` from `orders` to `orders-000001`. Then add the alias and
+delete the old index in one atomic call, continue with step 4, and start the
+sink:
+
+```text
+POST _aliases
+{"actions": [
+  {"add": {"index": "orders-000001", "alias": "orders", "is_write_index": true}},
+  {"remove_index": {"index": "orders"}}
+]}
+```
+
+An `_id` is unique only within one concrete index. When the write index
+changes between two writes of the same `_id`, on rollover or a manual alias
+swap, the second write creates a new document in the new write index instead
+of replacing the first. This covers a replayed message and an ordinary update
+to the same `document_id_field` value alike, and a search over the alias can
+return both copies while the old index stays in it.
+
+Where that matters, write to a concrete index, or deduplicate at query time:
+collapse on a keyword field that holds the key, sorted newest first, for
+example by `iggy_timestamp` (written with `include_metadata = true`). `_id`
+itself cannot be collapsed on, and a string field under default mapping is
+`text`, so use its `.keyword` subfield or map it as `keyword` in the
+template. Which field holds the key depends on how the sink sets `_id`:
+
+- With `document_id_field`, collapse on the field it names. That fails for
+  `document_id_field = "_id"`, since the sink removes `_id` from the body
+  and no field keeps the key.
+- With generated IDs, no field holds the key. The closest is
+  `iggy_message_id.keyword`, written only with `include_metadata = true` and
+  unique only if producers keep message IDs unique.
 
 ## Delivery Semantics
 
@@ -358,12 +483,13 @@ into the plugin, such as config-parse errors and open-time retry warnings,
 carry `iggy_connector_sdk`. Filter on that field, not on the target, and
 include both prefixes.
 
-**A failure at `open()` time is visible in both modes.** A missing index with
-`create_index_if_not_exists = false`, a persistently unreachable cluster, and
-similar setup failures flip the connector to `ConnectorStatus::Error`,
-reported via the runtime's `/sinks` endpoint. That only says the plugin failed
-to initialize, so the sink logs the cause as an `error!` reading `Failed to
-open OpenSearch sink connector with ID: <id>: <cause>`.
+**A failure at `open()` time is visible in both modes.** A missing index or
+alias with `create_index_if_not_exists = false`, a persistently unreachable
+cluster, and similar setup failures flip the connector to
+`ConnectorStatus::Error`, reported via the runtime's `/sinks` endpoint. That
+only says the plugin failed to initialize, so the sink logs the cause as an
+`error!` reading `Failed to open OpenSearch sink connector with ID: <id>:
+<cause>`.
 
 **At most once (the default), a failed batch is lost.** A failed `consume()`
 counts in `/stats` `errors`, but `ConnectorStatus` stays `Running`,
@@ -379,7 +505,7 @@ it was not indexed, and after the first failed chunk it sends nothing more of
 that call, since the runtime hands the batch over again from its first
 unflushed message. Document IDs are deterministic, so a redelivered document
 overwrites itself instead of duplicating, as long as it lands in the same
-concrete index (see [Document ID](#document-id)).
+concrete index (see [Aliases and Rollover](#aliases-and-rollover)).
 
 - A transient failure (HTTP 429 or 5xx, a client-side `timeout`, a refused
   connection, an unreadable response) that outlasts `max_retries` is retried

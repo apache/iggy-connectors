@@ -113,8 +113,15 @@ pub fn benchmark_source<S>(
     let mut records = criterion.benchmark_group(format!("{source_name}/records"));
     records.throughput(Throughput::Elements(fixture.batch_size as u64));
     records.bench_function(benchmark_id.clone(), |bencher| {
-        bencher
-            .iter_custom(|iterations| run_iterations(runtime, iterations, source, Some(&samples)));
+        bencher.iter_custom(|iterations| {
+            run_iterations(
+                runtime,
+                iterations,
+                source,
+                fixture.batch_size,
+                Some(&samples),
+            )
+        });
     });
     records.finish();
     report_latency_percentiles(source_name, fixture, &samples.borrow());
@@ -122,7 +129,9 @@ pub fn benchmark_source<S>(
     let mut bytes = criterion.benchmark_group(format!("{source_name}/bytes"));
     bytes.throughput(Throughput::Bytes(fixture.total_bytes()));
     bytes.bench_function(benchmark_id, |bencher| {
-        bencher.iter_custom(|iterations| run_iterations(runtime, iterations, source, None));
+        bencher.iter_custom(|iterations| {
+            run_iterations(runtime, iterations, source, fixture.batch_size, None)
+        });
     });
     bytes.finish();
 }
@@ -131,6 +140,7 @@ fn run_iterations<S>(
     runtime: &Runtime,
     iterations: u64,
     source: &S,
+    expected_batch_size: usize,
     samples: Option<&RefCell<Vec<Duration>>>,
 ) -> Duration
 where
@@ -144,6 +154,11 @@ where
             let batch_elapsed = started.elapsed();
             let messages =
                 polled.unwrap_or_else(|error| panic!("source benchmark poll failed: {error}"));
+            assert_eq!(
+                messages.messages.len(),
+                expected_batch_size,
+                "source benchmark poll returned an unexpected batch size"
+            );
             black_box(messages);
             source
                 .on_batch_result(SourceBatchResult::Nack)

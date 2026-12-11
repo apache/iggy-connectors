@@ -34,6 +34,24 @@ use tokio::runtime::Builder;
 const TABLE_NAME: &str = "connector_benchmark_records";
 const MAX_BATCH_SIZE: usize = 100_000;
 const INSERT_CHUNK_SIZE: usize = 1_000;
+const MAX_POSTGRES_PARAMETERS: usize = 65_535;
+
+#[derive(Clone)]
+enum FixtureColumnValue {
+    Id,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    Text(String),
+    Binary(Vec<u8>),
+    Json(Value),
+}
+
+struct FixtureColumn {
+    name: String,
+    sql_type: &'static str,
+    value: FixtureColumnValue,
+}
 
 fn postgres_source(c: &mut Criterion) {
     let runtime = Builder::new_current_thread()
@@ -121,46 +139,115 @@ async fn seed_fixture(
     sqlx::query("DROP TABLE IF EXISTS connector_benchmark_records")
         .execute(pool)
         .await?;
-    sqlx::query(
-        "CREATE TABLE connector_benchmark_records \
-         (id BIGINT PRIMARY KEY, record JSONB NOT NULL, text_value TEXT, binary_value BYTEA)",
-    )
-    .execute(pool)
-    .await?;
+    let columns = fixture_columns(fixture)?;
+    let definitions = columns
+        .iter()
+        .map(|column| format!("\"{}\" {}", column.name, column.sql_type))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let create_table = format!("CREATE TABLE {TABLE_NAME} ({definitions})");
+    sqlx::query(sqlx::AssertSqlSafe(create_table.as_str()))
+        .execute(pool)
+        .await?;
 
-    let mut fields = fixture
-        .record(0)
-        .as_object()
-        .cloned()
-        .ok_or_else(|| io::Error::other("benchmark fixture must be a JSON object"))?;
-    fields.remove("id");
-    let text_value = fields
-        .remove("text_value")
-        .and_then(|value| value.as_str().map(str::to_owned));
-    let binary_value = fields
-        .remove("binary_value")
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .map(|value| base64::engine::general_purpose::STANDARD.decode(value))
-        .transpose()?;
-    let record = Value::Object(fields);
+    let column_names = columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows_per_insert = (MAX_POSTGRES_PARAMETERS / columns.len())
+        .max(1)
+        .min(INSERT_CHUNK_SIZE);
     let mut transaction = pool.begin().await?;
 
-    for start in (0..fixture.batch_size()).step_by(INSERT_CHUNK_SIZE) {
-        let end = (start + INSERT_CHUNK_SIZE).min(fixture.batch_size());
-        let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO connector_benchmark_records \
-             (id, record, text_value, binary_value) ",
-        );
+    for start in (0..fixture.batch_size()).step_by(rows_per_insert) {
+        let end = (start + rows_per_insert).min(fixture.batch_size());
+        let mut query =
+            QueryBuilder::<Postgres>::new(format!("INSERT INTO {TABLE_NAME} ({column_names}) "));
         query.push_values(start..end, |mut row, index| {
-            row.push_bind(index as i64)
-                .push_bind(record.clone())
-                .push_bind(text_value.clone())
-                .push_bind(binary_value.clone());
+            for column in &columns {
+                match &column.value {
+                    FixtureColumnValue::Id => {
+                        row.push_bind(index as i64);
+                    }
+                    FixtureColumnValue::Boolean(value) => {
+                        row.push_bind(*value);
+                    }
+                    FixtureColumnValue::Integer(value) => {
+                        row.push_bind(*value);
+                    }
+                    FixtureColumnValue::Float(value) => {
+                        row.push_bind(*value);
+                    }
+                    FixtureColumnValue::Text(value) => {
+                        row.push_bind(value.clone());
+                    }
+                    FixtureColumnValue::Binary(value) => {
+                        row.push_bind(value.clone());
+                    }
+                    FixtureColumnValue::Json(value) => {
+                        row.push_bind(value.clone());
+                    }
+                }
+            }
         });
         query.build().execute(&mut *transaction).await?;
     }
     transaction.commit().await?;
     Ok(())
+}
+
+fn fixture_columns(
+    fixture: &BenchmarkFixture,
+) -> Result<Vec<FixtureColumn>, Box<dyn StdError + Send + Sync>> {
+    let mut fields = fixture
+        .record(0)
+        .as_object()
+        .cloned()
+        .ok_or_else(|| io::Error::other("benchmark fixture must be a JSON object"))?;
+    if fields.remove("id").is_none() {
+        return Err(io::Error::other("benchmark fixture must include an id").into());
+    }
+
+    let mut columns = vec![FixtureColumn {
+        name: "id".to_string(),
+        sql_type: "BIGINT PRIMARY KEY",
+        value: FixtureColumnValue::Id,
+    }];
+    for (name, value) in fields {
+        let (sql_type, value) = match value {
+            Value::Bool(value) => ("BOOLEAN", FixtureColumnValue::Boolean(value)),
+            Value::Number(value) => match value.as_i64() {
+                Some(value) => ("BIGINT", FixtureColumnValue::Integer(value)),
+                None => {
+                    let value = value.as_f64().ok_or_else(|| {
+                        io::Error::other(format!("unsupported number in fixture column '{name}'"))
+                    })?;
+                    ("DOUBLE PRECISION", FixtureColumnValue::Float(value))
+                }
+            },
+            Value::String(value) if name == "binary_value" => {
+                let binary = base64::engine::general_purpose::STANDARD.decode(value)?;
+                ("BYTEA", FixtureColumnValue::Binary(binary))
+            }
+            Value::String(value) => ("TEXT", FixtureColumnValue::Text(value)),
+            value @ (Value::Array(_) | Value::Object(_)) => {
+                ("JSONB", FixtureColumnValue::Json(value))
+            }
+            Value::Null => {
+                return Err(io::Error::other(format!(
+                    "null fixture column '{name}' has no inferred PostgreSQL type"
+                ))
+                .into());
+            }
+        };
+        columns.push(FixtureColumn {
+            name,
+            sql_type,
+            value,
+        });
+    }
+    Ok(columns)
 }
 
 criterion_group!(benches, postgres_source);

@@ -1,0 +1,6118 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose};
+use bytes::{BufMut, Bytes, BytesMut};
+use iggy_common::{IggyTimestamp, calculate_256};
+use iggy_connector_sdk::{
+    ConsumedMessage, Error, JsonHeaders, MessagesMetadata, Payload, Sink, TopicMetadata,
+    convert::owned_value_into_serde_json,
+    retry::{
+        RetryPolicy, is_transient_status, parse_duration, parse_retry_after, retry_async,
+        retry_backoff,
+    },
+    sink_connector,
+};
+use opensearch::{
+    OpenSearch,
+    auth::Credentials,
+    cert::{Certificate, CertificateValidation},
+    cluster::ClusterHealthParts,
+    http::{
+        Method, StatusCode,
+        headers::{HeaderMap, RETRY_AFTER},
+        response::Response,
+        transport::{SingleNodeConnectionPool, TransportBuilder},
+    },
+    indices::{IndicesCreateParts, IndicesExistsParts},
+    params::Refresh,
+};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashSet,
+    future::Future,
+    net::IpAddr,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::time::sleep;
+use tracing::{debug, error, info, warn};
+use url::Url;
+
+sink_connector!(OpenSearchSink);
+
+const HEADER_DATA_PATH_MATCH: &str = "iggy_headers.*.data";
+/// Name and `match_mapping_type` of each keyword template for header `data`.
+const HEADER_DATA_TEMPLATES: [(&str, &str); 2] = [
+    ("iggy_header_data", "string"),
+    ("iggy_header_data_date", "date"),
+];
+const DEFAULT_CREATE_INDEX_IF_NOT_EXISTS: bool = true;
+const DEFAULT_INCLUDE_METADATA: bool = true;
+const DEFAULT_BATCH_SIZE: usize = 1000;
+// Below the 10 MiB `http.max_content_length` of small managed clusters.
+const DEFAULT_MAX_BULK_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_TIMEOUT: &str = "30s";
+const DEFAULT_RETRY_DELAY: &str = "500ms";
+const DEFAULT_MAX_RETRY_DELAY: &str = "5s";
+const DEFAULT_MAX_RETRIES: u32 = 3;
+const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
+const ENCODING_BASE64: &str = "base64";
+const GENERATED_ID_PREFIX: &str = "iggy_";
+const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
+
+/// OpenSearch rejects `_id` values longer than 512 bytes. Payload-supplied IDs
+/// are checked before the batch is built because that rejection fails the whole
+/// `_bulk` call with an `action_request_validation_exception` rather than the
+/// one item: a single oversized ID would cost every document in its chunk.
+const MAX_DOCUMENT_ID_BYTES: usize = 512;
+const MAX_ERROR_BODY_CHARS: usize = 512;
+const MAX_INDEX_NAME_BYTES: usize = 255;
+const FORBIDDEN_INDEX_NAME_CHARS: [char; 12] =
+    ['\\', '/', '*', '?', '"', '<', '>', '|', ' ', ',', '#', ':'];
+const FORBIDDEN_INDEX_NAME_PREFIXES: [char; 3] = ['_', '-', '+'];
+const ID_METADATA_FIELD: &str = "_id";
+// OpenSearch rejects each of these in a document body, and unlike `_id` the
+// sink has nowhere to put the value, so as `document_id_field` every document
+// that carries one would fail.
+const METADATA_FIELDS_INVALID_AS_DOCUMENT_ID: [&str; 8] = [
+    "_index",
+    "_routing",
+    "_source",
+    "_seq_no",
+    "_version",
+    "_primary_term",
+    "_ignored",
+    "_field_names",
+];
+
+// Connector-owned rather than exposing `opensearch::params::Refresh` directly:
+// keeps this config's wire format under this connector's own control instead
+// of an internal detail of the opensearch crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RefreshPolicyRepr")]
+pub enum RefreshPolicy {
+    True,
+    False,
+    WaitFor,
+}
+
+// The runtime parses environment overrides into typed JSON, so
+// `..._REFRESH=true` arrives as a boolean while TOML writes the string "true".
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RefreshPolicyRepr {
+    Flag(bool),
+    Name(String),
+}
+
+impl TryFrom<RefreshPolicyRepr> for RefreshPolicy {
+    type Error = String;
+
+    fn try_from(repr: RefreshPolicyRepr) -> Result<Self, Self::Error> {
+        match repr {
+            RefreshPolicyRepr::Flag(true) => Ok(RefreshPolicy::True),
+            RefreshPolicyRepr::Flag(false) => Ok(RefreshPolicy::False),
+            RefreshPolicyRepr::Name(name) => match name.as_str() {
+                "true" => Ok(RefreshPolicy::True),
+                "false" => Ok(RefreshPolicy::False),
+                "wait_for" => Ok(RefreshPolicy::WaitFor),
+                other => Err(format!(
+                    "unknown refresh policy '{other}', expected true, false or wait_for"
+                )),
+            },
+        }
+    }
+}
+
+impl From<RefreshPolicy> for Refresh {
+    fn from(policy: RefreshPolicy) -> Self {
+        match policy {
+            RefreshPolicy::True => Refresh::True,
+            RefreshPolicy::False => Refresh::False,
+            RefreshPolicy::WaitFor => Refresh::WaitFor,
+        }
+    }
+}
+
+// The runtime parses environment overrides into typed JSON, so a password of
+// digits arrives as a number. Rejecting it would fail parsing with an error
+// that quotes the value, and the SDK logs that error.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PasswordRepr {
+    Text(String),
+    Number(serde_json::Number),
+    Flag(bool),
+}
+
+impl From<PasswordRepr> for SecretString {
+    fn from(repr: PasswordRepr) -> Self {
+        match repr {
+            PasswordRepr::Text(text) => SecretString::from(text),
+            PasswordRepr::Number(number) => SecretString::from(number.to_string()),
+            PasswordRepr::Flag(flag) => SecretString::from(flag.to_string()),
+        }
+    }
+}
+
+fn deserialize_password<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PasswordRepr>::deserialize(deserializer)?.map(SecretString::from))
+}
+
+// No `Serialize`: nothing serializes this type, and `serde_secret::serialize_secret`
+// writes a `SecretString` credential in plaintext.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenSearchSinkConfig {
+    pub url: String,
+    pub index: String,
+    pub username: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_password")]
+    pub password: Option<SecretString>,
+    pub document_id_field: Option<String>,
+    pub create_index_if_not_exists: Option<bool>,
+    pub index_mapping: Option<Value>,
+    pub include_metadata: Option<bool>,
+    pub batch_size: Option<usize>,
+    pub max_bulk_bytes: Option<usize>,
+    pub timeout: Option<String>,
+    pub refresh: Option<RefreshPolicy>,
+    pub max_retries: Option<u32>,
+    pub retry_delay: Option<String>,
+    pub max_retry_delay: Option<String>,
+    pub max_open_retries: Option<u32>,
+    pub verbose_logging: Option<bool>,
+    pub tls_ca_cert_path: Option<String>,
+}
+
+// A derived `Debug` would print `url` verbatim, credentials included, which
+// `open()` rejects but only after this value may have been formatted.
+impl std::fmt::Debug for OpenSearchSinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSearchSinkConfig")
+            .field("url", &redact_url_credentials(&self.url))
+            .field("index", &self.index)
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .field("document_id_field", &self.document_id_field)
+            .field(
+                "create_index_if_not_exists",
+                &self.create_index_if_not_exists,
+            )
+            .field("index_mapping", &self.index_mapping)
+            .field("include_metadata", &self.include_metadata)
+            .field("batch_size", &self.batch_size)
+            .field("max_bulk_bytes", &self.max_bulk_bytes)
+            .field("timeout", &self.timeout)
+            .field("refresh", &self.refresh)
+            .field("max_retries", &self.max_retries)
+            .field("retry_delay", &self.retry_delay)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("max_open_retries", &self.max_open_retries)
+            .field("verbose_logging", &self.verbose_logging)
+            .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .finish()
+    }
+}
+
+pub struct OpenSearchSink {
+    id: u32,
+    config: ResolvedOpenSearchSinkConfig,
+    client: Option<OpenSearch>,
+    invocations_count: AtomicU64,
+    documents_indexed: AtomicU64,
+    errors_count: AtomicU64,
+    // Warns at most once per connector instance instead of once per record,
+    // so a persistently misconfigured document_id_field can't flood logs.
+    missing_document_id_field_warned: AtomicBool,
+    // A stream with an unsupported schema would otherwise warn at the message rate.
+    invalid_record_warned: AtomicBool,
+    // When set, a failed chunk ends the call, since the runtime redelivers the
+    // batch.
+    at_least_once: bool,
+}
+
+// `OpenSearch` derives `Debug` down through its `Transport`, and
+// `opensearch::auth::Credentials::Basic` derives `Debug` on its raw
+// `(String, String)` without redaction, so a derived `Debug` on this struct
+// would print the Basic-auth password in plaintext once `client` is set.
+impl std::fmt::Debug for OpenSearchSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSearchSink")
+            .field("id", &self.id)
+            .field("config", &self.config)
+            .field("client", &self.client.is_some())
+            .field("invocations_count", &self.invocations_count)
+            .field("documents_indexed", &self.documents_indexed)
+            .field("errors_count", &self.errors_count)
+            .field(
+                "missing_document_id_field_warned",
+                &self.missing_document_id_field_warned,
+            )
+            .field("invalid_record_warned", &self.invalid_record_warned)
+            .field("at_least_once", &self.at_least_once)
+            .finish()
+    }
+}
+
+struct ResolvedOpenSearchSinkConfig {
+    url: String,
+    index: String,
+    username: Option<String>,
+    password: Option<SecretString>,
+    document_id_field: Option<String>,
+    create_index_if_not_exists: bool,
+    index_mapping: Option<Value>,
+    include_metadata: bool,
+    batch_size: usize,
+    max_bulk_bytes: usize,
+    timeout: Duration,
+    refresh: Option<Refresh>,
+    max_retries: u32,
+    retry_delay: Duration,
+    max_retry_delay: Duration,
+    max_open_retries: u32,
+    verbose_logging: bool,
+    tls_ca_cert_path: Option<String>,
+}
+
+// `derive(Debug)` would print `url` verbatim; `open()` isn't what redacts it.
+impl std::fmt::Debug for ResolvedOpenSearchSinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedOpenSearchSinkConfig")
+            .field("url", &redact_url_credentials(&self.url))
+            .field("index", &self.index)
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .field("document_id_field", &self.document_id_field)
+            .field(
+                "create_index_if_not_exists",
+                &self.create_index_if_not_exists,
+            )
+            .field("index_mapping", &self.index_mapping)
+            .field("include_metadata", &self.include_metadata)
+            .field("batch_size", &self.batch_size)
+            .field("max_bulk_bytes", &self.max_bulk_bytes)
+            .field("timeout", &self.timeout)
+            .field("refresh", &self.refresh)
+            .field("max_retries", &self.max_retries)
+            .field("retry_delay", &self.retry_delay)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("max_open_retries", &self.max_open_retries)
+            .field("verbose_logging", &self.verbose_logging)
+            .field("tls_ca_cert_path", &self.tls_ca_cert_path)
+            .finish()
+    }
+}
+
+impl ResolvedOpenSearchSinkConfig {
+    // Not a `From` impl: the swap warning below needs the connector ID,
+    // which only the caller (`OpenSearchSink::new`) has in scope.
+    fn resolve(id: u32, config: OpenSearchSinkConfig) -> Self {
+        let mut retry_delay = parse_duration(config.retry_delay.as_deref(), DEFAULT_RETRY_DELAY);
+        let mut max_retry_delay =
+            parse_duration(config.max_retry_delay.as_deref(), DEFAULT_MAX_RETRY_DELAY);
+        if retry_delay > max_retry_delay {
+            warn!(
+                "OpenSearch sink connector ID: {id}: retry_delay ({:?}) exceeds max_retry_delay ({:?}). Swapping values.",
+                retry_delay, max_retry_delay
+            );
+            std::mem::swap(&mut retry_delay, &mut max_retry_delay);
+        }
+
+        Self {
+            url: config.url,
+            index: config.index.trim().to_string(),
+            username: trimmed_non_empty(config.username),
+            password: config
+                .password
+                .filter(|password| !is_blank_secret(password)),
+            document_id_field: trimmed_non_empty(config.document_id_field),
+            create_index_if_not_exists: config
+                .create_index_if_not_exists
+                .unwrap_or(DEFAULT_CREATE_INDEX_IF_NOT_EXISTS),
+            index_mapping: config.index_mapping,
+            include_metadata: config.include_metadata.unwrap_or(DEFAULT_INCLUDE_METADATA),
+            // Clamped to 1, where both already mean one document per request.
+            batch_size: config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1),
+            max_bulk_bytes: config
+                .max_bulk_bytes
+                .unwrap_or(DEFAULT_MAX_BULK_BYTES)
+                .max(1),
+            // Clamped to 1s: a zero timeout expires every request at once, so open() never connects.
+            timeout: parse_duration(config.timeout.as_deref(), DEFAULT_TIMEOUT)
+                .max(Duration::from_secs(1)),
+            refresh: config.refresh.map(Into::into),
+            max_retries: config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+            retry_delay,
+            max_retry_delay,
+            max_open_retries: config.max_open_retries.unwrap_or(DEFAULT_MAX_OPEN_RETRIES),
+            verbose_logging: config.verbose_logging.unwrap_or(false),
+            tls_ca_cert_path: trimmed_non_empty(config.tls_ca_cert_path),
+        }
+    }
+}
+
+impl OpenSearchSink {
+    pub fn new(id: u32, config: OpenSearchSinkConfig) -> Self {
+        Self {
+            id,
+            config: ResolvedOpenSearchSinkConfig::resolve(id, config),
+            client: None,
+            invocations_count: AtomicU64::new(0),
+            documents_indexed: AtomicU64::new(0),
+            errors_count: AtomicU64::new(0),
+            missing_document_id_field_warned: AtomicBool::new(false),
+            invalid_record_warned: AtomicBool::new(false),
+            at_least_once: false,
+        }
+    }
+
+    fn validate_config(&self) -> Result<(), Error> {
+        if self.config.index.is_empty() {
+            return Err(Error::InvalidConfigValue(
+                "OpenSearch index cannot be empty".to_string(),
+            ));
+        }
+
+        validate_index_name(&self.config.index)?;
+        if let Some(field) = self.config.document_id_field.as_deref()
+            && METADATA_FIELDS_INVALID_AS_DOCUMENT_ID.contains(&field)
+        {
+            return Err(Error::InvalidConfigValue(format!(
+                "OpenSearch document_id_field '{field}' is a metadata field that OpenSearch rejects in a document"
+            )));
+        }
+        self.index_creation_body()?;
+
+        match (&self.config.username, &self.config.password) {
+            (Some(_), None) => Err(Error::InvalidConfigValue(
+                "OpenSearch username is set without a password".to_string(),
+            )),
+            (None, Some(_)) => Err(Error::InvalidConfigValue(
+                "OpenSearch password is set without a username".to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn connect(&mut self) -> Result<(), Error> {
+        self.validate_config()?;
+        let normalized_url = normalize_url(self.id, &self.config.url)?;
+        info!(
+            "Opening OpenSearch sink connector with ID: {} for URL: {}, index: {}",
+            self.id, normalized_url, self.config.index
+        );
+
+        let ca_certificate = self.load_ca_certificate().await?;
+        let client = self.create_client(&normalized_url, ca_certificate)?;
+        self.check_connectivity(&client).await?;
+        self.ensure_index_exists(&client).await?;
+        self.client = Some(client);
+
+        info!(
+            "Successfully opened OpenSearch sink connector with ID: {}",
+            self.id
+        );
+        Ok(())
+    }
+
+    /// Reads `tls_ca_cert_path` once at `open()`, so a wrong path or a file
+    /// without a PEM certificate fails the connector before any request.
+    async fn load_ca_certificate(&self) -> Result<Option<Certificate>, Error> {
+        let Some(path) = self.config.tls_ca_cert_path.as_deref() else {
+            return Ok(None);
+        };
+        let pem = tokio::fs::read(path).await.map_err(|error| {
+            Error::InvalidConfigValue(format!(
+                "Cannot read OpenSearch tls_ca_cert_path '{path}': {error}"
+            ))
+        })?;
+        Certificate::from_pem(&pem).map(Some).map_err(|error| {
+            Error::InvalidConfigValue(format!(
+                "OpenSearch tls_ca_cert_path '{path}' holds no usable PEM certificate: {error}"
+            ))
+        })
+    }
+
+    /// Takes the normalized URL rather than normalizing again, so
+    /// `normalize_url`'s warnings are emitted once per `open()`.
+    fn create_client(
+        &self,
+        normalized_url: &str,
+        ca_certificate: Option<Certificate>,
+    ) -> Result<OpenSearch, Error> {
+        warn_if_credentials_use_insecure_http(
+            self.id,
+            &self.config.url,
+            normalized_url,
+            self.config.password.is_some(),
+        );
+
+        let url = Url::parse(normalized_url)
+            .map_err(|error| Error::Connection(format!("Invalid OpenSearch URL: {error}")))?;
+        let plain_http = url.scheme() == "http";
+        // The transport defaults to no timeout at all, and unlike the per-call
+        // `tokio::time::timeout` guards this also covers reading response bodies.
+        let mut builder =
+            TransportBuilder::new(SingleNodeConnectionPool::new(url)).timeout(self.config.timeout);
+        if let (Some(username), Some(password)) = (&self.config.username, &self.config.password) {
+            builder = builder.auth(Credentials::Basic(
+                username.to_owned(),
+                password.expose_secret().to_owned(),
+            ));
+        }
+        if let Some(certificate) = ca_certificate {
+            if plain_http {
+                warn!(
+                    "OpenSearch sink connector ID: {}: tls_ca_cert_path is set but the URL uses http://, so the certificate is never used.",
+                    self.id
+                );
+            }
+            // Trusts the CA and still checks the hostname, so a private CA does
+            // not weaken verification the way accepting any certificate would.
+            builder = builder.cert_validation(CertificateValidation::Full(certificate));
+        }
+
+        // A CA certificate's body is only parsed here, after load checked its
+        // PEM markers, so a damaged one surfaces as a build error and is
+        // reported as config.
+        let transport =
+            builder
+                .build()
+                .map_err(|error| match self.config.tls_ca_cert_path.as_deref() {
+                    Some(path) => Error::InvalidConfigValue(format!(
+                        "OpenSearch TLS setup with tls_ca_cert_path '{path}' failed: {}",
+                        ErrorChain(&error)
+                    )),
+                    None => Error::Connection(format!(
+                        "Failed to build OpenSearch transport: {}",
+                        ErrorChain(&error)
+                    )),
+                })?;
+        Ok(OpenSearch::new(transport))
+    }
+
+    /// Retries a transiently failing `open()`-time call, so one blip does not
+    /// park the connector in `Error` until an operator restarts it.
+    async fn retry_on_open<T, F, Fut>(&self, operation: &str, call: F) -> Result<T, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        let policy = RetryPolicy {
+            max_attempts: self.config.max_open_retries.saturating_add(1),
+            base_delay: self.config.retry_delay,
+            max_delay: self.config.max_retry_delay,
+        };
+        retry_async(
+            policy,
+            &format!("OpenSearch sink connector ID: {}: {operation}", self.id),
+            is_transient_error,
+            call,
+        )
+        .await
+        .map_err(|failure| {
+            if failure.exhausted {
+                Error::InitError(format!(
+                    "OpenSearch {operation} failed after {} retries ({})",
+                    self.config.max_open_retries, failure.error
+                ))
+            } else {
+                failure.into_error()
+            }
+        })
+    }
+
+    async fn check_connectivity(&self, client: &OpenSearch) -> Result<(), Error> {
+        self.retry_on_open("health check", || self.cluster_health(client))
+            .await
+    }
+
+    async fn cluster_health(&self, client: &OpenSearch) -> Result<(), Error> {
+        let response = tokio::time::timeout(
+            self.config.timeout,
+            client.cluster().health(ClusterHealthParts::None).send(),
+        )
+        .await
+        .map_err(|_| {
+            Error::HttpRequestFailed(format!(
+                "OpenSearch health check timed out after {:?}",
+                self.config.timeout
+            ))
+        })?
+        .map_err(|error| map_client_error("health check", error))?;
+
+        let status = response.status_code();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        // A 403 only means cluster:monitor/health is missing, not that the cluster is down.
+        if status == StatusCode::FORBIDDEN {
+            warn!(
+                "OpenSearch sink connector ID: {}: health check returned 403: the configured user lacks the cluster-scoped cluster:monitor/health privilege. Treating the cluster as reachable; grant that privilege to restore the check.",
+                self.id
+            );
+            return Ok(());
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        Err(map_status_error("health check", status, &body))
+    }
+
+    async fn ensure_index_exists(&self, client: &OpenSearch) -> Result<(), Error> {
+        if self
+            .retry_on_open("index existence check", || self.index_exists(client))
+            .await?
+        {
+            info!(
+                "OpenSearch sink connector ID: {}: index '{}' already exists",
+                self.id, self.config.index
+            );
+            return Ok(());
+        }
+
+        if !self.config.create_index_if_not_exists {
+            return Err(Error::InitError(format!(
+                "OpenSearch index '{}' does not exist and create_index_if_not_exists=false",
+                self.config.index
+            )));
+        }
+
+        self.retry_on_open("index creation", || self.create_index(client))
+            .await
+    }
+
+    async fn index_exists(&self, client: &OpenSearch) -> Result<bool, Error> {
+        let response = client
+            .indices()
+            .exists(IndicesExistsParts::Index(&[&self.config.index]))
+            .send()
+            .await
+            .map_err(|error| map_client_error("index existence check", error))?;
+
+        let status = response.status_code();
+        if status.is_success() {
+            return Ok(true);
+        }
+
+        // A missing index comes back as a 404 response, not a transport error,
+        // so anything else is a genuine failure worth surfacing.
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        Err(map_status_error("index existence check", status, &body))
+    }
+
+    /// The user's `index_mapping` with the sink's own header template in front.
+    /// Dynamic date detection would otherwise map the first date-like header
+    /// value as `date`, after which any ordinary string under that key is
+    /// rejected. The template comes first because OpenSearch applies the first
+    /// matching one.
+    fn index_creation_body(&self) -> Result<Option<Value>, Error> {
+        let mut body = match &self.config.index_mapping {
+            Some(mapping) => mapping.clone(),
+            None if self.config.include_metadata => Value::Object(Map::new()),
+            None => return Ok(None),
+        };
+        if self.config.include_metadata {
+            prepend_header_data_template(&mut body)?;
+        }
+        Ok(Some(body))
+    }
+
+    async fn create_index(&self, client: &OpenSearch) -> Result<(), Error> {
+        info!(
+            "OpenSearch sink connector ID: {}: creating index '{}'",
+            self.id, self.config.index
+        );
+
+        let indices = client.indices();
+        let request = indices.create(IndicesCreateParts::Index(&self.config.index));
+        let response = if let Some(body) = self.index_creation_body()? {
+            request.body(body).send().await
+        } else {
+            request.send().await
+        }
+        .map_err(|error| map_client_error("index creation", error))?;
+
+        let status = response.status_code();
+        if status.is_success() {
+            info!(
+                "OpenSearch sink connector ID: {}: created index '{}'",
+                self.id, self.config.index
+            );
+            return Ok(());
+        }
+
+        let body = response.text().await.unwrap_or_default();
+        // Another runtime instance winning the create race is not an error.
+        if is_index_already_exists_error(&body) {
+            info!(
+                "OpenSearch sink connector ID: {}: index '{}' was created concurrently",
+                self.id, self.config.index
+            );
+            return Ok(());
+        }
+
+        Err(map_status_error("index creation", status, &body))
+    }
+
+    fn prepare_document(
+        &self,
+        topic_metadata: &TopicMetadata,
+        messages_metadata: &MessagesMetadata,
+        mut message: ConsumedMessage,
+    ) -> Result<PreparedDocument, Error> {
+        let payload =
+            std::mem::replace(&mut message.payload, Payload::Raw(Vec::new())).into_json_document();
+
+        let mut document = match payload {
+            Payload::Json(value) => document_from_json(owned_value_into_serde_json(value)),
+            Payload::Raw(bytes) => document_from_raw(bytes),
+            Payload::Text(text) | Payload::Proto(text) => Map::from_iter([
+                ("text".to_string(), Value::String(text)),
+                ("data_type".to_string(), Value::String("text".to_string())),
+            ]),
+            // The payload's own type, since a transform can change it from
+            // the stream schema. Not its `Display`, which prints the content.
+            other => {
+                return Err(Error::InvalidRecordValue(format!(
+                    "Unsupported payload format for OpenSearch sink: {}",
+                    other.schema()
+                )));
+            }
+        };
+
+        let id = match self.document_id_from_field(&document)? {
+            Some(id) => {
+                // OpenSearch rejects `_id` in the body, and its value lives on
+                // as the document `_id`, so nothing is lost.
+                if self.config.document_id_field.as_deref() == Some(ID_METADATA_FIELD) {
+                    document.remove(ID_METADATA_FIELD);
+                }
+                id
+            }
+            None => generated_document_id(
+                topic_metadata,
+                messages_metadata,
+                message.offset,
+                message.id,
+            ),
+        };
+
+        if self.config.include_metadata {
+            inject_metadata(
+                self.id,
+                &mut document,
+                topic_metadata,
+                messages_metadata,
+                &message,
+            );
+        }
+
+        PreparedDocument::new(&self.config.index, id, message.offset, &document)
+    }
+
+    fn log_invalid_record(&self, reason: &str) {
+        if self.invalid_record_warned.swap(true, Ordering::Relaxed) {
+            debug!(
+                "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {reason}",
+                self.id
+            );
+            return;
+        }
+        warn!(
+            "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {reason}. Further drops are counted and logged at debug level.",
+            self.id
+        );
+    }
+
+    fn document_id_from_field(
+        &self,
+        document: &Map<String, Value>,
+    ) -> Result<Option<String>, Error> {
+        let Some(field) = self.config.document_id_field.as_deref() else {
+            return Ok(None);
+        };
+        let Some(value) = document.get(field) else {
+            if !self
+                .missing_document_id_field_warned
+                .swap(true, Ordering::Relaxed)
+            {
+                warn!(
+                    "OpenSearch sink connector ID: {}: document_id_field '{field}' missing from a message; falling back to a generated ID. Further occurrences will not be logged individually.",
+                    self.id
+                );
+            }
+            return Ok(None);
+        };
+
+        let id = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Null | Value::Array(_) | Value::Object(_) => {
+                return Err(Error::InvalidRecordValue(format!(
+                    "OpenSearch document_id_field '{field}' must be a string, number, or boolean"
+                )));
+            }
+        };
+
+        // Checked via `.trim()`, but `id` itself stays untrimmed - whitespace can be meaningful.
+        if id.trim().is_empty() {
+            return Err(Error::InvalidRecordValue(format!(
+                "OpenSearch document_id_field '{field}' is empty"
+            )));
+        }
+        if id.len() > MAX_DOCUMENT_ID_BYTES {
+            return Err(Error::InvalidRecordValue(format!(
+                "OpenSearch document_id_field '{field}' exceeds the {MAX_DOCUMENT_ID_BYTES} byte limit"
+            )));
+        }
+
+        Ok(Some(id))
+    }
+
+    async fn index_documents(
+        &self,
+        client: &OpenSearch,
+        mut documents: Vec<PreparedDocument>,
+    ) -> Result<usize, PartialIndexError> {
+        let total = documents.len();
+        // Generated IDs are unique per message, so only a configured
+        // `document_id_field` can repeat an ID within a batch.
+        if self.config.document_id_field.is_some() {
+            retain_last_per_id(&mut documents);
+        }
+        let superseded = total - documents.len();
+        if superseded > 0 {
+            debug!(
+                "OpenSearch sink with ID: {} skipped {superseded} documents superseded by a newer copy of the same _id",
+                self.id
+            );
+        }
+        let mut indexed = 0;
+        let mut failed_offsets = Vec::new();
+        // At most once, stopping early would lose the remaining chunks, and the
+        // first error is kept as the one to act on. At least once, the runtime
+        // redelivers the batch, so the loop stops at the first failed chunk.
+        let mut first_error: Option<Error> = None;
+
+        let chunks = BulkChunks {
+            documents: &documents,
+            max_documents: self.config.batch_size,
+            max_bytes: self.config.max_bulk_bytes,
+        };
+        for chunk in chunks {
+            match self.index_chunk(client, chunk).await {
+                Ok(outcome) => {
+                    indexed += outcome.indexed;
+                    if let Some(error) = outcome.error(&self.config.index) {
+                        first_error = first_error.take().or(Some(error));
+                    }
+                    failed_offsets.extend(outcome.failed_offsets);
+                }
+                Err(error) => {
+                    failed_offsets.extend(chunk.iter().map(|document| document.offset));
+                    first_error = first_error.take().or(Some(error));
+                }
+            }
+            debug!(
+                "OpenSearch sink with ID: {} indexed {}/{} documents",
+                self.id,
+                indexed,
+                documents.len()
+            );
+            if self.at_least_once && first_error.is_some() {
+                break;
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(PartialIndexError {
+                indexed,
+                not_attempted: documents.len() - indexed - failed_offsets.len(),
+                failed_offsets,
+                error,
+            }),
+            None => Ok(indexed),
+        }
+    }
+
+    async fn index_chunk(
+        &self,
+        client: &OpenSearch,
+        documents: &[PreparedDocument],
+    ) -> Result<BulkOutcome, Error> {
+        // Only the documents OpenSearch has not yet accepted. A per-item
+        // transient rejection (429 under load, most commonly) shrinks this to
+        // just those documents rather than resending the whole chunk.
+        let mut pending: Vec<&PreparedDocument> = documents.iter().collect();
+        // Rebuilt only when `pending` shrinks; `Bytes` clones are a refcount
+        // bump, so a whole-request retry resends without re-serializing.
+        let mut body = build_bulk_body(&pending);
+        let mut outcome = BulkOutcome::default();
+        let mut retries = 0u32;
+
+        loop {
+            let mut retry_after = None;
+            let failure = match tokio::time::timeout(
+                self.config.timeout,
+                self.send_bulk(client, &body),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    let status = response.status_code();
+                    if !status.is_success() {
+                        // Read before the body is consumed below: `text()`/`json()`
+                        // take `response` by value, so the header is gone once
+                        // either is called.
+                        if status == StatusCode::TOO_MANY_REQUESTS {
+                            retry_after = response
+                                .headers()
+                                .get(RETRY_AFTER)
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(parse_retry_after);
+                        }
+                        let response_body = response.text().await.unwrap_or_default();
+                        let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                            payload_too_large(pending.len(), body.len())
+                        } else {
+                            map_status_error("bulk request", status, &response_body)
+                        };
+                        if !is_transient_status(status) {
+                            // Documents an earlier attempt in this same retry loop
+                            // already indexed must still count; only `pending` (not
+                            // yet accepted) is failed by this non-transient status.
+                            outcome.merge(BulkOutcome {
+                                indexed: 0,
+                                failed_offsets: offsets_of(&pending),
+                                transient: false,
+                                first_failure: Some(error.to_string()),
+                            });
+                            return Ok(outcome);
+                        }
+                        error.to_string()
+                    } else {
+                        // A bulk call answers 200 even when individual documents
+                        // fail, so the per-item results decide the outcome.
+                        match response.json::<BulkResponseBody>().await {
+                            Ok(payload) => match parse_bulk_response(&payload, pending.len()) {
+                                Ok(attempt) => {
+                                    // `parse_bulk_response` rejects a response whose item count differs
+                                    // from `pending`, so every position is in range.
+                                    let retry_set: Vec<&PreparedDocument> = attempt
+                                        .retryable
+                                        .iter()
+                                        .map(|&position| pending[position])
+                                        .collect();
+
+                                    if retry_set.is_empty() || retries >= self.config.max_retries {
+                                        outcome.merge(attempt.into_outcome(&pending));
+                                        return Ok(outcome);
+                                    }
+
+                                    // Only the permanent half is final; the retryable half
+                                    // is settled by a later attempt.
+                                    outcome.merge(BulkOutcome {
+                                        indexed: attempt.indexed,
+                                        failed_offsets: attempt
+                                            .permanent
+                                            .iter()
+                                            .map(|&position| pending[position].offset)
+                                            .collect(),
+                                        transient: false,
+                                        first_failure: attempt.first_permanent_failure,
+                                    });
+
+                                    let rejected = retry_set.len();
+                                    let unchanged = rejected == pending.len();
+                                    pending = retry_set;
+                                    if !unchanged {
+                                        body = build_bulk_body(&pending);
+                                    }
+                                    format!(
+                                        "{rejected} document(s) rejected with a transient status, first: {}",
+                                        attempt
+                                            .first_retryable_failure
+                                            .as_deref()
+                                            .unwrap_or("unknown")
+                                    )
+                                }
+                                // A 200 whose `items` array can't be trusted to cover
+                                // every pending document leaves the true per-item
+                                // outcome unknown. Retrying is safe because indexing
+                                // is idempotent by `_id`, so this is treated as
+                                // transient rather than silently counting the chunk
+                                // as handled.
+                                Err(error) => {
+                                    format!("failed to parse bulk response items: {error}")
+                                }
+                            },
+                            // A 200 with an unparsable body leaves the true
+                            // per-item outcome unknown. Retrying is safe
+                            // because indexing is idempotent by `_id`, so this
+                            // is treated as transient rather than hard-failing
+                            // a chunk OpenSearch may already have accepted.
+                            Err(error) => {
+                                format!(
+                                    "failed to parse bulk response body: {}",
+                                    ErrorChain(&error)
+                                )
+                            }
+                        }
+                    }
+                }
+                // A send error never carries an HTTP status: the transport
+                // returns every status as a response, so all of them are
+                // retried like a timeout.
+                Ok(Err(error)) => ErrorChain(&error).to_string(),
+                Err(_) => format!("timed out after {:?}", self.config.timeout),
+            };
+
+            // Reported through the outcome rather than `Err` so documents
+            // accepted by earlier attempts still count as indexed.
+            if retries >= self.config.max_retries {
+                outcome.merge(BulkOutcome {
+                    indexed: 0,
+                    failed_offsets: offsets_of(&pending),
+                    transient: true,
+                    first_failure: Some(format!(
+                        "OpenSearch bulk request failed after {} retries ({failure})",
+                        self.config.max_retries
+                    )),
+                });
+                return Ok(outcome);
+            }
+
+            retries += 1;
+            self.sleep_before_retry(
+                "bulk request",
+                retries,
+                self.config.max_retries,
+                &failure,
+                retry_after,
+            )
+            .await;
+        }
+    }
+
+    /// Sends the prebuilt NDJSON body as is. `Bulk::body` wraps it in the
+    /// crate's newline-delimited body type, which the transport copies into a
+    /// fresh buffer on every request, while a `Bytes` body is passed through as
+    /// a refcount clone.
+    async fn send_bulk(
+        &self,
+        client: &OpenSearch,
+        body: &Bytes,
+    ) -> Result<Response, opensearch::Error> {
+        #[derive(Serialize)]
+        struct BulkQuery {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            refresh: Option<Refresh>,
+        }
+
+        client
+            .transport()
+            .send(
+                Method::Post,
+                "/_bulk",
+                HeaderMap::new(),
+                Some(&BulkQuery {
+                    refresh: self.config.refresh,
+                }),
+                Some(body.clone()),
+                None,
+            )
+            .await
+    }
+
+    /// Waits out the backoff for an already-incremented `retries`. The first
+    /// retry (`retries == 1`) uses attempt `0` so it sleeps `retry_delay`
+    /// itself rather than `retry_delay * 2`. Jitter can push the raw backoff
+    /// up to 20% above `max_retry_delay`, so the jittered result is clamped
+    /// back down to it. `retry_after` overrides the computed backoff but is
+    /// still clamped to `max_retry_delay` - a hostile or misconfigured
+    /// server naming an hours-long wait can't force an unbounded sleep.
+    async fn sleep_before_retry(
+        &self,
+        operation: &str,
+        retries: u32,
+        max_retries: u32,
+        failure: &str,
+        retry_after: Option<Duration>,
+    ) {
+        let delay = retry_after
+            .map(|wait| wait.min(self.config.max_retry_delay))
+            .unwrap_or_else(|| {
+                retry_backoff(
+                    self.config.retry_delay,
+                    retries,
+                    self.config.max_retry_delay,
+                )
+            });
+        warn!(
+            "OpenSearch sink connector ID: {}: {} failed (retry {}/{}): {}. Retrying in {:?}...",
+            self.id, operation, retries, max_retries, failure, delay
+        );
+        sleep(delay).await;
+    }
+}
+
+#[async_trait]
+impl Sink for OpenSearchSink {
+    async fn open(&mut self) -> Result<(), Error> {
+        let result = self.connect().await;
+        if let Err(error) = &result {
+            // The runtime keeps only "Plugin initialization failed", so this
+            // line is the only place the cause is recorded.
+            error!(
+                "Failed to open OpenSearch sink connector with ID: {}: {error}",
+                self.id
+            );
+        }
+        result
+    }
+
+    async fn consume(
+        &self,
+        topic_metadata: &TopicMetadata,
+        messages_metadata: MessagesMetadata,
+        messages: Vec<ConsumedMessage>,
+    ) -> Result<(), Error> {
+        let invocation = self.invocations_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let verbose = self.config.verbose_logging;
+        macro_rules! log_progress {
+            ($($tt:tt)+) => {
+                if verbose {
+                    info!($($tt)+)
+                } else {
+                    debug!($($tt)+)
+                }
+            };
+        }
+
+        log_progress!(
+            "OpenSearch sink with ID: {} received: {} messages, schema: {}, stream: {}, topic: {}, partition: {}, offset: {}, invocation: {}",
+            self.id,
+            messages.len(),
+            messages_metadata.schema,
+            topic_metadata.stream,
+            topic_metadata.topic,
+            messages_metadata.partition_id,
+            messages_metadata.current_offset,
+            invocation
+        );
+
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| Error::Connection("OpenSearch client not initialized".to_string()))?;
+
+        let messages_count = messages.len();
+        let mut documents = Vec::with_capacity(messages_count);
+        let mut lost_offsets = Vec::new();
+        let mut first_invalid = None;
+        for message in messages {
+            let offset = message.offset;
+            // One message failing preparation must not discard the documents
+            // already built from earlier messages in this batch.
+            match self.prepare_document(topic_metadata, &messages_metadata, message) {
+                Ok(document) => documents.push(document),
+                Err(error) => {
+                    lost_offsets.push(offset);
+                    self.log_invalid_record(&error.to_string());
+                    first_invalid.get_or_insert(error);
+                }
+            }
+        }
+        let invalid_records = lost_offsets.len();
+        if invalid_records > 0 {
+            self.errors_count
+                .fetch_add(invalid_records as u64, Ordering::Relaxed);
+        }
+        // Kept for the log line, since a bulk error replaces it as the result.
+        let first_invalid_reason = first_invalid.as_ref().map(ToString::to_string);
+
+        // Invalid records are reported after the valid ones are indexed, so the
+        // drops reach /stats without costing their siblings.
+        let mut indexed = 0;
+        let mut not_attempted = 0;
+        let mut result = first_invalid.map_or(Ok(()), Err);
+        if !documents.is_empty() {
+            match self.index_documents(client, documents).await {
+                Ok(count) => {
+                    indexed = count;
+                    log_progress!(
+                        "OpenSearch sink connector ID: {}: indexed {} of {} messages into index '{}'",
+                        self.id,
+                        indexed,
+                        messages_count,
+                        self.config.index
+                    );
+                }
+                Err(partial) => {
+                    indexed = partial.indexed;
+                    not_attempted = partial.not_attempted;
+                    self.errors_count
+                        .fetch_add(partial.failed_offsets.len() as u64, Ordering::Relaxed);
+                    lost_offsets.extend(partial.failed_offsets);
+                    result = Err(partial.error);
+                }
+            }
+            self.documents_indexed
+                .fetch_add(indexed as u64, Ordering::Relaxed);
+        }
+
+        if let Err(error) = &result {
+            lost_offsets.sort_unstable();
+            error!(
+                "Failed to index OpenSearch sink batch for connector ID: {}, index: {}, stream: {}, topic: {}, partition: {}, indexed: {}, failed: {} at offsets [{}], not attempted: {}, error: {}{}",
+                self.id,
+                self.config.index,
+                topic_metadata.stream,
+                topic_metadata.topic,
+                messages_metadata.partition_id,
+                indexed,
+                lost_offsets.len(),
+                OffsetRanges(&lost_offsets),
+                not_attempted,
+                error,
+                InvalidRecordsNote {
+                    count: invalid_records,
+                    first_reason: first_invalid_reason.as_deref(),
+                }
+            );
+        }
+        result
+    }
+
+    fn enable_at_least_once(&mut self) -> Result<(), Error> {
+        self.at_least_once = true;
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), Error> {
+        info!(
+            "OpenSearch sink connector with ID: {} is closing. Stats: {} invocations, {} documents indexed, {} errors",
+            self.id,
+            self.invocations_count.load(Ordering::Relaxed),
+            self.documents_indexed.load(Ordering::Relaxed),
+            self.errors_count.load(Ordering::Relaxed)
+        );
+
+        self.client = None;
+        info!("OpenSearch sink connector with ID: {} is closed.", self.id);
+        Ok(())
+    }
+}
+
+/// A document serialized once as its two bulk lines, so chunking measures the
+/// exact bytes every bulk body and retry then reuses.
+#[derive(Debug)]
+struct PreparedDocument {
+    /// Also inside `lines`, but kept apart for the per-batch dedup by `_id`.
+    id: String,
+    offset: u64,
+    /// The `index` action line and the document source, each ending in a newline.
+    lines: Bytes,
+}
+
+impl PreparedDocument {
+    fn new(index: &str, id: String, offset: u64, document: &impl Serialize) -> Result<Self, Error> {
+        let mut lines = Vec::new();
+        serde_json::to_writer(
+            &mut lines,
+            &BulkActionLine {
+                index: BulkActionTarget { index, id: &id },
+            },
+        )
+        .map_err(|error| {
+            Error::Serialization(format!(
+                "Failed to serialize OpenSearch bulk action: {error}"
+            ))
+        })?;
+        lines.push(b'\n');
+        serde_json::to_writer(&mut lines, document).map_err(|error| {
+            Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
+        })?;
+        lines.push(b'\n');
+        Ok(Self {
+            id,
+            offset,
+            lines: Bytes::from(lines),
+        })
+    }
+
+    /// Bytes this document adds to a bulk body.
+    fn bulk_bytes(&self) -> usize {
+        self.lines.len()
+    }
+}
+
+/// Splits documents into bulk requests of at most `max_documents` documents
+/// and `max_bytes` bytes, since a body above the cluster's
+/// `http.max_content_length` is rejected whole with a 413. A document larger
+/// than `max_bytes` goes alone.
+struct BulkChunks<'a> {
+    documents: &'a [PreparedDocument],
+    max_documents: usize,
+    max_bytes: usize,
+}
+
+impl<'a> Iterator for BulkChunks<'a> {
+    type Item = &'a [PreparedDocument];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.documents.is_empty() {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut end = 0;
+        // At least one document per chunk, or a zero limit would loop forever.
+        for document in self.documents.iter().take(self.max_documents.max(1)) {
+            let size = document.bulk_bytes();
+            if end > 0 && bytes + size > self.max_bytes {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        debug_assert!(end > 0, "a chunk must hold at least one document");
+        let (chunk, rest) = self.documents.split_at(end);
+        self.documents = rest;
+        Some(chunk)
+    }
+}
+
+#[derive(Debug)]
+struct PartialIndexError {
+    indexed: usize,
+    failed_offsets: Vec<u64>,
+    /// Left unsent after an at-least-once failure, to be redelivered.
+    not_attempted: usize,
+    error: Error,
+}
+
+/// Aggregated result of every `_bulk` attempt made for one chunk, including
+/// the per-item retries.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BulkOutcome {
+    indexed: usize,
+    failed_offsets: Vec<u64>,
+    transient: bool,
+    first_failure: Option<String>,
+}
+
+impl BulkOutcome {
+    /// Folds one attempt's totals in. The first failure is reported, except
+    /// that a transient reason replaces a permanent one.
+    fn merge(&mut self, other: BulkOutcome) {
+        self.indexed += other.indexed;
+        self.failed_offsets.extend(other.failed_offsets);
+        // A transient outcome is retried, so its reason must be transient too.
+        self.first_failure = if other.transient && !self.transient {
+            other.first_failure.or(self.first_failure.take())
+        } else {
+            self.first_failure.take().or(other.first_failure)
+        };
+        self.transient |= other.transient;
+    }
+
+    fn error(&self, index: &str) -> Option<Error> {
+        let failure = self.first_failure.as_deref()?;
+        let failed = self.failed_offsets.len();
+        let message = format!(
+            "OpenSearch bulk indexing into '{index}' failed for {failed} of {} documents: {failure}",
+            failed + self.indexed
+        );
+        Some(if self.transient {
+            Error::HttpRequestFailed(message)
+        } else {
+            Error::PermanentHttpError(message)
+        })
+    }
+}
+
+/// Per-item breakdown of a single `_bulk` call. OpenSearch answers 200 with a
+/// per-item list in request order, so `permanent` and `retryable` hold
+/// positions into the slice that was sent.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BulkAttempt {
+    indexed: usize,
+    permanent: Vec<usize>,
+    first_permanent_failure: Option<String>,
+    retryable: Vec<usize>,
+    first_retryable_failure: Option<String>,
+}
+
+impl BulkAttempt {
+    /// Collapses one attempt into the aggregate shape, counting every
+    /// still-retryable item as failed. This is what a caller out of retries
+    /// reports. `sent` is the slice the positions point into.
+    fn into_outcome(self, sent: &[&PreparedDocument]) -> BulkOutcome {
+        BulkOutcome {
+            indexed: self.indexed,
+            failed_offsets: self
+                .permanent
+                .iter()
+                .chain(&self.retryable)
+                .map(|&position| sent[position].offset)
+                .collect(),
+            transient: !self.retryable.is_empty(),
+            first_failure: self
+                .first_retryable_failure
+                .or(self.first_permanent_failure),
+        }
+    }
+}
+
+/// Log-line tail naming the records the sink could not index at all. Empty
+/// when there are none.
+struct InvalidRecordsNote<'a> {
+    count: usize,
+    first_reason: Option<&'a str>,
+}
+
+impl std::fmt::Display for InvalidRecordsNote<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.first_reason {
+            Some(reason) if self.count > 0 => write!(
+                f,
+                ", invalid records: {}, first invalid record: {reason}",
+                self.count
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn offsets_of(documents: &[&PreparedDocument]) -> Vec<u64> {
+    documents.iter().map(|document| document.offset).collect()
+}
+
+/// Sorted offsets shown as ranges, such as `10-19, 25`, to keep one log line
+/// per failed batch.
+struct OffsetRanges<'a>(&'a [u64]);
+
+impl std::fmt::Display for OffsetRanges<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut offsets = self.0.iter().copied().peekable();
+        let mut first = true;
+        while let Some(start) = offsets.next() {
+            let mut end = start;
+            while offsets.next_if(|&next| next == end + 1).is_some() {
+                end += 1;
+            }
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            if start == end {
+                write!(f, "{start}")?;
+            } else {
+                write!(f, "{start}-{end}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct BulkActionLine<'a> {
+    index: BulkActionTarget<'a>,
+}
+
+#[derive(Serialize)]
+struct BulkActionTarget<'a> {
+    #[serde(rename = "_index")]
+    index: &'a str,
+    #[serde(rename = "_id")]
+    id: &'a str,
+}
+
+/// Concatenates the `_bulk` NDJSON payload (alternating `index` action line
+/// and document line per document) into one `Bytes` buffer. Takes references
+/// so a retry can rebuild just the rejected subset without cloning documents.
+fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
+    let capacity: usize = documents.iter().map(|document| document.bulk_bytes()).sum();
+    let mut buffer = BytesMut::with_capacity(capacity);
+    for document in documents {
+        buffer.put_slice(&document.lines);
+    }
+    buffer.freeze()
+}
+
+/// Keeps only the last document for each `_id`. A per-item retry resends just
+/// the rejected documents, so an older copy rejected transiently would
+/// otherwise be re-indexed after a newer copy with the same `_id` succeeded.
+fn retain_last_per_id(documents: &mut Vec<PreparedDocument>) {
+    let mut seen = HashSet::with_capacity(documents.len());
+    let mut keep: Vec<bool> = documents
+        .iter()
+        .rev()
+        .map(|document| seen.insert(document.id.as_str()))
+        .collect();
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    documents.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Only the fields this sink reads are typed, so `serde_json` skips the rest without allocating.
+#[derive(Debug, Deserialize)]
+struct BulkResponseBody {
+    #[serde(default)]
+    errors: Option<bool>,
+    items: Vec<BulkItem>,
+}
+
+/// One `_bulk` response item, e.g. `{"index": {"status": 201}}`. `index` is
+/// hardcoded rather than kept dynamic: this sink only ever sends `index`
+/// actions (`build_bulk_body`), and OpenSearch always echoes back the same
+/// action verb it was sent, so the response key is guaranteed. Unknown keys
+/// (never expected, but not fatal) are ignored regardless of position.
+#[derive(Debug, Default, Deserialize)]
+struct BulkItem {
+    index: Option<BulkItemResult>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BulkItemResult {
+    status: Option<u16>,
+    error: Option<BulkItemErrorDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkItemErrorDetail {
+    reason: Option<String>,
+}
+
+/// Why a `_bulk` response's `items` array could not be trusted to reflect
+/// what OpenSearch did with every pending document. A missing
+/// `items` field fails earlier, at `BulkResponseBody` deserialization.
+#[derive(Debug)]
+enum BulkResponseError {
+    ItemCountMismatch { expected: usize, actual: usize },
+    MalformedItem { position: usize },
+}
+
+impl std::fmt::Display for BulkResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ItemCountMismatch { expected, actual } => write!(
+                f,
+                "response `items` array has {actual} entries, expected {expected}"
+            ),
+            Self::MalformedItem { position } => {
+                write!(f, "item at position {position} has no recognizable outcome")
+            }
+        }
+    }
+}
+
+/// Requires exactly one item per pending document. A short or malformed
+/// `items` array leaves the true per-item outcome unknown, so the whole
+/// response is rejected rather than silently under-accounted: a chunk that
+/// OpenSearch answered with fewer or unparsable items must not be treated as
+/// cleanly handled just because nothing came back marked failed.
+fn parse_bulk_response(
+    response: &BulkResponseBody,
+    expected: usize,
+) -> Result<BulkAttempt, BulkResponseError> {
+    let items = &response.items;
+
+    if items.len() != expected {
+        return Err(BulkResponseError::ItemCountMismatch {
+            expected,
+            actual: items.len(),
+        });
+    }
+
+    let trusts_clean_flag = !response.errors.unwrap_or(true);
+    let mut attempt = BulkAttempt::default();
+    for (position, item) in items.iter().enumerate() {
+        let Some(result) = item.index.as_ref() else {
+            return Err(BulkResponseError::MalformedItem { position });
+        };
+
+        // Without a valid status the item's outcome is unknown, like a missing
+        // `index` object, so the whole response counts as transient.
+        let Some(status) = result
+            .status
+            .and_then(|code| StatusCode::from_u16(code).ok())
+        else {
+            return Err(BulkResponseError::MalformedItem { position });
+        };
+        if result.error.is_none() && status.is_success() {
+            attempt.indexed += 1;
+            continue;
+        }
+
+        // `errors: false` claims every item succeeded, so one failed item makes the whole response untrusted.
+        if trusts_clean_flag {
+            return Err(BulkResponseError::MalformedItem { position });
+        }
+
+        let failure = || {
+            let reason = result
+                .error
+                .as_ref()
+                .and_then(|error| error.reason.as_deref())
+                .unwrap_or("unknown error");
+            format!("status {}: {}", status.as_u16(), ErrorBody(reason))
+        };
+
+        // A 2xx status reaching here always means `error` was present (the
+        // `error.is_none() && 2xx` case above already returned) - the same
+        // contradictory shape the `errors: false` check above treats as untrusted.
+        // Retryable, not permanent: OpenSearch may have indexed the document
+        // already, and a resend is safe (idempotent by `_id`).
+        if status.is_success() || is_transient_status(status) {
+            attempt.retryable.push(position);
+            attempt.first_retryable_failure.get_or_insert_with(failure);
+            continue;
+        }
+
+        attempt.permanent.push(position);
+        attempt.first_permanent_failure.get_or_insert_with(failure);
+    }
+
+    Ok(attempt)
+}
+
+fn document_from_json(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(object) => object,
+        other => Map::from_iter([("value".to_string(), other)]),
+    }
+}
+
+// `serde_json::from_slice` parses without mutating `bytes` (unlike
+// `simd_json`, which parses in place), so the base64 fallback can reuse the
+// original buffer instead of cloning the whole payload up front.
+fn document_from_raw(bytes: Vec<u8>) -> Map<String, Value> {
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) => document_from_json(value),
+        Err(_) => Map::from_iter([
+            (
+                "data".to_string(),
+                Value::String(general_purpose::STANDARD.encode(&bytes)),
+            ),
+            ("data_type".to_string(), Value::String("raw".to_string())),
+            (
+                "data_encoding".to_string(),
+                Value::String(ENCODING_BASE64.to_string()),
+            ),
+        ]),
+    }
+}
+
+/// Writes the reserved `iggy_*` provenance fields, overwriting any same-named
+/// payload fields so provenance always reflects the true message coordinates.
+fn inject_metadata(
+    id: u32,
+    document: &mut Map<String, Value>,
+    topic_metadata: &TopicMetadata,
+    messages_metadata: &MessagesMetadata,
+    message: &ConsumedMessage,
+) {
+    let fields = [
+        ("iggy_message_id", Value::String(message.id.to_string())),
+        ("iggy_offset", Value::from(message.offset)),
+        ("iggy_stream", Value::from(topic_metadata.stream.as_str())),
+        ("iggy_topic", Value::from(topic_metadata.topic.as_str())),
+        (
+            "iggy_partition",
+            Value::from(messages_metadata.partition_id),
+        ),
+        // A string: checksums exceed the 2^53 range JSON represents exactly.
+        ("iggy_checksum", Value::String(message.checksum.to_string())),
+        ("iggy_timestamp", Value::from(message.timestamp)),
+        (
+            "iggy_origin_timestamp",
+            Value::from(message.origin_timestamp),
+        ),
+        (
+            "iggy_ingested_at",
+            Value::from(IggyTimestamp::now().as_millis() as i64),
+        ),
+    ];
+
+    for (field, value) in fields {
+        upsert_metadata_field(id, document, field, value);
+    }
+
+    match message
+        .headers
+        .as_ref()
+        .filter(|headers| !headers.is_empty())
+    {
+        Some(headers) => match serde_json::to_value(JsonHeaders(headers)) {
+            Ok(value) => upsert_metadata_field(id, document, "iggy_headers", value),
+            Err(error) => {
+                document.remove("iggy_headers");
+                warn!(
+                    "OpenSearch sink connector ID: {id}: indexing the message at offset {} without user headers: {error}",
+                    message.offset
+                );
+            }
+        },
+        // A leftover payload value would pin `iggy_headers` to its own type on
+        // first write, so later documents with real headers fail to index.
+        None => {
+            document.remove("iggy_headers");
+        }
+    }
+}
+
+/// Prepends the keyword templates for header `data` to
+/// `body.mappings.dynamic_templates`, except those whose name is there.
+///
+/// Each template names its `match_mapping_type`. Without one, a header key
+/// such as `x.data` expands to an object at `iggy_headers.x.data`, the
+/// template maps that object as keyword, and OpenSearch rejects the document.
+/// Date detection reports a date-like string as `date`, not `string`, so a
+/// `string` template alone misses those values.
+fn prepend_header_data_template(body: &mut Value) -> Result<(), Error> {
+    let invalid =
+        |detail: &str| Error::InvalidConfigValue(format!("OpenSearch index_mapping {detail}"));
+    let templates = body
+        .as_object_mut()
+        .ok_or_else(|| invalid("must be an object"))?
+        .entry("mappings")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| invalid("'mappings' must be an object"))?
+        .entry("dynamic_templates")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| invalid("'mappings.dynamic_templates' must be an array"))?;
+    let missing: Vec<Value> = HEADER_DATA_TEMPLATES
+        .iter()
+        .filter(|(name, _)| {
+            !templates
+                .iter()
+                .any(|template| template.get(*name).is_some())
+        })
+        .map(|&(name, mapping_type)| header_data_template(name, mapping_type))
+        .collect();
+    templates.splice(0..0, missing);
+    Ok(())
+}
+
+fn header_data_template(name: &str, mapping_type: &str) -> Value {
+    json!({
+        name: {
+            "path_match": HEADER_DATA_PATH_MATCH,
+            "match_mapping_type": mapping_type,
+            "mapping": { "type": "keyword" }
+        }
+    })
+}
+
+fn upsert_metadata_field(id: u32, document: &mut Map<String, Value>, field: &str, value: Value) {
+    if document.insert(field.to_string(), value).is_some() {
+        debug!(
+            "OpenSearch sink connector ID: {id}: overwriting payload field '{field}' with provenance"
+        );
+    }
+}
+
+/// Stream and topic names can each reach `iggy_common::MAX_NAME_LENGTH`
+/// (255), so encoding them into the ID verbatim can exceed
+/// `MAX_DOCUMENT_ID_BYTES`. Hashing keeps the ID a fixed 69 bytes
+/// (`GENERATED_ID_PREFIX` + 64 hex chars) regardless of input length, while
+/// staying deterministic: same stream, topic, partition, offset, and message
+/// ID always produce the same ID, preserving the upsert-based idempotency
+/// this function exists for.
+fn generated_document_id(
+    topic_metadata: &TopicMetadata,
+    messages_metadata: &MessagesMetadata,
+    offset: u64,
+    message_id: u128,
+) -> String {
+    let components = (
+        topic_metadata.stream.as_str(),
+        topic_metadata.topic.as_str(),
+        messages_metadata.partition_id,
+        offset,
+        message_id.to_string(),
+    );
+    // Infallible: serde_json only errors on a float used as a map key or a
+    // failing custom `Serialize` impl - none of these components are floats.
+    let bytes =
+        serde_json::to_vec(&components).expect("generated document ID components always serialize");
+    format!("{GENERATED_ID_PREFIX}{}", calculate_256(&bytes))
+}
+
+fn is_transient_error(error: &Error) -> bool {
+    matches!(error, Error::HttpRequestFailed(_))
+}
+
+fn is_transient_client_error(error: &opensearch::Error) -> bool {
+    if error.is_timeout() {
+        return true;
+    }
+    match error.status_code() {
+        Some(status) => is_transient_status(status),
+        None => true,
+    }
+}
+
+fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
+    let message = format!("OpenSearch {operation} failed: {}", ErrorChain(&error));
+    if is_transient_client_error(&error) {
+        Error::HttpRequestFailed(message)
+    } else {
+        Error::PermanentHttpError(message)
+    }
+}
+
+/// A response body or item reason for an error message, cut to
+/// `MAX_ERROR_BODY_CHARS`, so a proxy's HTML error page or a long field-value
+/// preview is not repeated whole in every retry warning.
+struct ErrorBody<'a>(&'a str);
+
+impl std::fmt::Display for ErrorBody<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+            Some((end, _)) => write!(f, "{}... ({} bytes in total)", &self.0[..end], self.0.len()),
+            None => f.write_str(self.0),
+        }
+    }
+}
+
+/// An error followed by each of its causes. A client error's own text names
+/// only the failed request, so its causes are what name a refused connection
+/// or a rejected certificate. A wrapper that prints its cause as its own text,
+/// as `opensearch::Error` does, is written once.
+struct ErrorChain<'a>(&'a dyn std::error::Error);
+
+impl std::fmt::Display for ErrorChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut written = self.0.to_string();
+        f.write_str(&written)?;
+        let mut cause = self.0.source();
+        while let Some(error) = cause {
+            let text = error.to_string();
+            if text != written {
+                write!(f, ": {text}")?;
+            }
+            written = text;
+            cause = error.source();
+        }
+        Ok(())
+    }
+}
+
+/// A 413 names the fix that can work: `max_bulk_bytes` cannot shrink a
+/// request that already holds a single document.
+fn payload_too_large(documents: usize, bytes: usize) -> Error {
+    let advice = if documents > 1 {
+        "lower max_bulk_bytes below the cluster's http.max_content_length"
+    } else {
+        "a single document exceeds the cluster's http.max_content_length, so raise that limit or shrink the document"
+    };
+    Error::PermanentHttpError(format!(
+        "OpenSearch rejected a bulk request of {documents} document(s) and {bytes} bytes as too large (413): {advice}"
+    ))
+}
+
+fn map_status_error(operation: &str, status: StatusCode, body: &str) -> Error {
+    let message = format!(
+        "OpenSearch {operation} failed with status {status}: {}",
+        ErrorBody(body)
+    );
+    if is_transient_status(status) {
+        Error::HttpRequestFailed(message)
+    } else {
+        Error::PermanentHttpError(message)
+    }
+}
+
+fn is_index_already_exists_error(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value
+        .get("error")
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        == Some(INDEX_ALREADY_EXISTS_ERROR)
+}
+
+/// Mirrors OpenSearch's own index name rules. The existence check is a HEAD
+/// that resolves wildcards and comma lists, so `logs-*` or `a,b` passes it
+/// whenever matching indices exist, `open()` succeeds, and only every `_bulk`
+/// item is then rejected with `invalid_index_name_exception`.
+fn validate_index_name(index: &str) -> Result<(), Error> {
+    let reason = if index.len() > MAX_INDEX_NAME_BYTES {
+        format!("exceeds the {MAX_INDEX_NAME_BYTES} byte limit")
+    } else if index == "." || index == ".." {
+        "cannot be '.' or '..'".to_string()
+    } else if index.starts_with(FORBIDDEN_INDEX_NAME_PREFIXES) {
+        format!("cannot start with any of {FORBIDDEN_INDEX_NAME_PREFIXES:?}")
+    } else if index.contains(FORBIDDEN_INDEX_NAME_CHARS) {
+        format!("cannot contain any of {FORBIDDEN_INDEX_NAME_CHARS:?}")
+    } else if index.to_lowercase() != index {
+        "must be lowercase".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidConfigValue(format!(
+        "OpenSearch index '{index}' {reason}"
+    )))
+}
+
+fn trimmed_non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+// Only checks blankness, never trims: unlike a username, trimming a
+// password would silently alter a secret that may legitimately contain
+// leading/trailing whitespace.
+fn is_blank_secret(value: &SecretString) -> bool {
+    value.expose_secret().trim().is_empty()
+}
+
+fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Connection(
+            "Invalid OpenSearch URL: host cannot be empty".to_string(),
+        ));
+    }
+
+    // `://` (rather than a plain colon) is the marker of an explicit scheme,
+    // since a bare `host:port` also contains a colon. Detected
+    // case-insensitively so `HTTPS://host` isn't missed and mistaken for a
+    // schemeless host, which would otherwise get `http://` prepended and
+    // send the request to a bogus host built from the original string.
+    let with_scheme = match trimmed.split_once("://") {
+        Some((scheme, _))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            trimmed.to_string()
+        }
+        Some((scheme, _)) => {
+            return Err(Error::Connection(format!(
+                "Invalid OpenSearch URL: unsupported scheme '{scheme}', expected http or https"
+            )));
+        }
+        None => format!("http://{trimmed}"),
+    };
+    let mut url = Url::parse(&with_scheme)
+        .map_err(|error| Error::Connection(format!("Invalid OpenSearch URL: {error}")))?;
+    // Rejected rather than silently honored: reqwest promotes URL userinfo
+    // into a real `Authorization: Basic` header on every request, which
+    // would bypass both `warn_if_credentials_use_insecure_http` (gated on
+    // the dedicated `password` field) and the `SecretString` redaction the
+    // `username`/`password` config fields get.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::InvalidConfigValue(
+            "OpenSearch URL must not embed credentials; use the username/password config fields instead".to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        warn!(
+            "OpenSearch sink connector ID: {id}: ignoring the query string and fragment on the configured URL"
+        );
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+
+    // Kept, not stripped: the transport joins request paths onto it, so a proxy subpath works.
+    if url.path() != "/" {
+        warn!(
+            "OpenSearch sink connector ID: {id}: using '{}' as the base path, so requests are sent to paths like '{}/_bulk'",
+            url.path(),
+            url.path().trim_end_matches('/')
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Textual, not `Url::parse`-based: a schemeless URL has no `//` authority for
+/// `Url` to strip credentials from, so it would leave them untouched.
+fn redact_url_credentials(raw: &str) -> String {
+    let (scheme, rest) = raw.split_once("://").unwrap_or(("", raw));
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, remainder) = rest.split_at(authority_end);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+
+    if scheme.is_empty() {
+        format!("{authority}{remainder}")
+    } else {
+        format!("{scheme}://{authority}{remainder}")
+    }
+}
+
+// Case-insensitive for the same reason as `normalize_url`'s scheme check:
+// `HTTP://host` is an explicit scheme, just not a lowercase one.
+fn explicit_http_scheme_hint(raw: &str) -> &'static str {
+    match raw.trim().split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "explicit http://",
+        _ => "implicit http://",
+    }
+}
+
+fn warn_if_credentials_use_insecure_http(id: u32, raw: &str, normalized: &str, has_password: bool) {
+    if !has_password {
+        return;
+    }
+
+    let Ok(url) = Url::parse(normalized) else {
+        return;
+    };
+    if url.scheme() != "http" {
+        return;
+    }
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    if is_loopback_host(host) {
+        return;
+    }
+
+    let scheme_hint = explicit_http_scheme_hint(raw);
+    warn!(
+        "OpenSearch sink connector ID: {id}: credentials are configured with {scheme_hint} for non-loopback host '{host}'. They will be sent without TLS; use https:// unless this is intentional."
+    );
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::routing::{get, head};
+    use axum_server::tls_rustls::RustlsConfig;
+    use iggy_common::{HeaderKey, HeaderValue};
+    use iggy_connector_sdk::Schema;
+    use iggy_connector_sdk::headers::DATA_ENCODING_UTF8;
+    use iggy_connector_testing::headers::{header_case_map, header_cases};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Level, Subscriber};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
+    use tracing_subscriber::registry::Registry;
+    use uuid::Uuid;
+    use wiremock::matchers::{body_bytes, body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TEST_INDEX: &str = "iggy_messages";
+
+    /// Counts the warnings logged under its subscriber.
+    struct Warnings(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Keeps the message of every error logged under its subscriber.
+    struct ErrorMessages(Arc<Mutex<Vec<String>>>);
+
+    struct MessageField<'a>(&'a mut String);
+
+    impl Visit for MessageField<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for ErrorMessages {
+        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            if *event.metadata().level() == Level::ERROR {
+                let mut message = String::new();
+                event.record(&mut MessageField(&mut message));
+                self.0.lock().expect("error log lock").push(message);
+            }
+        }
+    }
+
+    impl PreparedDocument {
+        fn line(&self, position: usize) -> Value {
+            let line = self
+                .lines
+                .split(|&byte| byte == b'\n')
+                .nth(position)
+                .expect("prepared line");
+            serde_json::from_slice(line).expect("prepared line is JSON")
+        }
+
+        fn action(&self) -> Value {
+            self.line(0)
+        }
+
+        fn document(&self) -> Value {
+            self.line(1)
+        }
+    }
+
+    /// A document prepared for `TEST_INDEX`, the index of `base_config`.
+    fn prepared_document(id: &str, offset: u64, document: Value) -> PreparedDocument {
+        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, &document)
+            .expect("prepare test document")
+    }
+
+    fn topic_metadata() -> TopicMetadata {
+        TopicMetadata {
+            stream: "orders.stream".to_string(),
+            topic: "created/topic".to_string(),
+        }
+    }
+
+    fn messages_metadata() -> MessagesMetadata {
+        MessagesMetadata {
+            partition_id: 7,
+            current_offset: 10,
+            schema: Schema::Json,
+        }
+    }
+
+    fn message(payload: Payload) -> ConsumedMessage {
+        ConsumedMessage {
+            id: 42,
+            offset: 11,
+            checksum: 12,
+            timestamp: 13,
+            origin_timestamp: 14,
+            headers: None,
+            payload,
+        }
+    }
+
+    fn base_config() -> OpenSearchSinkConfig {
+        OpenSearchSinkConfig {
+            url: "http://localhost:9200".to_string(),
+            index: TEST_INDEX.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sink_with_config(config: OpenSearchSinkConfig) -> OpenSearchSink {
+        OpenSearchSink::new(1, config)
+    }
+
+    fn expected_generated_id(message: &ConsumedMessage) -> String {
+        generated_document_id(
+            &topic_metadata(),
+            &messages_metadata(),
+            message.offset,
+            message.id,
+        )
+    }
+
+    // Pins the hash input encoding: changing it re-keys every previously generated ID,
+    // so a replayed message would index a duplicate instead of upserting.
+    #[test]
+    fn given_fixed_message_should_generate_stable_document_id() {
+        let id = generated_document_id(&topic_metadata(), &messages_metadata(), 11, 42);
+
+        assert_eq!(
+            id,
+            "iggy_51964d3e4cdb12d5e71a33e98892cfc7ac1f08f9c7f8e7d5a0dc95a8fa694542"
+        );
+    }
+
+    #[test]
+    fn given_empty_config_should_apply_documented_defaults() {
+        let sink = sink_with_config(base_config());
+
+        assert!(sink.config.create_index_if_not_exists);
+        assert!(sink.config.include_metadata);
+        assert_eq!(sink.config.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(sink.config.max_bulk_bytes, DEFAULT_MAX_BULK_BYTES);
+        assert_eq!(sink.config.timeout, Duration::from_secs(30));
+        assert_eq!(sink.config.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(sink.config.retry_delay, Duration::from_millis(500));
+        assert_eq!(sink.config.max_retry_delay, Duration::from_secs(5));
+        assert_eq!(sink.config.max_open_retries, DEFAULT_MAX_OPEN_RETRIES);
+        assert!(sink.config.refresh.is_none());
+        assert!(sink.config.document_id_field.is_none());
+    }
+
+    #[test]
+    fn given_timeout_under_one_second_should_clamp_to_one_second() {
+        for raw in ["0s", "0ms", "500ms"] {
+            let mut config = base_config();
+            config.timeout = Some(raw.to_string());
+
+            let resolved = ResolvedOpenSearchSinkConfig::resolve(1, config);
+
+            assert_eq!(resolved.timeout, Duration::from_secs(1), "timeout {raw}");
+        }
+    }
+
+    #[test]
+    fn given_refresh_policy_should_resolve_to_the_matching_opensearch_variant() {
+        let cases = [
+            (RefreshPolicy::True, Refresh::True),
+            (RefreshPolicy::False, Refresh::False),
+            (RefreshPolicy::WaitFor, Refresh::WaitFor),
+        ];
+
+        for (policy, expected) in cases {
+            let mut config = base_config();
+            config.refresh = Some(policy);
+
+            let resolved = ResolvedOpenSearchSinkConfig::resolve(1, config);
+
+            assert_eq!(resolved.refresh, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn given_refresh_configured_should_send_it_as_a_query_parameter() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_retries = Some(1);
+        config.refresh = Some(RefreshPolicy::WaitFor);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(query_param("refresh", "wait_for"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "a", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("bulk request carrying the configured refresh query param should succeed");
+
+        assert_eq!(outcome.indexed, 1);
+    }
+
+    #[test]
+    fn given_zero_batch_size_should_clamp_to_one() {
+        let mut config = base_config();
+        config.batch_size = Some(0);
+
+        assert_eq!(sink_with_config(config).config.batch_size, 1);
+    }
+
+    fn repo_ca_certificate_path() -> String {
+        format!(
+            "{}/../../certs/iggy_ca_cert.pem",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn sink_with_ca_path(path: &str) -> OpenSearchSink {
+        let mut config = base_config();
+        config.tls_ca_cert_path = Some(path.to_string());
+        sink_with_config(config)
+    }
+
+    #[tokio::test]
+    async fn given_no_tls_ca_cert_path_should_load_no_certificate() {
+        let sink = sink_with_config(base_config());
+
+        let certificate = sink.load_ca_certificate().await.expect("nothing to load");
+
+        assert!(certificate.is_none());
+    }
+
+    #[tokio::test]
+    async fn given_blank_tls_ca_cert_path_should_be_ignored() {
+        let sink = sink_with_ca_path("   ");
+
+        assert!(sink.config.tls_ca_cert_path.is_none());
+        assert!(
+            sink.load_ca_certificate()
+                .await
+                .expect("nothing to load")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_missing_tls_ca_cert_file_should_fail_with_config_error() {
+        let sink = sink_with_ca_path("/nonexistent/iggy/ca.pem");
+
+        let Err(Error::InvalidConfigValue(message)) = sink.load_ca_certificate().await else {
+            panic!("a missing file should fail with InvalidConfigValue");
+        };
+        assert!(message.contains("/nonexistent/iggy/ca.pem"), "{message}");
+    }
+
+    /// A file under the temp dir, removed on drop even if the test panics.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn with_contents(contents: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("iggy-ca-{}.pem", Uuid::new_v4()));
+            std::fs::write(&path, contents).expect("write test file");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 temp path")
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn given_tls_ca_cert_file_without_certificate_should_fail_with_config_error() {
+        let file = TempFile::with_contents("not a certificate");
+        let sink = sink_with_ca_path(file.path());
+
+        let result = sink.load_ca_certificate().await;
+
+        assert!(matches!(result, Err(Error::InvalidConfigValue(_))));
+    }
+
+    // PEM markers pass the load-time scan, and the body is only parsed when
+    // the client is built.
+    #[tokio::test]
+    async fn given_damaged_certificate_between_pem_markers_should_fail_with_config_error() {
+        let file = TempFile::with_contents(
+            "-----BEGIN CERTIFICATE-----\nnot base64 at all\n-----END CERTIFICATE-----\n",
+        );
+        let mut config = base_config();
+        config.url = "https://localhost:9200".to_string();
+        config.tls_ca_cert_path = Some(file.path().to_string());
+        let sink = sink_with_config(config);
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the PEM markers pass the load-time scan");
+
+        let Err(Error::InvalidConfigValue(message)) =
+            sink.create_client(&normalized, certificate).map(drop)
+        else {
+            panic!("a damaged certificate should fail as a config error");
+        };
+        assert!(message.contains(file.path()), "{message}");
+    }
+
+    #[tokio::test]
+    async fn given_valid_tls_ca_cert_should_build_a_client_trusting_it() {
+        let mut config = base_config();
+        config.url = "https://localhost:9200".to_string();
+        config.tls_ca_cert_path = Some(repo_ca_certificate_path());
+        let sink = sink_with_config(config);
+
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the repository CA is valid PEM");
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+
+        sink.create_client(&normalized, certificate)
+            .expect("a client trusting the CA should build");
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
+    }
+
+    // A CA only matters for https, so with http it is a misconfiguration.
+    #[tokio::test]
+    async fn given_tls_ca_cert_with_http_url_should_warn() {
+        let sink = sink_with_ca_path(&repo_ca_certificate_path());
+        let certificate = sink
+            .load_ca_certificate()
+            .await
+            .expect("the repository CA is valid PEM");
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+
+        sink.create_client(&normalized, certificate)
+            .expect("the client should still build");
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
+
+    /// Serves `/_cluster/health` over TLS with the repository's `localhost`
+    /// certificate, signed by `certs/iggy_ca_cert.pem`, and returns the port.
+    async fn serve_tls_cluster_health() -> u16 {
+        let certs = format!("{}/../../certs", env!("CARGO_MANIFEST_DIR"));
+        let tls = RustlsConfig::from_pem_file(
+            format!("{certs}/iggy_cert.pem"),
+            format!("{certs}/iggy_key.pem"),
+        )
+        .await
+        .expect("load the repository TLS certificate");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let port = listener.local_addr().expect("local address").port();
+        let app = Router::new()
+            .route(
+                "/_cluster/health",
+                get(|| async { axum::Json(json!({ "status": "green" })) }),
+            )
+            .route("/{index}", head(|| async { StatusCode::OK }));
+        let server = axum_server::from_tcp_rustls(listener, tls).expect("start the TLS server");
+        tokio::spawn(async move { server.serve(app.into_make_service()).await });
+        port
+    }
+
+    /// Opens a sink against the TLS server, so the CA travels the real
+    /// `open()` path.
+    async fn open_over_tls(url: String, ca_cert_path: Option<String>) -> Result<(), Error> {
+        let mut config = fast_retry_config(0);
+        config.url = url;
+        config.tls_ca_cert_path = ca_cert_path;
+        sink_with_config(config).open().await
+    }
+
+    fn assert_tls_rejection(result: Result<(), Error>, reason: &str) {
+        let message = result
+            .expect_err("the TLS connection should be rejected")
+            .to_string();
+        assert!(
+            message.to_lowercase().replace(' ', "").contains(reason),
+            "expected a {reason} certificate error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the macOS verifier rejects TLS server certificates valid for over 825 days, and certs/iggy_cert.pem is"
+    )]
+    async fn given_tls_ca_cert_should_trust_a_cluster_it_signed() {
+        let port = serve_tls_cluster_health().await;
+
+        open_over_tls(
+            format!("https://localhost:{port}"),
+            Some(repo_ca_certificate_path()),
+        )
+        .await
+        .expect("the CA should make the cluster trusted");
+    }
+
+    #[tokio::test]
+    async fn given_no_tls_ca_cert_should_reject_a_privately_signed_cluster() {
+        // Needs system CA roots on the runner: with none, the verifier fails to
+        // build before it can reject the issuer.
+        let port = serve_tls_cluster_health().await;
+
+        let result = open_over_tls(format!("https://localhost:{port}"), None).await;
+
+        // On macOS the repository certificate's validity period is rejected
+        // before its issuer is checked.
+        let reason = if cfg!(target_os = "macos") {
+            "certificate"
+        } else {
+            "unknownissuer"
+        };
+        assert_tls_rejection(result, reason);
+    }
+
+    // The certificate names only `localhost`, so the hostname check has to
+    // reject the same server reached by IP address.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the macOS verifier rejects TLS server certificates valid for over 825 days, and certs/iggy_cert.pem is"
+    )]
+    async fn given_tls_ca_cert_should_still_verify_the_hostname() {
+        let port = serve_tls_cluster_health().await;
+
+        let result = open_over_tls(
+            format!("https://127.0.0.1:{port}"),
+            Some(repo_ca_certificate_path()),
+        )
+        .await;
+
+        assert_tls_rejection(result, "notvalidforname");
+    }
+
+    #[test]
+    fn given_zero_max_bulk_bytes_should_clamp_to_one() {
+        let mut config = base_config();
+        config.max_bulk_bytes = Some(0);
+
+        assert_eq!(sink_with_config(config).config.max_bulk_bytes, 1);
+    }
+
+    #[test]
+    fn given_reversed_retry_delays_should_swap_them() {
+        let mut config = base_config();
+        config.retry_delay = Some("10s".to_string());
+        config.max_retry_delay = Some("1s".to_string());
+
+        let sink = sink_with_config(config);
+
+        assert_eq!(sink.config.retry_delay, Duration::from_secs(1));
+        assert_eq!(sink.config.max_retry_delay, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn given_blank_index_should_fail_validation() {
+        let mut config = base_config();
+        config.index = "   ".to_string();
+
+        let error = sink_with_config(config)
+            .validate_config()
+            .expect_err("blank index should be rejected");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_invalid_index_name_should_fail_validation() {
+        let too_long = "a".repeat(MAX_INDEX_NAME_BYTES + 1);
+        let invalid = [
+            "logs-*",
+            "orders,payments",
+            "Orders",
+            "_orders",
+            "-orders",
+            "+orders",
+            ".",
+            "..",
+            "orders/2026",
+            "orders?",
+            "orders#1",
+            "orders:1",
+            "orders 1",
+            "orders\\1",
+            "orders\"1",
+            "orders>1",
+            "orders|1",
+            "<orders-{now/d}>",
+            too_long.as_str(),
+        ];
+
+        for index in invalid {
+            let mut config = base_config();
+            config.index = index.to_string();
+
+            let error = sink_with_config(config)
+                .validate_config()
+                .expect_err(&format!("index '{index}' should be rejected"));
+
+            assert!(
+                matches!(error, Error::InvalidConfigValue(_)),
+                "index '{index}' gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_valid_index_name_should_pass_validation() {
+        let longest = "a".repeat(MAX_INDEX_NAME_BYTES);
+        let valid = [
+            "orders",
+            "orders-2026.11",
+            "orders_v2",
+            ".orders",
+            "zamówienia",
+            longest.as_str(),
+        ];
+
+        for index in valid {
+            let mut config = base_config();
+            config.index = index.to_string();
+
+            sink_with_config(config)
+                .validate_config()
+                .unwrap_or_else(|error| panic!("index '{index}' should be accepted: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn given_username_without_password_should_fail_validation() {
+        let mut config = base_config();
+        config.username = Some("admin".to_string());
+
+        let error = sink_with_config(config)
+            .validate_config()
+            .expect_err("username without password should be rejected");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_blank_password_with_username_should_fail_validation() {
+        let mut config = base_config();
+        config.username = Some("admin".to_string());
+        config.password = Some(SecretString::from("   "));
+
+        let error = sink_with_config(config)
+            .validate_config()
+            .expect_err("a whitespace-only password should be treated as unset");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_password_without_username_should_fail_validation() {
+        let mut config = base_config();
+        config.password = Some(SecretString::from("secret"));
+
+        let error = sink_with_config(config)
+            .validate_config()
+            .expect_err("password without username should be rejected");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_json_payload_should_inject_metadata_and_generated_id() {
+        let sink = sink_with_config(base_config());
+        let message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        let expected_id = expected_generated_id(&message);
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, expected_id);
+        assert_eq!(prepared.action()["index"]["_index"], TEST_INDEX);
+        assert_eq!(prepared.action()["index"]["_id"], expected_id);
+        assert_eq!(prepared.document()["name"], "Alice");
+        assert_eq!(prepared.document()["iggy_offset"], 11);
+        assert_eq!(prepared.document()["iggy_stream"], "orders.stream");
+        assert_eq!(prepared.document()["iggy_topic"], "created/topic");
+        assert_eq!(prepared.document()["iggy_partition"], 7);
+        assert_eq!(prepared.document()["iggy_checksum"], "12");
+        assert_eq!(prepared.document()["iggy_message_id"], "42");
+        assert_eq!(prepared.document()["iggy_timestamp"], 13);
+        assert_eq!(prepared.document()["iggy_origin_timestamp"], 14);
+        // Milliseconds of the current time, not micro- or nanoseconds.
+        let ingested_at = prepared.document()["iggy_ingested_at"]
+            .as_i64()
+            .expect("iggy_ingested_at is a number");
+        assert!(
+            (1_600_000_000_000..10_000_000_000_000).contains(&ingested_at),
+            "{ingested_at}"
+        );
+    }
+
+    #[test]
+    fn given_include_metadata_disabled_should_omit_provenance_fields() {
+        let mut config = base_config();
+        config.include_metadata = Some(false);
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": "Alice" }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["name"], "Alice");
+        assert!(prepared.document().get("iggy_offset").is_none());
+        assert!(prepared.document().get("iggy_stream").is_none());
+        assert!(prepared.id.starts_with(GENERATED_ID_PREFIX));
+    }
+
+    #[test]
+    fn given_payload_reusing_metadata_names_should_overwrite_with_provenance() {
+        let sink = sink_with_config(base_config());
+        let payload = Payload::Json(simd_json::json!({
+            "iggy_offset": 999,
+            "iggy_stream": "spoofed",
+            "iggy_checksum": 999
+        }));
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["iggy_offset"], 11);
+        assert_eq!(prepared.document()["iggy_stream"], "orders.stream");
+        assert_eq!(prepared.document()["iggy_checksum"], "12");
+    }
+
+    #[test]
+    fn given_non_object_json_should_wrap_in_value_field() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!(["a", "b"]))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["value"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn given_raw_json_payload_should_index_parsed_document() {
+        let sink = sink_with_config(base_config());
+        let bytes = br#"{"name":"from-raw"}"#.to_vec();
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(bytes)),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["name"], "from-raw");
+    }
+
+    #[test]
+    fn given_raw_non_json_payload_should_base64_encode_original_bytes() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(vec![0, 1, 2, 3])),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["data"], "AAECAw==");
+        assert_eq!(prepared.document()["data_encoding"], ENCODING_BASE64);
+        assert_eq!(prepared.document()["data_type"], "raw");
+    }
+
+    #[test]
+    fn given_truncated_json_raw_payload_should_preserve_original_bytes() {
+        let sink = sink_with_config(base_config());
+        let bytes = b"[1,2,3".to_vec();
+        let expected = general_purpose::STANDARD.encode(&bytes);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(bytes)),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["data"], expected);
+    }
+
+    #[test]
+    fn given_message_with_headers_should_index_iggy_headers_field() {
+        let sink = sink_with_config(base_config());
+        let mut message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        message.headers = Some(BTreeMap::from([
+            (
+                HeaderKey::try_from("x-correlation-id").unwrap(),
+                HeaderValue::try_from("abc-123").unwrap(),
+            ),
+            (
+                HeaderKey::try_from("x-raw").unwrap(),
+                HeaderValue::try_from([1u8, 2, 3].as_slice()).unwrap(),
+            ),
+        ]));
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        let headers = &prepared.document()["iggy_headers"];
+        assert_eq!(headers["x-correlation-id"]["data"], "abc-123");
+        assert_eq!(
+            headers["x-correlation-id"]["data_encoding"],
+            DATA_ENCODING_UTF8
+        );
+        assert_eq!(
+            headers["x-raw"]["data"],
+            general_purpose::STANDARD.encode([1u8, 2, 3])
+        );
+        assert_eq!(headers["x-raw"]["data_encoding"], ENCODING_BASE64);
+    }
+
+    // OpenSearch pins iggy_headers.<key> to whatever type the first document
+    // uses, so a string header and a raw header must serialize to the same
+    // shape or the second kind fails with a mapper_parsing_exception.
+    #[test]
+    fn given_string_and_raw_header_values_should_use_one_document_shape() {
+        let headers = serde_json::to_value(JsonHeaders(&BTreeMap::from([
+            (
+                HeaderKey::try_from("x-text").unwrap(),
+                HeaderValue::try_from("plain").unwrap(),
+            ),
+            (
+                HeaderKey::try_from("x-number").unwrap(),
+                HeaderValue::from(7u32),
+            ),
+            (
+                HeaderKey::try_from("x-raw").unwrap(),
+                HeaderValue::try_from([1u8, 2, 3].as_slice()).unwrap(),
+            ),
+        ])))
+        .expect("headers should serialize");
+
+        let entries = headers.as_object().expect("headers should be an object");
+        assert_eq!(entries.len(), 3);
+        for (key, value) in entries {
+            let entry = value
+                .as_object()
+                .unwrap_or_else(|| panic!("header '{key}' should be an object"));
+            assert_eq!(
+                entry.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["data", "data_encoding"],
+                "header '{key}' has a divergent shape"
+            );
+            assert!(
+                entry["data"].is_string(),
+                "header '{key}' data is not a string"
+            );
+        }
+        assert_eq!(entries["x-text"]["data_encoding"], DATA_ENCODING_UTF8);
+        assert_eq!(entries["x-number"]["data_encoding"], DATA_ENCODING_UTF8);
+        assert_eq!(entries["x-raw"]["data_encoding"], ENCODING_BASE64);
+    }
+
+    #[test]
+    fn given_shared_header_cases_should_write_expected_names() {
+        let sink = sink_with_config(base_config());
+        let cases = header_cases();
+        let mut message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        message.headers = Some(header_case_map());
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        let document = prepared.document();
+        let headers = document["iggy_headers"]
+            .as_object()
+            .expect("headers should be an object");
+        assert_eq!(headers.len(), cases.len());
+        for case in &cases {
+            assert_eq!(
+                headers.get(&case.expected_name),
+                Some(&json!({ "data": case.label, "data_encoding": DATA_ENCODING_UTF8 })),
+                "case {}",
+                case.label
+            );
+        }
+    }
+
+    #[test]
+    fn given_message_without_headers_should_omit_iggy_headers_field() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": "Alice" }))),
+            )
+            .expect("prepare document");
+
+        assert!(prepared.document().get("iggy_headers").is_none());
+    }
+
+    #[test]
+    fn given_payload_iggy_headers_without_real_headers_should_drop_it() {
+        let sink = sink_with_config(base_config());
+
+        for headers in [None, Some(BTreeMap::new())] {
+            let mut message = message(Payload::Json(simd_json::json!({
+                "name": "Alice",
+                "iggy_headers": "spoofed"
+            })));
+            message.headers = headers;
+
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), message)
+                .expect("prepare document");
+
+            assert_eq!(prepared.document()["name"], "Alice");
+            assert!(prepared.document().get("iggy_headers").is_none());
+        }
+    }
+
+    #[test]
+    fn given_text_payload_should_index_text_field() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Text("hello".to_string())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["text"], "hello");
+        assert_eq!(prepared.document()["data_type"], "text");
+    }
+
+    #[test]
+    fn given_proto_payload_with_json_text_should_index_as_json_document() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Proto(
+                    r#"{"name":"user_1","amount":2.5}"#.to_string(),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["name"], "user_1");
+        assert_eq!(prepared.document()["amount"], 2.5);
+        assert!(prepared.document().get("data_type").is_none());
+    }
+
+    #[test]
+    fn given_proto_payload_with_non_json_text_should_index_text_field() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Proto("name: \"user_1\"".to_string())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["text"], "name: \"user_1\"");
+        assert_eq!(prepared.document()["data_type"], "text");
+    }
+
+    #[test]
+    fn given_unsupported_payload_should_return_invalid_record() {
+        let sink = sink_with_config(base_config());
+
+        let error = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Avro(vec![1, 2, 3])),
+            )
+            .expect_err("unsupported payload should be rejected");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    #[test]
+    fn given_document_id_field_should_use_payload_value_as_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "order_id": "A-1" }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "A-1");
+    }
+
+    #[test]
+    fn given_numeric_document_id_field_should_stringify_it() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "order_id": 17 }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "17");
+    }
+
+    #[test]
+    fn given_boolean_document_id_field_should_stringify_it() {
+        let mut config = base_config();
+        config.document_id_field = Some("archived".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "archived": true }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "true");
+    }
+
+    #[test]
+    fn given_missing_document_id_field_should_fall_back_to_generated_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        let expected_id = expected_generated_id(&message);
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, expected_id);
+    }
+
+    #[test]
+    fn given_id_as_document_id_field_should_use_value_and_remove_it_from_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": "mongo-1", "name": "Alice" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "mongo-1");
+        assert!(prepared.document().get("_id").is_none());
+        assert_eq!(prepared.document()["name"], "Alice");
+    }
+
+    #[test]
+    fn given_numeric_id_as_document_id_field_should_stringify_and_remove_it_from_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": 42, "name": "Alice" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "42");
+        assert!(prepared.document().get("_id").is_none());
+    }
+
+    #[test]
+    fn given_id_as_document_id_field_missing_should_fall_back_and_keep_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        config.include_metadata = Some(false);
+        let sink = sink_with_config(config);
+        let message = message(Payload::Json(simd_json::json!({ "name": "Alice" })));
+        let expected_id = expected_generated_id(&message);
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message)
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, expected_id);
+        assert_eq!(prepared.document(), serde_json::json!({ "name": "Alice" }));
+    }
+
+    #[test]
+    fn given_payload_id_with_another_document_id_field_should_keep_id_in_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "_id": "mongo-1", "order_id": "A-1" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "A-1");
+        assert_eq!(prepared.document()["_id"], "mongo-1");
+        assert_eq!(prepared.document()["order_id"], "A-1");
+    }
+
+    #[test]
+    fn given_metadata_field_as_document_id_field_should_fail_validation() {
+        let fields = [
+            "_index",
+            "_routing",
+            "_source",
+            "_seq_no",
+            "_version",
+            "_primary_term",
+            "_ignored",
+            "_field_names",
+        ];
+        for field in fields {
+            let mut config = base_config();
+            config.document_id_field = Some(field.to_string());
+
+            let error = sink_with_config(config)
+                .validate_config()
+                .expect_err(&format!("document_id_field '{field}' should be rejected"));
+
+            assert!(
+                matches!(error, Error::InvalidConfigValue(_)),
+                "document_id_field '{field}' gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_id_or_underscore_user_field_as_document_id_field_should_pass_validation() {
+        for field in ["_id", "_key"] {
+            let mut config = base_config();
+            config.document_id_field = Some(field.to_string());
+
+            sink_with_config(config)
+                .validate_config()
+                .unwrap_or_else(|error| {
+                    panic!("document_id_field '{field}' should be accepted: {error:?}")
+                });
+        }
+    }
+
+    #[test]
+    fn given_repeated_missing_document_id_field_should_warn_only_once() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+
+        for name in ["Alice", "Bob", "Carol"] {
+            sink.prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": name }))),
+            )
+            .expect("prepare document");
+        }
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn given_repeated_invalid_records_should_warn_only_once() {
+        let sink = sink_with_config(base_config());
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(Warnings(Arc::clone(&warnings))),
+        );
+
+        for _ in 0..3 {
+            sink.log_invalid_record("unsupported payload");
+        }
+
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn given_oversized_document_id_field_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let oversized = "x".repeat(MAX_DOCUMENT_ID_BYTES + 1);
+
+        let error = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "order_id": oversized }))),
+            )
+            .expect_err("oversized document ID should be rejected");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    #[test]
+    fn given_document_id_field_at_the_byte_limit_should_be_accepted() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let longest = "x".repeat(MAX_DOCUMENT_ID_BYTES);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "order_id": longest.clone() }),
+                )),
+            )
+            .expect("a 512-byte document ID is within OpenSearch's limit");
+
+        assert_eq!(prepared.id, longest);
+    }
+
+    #[test]
+    fn given_whitespace_only_document_id_field_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let error = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "order_id": "   " }))),
+            )
+            .expect_err("whitespace-only document ID should be rejected");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    #[test]
+    fn given_object_document_id_field_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let error = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "order_id": { "nested": true } }),
+                )),
+            )
+            .expect_err("non-scalar document ID should be rejected");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    // Bulk `index` upserts on a repeated `_id`, so a stable ID across replays
+    // of the same offset is what makes redelivery idempotent.
+    #[test]
+    fn given_replayed_message_at_same_offset_should_prepare_same_document_id() {
+        let sink = sink_with_config(base_config());
+
+        let first = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": "Alice" }))),
+            )
+            .expect("prepare document");
+        let second = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "name": "Alice" }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(first.id, second.id);
+        assert!(first.id.starts_with(GENERATED_ID_PREFIX));
+    }
+
+    #[test]
+    fn given_generated_id_should_be_prefixed_url_safe_and_within_limit() {
+        let first = expected_generated_id(&message(Payload::Text("x".to_string())));
+
+        assert!(first.starts_with(GENERATED_ID_PREFIX));
+        assert!(
+            first
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric()
+                    || character == '-'
+                    || character == '_')
+        );
+        assert!(first.len() <= MAX_DOCUMENT_ID_BYTES);
+    }
+
+    #[test]
+    fn given_separator_shuffled_names_should_not_collide() {
+        let first = TopicMetadata {
+            stream: "orders.stream".to_string(),
+            topic: "created/topic".to_string(),
+        };
+        let second = TopicMetadata {
+            stream: "orders/stream".to_string(),
+            topic: "created.topic".to_string(),
+        };
+
+        let first_id = generated_document_id(&first, &messages_metadata(), 11, 42);
+        let second_id = generated_document_id(&second, &messages_metadata(), 11, 42);
+
+        assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn given_max_u128_message_id_should_generate_id() {
+        let id = generated_document_id(&topic_metadata(), &messages_metadata(), 11, u128::MAX);
+
+        assert!(id.starts_with(GENERATED_ID_PREFIX));
+    }
+
+    #[test]
+    fn given_max_length_stream_and_topic_names_should_generate_id_within_byte_limit() {
+        // iggy_common::MAX_NAME_LENGTH is 255, and two such names encoded
+        // verbatim would exceed MAX_DOCUMENT_ID_BYTES. Hashing keeps the ID a
+        // constant length regardless of input length.
+        let topic_metadata = TopicMetadata {
+            stream: "s".repeat(255),
+            topic: "t".repeat(255),
+        };
+
+        let id = generated_document_id(&topic_metadata, &messages_metadata(), u64::MAX, u128::MAX);
+
+        assert!(id.len() <= MAX_DOCUMENT_ID_BYTES);
+        assert!(id.starts_with(GENERATED_ID_PREFIX));
+    }
+
+    // The bulk-response fixtures below are verbatim captures from OpenSearch
+    // 3.8.0; the shapes are measured, not assumed.
+
+    impl BulkAttempt {
+        /// Resolves positions against documents whose offset is their position.
+        fn into_outcome_at_offsets(self) -> BulkOutcome {
+            let count = self.indexed + self.permanent.len() + self.retryable.len();
+            let documents: Vec<PreparedDocument> = (0..count as u64)
+                .map(|offset| prepared_document(&offset.to_string(), offset, json!({})))
+                .collect();
+            let sent: Vec<&PreparedDocument> = documents.iter().collect();
+            self.into_outcome(&sent)
+        }
+    }
+
+    // Adapts existing `json!` fixtures to the typed `BulkResponseBody`.
+    fn parsed(response: &Value, expected: usize) -> Result<BulkAttempt, BulkResponseError> {
+        let body: BulkResponseBody =
+            serde_json::from_value(response.clone()).expect("test fixture should deserialize");
+        parse_bulk_response(&body, expected)
+    }
+
+    #[test]
+    fn given_clean_bulk_response_should_count_every_document_as_indexed() {
+        let response = json!({
+            "took": 4,
+            "errors": false,
+            "items": [
+                { "index": { "_index": "iggy_probe", "_id": "iggy_abc", "_version": 1, "result": "created", "status": 201 } },
+                { "index": { "_index": "iggy_probe", "_id": "iggy_def", "_version": 1, "result": "created", "status": 201 } }
+            ]
+        });
+
+        let attempt = parsed(&response, 2).expect("well-formed response");
+
+        assert_eq!(
+            attempt,
+            BulkAttempt {
+                indexed: 2,
+                permanent: Vec::new(),
+                first_permanent_failure: None,
+                retryable: Vec::new(),
+                first_retryable_failure: None,
+            }
+        );
+        assert!(
+            attempt
+                .into_outcome_at_offsets()
+                .error("iggy_probe")
+                .is_none()
+        );
+    }
+
+    // Unlike the `errors: false` response in the test above, this forces the
+    // per-item scan by mixing a replay with a fresh insert under `errors: true`,
+    // proving that scan also ignores `result` and counts both as indexed.
+    #[test]
+    fn given_replayed_bulk_response_should_count_updates_as_indexed() {
+        let response = json!({
+            "took": 3,
+            "errors": true,
+            "items": [
+                { "index": { "_id": "iggy_abc", "_version": 2, "result": "updated", "status": 200 } },
+                { "index": { "_id": "iggy_def", "_version": 1, "result": "created", "status": 201 } }
+            ]
+        });
+
+        assert_eq!(
+            parsed(&response, 2).expect("well-formed response").indexed,
+            2
+        );
+    }
+
+    #[test]
+    fn given_mixed_bulk_response_should_account_per_item() {
+        let response = json!({
+            "took": 6,
+            "errors": true,
+            "items": [
+                { "index": {
+                    "_id": "iggy_bad",
+                    "status": 400,
+                    "error": {
+                        "type": "mapper_parsing_exception",
+                        "reason": "failed to parse field [count] of type [integer] in document with id 'iggy_bad'. Preview of field's value: 'not-an-integer'"
+                    }
+                } },
+                { "index": { "_id": "iggy_ok", "_version": 1, "result": "created", "status": 201 } }
+            ]
+        });
+
+        let attempt = parsed(&response, 2).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 1);
+        assert_eq!(attempt.permanent.len(), 1);
+        assert!(attempt.retryable.is_empty());
+        assert!(
+            attempt
+                .first_permanent_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("mapper_parsing_exception")
+                    || failure.contains("failed to parse field"))
+        );
+    }
+
+    #[test]
+    fn given_mapper_parsing_failure_should_map_to_permanent_error() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+            ]
+        });
+
+        let error = parsed(&response, 1)
+            .expect("well-formed response")
+            .into_outcome_at_offsets()
+            .error("iggy_probe")
+            .expect("failed items should produce an error");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+    }
+
+    #[test]
+    fn given_rejected_execution_should_map_to_transient_error() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }
+            ]
+        });
+
+        let error = parsed(&response, 1)
+            .expect("well-formed response")
+            .into_outcome_at_offsets()
+            .error("iggy_probe")
+            .expect("failed items should produce an error");
+
+        assert!(matches!(error, Error::HttpRequestFailed(_)));
+    }
+
+    #[test]
+    fn given_any_transient_item_failure_should_prefer_retryable_error() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                { "index": { "status": 503, "error": { "type": "unavailable_shards_exception", "reason": "primary shard unavailable" } } }
+            ]
+        });
+
+        let outcome = parsed(&response, 2)
+            .expect("well-formed response")
+            .into_outcome_at_offsets();
+
+        assert_eq!(outcome.failed_offsets.len(), 2);
+        assert!(outcome.transient);
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("primary shard unavailable")),
+            "a transient outcome should give a transient reason: {:?}",
+            outcome.first_failure
+        );
+        assert!(matches!(
+            outcome.error("iggy_probe"),
+            Some(Error::HttpRequestFailed(_))
+        ));
+    }
+
+    #[test]
+    fn given_merged_outcomes_of_one_class_should_accumulate_totals_and_keep_first_failure() {
+        let mut outcome = BulkOutcome {
+            indexed: 2,
+            failed_offsets: vec![1],
+            transient: false,
+            first_failure: Some("first".to_string()),
+        };
+
+        outcome.merge(BulkOutcome {
+            indexed: 3,
+            failed_offsets: vec![2, 3, 4, 5],
+            transient: false,
+            first_failure: Some("second".to_string()),
+        });
+
+        assert_eq!(
+            outcome,
+            BulkOutcome {
+                indexed: 5,
+                failed_offsets: vec![1, 2, 3, 4, 5],
+                transient: false,
+                first_failure: Some("first".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn given_permanent_then_transient_outcome_when_merged_should_report_the_transient_reason() {
+        let mut outcome = BulkOutcome {
+            indexed: 0,
+            failed_offsets: vec![1],
+            transient: false,
+            first_failure: Some("mapping conflict".to_string()),
+        };
+
+        outcome.merge(BulkOutcome {
+            indexed: 0,
+            failed_offsets: vec![2],
+            transient: true,
+            first_failure: Some("queue full".to_string()),
+        });
+
+        assert!(outcome.transient);
+        assert_eq!(outcome.first_failure.as_deref(), Some("queue full"));
+    }
+
+    #[test]
+    fn given_merge_into_clean_outcome_should_adopt_the_incoming_failure() {
+        let mut outcome = BulkOutcome::default();
+
+        outcome.merge(BulkOutcome {
+            indexed: 1,
+            failed_offsets: vec![7],
+            transient: false,
+            first_failure: Some("only".to_string()),
+        });
+        outcome.merge(BulkOutcome::default());
+
+        assert_eq!(outcome.first_failure.as_deref(), Some("only"));
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 1);
+    }
+
+    #[test]
+    fn given_bulk_response_without_items_should_be_rejected_as_unparsable() {
+        // Fails at deserialization, one layer before parse_bulk_response.
+        assert!(serde_json::from_value::<BulkResponseBody>(json!({})).is_err());
+    }
+
+    #[test]
+    fn given_bulk_response_with_short_items_array_should_be_rejected_as_unparsable() {
+        let response = json!({
+            "errors": false,
+            "items": [
+                { "index": { "_id": "a", "status": 201, "result": "created" } }
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 2),
+            Err(BulkResponseError::ItemCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn given_bulk_response_with_malformed_item_should_be_rejected_as_unparsable() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "a", "status": 201, "result": "created" } },
+                {}
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 2),
+            Err(BulkResponseError::MalformedItem { position: 1 })
+        ));
+    }
+
+    #[test]
+    fn given_bulk_response_with_item_missing_status_should_be_rejected_as_unparsable() {
+        let items_without_status = [
+            json!({ "index": { "_id": "b", "error": { "reason": "bad field" } } }),
+            json!({ "index": { "_id": "b" } }),
+        ];
+        for errors in [json!(true), Value::Null] {
+            for item in &items_without_status {
+                let response = json!({
+                    "errors": errors,
+                    "items": [
+                        { "index": { "_id": "a", "status": 201, "result": "created" } },
+                        item
+                    ]
+                });
+
+                assert!(
+                    matches!(
+                        parsed(&response, 2),
+                        Err(BulkResponseError::MalformedItem { position: 1 })
+                    ),
+                    "errors: {errors}, item: {item}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_bulk_response_with_item_invalid_status_should_be_rejected_as_unparsable() {
+        for status in [0, 99, 1000] {
+            let response = json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            assert!(
+                matches!(
+                    parsed(&response, 1),
+                    Err(BulkResponseError::MalformedItem { position: 0 })
+                ),
+                "status: {status}"
+            );
+        }
+    }
+
+    // 100 and 999 bound the codes `StatusCode` accepts, so they are valid
+    // statuses that are neither successful nor transient.
+    #[test]
+    fn given_bulk_item_status_100_or_999_should_fail_permanently() {
+        for status in [100, 999] {
+            let response = json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            let attempt = parsed(&response, 1).expect("well-formed response");
+
+            assert_eq!(attempt.permanent, [0], "status: {status}");
+            assert!(attempt.retryable.is_empty(), "status: {status}");
+            // The bare code, not `StatusCode`'s `Display`, which reads "100 Continue".
+            assert_eq!(
+                attempt.first_permanent_failure.as_deref(),
+                Some(format!("status {status}: unknown error").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn given_clean_flag_bulk_response_with_malformed_item_should_be_rejected_as_unparsable() {
+        let response = json!({
+            "errors": false,
+            "items": [{}]
+        });
+
+        assert!(matches!(
+            parsed(&response, 1),
+            Err(BulkResponseError::MalformedItem { position: 0 })
+        ));
+    }
+
+    #[test]
+    fn given_clean_flag_bulk_response_with_item_error_should_be_rejected_as_unparsable() {
+        let response = json!({
+            "errors": false,
+            "items": [
+                { "index": { "_id": "a", "status": 201, "error": { "reason": "conflict" } } }
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 1),
+            Err(BulkResponseError::MalformedItem { position: 0 })
+        ));
+    }
+
+    // A 500 would be retryable under `errors: true`, so this also catches the
+    // trust check moving below the retryable branch.
+    #[test]
+    fn given_clean_flag_bulk_response_with_later_failed_item_should_report_its_position() {
+        let response = json!({
+            "errors": false,
+            "items": [
+                { "index": { "_id": "a", "status": 201 } },
+                { "index": { "_id": "b", "status": 500 } }
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 2),
+            Err(BulkResponseError::MalformedItem { position: 1 })
+        ));
+    }
+
+    #[test]
+    fn given_errors_true_bulk_response_with_item_error_despite_2xx_status_should_be_retryable() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "a", "status": 201, "error": { "reason": "conflict" } } }
+            ]
+        });
+
+        let attempt = parsed(&response, 1).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 0);
+        assert_eq!(attempt.permanent.len(), 0);
+        assert_eq!(attempt.retryable, vec![0]);
+    }
+
+    #[test]
+    fn given_transient_item_failures_should_report_their_positions_for_retry() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "a", "_version": 1, "result": "created", "status": 201 } },
+                { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } },
+                { "index": { "_id": "c", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                { "index": { "_id": "d", "status": 503, "error": { "type": "unavailable_shards_exception", "reason": "primary shard unavailable" } } }
+            ]
+        });
+
+        let attempt = parsed(&response, 4).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 1);
+        assert_eq!(attempt.permanent.len(), 1);
+        assert_eq!(attempt.retryable, vec![1, 3]);
+    }
+
+    #[test]
+    fn given_only_permanent_item_failures_should_have_nothing_to_retry() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+            ]
+        });
+
+        assert!(
+            parsed(&response, 1)
+                .expect("well-formed response")
+                .retryable
+                .is_empty()
+        );
+    }
+
+    fn prepared(id: &str) -> PreparedDocument {
+        prepared_document(id, 0, json!({ "id": id }))
+    }
+
+    fn versioned(id: &str, version: u32) -> PreparedDocument {
+        prepared_document(id, 0, json!({ "id": id, "version": version }))
+    }
+
+    #[test]
+    fn given_repeated_ids_should_keep_only_the_last_document_in_order() {
+        let mut documents = vec![
+            versioned("a", 1),
+            versioned("b", 1),
+            versioned("a", 2),
+            versioned("c", 1),
+            versioned("b", 2),
+        ];
+
+        retain_last_per_id(&mut documents);
+
+        let kept: Vec<(&str, u64)> = documents
+            .iter()
+            .map(|document| {
+                (
+                    document.id.as_str(),
+                    document.document()["version"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(kept, [("a", 2), ("c", 1), ("b", 2)]);
+    }
+
+    #[tokio::test]
+    async fn given_repeated_document_id_should_send_only_the_newest_copy() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.document_id_field = Some("id".to_string());
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![versioned("a", 1), versioned("b", 1), versioned("a", 2)];
+        let expected_body = build_bulk_body(&[&documents[1], &documents[2]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(expected_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "b", "status": 201, "result": "created" } },
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both retained copies should be acknowledged");
+
+        assert_eq!(indexed, 2);
+    }
+
+    #[tokio::test]
+    async fn given_rejected_newest_copy_should_count_superseded_copies_as_neither_indexed_nor_failed()
+     {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.document_id_field = Some("id".to_string());
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![versioned("a", 1), versioned("a", 2), versioned("a", 3)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{
+                    "index": {
+                        "_id": "a",
+                        "status": 400,
+                        "error": {
+                            "type": "mapper_parsing_exception",
+                            "reason": "failed to parse field [version]"
+                        }
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a rejected newest copy should fail the batch");
+
+        assert_eq!(partial.indexed, 0);
+        assert_eq!(partial.failed_offsets.len(), 1);
+        assert_eq!(partial.not_attempted, 0);
+    }
+
+    #[test]
+    fn given_document_id_with_json_special_characters_should_be_escaped_not_corrupted() {
+        let index = "iggy_probe";
+        let document =
+            PreparedDocument::new(index, "a\"b\\c\nd".to_string(), 0, &json!({ "value": 1 }))
+                .expect("prepare document");
+
+        let body = build_bulk_body(&[&document]);
+        let mut lines = std::str::from_utf8(&body).expect("valid utf8").lines();
+
+        let action_line: Value = serde_json::from_str(lines.next().expect("action line"))
+            .expect("action line should stay valid JSON despite special characters in the ID");
+
+        assert_eq!(action_line["index"]["_index"], index);
+        assert_eq!(action_line["index"]["_id"], document.id);
+    }
+
+    fn fast_retry_config(max_open_retries: u32) -> OpenSearchSinkConfig {
+        let mut config = base_config();
+        config.max_open_retries = Some(max_open_retries);
+        config.retry_delay = Some("1ms".to_string());
+        config.max_retry_delay = Some("2ms".to_string());
+        config
+    }
+
+    #[tokio::test]
+    async fn given_transient_open_failure_should_retry_until_success() {
+        let sink = sink_with_config(fast_retry_config(5));
+        let attempts = AtomicU32::new(0);
+
+        let result = sink
+            .retry_on_open("index existence check", || async {
+                if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
+                    return Err(Error::HttpRequestFailed("shard not ready".to_string()));
+                }
+                Ok(true)
+            })
+            .await;
+
+        assert!(result.expect("third attempt should succeed"));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn given_permanent_open_failure_should_not_retry() {
+        let sink = sink_with_config(fast_retry_config(5));
+        let attempts = AtomicU32::new(0);
+
+        let error = sink
+            .retry_on_open("index creation", || async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), Error>(Error::PermanentHttpError("invalid mapping".to_string()))
+            })
+            .await
+            .expect_err("a permanent error should surface immediately");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn given_exhausted_open_retries_should_report_init_error() {
+        let sink = sink_with_config(fast_retry_config(2));
+        let attempts = AtomicU32::new(0);
+
+        let error = sink
+            .retry_on_open("health check", || async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+            })
+            .await
+            .expect_err("exhausted retries should fail");
+
+        let Error::InitError(message) = error else {
+            panic!("expected InitError, got {error:?}");
+        };
+        assert!(
+            message.contains("health check") && message.contains("after 2 retries"),
+            "the error should name the operation and the retries: {message}"
+        );
+        // The initial attempt plus max_open_retries retries.
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn given_zero_open_retries_should_try_once_and_report_init_error() {
+        let sink = sink_with_config(fast_retry_config(0));
+        let attempts = AtomicU32::new(0);
+
+        let error = sink
+            .retry_on_open("health check", || async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+            })
+            .await
+            .expect_err("a transient failure with no retries left should fail");
+
+        assert!(matches!(error, Error::InitError(_)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    // Paused time makes the sleeps exact: the first retry waits about
+    // retry_delay and the second about twice that, each within the ±20%
+    // jitter window and never above max_retry_delay.
+    #[tokio::test(start_paused = true)]
+    async fn given_transient_open_failures_should_wait_the_configured_backoff() {
+        let mut config = base_config();
+        config.max_open_retries = Some(2);
+        config.retry_delay = Some("100ms".to_string());
+        config.max_retry_delay = Some("150ms".to_string());
+        let sink = sink_with_config(config);
+        let attempts = AtomicU32::new(0);
+
+        let start = tokio::time::Instant::now();
+        sink.retry_on_open("health check", || async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+        })
+        .await
+        .expect_err("exhausted retries should fail");
+        let waited = start.elapsed();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        // 80..=120ms for the first retry, then 2 x 100ms capped at 150ms.
+        assert!(
+            waited >= Duration::from_millis(80 + 120) && waited <= Duration::from_millis(120 + 150),
+            "expected backoff from retry_delay and max_retry_delay, waited {waited:?}"
+        );
+    }
+
+    // The invocation counter is bumped before the client is looked up, so a
+    // batch that never reaches OpenSearch still counts as an invocation.
+    #[tokio::test]
+    async fn given_unopened_sink_should_count_invocation_and_fail() {
+        let sink = sink_with_config(base_config());
+
+        let error = sink
+            .consume(&topic_metadata(), messages_metadata(), Vec::new())
+            .await
+            .expect_err("consuming without an open client should fail");
+
+        assert!(matches!(error, Error::Connection(_)));
+        assert_eq!(sink.invocations_count.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn given_invalid_record_beside_valid_one_should_index_valid_and_return_invalid_record() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "a", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .consume(
+                &topic_metadata(),
+                messages_metadata(),
+                vec![
+                    message(Payload::Text("hello".to_string())),
+                    message(Payload::Avro(vec![1, 2, 3])),
+                ],
+            )
+            .await
+            .expect_err("a dropped record should surface as an error");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+    }
+
+    // The bulk error becomes the result, so the log line must carry the
+    // invalid record's reason itself.
+    #[tokio::test]
+    async fn given_invalid_record_and_rejected_document_should_log_both_offsets_and_reasons() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Invalid offsets are collected before bulk ones, so these arrive as
+        // [7, 5] and only the sort makes the log read in order.
+        let rejected = ConsumedMessage {
+            offset: 5,
+            ..message(Payload::Text("hello".to_string()))
+        };
+        let invalid = ConsumedMessage {
+            offset: 7,
+            ..message(Payload::Avro(vec![1, 2, 3]))
+        };
+        let error = sink
+            .consume(
+                &topic_metadata(),
+                messages_metadata(),
+                vec![rejected, invalid],
+            )
+            .await
+            .expect_err("both drops should surface as an error");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 2);
+        let errors = errors.lock().expect("error log lock");
+        let line = errors
+            .iter()
+            .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .expect("the failed batch should be logged");
+        assert!(line.contains("failed: 2 at offsets [5, 7]"), "{line}");
+        assert!(line.contains("bad field"), "{line}");
+        assert!(line.contains("invalid records: 1"), "{line}");
+        assert!(line.contains("Unsupported payload format"), "{line}");
+    }
+
+    // Unsent documents are redelivered, so they are logged but not counted as
+    // errors.
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_should_log_the_rest_as_not_attempted() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        sink.client = Some(mock_client(&sink));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        // One request only: a second would mean the early break is gone.
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = [10, 11]
+            .into_iter()
+            .map(|offset| ConsumedMessage {
+                offset,
+                ..message(Payload::Text("hello".to_string()))
+            })
+            .collect();
+        let error = sink
+            .consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+        let errors = errors.lock().expect("error log lock");
+        let line = errors
+            .iter()
+            .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .expect("the failed batch should be logged");
+        assert!(line.contains("failed: 1 at offsets [10]"), "{line}");
+        assert!(line.contains("not attempted: 1"), "{line}");
+    }
+
+    // A call that fails after indexing some documents still counts those as
+    // indexed.
+    #[tokio::test]
+    async fn given_partly_rejected_batch_should_count_its_indexed_documents() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = [1, 2]
+            .into_iter()
+            .map(|offset| ConsumedMessage {
+                offset,
+                ..message(Payload::Text("hello".to_string()))
+            })
+            .collect();
+        sink.consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect_err("the rejected document should fail the call");
+
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn given_only_invalid_records_should_skip_bulk_and_return_invalid_record() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .consume(
+                &topic_metadata(),
+                messages_metadata(),
+                vec![message(Payload::Avro(vec![1, 2, 3]))],
+            )
+            .await
+            .expect_err("an all-invalid batch should surface as an error");
+
+        assert!(matches!(error, Error::InvalidRecordValue(_)));
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+    }
+
+    fn mock_health_sink(server: &MockServer, base_path: &str) -> OpenSearchSink {
+        let mut config = fast_retry_config(1);
+        config.url = format!("{}{base_path}", server.uri());
+        sink_with_config(config)
+    }
+
+    fn mock_client(sink: &OpenSearchSink) -> OpenSearch {
+        let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
+        sink.create_client(&normalized, None).expect("build client")
+    }
+
+    fn mock_bulk_sink(server: &MockServer, max_retries: u32) -> OpenSearchSink {
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_retries = Some(max_retries);
+        sink_with_config(config)
+    }
+
+    // An index-scoped ingest user is not normally granted the cluster-scoped
+    // cluster:monitor/health privilege, and a 403 still proves the cluster
+    // answered and the credentials authenticated.
+    #[tokio::test]
+    async fn given_forbidden_health_check_should_treat_cluster_as_reachable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {
+                    "type": "security_exception",
+                    "reason": "no permissions for [cluster:monitor/health]"
+                },
+                "status": 403
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        sink.check_connectivity(&client)
+            .await
+            .expect("a denied health check should not fail open()");
+    }
+
+    #[tokio::test]
+    async fn given_unauthorized_health_check_should_fail_open() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        let error = sink
+            .check_connectivity(&client)
+            .await
+            .expect_err("rejected credentials should still fail open()");
+
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+    }
+
+    // Proves the preserved base path reaches the wire, not just normalize_url:
+    // an unmatched request would land on the mock's 404 and fail this.
+    #[tokio::test]
+    async fn given_base_path_url_should_send_requests_under_that_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/opensearch/_cluster/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "green" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sink = mock_health_sink(&server, "/opensearch");
+        let client = mock_client(&sink);
+
+        sink.check_connectivity(&client)
+            .await
+            .expect("health check should resolve under the base path");
+    }
+
+    #[tokio::test]
+    async fn given_transient_item_failure_should_retry_only_rejected_documents() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [prepared("a"), prepared("b")];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "b", "status": 200, "result": "updated" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("bulk retry should eventually succeed");
+
+        assert_eq!(outcome.indexed, 2);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    // The permanent half is settled before the retry, so its offsets must be
+    // recorded then, not when the retry finishes.
+    #[tokio::test]
+    async fn given_permanent_and_transient_items_should_retry_transient_and_report_permanent_offset()
+     {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 40), at_offset("b", 41), at_offset("c", 42)];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1], &documents[2]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                    { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } },
+                    { "index": { "_id": "c", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "b", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("the retry should settle the transient item");
+
+        assert_eq!(outcome.indexed, 2);
+        assert_eq!(outcome.failed_offsets, [40]);
+        assert!(!outcome.transient);
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("bad field")),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
+    #[tokio::test]
+    async fn given_unreachable_cluster_should_report_every_offset_as_failed() {
+        let mut config = fast_retry_config(1);
+        config.url = "http://127.0.0.1:1".to_string();
+        config.max_retries = Some(0);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![at_offset("a", 50), at_offset("b", 51)];
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a refused connection should surface an error");
+
+        assert!(
+            matches!(error.error, Error::HttpRequestFailed(_)),
+            "a refused connection is transient: {:?}",
+            error.error
+        );
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets, [50, 51]);
+        let message = error.error.to_string();
+        assert!(
+            message.to_lowercase().contains("refused"),
+            "the cause should name the refused connection: {message}"
+        );
+        assert_eq!(
+            message.matches("error sending request").count(),
+            1,
+            "the request text should appear once: {message}"
+        );
+    }
+
+    // The item's own reason is reported, and the timeout turns a missing
+    // retry cap into a failure instead of a hang.
+    #[tokio::test]
+    async fn given_item_always_rejected_transiently_should_stop_at_max_retries() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 70)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            sink.index_chunk(&client, &documents),
+        )
+        .await
+        .expect("retries should stop at max_retries")
+        .expect("the outcome should report the rejection");
+
+        assert_eq!(outcome.failed_offsets, [70]);
+        assert!(outcome.transient);
+        // The item's own reason, not the request-level cap's summary.
+        assert!(
+            outcome.first_failure.as_deref().is_some_and(
+                |failure| failure.contains("queue full") && !failure.contains("failed after")
+            ),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
+    #[tokio::test]
+    async fn given_bulk_response_slower_than_timeout_should_fail_transiently() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.config.timeout = Duration::from_millis(300);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 80)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a timeout is reported through the outcome");
+
+        assert_eq!(outcome.failed_offsets, [80]);
+        assert!(outcome.transient, "a timeout is retried by the runtime");
+        assert!(
+            outcome
+                .first_failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("timed out")),
+            "{:?}",
+            outcome.first_failure
+        );
+    }
+
+    #[tokio::test]
+    async fn given_transient_bulk_status_should_resend_full_chunk() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [prepared("a"), prepared("b")];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body.clone()))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("resending the identical body should eventually succeed");
+
+        assert_eq!(outcome.indexed, 2);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_retry_after_header_on_429_should_override_computed_backoff() {
+        let server = MockServer::start().await;
+        // max_retry_delay raised above the 1s header value used below, so this
+        // test isolates "header overrides the computed backoff" from capping
+        // (covered separately by the test below).
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_retries = Some(1);
+        config.max_retry_delay = Some("5s".to_string());
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+        let body = build_bulk_body(&[&documents[0]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(body.clone()))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "a", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let start = std::time::Instant::now();
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("resending after the named wait should succeed");
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome.indexed, 1);
+        // fast_retry_config's computed backoff caps at 1ms; honoring a 1s
+        // Retry-After instead means the real wait is orders of magnitude longer.
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "expected the Retry-After header to be honored, waited only {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_bulk_retries_exhausted_should_return_ok_with_partial_outcome() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2) // the initial attempt plus one retry (max_retries = 1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("exhausted retries should report Ok with a transient failure, not Err");
+
+        assert_eq!(outcome.indexed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 1);
+        assert!(outcome.transient);
+    }
+
+    #[tokio::test]
+    async fn given_permanent_bulk_status_should_fail_without_retry() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": { "type": "illegal_argument_exception", "reason": "malformed request" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a permanent bulk status is reported through the outcome, not Err");
+
+        assert_eq!(outcome.indexed, 0);
+        assert_eq!(outcome.failed_offsets.len(), 1);
+        assert!(!outcome.transient);
+        let error = outcome
+            .error(&sink.config.index)
+            .expect("a failed outcome must produce an error");
+        assert!(matches!(error, Error::PermanentHttpError(_)));
+    }
+
+    // Attempt 1 partially succeeds (document `a` indexed,
+    // `b` rejected transiently) and only the retry of `b` hits a permanent
+    // whole-request status. `a`'s success must survive into the final
+    // outcome instead of being discarded by the early `Err` return.
+    #[tokio::test]
+    async fn given_permanent_bulk_status_after_partial_retry_should_keep_earlier_indexed_count() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [prepared("a"), prepared("b")];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a permanent failure on retry is reported through the outcome, not Err");
+
+        assert_eq!(
+            outcome.indexed, 1,
+            "document `a` from the first attempt must still count as indexed"
+        );
+        assert_eq!(outcome.failed_offsets.len(), 1);
+        assert!(!outcome.transient);
+    }
+
+    #[tokio::test]
+    async fn given_unparsable_bulk_response_body_should_be_retried_as_transient() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("not json", "application/json"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("an unparsable 200 body should be retried, not hard-failed");
+
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    // A missing `items` array must never be read as zero failures: a chunk
+    // OpenSearch didn't fully account for must not be treated as cleanly
+    // handled, it must be retried instead.
+    #[tokio::test]
+    async fn given_bulk_response_missing_items_should_be_retried_as_transient() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "errors": false })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a response missing `items` should be retried, not silently dropped");
+
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    // Unlike a body without `items`, which fails to deserialize, this reaches
+    // the branch where `parse_bulk_response` rejects the items.
+    #[tokio::test]
+    async fn given_bulk_item_without_status_should_be_retried_as_transient() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a" } }]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("an item without a status should be retried, not failed");
+
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_batch_larger_than_batch_size_should_split_into_multiple_bulk_calls() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(2);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(prepared)
+            .collect();
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(|request: &wiremock::Request| {
+                let sent_documents = std::str::from_utf8(&request.body)
+                    .expect("bulk body should be valid utf8")
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .count()
+                    / 2;
+                let items = vec![
+                    json!({ "index": { "status": 201, "result": "created" } });
+                    sent_documents
+                ];
+                ResponseTemplate::new(200).set_body_json(json!({ "errors": false, "items": items }))
+            })
+            .expect(3) // chunks of [2, 2, 1] for 5 documents at batch_size = 2
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("every chunk should be attempted and counted");
+
+        assert_eq!(indexed, 5);
+    }
+
+    // At most once, a failed chunk must not stop the chunks behind it. A live
+    // server gives the same document count either way, so only per-chunk
+    // mocks with `.expect(1)` can show that every chunk was sent.
+    #[tokio::test]
+    async fn given_permanently_failing_chunk_should_not_abandon_later_chunks() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(2);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(prepared)
+            .collect();
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
+        let chunk3_body = build_bulk_body(&[&documents[4]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": { "type": "illegal_argument_exception", "reason": "malformed request" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "c", "status": 201, "result": "created" } },
+                    { "index": { "_id": "d", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk3_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "e", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a permanently failing first chunk should still surface an error");
+
+        assert_eq!(
+            error.indexed, 3,
+            "documents from the two chunks after the failing one must still be indexed"
+        );
+        assert_eq!(error.failed_offsets.len(), 2);
+        assert_eq!(error.not_attempted, 0);
+    }
+
+    // index_documents must report the first chunk's failure, not whichever
+    // chunk fails last, since that is the one an operator can act on.
+    #[tokio::test]
+    async fn given_chunks_failing_differently_should_keep_first_chunks_error() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(2);
+        config.max_retries = Some(0);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> =
+            ["a", "b", "c", "d"].into_iter().map(prepared).collect();
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": { "type": "illegal_argument_exception", "reason": "malformed request" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1) // max_retries = 0: no retry, exhausted after the first attempt
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("both chunks failing should surface an error");
+
+        assert!(
+            matches!(error.error, Error::PermanentHttpError(_)),
+            "expected the first chunk's permanent error to survive, got {:?}",
+            error.error
+        );
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets.len(), 4);
+    }
+
+    fn at_offset(id: &str, offset: u64) -> PreparedDocument {
+        PreparedDocument {
+            offset,
+            ..prepared(id)
+        }
+    }
+
+    // At least once, later chunks would only be indexed twice.
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_should_not_send_later_chunks() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(2);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 10), ("b", 11), ("c", 12), ("d", 13)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets, [10, 11]);
+        assert_eq!(error.not_attempted, 2);
+    }
+
+    #[tokio::test]
+    async fn given_at_least_once_when_a_chunk_fails_transiently_should_stop_and_report_transient() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.max_retries = Some(0);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 30), ("b", 31)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+        let chunk1_body = build_bulk_body(&[&documents[0]]);
+        let chunk2_body = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk1_body))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(chunk2_body))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the failed chunk should surface an error");
+
+        assert!(
+            matches!(error.error, Error::HttpRequestFailed(_)),
+            "a transient failure should stay transient: {:?}",
+            error.error
+        );
+        assert_eq!(error.failed_offsets, [30]);
+        assert_eq!(error.not_attempted, 1);
+    }
+
+    #[tokio::test]
+    async fn given_rejected_items_should_report_their_offsets() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        let client = mock_client(&sink);
+        let documents: Vec<PreparedDocument> = [("a", 20), ("b", 21), ("c", 22)]
+            .into_iter()
+            .map(|(id, offset)| at_offset(id, offset))
+            .collect();
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } },
+                    { "index": { "_id": "c", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a rejected item should surface an error");
+
+        assert_eq!(error.indexed, 2);
+        assert_eq!(error.failed_offsets, [21]);
+        assert_eq!(error.not_attempted, 0);
+    }
+
+    fn chunk_sizes(
+        documents: &[PreparedDocument],
+        max_documents: usize,
+        max_bytes: usize,
+    ) -> Vec<usize> {
+        BulkChunks {
+            documents,
+            max_documents,
+            max_bytes,
+        }
+        .map(<[PreparedDocument]>::len)
+        // Bounded, so a chunker that yields empty chunks fails instead of hanging.
+        .take(documents.len() + 1)
+        .collect()
+    }
+
+    #[test]
+    fn given_documents_within_both_limits_should_fit_one_chunk() {
+        let documents: Vec<PreparedDocument> = ["a", "b", "c"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 10, usize::MAX), [3]);
+    }
+
+    #[test]
+    fn given_more_documents_than_batch_size_should_split_by_count() {
+        let documents: Vec<PreparedDocument> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(prepared)
+            .collect();
+
+        assert_eq!(chunk_sizes(&documents, 2, usize::MAX), [2, 2, 1]);
+    }
+
+    #[test]
+    fn given_documents_over_max_bulk_bytes_should_split_by_size() {
+        let documents: Vec<PreparedDocument> =
+            ["a", "b", "c", "d"].into_iter().map(prepared).collect();
+        let two_documents = documents[0].bulk_bytes() + documents[1].bulk_bytes();
+
+        assert_eq!(chunk_sizes(&documents, 10, two_documents), [2, 2]);
+    }
+
+    #[test]
+    fn given_both_limits_should_close_each_chunk_at_whichever_comes_first() {
+        let big = prepared_document("big", 0, json!({ "pad": "x".repeat(100) }));
+        let documents = vec![
+            prepared("a"),
+            prepared("b"),
+            big,
+            prepared("c"),
+            prepared("d"),
+        ];
+        let two_small = documents[0].bulk_bytes() + documents[1].bulk_bytes();
+
+        // Count closes [a, b], size closes [big] alone, count closes [c, d].
+        assert_eq!(chunk_sizes(&documents, 2, two_small), [2, 1, 2]);
+    }
+
+    #[test]
+    fn given_zero_max_documents_should_still_take_one_document_per_chunk() {
+        let documents: Vec<PreparedDocument> = ["a", "b"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 0, usize::MAX), [1, 1]);
+    }
+
+    #[test]
+    fn given_document_larger_than_max_bulk_bytes_should_go_alone() {
+        let documents: Vec<PreparedDocument> = ["a", "b"].into_iter().map(prepared).collect();
+
+        assert_eq!(chunk_sizes(&documents, 10, 1), [1, 1]);
+    }
+
+    #[test]
+    fn given_no_documents_should_yield_no_chunks() {
+        assert!(chunk_sizes(&[], 10, usize::MAX).is_empty());
+    }
+
+    // Counting the raw `_id` would put both escaped documents in one request,
+    // but escaping makes them too large together.
+    #[test]
+    fn given_ids_that_grow_when_escaped_should_split_where_plain_ids_fit() {
+        let plain = [
+            prepared_document(&"a".repeat(100), 0, json!({})),
+            prepared_document(&"b".repeat(100), 1, json!({})),
+        ];
+        let escaped = [
+            prepared_document(&"\u{1}".repeat(100), 0, json!({})),
+            prepared_document(&"\u{2}".repeat(100), 1, json!({})),
+        ];
+        let max_bytes = plain[0].bulk_bytes() + plain[1].bulk_bytes();
+
+        assert_eq!(chunk_sizes(&plain, 10, max_bytes), [2]);
+        assert_eq!(chunk_sizes(&escaped, 10, max_bytes), [1, 1]);
+        assert_eq!(
+            build_bulk_body(&[&escaped[0], &escaped[1]]).len(),
+            escaped[0].bulk_bytes() + escaped[1].bulk_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_small_documents_over_max_bulk_bytes_should_split_requests_by_size() {
+        let server = MockServer::start().await;
+        let documents = vec![at_offset("a", 1), at_offset("b", 2), at_offset("c", 3)];
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_bulk_bytes = Some(documents[0].bulk_bytes() + documents[1].bulk_bytes());
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let first = build_bulk_body(&[&documents[0], &documents[1]]);
+        let second = build_bulk_body(&[&documents[2]]);
+
+        for (body, ids) in [(first, vec!["a", "b"]), (second, vec!["c"])] {
+            let items: Vec<Value> = ids
+                .into_iter()
+                .map(|id| json!({ "index": { "_id": id, "status": 201, "result": "created" } }))
+                .collect();
+            Mock::given(method("POST"))
+                .and(path("/_bulk"))
+                .and(body_bytes(body))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "errors": false, "items": items })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both requests should be indexed");
+
+        assert_eq!(indexed, 3);
+    }
+
+    #[tokio::test]
+    async fn given_batch_over_max_bulk_bytes_should_send_one_bulk_request_per_chunk() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_bulk_bytes = Some(1);
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![at_offset("a", 1), at_offset("b", 2)];
+        let bodies = [
+            build_bulk_body(&[&documents[0]]),
+            build_bulk_body(&[&documents[1]]),
+        ];
+
+        for (body, id) in bodies.into_iter().zip(["a", "b"]) {
+            Mock::given(method("POST"))
+                .and(path("/_bulk"))
+                .and(body_bytes(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "errors": false,
+                    "items": [{ "index": { "_id": id, "status": 201, "result": "created" } }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both chunks should be indexed");
+
+        assert_eq!(indexed, 2);
+    }
+
+    async fn payload_too_large_message(documents: Vec<PreparedDocument>) -> (String, Vec<u64>) {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a 413 should surface an error");
+        let Error::PermanentHttpError(message) = error.error else {
+            panic!("a 413 is permanent: {:?}", error.error);
+        };
+        (message, error.failed_offsets)
+    }
+
+    #[tokio::test]
+    async fn given_payload_too_large_for_several_documents_should_name_max_bulk_bytes() {
+        let (message, failed_offsets) =
+            payload_too_large_message(vec![at_offset("a", 60), at_offset("b", 61)]).await;
+
+        assert!(message.contains("lower max_bulk_bytes"), "{message}");
+        assert_eq!(failed_offsets, [60, 61]);
+    }
+
+    // max_bulk_bytes cannot shrink a request that holds one document.
+    #[tokio::test]
+    async fn given_payload_too_large_for_one_document_should_name_the_cluster_limit() {
+        let (message, failed_offsets) = payload_too_large_message(vec![at_offset("a", 60)]).await;
+
+        assert!(message.contains("single document"), "{message}");
+        assert!(!message.contains("lower max_bulk_bytes"), "{message}");
+        assert_eq!(failed_offsets, [60]);
+    }
+
+    #[test]
+    fn given_payload_too_large_on_open_should_not_mention_max_bulk_bytes() {
+        let error = map_status_error("index creation", StatusCode::PAYLOAD_TOO_LARGE, "");
+
+        assert!(!error.to_string().contains("max_bulk_bytes"), "{error}");
+    }
+
+    #[derive(Debug)]
+    struct TestError {
+        text: &'static str,
+        cause: Option<Box<TestError>>,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.text)
+        }
+    }
+
+    impl std::error::Error for TestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.cause
+                .as_deref()
+                .map(|cause| cause as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    fn test_error(texts: &[&'static str]) -> TestError {
+        let (first, rest) = texts.split_first().expect("at least one error");
+        TestError {
+            text: first,
+            cause: (!rest.is_empty()).then(|| Box::new(test_error(rest))),
+        }
+    }
+
+    #[test]
+    fn given_error_with_causes_should_write_each_after_a_colon() {
+        let error = test_error(&["request failed", "connect", "connection refused"]);
+
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "request failed: connect: connection refused"
+        );
+    }
+
+    // `opensearch::Error` prints its inner error as its own text and also
+    // returns it as the source.
+    #[test]
+    fn given_wrapper_printing_its_cause_should_write_that_text_once() {
+        let error = test_error(&[
+            "error sending request",
+            "error sending request",
+            "connection refused",
+        ]);
+
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "error sending request: connection refused"
+        );
+    }
+
+    fn parsed_config(value: Value) -> Result<OpenSearchSinkConfig, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    // The runtime turns an environment override of digits into a number, and a
+    // type error would quote the password in the SDK's parse-failure log.
+    #[test]
+    fn given_numeric_or_boolean_password_should_parse_as_text() {
+        for (raw, expected) in [(json!(123456), "123456"), (json!(true), "true")] {
+            let config = parsed_config(json!({
+                "url": "http://localhost:9200",
+                "index": "iggy",
+                "username": "admin",
+                "password": raw,
+            }))
+            .expect("a scalar password should parse");
+
+            assert_eq!(
+                config.password.expect("password set").expose_secret(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn given_unknown_config_key_should_fail_to_parse() {
+        let error = parsed_config(json!({
+            "url": "http://localhost:9200",
+            "index": "iggy",
+            "document_id": "order_id",
+        }))
+        .expect_err("a misspelled key should not be ignored");
+
+        assert!(error.to_string().contains("document_id"), "{error}");
+    }
+
+    #[test]
+    fn given_long_error_body_should_be_cut_with_its_full_size() {
+        let body = "x".repeat(MAX_ERROR_BODY_CHARS + 100);
+
+        let shown = ErrorBody(&body).to_string();
+
+        assert!(shown.starts_with(&"x".repeat(MAX_ERROR_BODY_CHARS)));
+        assert!(shown.ends_with(&format!("... ({} bytes in total)", body.len())));
+        assert_eq!(ErrorBody("short").to_string(), "short");
+    }
+
+    // The runtime records only "Plugin initialization failed", so the cause
+    // has to reach the sink's own log.
+    #[tokio::test]
+    async fn given_open_failure_should_log_the_cause() {
+        let mut config = base_config();
+        config.index = "Orders".to_string();
+        let mut sink = sink_with_config(config);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            Registry::default().with(ErrorMessages(Arc::clone(&errors))),
+        );
+
+        sink.open()
+            .await
+            .expect_err("an invalid index should fail open()");
+
+        let errors = errors.lock().expect("error log lock");
+        assert!(
+            errors.iter().any(
+                |line| line.starts_with("Failed to open OpenSearch sink connector")
+                    && line.contains("must be lowercase")
+            ),
+            "{errors:?}"
+        );
+    }
+
+    // The only notice that credentials go out without TLS.
+    #[test]
+    fn given_credentials_should_warn_only_for_plain_http_to_a_remote_host() {
+        let cases = [
+            ("http://search.example.com:9200", true, 1),
+            ("https://search.example.com:9200", true, 0),
+            ("http://localhost:9200", true, 0),
+            ("http://search.example.com:9200", false, 0),
+        ];
+        for (url, has_password, expected) in cases {
+            let warnings = Arc::new(AtomicUsize::new(0));
+            let _subscriber = tracing::subscriber::set_default(
+                Registry::default().with(Warnings(Arc::clone(&warnings))),
+            );
+
+            warn_if_credentials_use_insecure_http(1, url, url, has_password);
+
+            assert_eq!(
+                warnings.load(Ordering::Relaxed),
+                expected,
+                "url {url}, password {has_password}"
+            );
+        }
+    }
+
+    fn paced_sink(retry_delay: &str, max_retry_delay: &str) -> OpenSearchSink {
+        let mut config = base_config();
+        config.retry_delay = Some(retry_delay.to_string());
+        config.max_retry_delay = Some(max_retry_delay.to_string());
+        sink_with_config(config)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_bulk_retry_without_retry_after_should_wait_the_configured_backoff() {
+        let sink = paced_sink("100ms", "150ms");
+
+        let start = tokio::time::Instant::now();
+        sink.sleep_before_retry("bulk request", 1, 3, "queue full", None)
+            .await;
+        let first = start.elapsed();
+        sink.sleep_before_retry("bulk request", 2, 3, "queue full", None)
+            .await;
+        let second = start.elapsed() - first;
+
+        // 100ms within the 20% jitter, then 200ms capped at 150ms.
+        assert!(
+            first >= Duration::from_millis(80) && first <= Duration::from_millis(120),
+            "{first:?}"
+        );
+        assert!(
+            second >= Duration::from_millis(120) && second <= Duration::from_millis(150),
+            "{second:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_retry_after_should_replace_the_backoff_up_to_max_retry_delay() {
+        let sink = paced_sink("100ms", "5s");
+
+        let start = tokio::time::Instant::now();
+        sink.sleep_before_retry("bulk request", 1, 3, "busy", Some(Duration::from_secs(1)))
+            .await;
+        let honored = start.elapsed();
+        sink.sleep_before_retry(
+            "bulk request",
+            1,
+            3,
+            "busy",
+            Some(Duration::from_secs(3600)),
+        )
+        .await;
+        let capped = start.elapsed() - honored;
+
+        assert_eq!(honored, Duration::from_secs(1));
+        assert_eq!(capped, Duration::from_secs(5));
+    }
+
+    // A refused connection has no HTTP status and must be retried, so a
+    // cluster still restarting does not fail open() at once.
+    #[tokio::test]
+    async fn given_unreachable_cluster_on_open_should_retry_then_report_init_error() {
+        let mut config = fast_retry_config(2);
+        config.url = "http://127.0.0.1:1".to_string();
+        let mut sink = sink_with_config(config);
+
+        let error = sink.open().await.expect_err("nothing listens on port 1");
+
+        let Error::InitError(message) = error else {
+            panic!("an exhausted transient failure should be InitError: {error:?}");
+        };
+        assert!(message.contains("after 2 retries"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn given_health_check_unavailable_once_should_retry_and_open() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(2);
+        config.url = server.uri();
+        let mut sink = sink_with_config(config);
+
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_cluster/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "green" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/iggy_messages"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        sink.open()
+            .await
+            .expect("a 503 health check should be retried");
+    }
+
+    #[test]
+    fn given_config_with_url_credentials_should_redact_them_in_debug() {
+        let config = OpenSearchSinkConfig {
+            url: "https://admin:hunter2@search.example.com:9200".to_string(),
+            index: "iggy".to_string(),
+            ..Default::default()
+        };
+
+        let formatted = format!("{config:?}");
+
+        assert!(!formatted.contains("hunter2"), "{formatted}");
+        assert!(formatted.contains("search.example.com"), "{formatted}");
+    }
+
+    // A response without `errors` cannot vouch that every item succeeded, so
+    // each item is checked.
+    #[test]
+    fn given_bulk_response_without_errors_field_should_check_each_item() {
+        let response = json!({
+            "items": [
+                { "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+            ]
+        });
+
+        let attempt = parsed(&response, 1).expect("a missing errors field is not malformed");
+
+        assert_eq!(attempt.permanent, [0]);
+    }
+
+    // A transform can turn a `json` stream's payload into a FlatBuffer, so the
+    // error has to name what arrived, not the stream schema.
+    #[test]
+    fn given_unsupported_payload_on_json_stream_should_name_the_payload_type() {
+        let sink = sink_with_config(base_config());
+
+        let Err(Error::InvalidRecordValue(message)) = sink.prepare_document(
+            &topic_metadata(),
+            &messages_metadata(),
+            message(Payload::FlatBuffer(vec![1, 2, 3])),
+        ) else {
+            panic!("a FlatBuffer payload should be rejected as invalid");
+        };
+
+        assert!(
+            message.ends_with(&format!(": {}", Schema::FlatBuffer)),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn given_long_item_reason_should_be_cut_like_a_body() {
+        let reason = "x".repeat(MAX_ERROR_BODY_CHARS + 100);
+        let response = json!({
+            "errors": true,
+            "items": [{ "index": { "_id": "a", "status": 400, "error": { "type": "mapper_parsing_exception", "reason": reason } } }]
+        });
+
+        let attempt = parsed(&response, 1).expect("well-formed response");
+        let failure = attempt
+            .first_permanent_failure
+            .expect("the rejected item has a reason");
+
+        assert!(
+            failure.ends_with(&format!("... ({} bytes in total)", reason.len())),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn given_offsets_should_display_consecutive_runs_as_ranges() {
+        let cases: [(&[u64], &str); 5] = [
+            (&[], ""),
+            (&[5], "5"),
+            (&[3, 4], "3-4"),
+            (&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 25], "10-19, 25"),
+            (&[1, 3, 4, 7], "1, 3-4, 7"),
+        ];
+
+        for (offsets, expected) in cases {
+            assert_eq!(OffsetRanges(offsets).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn given_invalid_records_should_name_them_only_when_there_are_some() {
+        let none = InvalidRecordsNote {
+            count: 0,
+            first_reason: None,
+        };
+        let some = InvalidRecordsNote {
+            count: 2,
+            first_reason: Some("unsupported payload"),
+        };
+
+        assert_eq!(none.to_string(), "");
+        assert_eq!(
+            some.to_string(),
+            ", invalid records: 2, first invalid record: unsupported payload"
+        );
+    }
+
+    fn header_templates() -> Vec<Value> {
+        vec![
+            json!({ "iggy_header_data": {
+                "path_match": HEADER_DATA_PATH_MATCH,
+                "match_mapping_type": "string",
+                "mapping": { "type": "keyword" }
+            } }),
+            json!({ "iggy_header_data_date": {
+                "path_match": HEADER_DATA_PATH_MATCH,
+                "match_mapping_type": "date",
+                "mapping": { "type": "keyword" }
+            } }),
+        ]
+    }
+
+    #[test]
+    fn given_no_index_mapping_should_create_index_with_header_template() {
+        let body = sink_with_config(base_config())
+            .index_creation_body()
+            .expect("valid body");
+
+        assert_eq!(
+            body,
+            Some(json!({ "mappings": { "dynamic_templates": header_templates() } }))
+        );
+    }
+
+    #[test]
+    fn given_user_mapping_should_keep_it_and_put_header_template_first() {
+        let existing_template =
+            json!({ "strings": { "match_mapping_type": "string", "mapping": { "type": "text" } } });
+        let mut config = base_config();
+        config.index_mapping = Some(json!({
+            "settings": { "number_of_shards": 1 },
+            "mappings": {
+                "properties": { "count": { "type": "integer" } },
+                "dynamic_templates": [existing_template.clone()]
+            }
+        }));
+
+        let body = sink_with_config(config)
+            .index_creation_body()
+            .expect("valid body");
+
+        assert_eq!(
+            body,
+            Some(json!({
+                "settings": { "number_of_shards": 1 },
+                "mappings": {
+                    "properties": { "count": { "type": "integer" } },
+                    "dynamic_templates": ([header_templates(), vec![existing_template]].concat())
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn given_metadata_disabled_without_mapping_should_send_no_index_body() {
+        let mut config = base_config();
+        config.include_metadata = Some(false);
+
+        let body = sink_with_config(config)
+            .index_creation_body()
+            .expect("valid body");
+
+        assert_eq!(body, None);
+    }
+
+    #[test]
+    fn given_metadata_disabled_with_mapping_should_send_it_unchanged() {
+        let mapping = json!({ "mappings": { "properties": { "count": { "type": "integer" } } } });
+        let mut config = base_config();
+        config.include_metadata = Some(false);
+        config.index_mapping = Some(mapping.clone());
+
+        let body = sink_with_config(config)
+            .index_creation_body()
+            .expect("valid body");
+
+        assert_eq!(body, Some(mapping));
+    }
+
+    #[test]
+    fn given_malformed_dynamic_templates_should_fail_validation() {
+        for mapping in [
+            json!([]),
+            json!({ "mappings": [] }),
+            json!({ "mappings": { "dynamic_templates": {} } }),
+        ] {
+            let mut config = base_config();
+            config.index_mapping = Some(mapping);
+
+            let error = sink_with_config(config)
+                .validate_config()
+                .expect_err("malformed index_mapping should be rejected");
+
+            assert!(matches!(error, Error::InvalidConfigValue(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn given_index_creation_should_send_header_template_body() {
+        let server = MockServer::start().await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        Mock::given(method("PUT"))
+            .and(path(format!("/{}", sink.config.index)))
+            .and(body_json(
+                json!({ "mappings": { "dynamic_templates": header_templates() } }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "acknowledged": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        sink.create_index(&client)
+            .await
+            .expect("index creation should send the header template");
+    }
+
+    #[tokio::test]
+    async fn given_concurrent_index_creation_should_not_fail_open() {
+        let server = MockServer::start().await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        Mock::given(method("PUT"))
+            .and(path(format!("/{}", sink.config.index)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "type": "resource_already_exists_exception",
+                    "reason": "index [iggy_messages/abc] already exists"
+                },
+                "status": 400
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        sink.create_index(&client)
+            .await
+            .expect("another instance winning the create race should not fail open()");
+    }
+
+    // Only an index that already exists may be treated as created. A rejected
+    // mapping must fail open(), or the first bulk request would create the
+    // index with dynamic mapping and without the header templates.
+    #[tokio::test]
+    async fn given_rejected_index_mapping_should_fail_index_creation() {
+        let server = MockServer::start().await;
+        let sink = mock_health_sink(&server, "");
+        let client = mock_client(&sink);
+
+        Mock::given(method("PUT"))
+            .and(path(format!("/{}", sink.config.index)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "type": "mapper_parsing_exception",
+                    "reason": "unknown parameter [typo]"
+                },
+                "status": 400
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = sink
+            .create_index(&client)
+            .await
+            .expect_err("a rejected mapping should fail index creation");
+
+        assert!(
+            matches!(error, Error::PermanentHttpError(_)),
+            "a rejected mapping is permanent: {error:?}"
+        );
+    }
+
+    #[test]
+    fn given_error_variants_should_classify_open_time_retryability() {
+        assert!(is_transient_error(&Error::HttpRequestFailed(
+            "503".to_string()
+        )));
+        assert!(!is_transient_error(&Error::PermanentHttpError(
+            "400".to_string()
+        )));
+        assert!(!is_transient_error(&Error::InitError(
+            "missing".to_string()
+        )));
+    }
+
+    #[test]
+    fn given_url_without_scheme_should_default_to_http() {
+        assert_eq!(
+            normalize_url(1, "localhost:9200").expect("normalize"),
+            "http://localhost:9200"
+        );
+    }
+
+    #[test]
+    fn given_uppercase_scheme_should_be_recognized_not_double_prefixed() {
+        assert_eq!(
+            normalize_url(1, "HTTPS://localhost:9200").expect("normalize"),
+            "https://localhost:9200"
+        );
+    }
+
+    #[test]
+    fn given_unsupported_scheme_should_fail_normalization() {
+        let error =
+            normalize_url(1, "ftp://localhost:9200").expect_err("ftp is not a supported scheme");
+
+        assert!(matches!(error, Error::Connection(_)));
+        assert!(format!("{error}").contains("ftp"));
+    }
+
+    #[test]
+    fn given_url_with_query_and_fragment_should_strip_them_and_keep_the_base_path() {
+        assert_eq!(
+            normalize_url(1, "https://localhost:9200/opensearch?foo=bar#section")
+                .expect("normalize"),
+            "https://localhost:9200/opensearch"
+        );
+    }
+
+    // A reverse proxy exposing OpenSearch under a subpath is a supported
+    // topology: the transport joins every request path onto this base.
+    #[test]
+    fn given_url_with_base_path_should_preserve_it() {
+        assert_eq!(
+            normalize_url(1, "https://proxy.example.com/opensearch/").expect("normalize"),
+            "https://proxy.example.com/opensearch"
+        );
+    }
+
+    #[test]
+    fn given_root_url_should_normalize_to_bare_origin() {
+        assert_eq!(
+            normalize_url(1, "https://localhost:9200/").expect("normalize"),
+            "https://localhost:9200"
+        );
+    }
+
+    #[test]
+    fn given_blank_url_should_fail_normalization() {
+        assert!(matches!(normalize_url(1, "   "), Err(Error::Connection(_))));
+    }
+
+    #[test]
+    fn given_malformed_url_should_fail_normalization() {
+        let error = normalize_url(1, "http://[::1")
+            .expect_err("an unterminated IPv6 literal should not parse");
+
+        assert!(matches!(error, Error::Connection(_)));
+    }
+
+    #[test]
+    fn given_credentials_embedded_in_url_should_fail_normalization() {
+        let error = normalize_url(1, "https://admin:hunter2@opensearch.example.com:9200")
+            .expect_err("embedded credentials should be rejected");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_username_only_embedded_in_url_should_fail_normalization() {
+        let error = normalize_url(1, "https://admin@opensearch.example.com:9200")
+            .expect_err("embedded username without a password should still be rejected");
+
+        assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_loopback_hosts_should_be_detected() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("opensearch.prod"));
+    }
+
+    // An uppercase scheme is still explicit, matching
+    // normalize_url's case-insensitive scheme detection.
+    #[test]
+    fn given_uppercase_http_scheme_should_be_reported_as_explicit() {
+        assert_eq!(
+            explicit_http_scheme_hint("HTTP://host:9200"),
+            "explicit http://"
+        );
+    }
+
+    #[test]
+    fn given_lowercase_http_scheme_should_be_reported_as_explicit() {
+        assert_eq!(
+            explicit_http_scheme_hint("http://host:9200"),
+            "explicit http://"
+        );
+    }
+
+    #[test]
+    fn given_schemeless_url_should_be_reported_as_implicit() {
+        assert_eq!(explicit_http_scheme_hint("host:9200"), "implicit http://");
+    }
+
+    #[test]
+    fn given_refresh_booleans_from_env_overrides_should_deserialize() {
+        assert_eq!(
+            serde_json::from_value::<RefreshPolicy>(json!(true)).unwrap(),
+            RefreshPolicy::True
+        );
+        assert_eq!(
+            serde_json::from_value::<RefreshPolicy>(json!(false)).unwrap(),
+            RefreshPolicy::False
+        );
+    }
+
+    #[test]
+    fn given_unknown_refresh_value_should_be_rejected() {
+        for value in [json!("sometimes"), json!(1), json!(null)] {
+            assert!(serde_json::from_value::<RefreshPolicy>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn given_refresh_wire_values_should_deserialize_to_the_matching_variant() {
+        assert_eq!(
+            serde_json::from_str::<RefreshPolicy>("\"true\"").unwrap(),
+            RefreshPolicy::True
+        );
+        assert_eq!(
+            serde_json::from_str::<RefreshPolicy>("\"false\"").unwrap(),
+            RefreshPolicy::False
+        );
+        assert_eq!(
+            serde_json::from_str::<RefreshPolicy>("\"wait_for\"").unwrap(),
+            RefreshPolicy::WaitFor
+        );
+    }
+
+    #[test]
+    fn given_debug_formatted_config_should_redact_password() {
+        let mut config = base_config();
+        config.username = Some("admin".to_string());
+        config.password = Some(SecretString::from("hunter2"));
+
+        let rendered = format!("{config:?}");
+
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(rendered.contains("admin"), "{rendered}");
+    }
+
+    #[test]
+    fn given_debug_formatted_sink_should_redact_password() {
+        let mut config = base_config();
+        config.username = Some("admin".to_string());
+        config.password = Some(SecretString::from("hunter2"));
+
+        let rendered = format!("{:?}", sink_with_config(config));
+
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+    }
+
+    // Formatting an unopened sink never touches `client`
+    // (it's `None`), so it can't catch a leak coming from inside the
+    // `OpenSearch` client itself. Install a real authenticated client, as
+    // `open()` would, before formatting.
+    #[test]
+    fn given_debug_formatted_sink_with_open_client_should_redact_password() {
+        let mut config = base_config();
+        config.username = Some("admin".to_string());
+        config.password = Some(SecretString::from("hunter2"));
+        let mut sink = sink_with_config(config);
+        sink.client = Some(mock_client(&sink));
+
+        let rendered = format!("{sink:?}");
+
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+    }
+
+    #[test]
+    fn given_document_id_field_configured_should_appear_in_debug_output() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+
+        let rendered = format!("{:?}", sink_with_config(config));
+
+        assert!(rendered.contains("document_id_field"), "{rendered}");
+        assert!(rendered.contains("order_id"), "{rendered}");
+    }
+
+    // Debug can run before open() ever validates the URL.
+    #[test]
+    fn given_debug_formatted_sink_with_url_credentials_should_redact_them() {
+        let mut config = base_config();
+        config.url = "https://admin:hunter2@opensearch.example.com:9200".to_string();
+
+        let rendered = format!("{:?}", sink_with_config(config));
+
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(rendered.contains("opensearch.example.com"), "{rendered}");
+    }
+
+    #[test]
+    fn given_url_without_credentials_should_be_unchanged() {
+        assert_eq!(
+            redact_url_credentials("https://opensearch.example.com:9200/path"),
+            "https://opensearch.example.com:9200/path"
+        );
+    }
+
+    #[test]
+    fn given_url_with_credentials_should_redact_them() {
+        assert_eq!(
+            redact_url_credentials("https://admin:hunter2@opensearch.example.com:9200/path"),
+            "https://opensearch.example.com:9200/path"
+        );
+    }
+
+    #[test]
+    fn given_schemeless_url_with_credentials_should_redact_them() {
+        assert_eq!(
+            redact_url_credentials("admin:hunter2@opensearch.example.com:9200"),
+            "opensearch.example.com:9200"
+        );
+    }
+
+    #[test]
+    fn given_toml_config_should_deserialize_password_into_secret() {
+        let config: OpenSearchSinkConfig = toml::from_str(
+            r#"
+            url = "http://localhost:9200"
+            index = "iggy_messages"
+            username = "admin"
+            password = "hunter2"
+            refresh = "wait_for"
+            "#,
+        )
+        .expect("config should deserialize");
+
+        assert_eq!(
+            config
+                .password
+                .as_ref()
+                .map(|password| password.expose_secret().to_string()),
+            Some("hunter2".to_string())
+        );
+        assert_eq!(config.refresh, Some(RefreshPolicy::WaitFor));
+    }
+}

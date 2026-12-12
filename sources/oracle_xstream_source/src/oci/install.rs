@@ -58,7 +58,8 @@ pub fn check_configured_client(oci_library_path: Option<&str>) -> Result<(), Set
 /// The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the loader cache), and the
 /// client library has no `RUNPATH` that would point it to its own directory, so loading by name is the same lookup.
 fn loadable_by_name(name: &str) -> bool {
-    // SAFETY: the data library holds character set tables and runs no code that depends on the caller.
+    // SAFETY: this is the library that the client itself loads on its first call, so loading it earlier adds no
+    // code that would not run anyway. Its initializers were not inspected.
     unsafe { Library::new(name) }.is_ok()
 }
 

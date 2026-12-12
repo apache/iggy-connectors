@@ -23,6 +23,9 @@ use tracing::warn;
 use super::statement::{Select, Statement};
 use crate::stream::{SCHEMA_WILDCARD_SUFFIX, SetupError, StreamError};
 
+const OUTBOUND_SERVER_COLUMNS: usize = 4;
+const SUPPORT_MODE_COLUMNS: usize = 3;
+const TABLE_COLUMNS_COLUMNS: usize = 4;
 const OUTBOUND_VIEW: &str = "DBA_XSTREAM_OUTBOUND";
 const STATUS_ABORTED: &str = "ABORTED";
 const OUTBOUND_SERVER: Select = Select::new(
@@ -81,7 +84,7 @@ pub(super) fn outbound_server(
     name: &str,
 ) -> Result<Option<String>, StreamError> {
     let mut rows = connection
-        .query(OUTBOUND_SERVER, &[name], 4)
+        .query(OUTBOUND_SERVER, &[name], OUTBOUND_SERVER_COLUMNS)
         .map_err(|error| error.or_missing_privilege(OUTBOUND_VIEW))?;
     let row = rows
         .fetch()
@@ -112,7 +115,7 @@ pub(super) fn tables(
         };
         let binds = [source_database, owner, table, table];
         let mut modes = connection
-            .query(SUPPORT_MODE, &binds, 3)
+            .query(SUPPORT_MODE, &binds, SUPPORT_MODE_COLUMNS)
             .map_err(|error| error.or_missing_privilege(SUPPORT_VIEW))?;
         let modes = read_rows(&mut modes, SUPPORT_VIEW)?;
         if modes.is_empty() {
@@ -122,7 +125,7 @@ pub(super) fn tables(
         }
         judge_support(&modes).map_err(StreamError::Setup)?;
         let mut columns = connection
-            .query(TABLE_COLUMNS, &binds, 4)
+            .query(TABLE_COLUMNS, &binds, TABLE_COLUMNS_COLUMNS)
             .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?;
         let columns = read_rows(&mut columns, COLUMNS_VIEW)?;
         judge_columns(&columns).map_err(StreamError::Setup)?;

@@ -64,6 +64,12 @@ const HEADER_DATA_TEMPLATES: [(&str, &str); 2] = [
     ("iggy_header_data", "string"),
     ("iggy_header_data_date", "date"),
 ];
+/// Name and field of each template that gives a date-like stream or topic name
+/// OpenSearch's default string mapping.
+const NAME_DATE_TEMPLATES: [(&str, &str); 2] = [
+    ("iggy_stream_date", "iggy_stream"),
+    ("iggy_topic_date", "iggy_topic"),
+];
 const DEFAULT_CREATE_INDEX_IF_NOT_EXISTS: bool = true;
 const DEFAULT_INCLUDE_METADATA: bool = true;
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -628,11 +634,11 @@ impl OpenSearchSink {
         Err(map_status_error("index existence check", status, &body))
     }
 
-    /// The user's `index_mapping` with the sink's own header template in front.
-    /// Dynamic date detection would otherwise map the first date-like header
-    /// value as `date`, after which any ordinary string under that key is
-    /// rejected. The template comes first because OpenSearch applies the first
-    /// matching one.
+    /// The user's `index_mapping` with the sink's own metadata templates in
+    /// front. Dynamic date detection would otherwise map the first date-like
+    /// header value, stream name or topic name as `date`, after which any
+    /// ordinary string in that field is rejected. The templates come first
+    /// because OpenSearch applies the first matching one.
     fn index_creation_body(&self) -> Result<Option<Value>, Error> {
         let mut body = match &self.config.index_mapping {
             Some(mapping) => mapping.clone(),
@@ -640,7 +646,7 @@ impl OpenSearchSink {
             None => return Ok(None),
         };
         if self.config.include_metadata {
-            prepend_header_data_template(&mut body)?;
+            prepend_metadata_templates(&mut body)?;
         }
         Ok(Some(body))
     }
@@ -1692,15 +1698,15 @@ fn inject_metadata(
     }
 }
 
-/// Prepends the keyword templates for header `data` to
-/// `body.mappings.dynamic_templates`, except those whose name is there.
+/// Prepends the metadata templates to `body.mappings.dynamic_templates`,
+/// except those whose name is there.
 ///
-/// Each template names its `match_mapping_type`. Without one, a header key
-/// such as `x.data` expands to an object at `iggy_headers.x.data`, the
+/// Each header template names its `match_mapping_type`. Without one, a header
+/// key such as `x.data` expands to an object at `iggy_headers.x.data`, the
 /// template maps that object as keyword, and OpenSearch rejects the document.
 /// Date detection reports a date-like string as `date`, not `string`, so a
 /// `string` template alone misses those values.
-fn prepend_header_data_template(body: &mut Value) -> Result<(), Error> {
+fn prepend_metadata_templates(body: &mut Value) -> Result<(), Error> {
     let invalid =
         |detail: &str| Error::InvalidConfigValue(format!("OpenSearch index_mapping {detail}"));
     let templates = body
@@ -1714,14 +1720,20 @@ fn prepend_header_data_template(body: &mut Value) -> Result<(), Error> {
         .or_insert_with(|| Value::Array(Vec::new()))
         .as_array_mut()
         .ok_or_else(|| invalid("'mappings.dynamic_templates' must be an array"))?;
-    let missing: Vec<Value> = HEADER_DATA_TEMPLATES
+    let header_templates = HEADER_DATA_TEMPLATES
         .iter()
+        .map(|&(name, mapping_type)| (name, header_data_template(name, mapping_type)));
+    let name_templates = NAME_DATE_TEMPLATES
+        .iter()
+        .map(|&(name, field)| (name, name_date_template(name, field)));
+    let missing: Vec<Value> = header_templates
+        .chain(name_templates)
         .filter(|(name, _)| {
             !templates
                 .iter()
                 .any(|template| template.get(*name).is_some())
         })
-        .map(|&(name, mapping_type)| header_data_template(name, mapping_type))
+        .map(|(_, template)| template)
         .collect();
     templates.splice(0..0, missing);
     Ok(())
@@ -1733,6 +1745,21 @@ fn header_data_template(name: &str, mapping_type: &str) -> Value {
             "path_match": HEADER_DATA_PATH_MATCH,
             "match_mapping_type": mapping_type,
             "mapping": { "type": "keyword" }
+        }
+    })
+}
+
+/// Matches only a value that date detection reports as `date`, so an ordinary
+/// name is mapped as it would be without the template.
+fn name_date_template(name: &str, field: &str) -> Value {
+    json!({
+        name: {
+            "path_match": field,
+            "match_mapping_type": "date",
+            "mapping": {
+                "type": "text",
+                "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
+            }
         }
     })
 }
@@ -5668,7 +5695,11 @@ mod tests {
         );
     }
 
-    fn header_templates() -> Vec<Value> {
+    fn metadata_templates() -> Vec<Value> {
+        let name_mapping = json!({
+            "type": "text",
+            "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
+        });
         vec![
             json!({ "iggy_header_data": {
                 "path_match": HEADER_DATA_PATH_MATCH,
@@ -5680,23 +5711,33 @@ mod tests {
                 "match_mapping_type": "date",
                 "mapping": { "type": "keyword" }
             } }),
+            json!({ "iggy_stream_date": {
+                "path_match": "iggy_stream",
+                "match_mapping_type": "date",
+                "mapping": name_mapping
+            } }),
+            json!({ "iggy_topic_date": {
+                "path_match": "iggy_topic",
+                "match_mapping_type": "date",
+                "mapping": name_mapping
+            } }),
         ]
     }
 
     #[test]
-    fn given_no_index_mapping_should_create_index_with_header_template() {
+    fn given_no_index_mapping_should_create_index_with_metadata_templates() {
         let body = sink_with_config(base_config())
             .index_creation_body()
             .expect("valid body");
 
         assert_eq!(
             body,
-            Some(json!({ "mappings": { "dynamic_templates": header_templates() } }))
+            Some(json!({ "mappings": { "dynamic_templates": metadata_templates() } }))
         );
     }
 
     #[test]
-    fn given_user_mapping_should_keep_it_and_put_header_template_first() {
+    fn given_user_mapping_should_keep_it_and_put_metadata_templates_first() {
         let existing_template =
             json!({ "strings": { "match_mapping_type": "string", "mapping": { "type": "text" } } });
         let mut config = base_config();
@@ -5718,9 +5759,36 @@ mod tests {
                 "settings": { "number_of_shards": 1 },
                 "mappings": {
                     "properties": { "count": { "type": "integer" } },
-                    "dynamic_templates": ([header_templates(), vec![existing_template]].concat())
+                    "dynamic_templates": ([metadata_templates(), vec![existing_template]].concat())
                 }
             }))
+        );
+    }
+
+    #[test]
+    fn given_user_template_with_a_metadata_template_name_should_keep_it_and_not_add_ours() {
+        let own_topic_template = json!({ "iggy_topic_date": {
+            "path_match": "iggy_topic",
+            "match_mapping_type": "date",
+            "mapping": { "type": "keyword" }
+        } });
+        let mut config = base_config();
+        config.index_mapping = Some(json!({
+            "mappings": { "dynamic_templates": [own_topic_template.clone()] }
+        }));
+
+        let body = sink_with_config(config)
+            .index_creation_body()
+            .expect("valid body");
+
+        let mut expected: Vec<Value> = metadata_templates()
+            .into_iter()
+            .filter(|template| template.get("iggy_topic_date").is_none())
+            .collect();
+        expected.push(own_topic_template);
+        assert_eq!(
+            body,
+            Some(json!({ "mappings": { "dynamic_templates": expected } }))
         );
     }
 
@@ -5769,7 +5837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_index_creation_should_send_header_template_body() {
+    async fn given_index_creation_should_send_metadata_templates_body() {
         let server = MockServer::start().await;
         let sink = mock_health_sink(&server, "");
         let client = mock_client(&sink);
@@ -5777,7 +5845,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path(format!("/{}", sink.config.index)))
             .and(body_json(
-                json!({ "mappings": { "dynamic_templates": header_templates() } }),
+                json!({ "mappings": { "dynamic_templates": metadata_templates() } }),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "acknowledged": true })))
             .expect(1)
@@ -5786,7 +5854,7 @@ mod tests {
 
         sink.create_index(&client)
             .await
-            .expect("index creation should send the header template");
+            .expect("index creation should send the metadata templates");
     }
 
     #[tokio::test]
@@ -5815,7 +5883,7 @@ mod tests {
 
     // Only an index that already exists may be treated as created. A rejected
     // mapping must fail open(), or the first bulk request would create the
-    // index with dynamic mapping and without the header templates.
+    // index with dynamic mapping and without the metadata templates.
     #[tokio::test]
     async fn given_rejected_index_mapping_should_fail_index_creation() {
         let server = MockServer::start().await;

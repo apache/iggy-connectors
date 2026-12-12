@@ -99,7 +99,7 @@ With the security plugin enabled, the user needs `cluster_composite_ops` at clus
 
 FlatBuffer and Avro payloads are dropped and counted as errors, as is a record whose `document_id_field` value is `null`, an array, an object, empty, only whitespace or over 512 bytes. The rest of the batch is still indexed.
 
-With `include_metadata = true`, the sink writes `iggy_message_id`, `iggy_offset`, `iggy_stream`, `iggy_topic`, `iggy_partition`, `iggy_checksum`, `iggy_timestamp`, `iggy_origin_timestamp` and `iggy_ingested_at`, replacing payload fields of the same name. `iggy_timestamp` and `iggy_origin_timestamp` are microseconds since the Unix epoch, while `iggy_ingested_at` is milliseconds. Message headers go under `iggy_headers`. When the sink creates the index, it adds two dynamic templates that map header values as `keyword`, so a date-like header value does not break later ones.
+With `include_metadata = true`, the sink writes `iggy_message_id`, `iggy_offset`, `iggy_stream`, `iggy_topic`, `iggy_partition`, `iggy_checksum`, `iggy_timestamp`, `iggy_origin_timestamp` and `iggy_ingested_at`, replacing payload fields of the same name. `iggy_timestamp` and `iggy_origin_timestamp` are microseconds since the Unix epoch, while `iggy_ingested_at` is milliseconds. Message headers go under `iggy_headers`. When the sink creates the index, it adds dynamic templates that map header values as `keyword` and keep a date-like stream or topic name mapped as a string, so a date-like value does not break later ones.
 
 ## Document IDs
 
@@ -111,7 +111,7 @@ An `_id` is unique only within one concrete index. When the write index of an al
 
 `index` can name an alias. The sink writes through it but never creates an alias or its backing indices. With `create_index_if_not_exists = true` and no alias yet, it creates a plain index under that name, which cannot be rolled over. To use a rolling alias:
 
-- Create an index template for the backing indices before the first one exists. It must carry what `index_mapping` would, plus the two header templates shown in the [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#metadata), since the sink applies them only to an index it creates.
+- Create an index template for the backing indices before the first one exists. It must carry what `index_mapping` would, plus the four metadata templates shown in the [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#metadata), since the sink applies them only to an index it creates.
 - Create the first backing index, for example `orders-000001`, with the alias marked `"is_write_index": true`.
 - Set `create_index_if_not_exists = false`, so that a missing alias fails startup.
 

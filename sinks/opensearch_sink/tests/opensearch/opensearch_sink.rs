@@ -389,6 +389,82 @@ async fn given_date_like_header_value_when_later_value_is_text_should_index_both
     assert!(observed.contains(&"not a date"));
 }
 
+// A stream or topic named like a date would map `iggy_stream` or `iggy_topic`
+// as `date` on its first document, and every later document from an ordinary
+// name would be rejected. The harness's names are fixed, so the date-like
+// document is written straight into the index the sink created, before the
+// sink indexes anything.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_date_like_stream_and_topic_names_when_later_names_are_text_should_index_both(
+    harness: &TestHarness,
+    fixture: OpenSearchSinkFixture,
+) {
+    let date_like_name = "2026-12-11";
+    fixture
+        .wait_for_index()
+        .await
+        .expect("the sink should create its index");
+    fixture
+        .index_document(
+            "D-1",
+            &serde_json::json!({
+                "order_id": "D-1",
+                "iggy_stream": date_like_name,
+                "iggy_topic": date_like_name
+            }),
+        )
+        .await
+        .expect("a date-like stream and topic name should be indexed");
+
+    let client = harness.root_client().await.unwrap();
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+    let mut messages = vec![
+        IggyMessage::builder()
+            .id(1)
+            .payload(Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "order_id": "D-2" })).expect("serialize"),
+            ))
+            .build()
+            .expect("build message"),
+    ];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("send message");
+    fixture
+        .wait_for_document_count(2)
+        .await
+        .expect("the sink's document should be indexed after a date-like name");
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let names: Vec<(&str, &str)> = documents["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .filter_map(|hit| {
+            Some((
+                hit["_source"]["iggy_stream"].as_str()?,
+                hit["_source"]["iggy_topic"].as_str()?,
+            ))
+        })
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&(date_like_name, date_like_name)));
+    assert!(names.contains(&(seeds::names::STREAM, seeds::names::TOPIC)));
+}
+
 // Keys that stringify alike get distinct names, `1` and `~int32:1`, and the
 // live server has to accept both for both headers to survive.
 #[iggy_harness(

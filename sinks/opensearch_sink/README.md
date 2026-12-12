@@ -299,25 +299,35 @@ keeps one field type across messages:
 These names come from the SDK `headers` module, so they match the other sinks
 that use it.
 
-The sink also adds two dynamic templates to the index it creates, mapping
-`iggy_headers.*.data` as `keyword` for string and date-like values. Without
-them, OpenSearch's date detection would map the first date-like header value
-(such as `2024-01-01`) as `date` and reject every later ordinary string under
-the same key. Each template names its `match_mapping_type`, so that a header
-key such as `x.data`, whose object lands on the same path, is not mapped as
-`keyword` and rejected. The templates are placed ahead of any
-`dynamic_templates` in `index_mapping`, a template whose name is already there
-is not added again, and both are skipped when `include_metadata = false`. An
-index that already exists keeps its mapping, so add both templates to it by
-hand. Updating a mapping replaces its whole `dynamic_templates` list, so read
-the current list first with `GET <index>/_mapping`, put these two ahead of
-its entries, and send the merged list in `PUT <index>/_mapping`. Sending only
-these two would delete the index's own templates.
+The sink also adds four dynamic templates to the index it creates. Without
+them, OpenSearch's date detection would map the first date-like value of a
+field as `date` and reject every later ordinary string in it:
+
+- Two map `iggy_headers.*.data` as `keyword` for string and date-like values,
+  so a header value such as `2024-01-01` does not break later ones. Each
+  names its `match_mapping_type`, so that a header key such as `x.data`,
+  whose object lands on the same path, is not mapped as `keyword` and
+  rejected.
+- Two map a date-like `iggy_stream` or `iggy_topic`, such as a topic named
+  `2026-12-11`, with OpenSearch's default string mapping: `text` with a
+  `keyword` subfield. They match only a date-like value, so an ordinary name
+  is mapped as it would be without them.
+
+The templates are placed ahead of any `dynamic_templates` in
+`index_mapping`, a template whose name is already there is not added again,
+and all four are skipped when `include_metadata = false`. An index that
+already exists keeps its mapping, so add the templates to it by hand.
+Updating a mapping replaces its whole `dynamic_templates` list, so read the
+current list first with `GET <index>/_mapping`, put these four ahead of its
+entries, and send the merged list in `PUT <index>/_mapping`. Sending only
+these four would delete the index's own templates.
 
 ```json
 [
   {"iggy_header_data": {"path_match": "iggy_headers.*.data", "match_mapping_type": "string", "mapping": {"type": "keyword"}}},
-  {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}}
+  {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}},
+  {"iggy_stream_date": {"path_match": "iggy_stream", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+  {"iggy_topic_date": {"path_match": "iggy_topic", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
 ]
 ```
 
@@ -358,7 +368,7 @@ that case. If the alias is removed later, `_bulk` creates the same plain
 index on the next write, unless `action.auto_create_index` forbids it, and
 that index matches no backing index template either.
 
-`index_mapping` and the header templates from [Metadata](#metadata) apply
+`index_mapping` and the metadata templates from [Metadata](#metadata) apply
 only to an index the sink creates, so the backing indices get them only from
 an index template. Set up an alias `orders` before the sink first starts, in
 OpenSearch Dashboards Dev Tools syntax:
@@ -378,7 +388,9 @@ OpenSearch Dashboards Dev Tools syntax:
        "mappings": {
          "dynamic_templates": [
            {"iggy_header_data": {"path_match": "iggy_headers.*.data", "match_mapping_type": "string", "mapping": {"type": "keyword"}}},
-           {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}}
+           {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}},
+           {"iggy_stream_date": {"path_match": "iggy_stream", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+           {"iggy_topic_date": {"path_match": "iggy_topic", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
          ]
        }
      }
@@ -388,7 +400,7 @@ OpenSearch Dashboards Dev Tools syntax:
    It holds what `index_mapping` would, under its `template` object. The
    field limit stands in for any setting of your own and is optional. Its
    `priority` must be higher than that of any other template matching
-   `orders-*`, or that other template applies instead. The two header
+   `orders-*`, or that other template applies instead. The four metadata
    templates come first in `dynamic_templates`, since OpenSearch applies the
    first one that matches. The alias goes on the first index in setup step 3,
    never in the `aliases` of this template or of its component templates, or

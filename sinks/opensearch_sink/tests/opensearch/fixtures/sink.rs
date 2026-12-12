@@ -108,6 +108,57 @@ impl OpenSearchSinkFixture {
             ),
         })
     }
+
+    /// Waits until the sink has created its index on `open()`.
+    pub async fn wait_for_index(&self) -> Result<(), TestBinaryError> {
+        let url = format!("{}/{}", self.container().base_url, self.index);
+        for _ in 0..POLL_ATTEMPTS {
+            if let Ok(response) = self.http_client.head(&url).send().await
+                && response.status().is_success()
+            {
+                return Ok(());
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+        Err(TestBinaryError::InvalidState {
+            message: format!(
+                "Index {} was not created after {POLL_ATTEMPTS} attempts",
+                self.index
+            ),
+        })
+    }
+
+    /// Writes one document straight into the index, bypassing the sink.
+    pub async fn index_document(
+        &self,
+        id: &str,
+        document: &serde_json::Value,
+    ) -> Result<(), TestBinaryError> {
+        let url = format!(
+            "{}/{}/_doc/{id}?refresh=true",
+            self.container().base_url,
+            self.index
+        );
+        let response = self
+            .http_client
+            .put(&url)
+            .json(document)
+            .send()
+            .await
+            .map_err(|error| TestBinaryError::InvalidState {
+                message: format!("Failed to index OpenSearch document: {error}"),
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(TestBinaryError::InvalidState {
+                message: format!(
+                    "Failed to index OpenSearch document: status={status}, body={body}"
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]

@@ -35,7 +35,6 @@ const SPLIT_BATCH_EVENTS: usize = 100;
 const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
-const ATTACH_CANCEL_AFTER: Duration = Duration::from_millis(100);
 const STATUS_ATTACHED: &str = "ATTACHED";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
@@ -418,6 +417,11 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
 /// Cancelling `open` while the attach runs in the blocking task must not lose the session: the task still attaches, and
 /// `close` waits for it and detaches what it stored. Without that, the outbound server stays attached to a client that
 /// no longer exists, and the next start cannot attach.
+///
+/// A zero timeout drops the `open` future at its first suspension, which is the wait for the blocking task that was
+/// just spawned. An attach needs several database round trips, so it cannot have finished by then, and `close` starts
+/// while it runs. A broken guard lets `close` return early and the attach then outlives it, so the second `open` finds
+/// the server attached.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -428,14 +432,21 @@ async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attac
     let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
 
-    let cancelled = tokio::time::timeout(ATTACH_CANCEL_AFTER, source.open()).await;
+    let cancelled = tokio::time::timeout(Duration::ZERO, source.open()).await;
     assert!(
         cancelled.is_err(),
-        "the attach finished before the cancellation, so the test checks nothing"
+        "open finished within one poll, so the test checks nothing"
     );
-    wait_for_attached(&fixture, true);
     source.close().await.expect("close");
     wait_for_attached(&fixture, false);
+
+    let mut restarted = OracleSource::new(1, fixture.config(None, None), None);
+    restarted
+        .open()
+        .await
+        .expect("the server must be free after close");
+    wait_for_attached(&fixture, true);
+    restarted.close().await.expect("close");
 }
 
 fn wait_for_attached(fixture: &OracleFixture, expected: bool) {

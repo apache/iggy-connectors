@@ -16,12 +16,14 @@
 -- under the License.
 
 -- Removes what the Oracle source tests and the setup left behind: the test outbound servers and schemas that the tests
--- recorded in the table IGGYT_OWNED of the XStream administrator, and then the administrator. Objects that the tests did
+-- recorded in the table IGGYT_OWNED of the XStream administrator, and then the administrator when the setup created it. Objects that the tests did
 -- not record stay, also when their names look like test names. Run as SYSDBA in the CDB root, and name the PDBs that hold
 -- test schemas, one or two:
 --   sqlplus / as sysdba @xstream_teardown.sql c##xstrmadmin ORCLPDB1 [ORCLPDB2]
 -- It needs a CDB. On a non-CDB, drop the test servers, the test users and the administrator by hand.
 -- Outbound servers that you made for real use are not touched, but the administrator cannot be dropped while they exist.
+-- The administrator is dropped only when xstream_setup_19c.sql created it, which the table IGGYT_ADMIN_CREATED in the
+-- account proves. An account that existed before the setup, or that a version of the setup without that table made, stays.
 -- Test objects from a version of the tests that did not record them are not removed. Drop them by hand.
 -- The script stops when a recorded object is younger than 6 hours (STALE_AFTER_SECONDS in tests/oracle/fixture.rs),
 -- because a suite may still be running. If the run that made it is dead, set created_at of its rows to 0 and run the
@@ -88,10 +90,19 @@ BEGIN
 END;
 /
 
+DECLARE
+  found NUMBER;
 BEGIN
-  FOR old IN (SELECT username FROM dba_users WHERE username = UPPER('&admin_name')) LOOP
-    EXECUTE IMMEDIATE 'DROP USER ' || old.username || ' CASCADE';
-  END LOOP;
+  SELECT COUNT(*) INTO found FROM dba_users WHERE username = UPPER('&admin_name');
+  IF found = 0 THEN
+    RETURN;
+  END IF;
+  SELECT COUNT(*) INTO found FROM dba_tables WHERE owner = UPPER('&admin_name') AND table_name = 'IGGYT_ADMIN_CREATED';
+  IF found = 0 THEN
+    DBMS_OUTPUT.PUT_LINE('The account &admin_name was not created by xstream_setup_19c.sql, so it stays. Drop it by hand if it is yours.');
+  ELSE
+    EXECUTE IMMEDIATE 'DROP USER ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || ' CASCADE';
+  END IF;
 END;
 /
 EXIT

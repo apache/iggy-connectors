@@ -206,8 +206,8 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 
 The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
-[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects and the administrator. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`.
-It removes only the objects recorded in `IGGYT_OWNED`. It stops when a recorded object is younger than 6 hours, because a suite may still be running, or when a recorded schema is in a PDB that you did not name, and at the first error. It cannot drop the administrator while outbound servers of real use exist.
+[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects, and the administrator when `xstream_setup_19c.sql` created it. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`.
+It removes only the objects recorded in `IGGYT_OWNED`. It stops when a recorded object is younger than 6 hours, because a suite may still be running, or when a recorded schema is in a PDB that you did not name, and at the first error. It drops the administrator only when the table `IGGYT_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 

@@ -128,6 +128,30 @@ impl OpenSearchSinkFixture {
         })
     }
 
+    /// The index's field mappings, its `mappings.properties`.
+    pub async fn field_mappings(&self) -> Result<serde_json::Value, TestBinaryError> {
+        let url = format!("{}/{}/_mapping", self.container().base_url, self.index);
+        let response = self.http_client.get(&url).send().await.map_err(|error| {
+            TestBinaryError::InvalidState {
+                message: format!("Failed to read OpenSearch mapping: {error}"),
+            }
+        })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(TestBinaryError::InvalidState {
+                message: format!("Failed to read OpenSearch mapping: status={status}, body={body}"),
+            });
+        }
+        let mapping = response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|error| TestBinaryError::InvalidState {
+                message: format!("Failed to parse OpenSearch mapping: {error}"),
+            })?;
+        Ok(mapping[&self.index]["mappings"]["properties"].clone())
+    }
+
     /// Writes one document straight into the index, bypassing the sink.
     pub async fn index_document(
         &self,

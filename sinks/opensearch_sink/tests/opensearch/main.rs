@@ -16,6 +16,7 @@
 // under the License.
 
 mod fixtures;
+mod numeric_detection;
 mod opensearch_sink;
 mod opensearch_sink_delivery;
 mod opensearch_sink_failures;

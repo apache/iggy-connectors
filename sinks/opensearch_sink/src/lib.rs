@@ -60,15 +60,21 @@ sink_connector!(OpenSearchSink);
 
 const HEADER_DATA_PATH_MATCH: &str = "iggy_headers.*.data";
 /// Name and `match_mapping_type` of each keyword template for header `data`.
-const HEADER_DATA_TEMPLATES: [(&str, &str); 2] = [
+/// `long` and `double` cover an index with `numeric_detection` enabled.
+const HEADER_DATA_TEMPLATES: [(&str, &str); 4] = [
     ("iggy_header_data", "string"),
     ("iggy_header_data_date", "date"),
+    ("iggy_header_data_long", "long"),
+    ("iggy_header_data_double", "double"),
 ];
-/// Name and field of each template that gives a date-like stream or topic name
-/// OpenSearch's default string mapping.
-const NAME_DATE_TEMPLATES: [(&str, &str); 2] = [
-    ("iggy_stream_date", "iggy_stream"),
-    ("iggy_topic_date", "iggy_topic"),
+/// Name and field of each template that maps a string field the sink writes
+/// with OpenSearch's default string mapping, whatever date or numeric
+/// detection makes of its first value.
+const STRING_METADATA_TEMPLATES: [(&str, &str); 4] = [
+    ("iggy_stream_string", "iggy_stream"),
+    ("iggy_topic_string", "iggy_topic"),
+    ("iggy_message_id_string", "iggy_message_id"),
+    ("iggy_checksum_string", "iggy_checksum"),
 ];
 const DEFAULT_CREATE_INDEX_IF_NOT_EXISTS: bool = true;
 const DEFAULT_INCLUDE_METADATA: bool = true;
@@ -1704,7 +1710,8 @@ fn inject_metadata(
 /// Each header template names its `match_mapping_type`. Without one, a header
 /// key such as `x.data` expands to an object at `iggy_headers.x.data`, the
 /// template maps that object as keyword, and OpenSearch rejects the document.
-/// Date detection reports a date-like string as `date`, not `string`, so a
+/// Date detection reports a date-like string as `date`, and numeric detection,
+/// when enabled, reports a number-like one as `long` or `double`, so a
 /// `string` template alone misses those values.
 fn prepend_metadata_templates(body: &mut Value) -> Result<(), Error> {
     let invalid =
@@ -1723,11 +1730,11 @@ fn prepend_metadata_templates(body: &mut Value) -> Result<(), Error> {
     let header_templates = HEADER_DATA_TEMPLATES
         .iter()
         .map(|&(name, mapping_type)| (name, header_data_template(name, mapping_type)));
-    let name_templates = NAME_DATE_TEMPLATES
+    let string_templates = STRING_METADATA_TEMPLATES
         .iter()
-        .map(|&(name, field)| (name, name_date_template(name, field)));
+        .map(|&(name, field)| (name, string_metadata_template(name, field)));
     let missing: Vec<Value> = header_templates
-        .chain(name_templates)
+        .chain(string_templates)
         .filter(|(name, _)| {
             !templates
                 .iter()
@@ -1749,13 +1756,13 @@ fn header_data_template(name: &str, mapping_type: &str) -> Value {
     })
 }
 
-/// Matches only a value that date detection reports as `date`, so an ordinary
-/// name is mapped as it would be without the template.
-fn name_date_template(name: &str, field: &str) -> Value {
+/// Matches every detected type, since the sink only writes these fields as
+/// strings, never as objects.
+fn string_metadata_template(name: &str, field: &str) -> Value {
     json!({
         name: {
             "path_match": field,
-            "match_mapping_type": "date",
+            "match_mapping_type": "*",
             "mapping": {
                 "type": "text",
                 "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
@@ -5696,32 +5703,39 @@ mod tests {
     }
 
     fn metadata_templates() -> Vec<Value> {
-        let name_mapping = json!({
-            "type": "text",
-            "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
-        });
-        vec![
-            json!({ "iggy_header_data": {
-                "path_match": HEADER_DATA_PATH_MATCH,
-                "match_mapping_type": "string",
-                "mapping": { "type": "keyword" }
-            } }),
-            json!({ "iggy_header_data_date": {
-                "path_match": HEADER_DATA_PATH_MATCH,
-                "match_mapping_type": "date",
-                "mapping": { "type": "keyword" }
-            } }),
-            json!({ "iggy_stream_date": {
-                "path_match": "iggy_stream",
-                "match_mapping_type": "date",
-                "mapping": name_mapping
-            } }),
-            json!({ "iggy_topic_date": {
-                "path_match": "iggy_topic",
-                "match_mapping_type": "date",
-                "mapping": name_mapping
-            } }),
+        let header_templates = [
+            ("iggy_header_data", "string"),
+            ("iggy_header_data_date", "date"),
+            ("iggy_header_data_long", "long"),
+            ("iggy_header_data_double", "double"),
         ]
+        .map(|(name, mapping_type)| {
+            json!({ name: {
+                "path_match": "iggy_headers.*.data",
+                "match_mapping_type": mapping_type,
+                "mapping": { "type": "keyword" }
+            } })
+        });
+        let string_field_templates = [
+            ("iggy_stream_string", "iggy_stream"),
+            ("iggy_topic_string", "iggy_topic"),
+            ("iggy_message_id_string", "iggy_message_id"),
+            ("iggy_checksum_string", "iggy_checksum"),
+        ]
+        .map(|(name, field)| {
+            json!({ name: {
+                "path_match": field,
+                "match_mapping_type": "*",
+                "mapping": {
+                    "type": "text",
+                    "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
+                }
+            } })
+        });
+        header_templates
+            .into_iter()
+            .chain(string_field_templates)
+            .collect()
     }
 
     #[test]
@@ -5767,9 +5781,9 @@ mod tests {
 
     #[test]
     fn given_user_template_with_a_metadata_template_name_should_keep_it_and_not_add_ours() {
-        let own_topic_template = json!({ "iggy_topic_date": {
+        let own_topic_template = json!({ "iggy_topic_string": {
             "path_match": "iggy_topic",
-            "match_mapping_type": "date",
+            "match_mapping_type": "*",
             "mapping": { "type": "keyword" }
         } });
         let mut config = base_config();
@@ -5783,7 +5797,7 @@ mod tests {
 
         let mut expected: Vec<Value> = metadata_templates()
             .into_iter()
-            .filter(|template| template.get("iggy_topic_date").is_none())
+            .filter(|template| template.get("iggy_topic_string").is_none())
             .collect();
         expected.push(own_topic_template);
         assert_eq!(

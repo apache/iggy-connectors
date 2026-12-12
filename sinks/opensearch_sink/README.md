@@ -299,35 +299,46 @@ keeps one field type across messages:
 These names come from the SDK `headers` module, so they match the other sinks
 that use it.
 
-The sink also adds four dynamic templates to the index it creates. Without
-them, OpenSearch's date detection would map the first date-like value of a
-field as `date` and reject every later ordinary string in it:
+The sink also adds eight dynamic templates to the index it creates. Without
+them, OpenSearch's date detection, or numeric detection when `index_mapping`
+enables it, would map a field by its first value, as `date` for
+`2026-12-11` or as a number for `123`, and reject every later value of
+another kind:
 
-- Two map `iggy_headers.*.data` as `keyword` for string and date-like values,
-  so a header value such as `2024-01-01` does not break later ones. Each
-  names its `match_mapping_type`, so that a header key such as `x.data`,
-  whose object lands on the same path, is not mapped as `keyword` and
-  rejected.
-- Two map a date-like `iggy_stream` or `iggy_topic`, such as a topic named
-  `2026-12-11`, with OpenSearch's default string mapping: `text` with a
-  `keyword` subfield. They match only a date-like value, so an ordinary name
-  is mapped as it would be without them.
+- Four map `iggy_headers.*.data` as `keyword` whether a value reads as a
+  string, a date or a number. Each names its `match_mapping_type`, so that a
+  header key such as `x.data`, whose object lands on the same path, is not
+  mapped as `keyword` and rejected.
+- Four map `iggy_stream`, `iggy_topic`, `iggy_message_id` and
+  `iggy_checksum` with OpenSearch's default string mapping, `text` with a
+  `keyword` subfield, whatever their first value reads as. They match every
+  type, since the sink only writes these fields as strings, and they come
+  first, so they override any template of your own for these four fields.
+  To keep your own mapping for one of them, give your template the sink's
+  name for it, such as `iggy_stream_string`, and the sink does not add its
+  own. An object in one of them is rejected too, for example from another
+  writer sharing the index, or after `include_metadata` is turned off, since
+  the templates stay on the index.
 
 The templates are placed ahead of any `dynamic_templates` in
 `index_mapping`, a template whose name is already there is not added again,
-and all four are skipped when `include_metadata = false`. An index that
+and all eight are skipped when `include_metadata = false`. An index that
 already exists keeps its mapping, so add the templates to it by hand.
 Updating a mapping replaces its whole `dynamic_templates` list, so read the
-current list first with `GET <index>/_mapping`, put these four ahead of its
+current list first with `GET <index>/_mapping`, put these eight ahead of its
 entries, and send the merged list in `PUT <index>/_mapping`. Sending only
-these four would delete the index's own templates.
+these eight would delete the index's own templates.
 
 ```json
 [
   {"iggy_header_data": {"path_match": "iggy_headers.*.data", "match_mapping_type": "string", "mapping": {"type": "keyword"}}},
   {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}},
-  {"iggy_stream_date": {"path_match": "iggy_stream", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
-  {"iggy_topic_date": {"path_match": "iggy_topic", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
+  {"iggy_header_data_long": {"path_match": "iggy_headers.*.data", "match_mapping_type": "long", "mapping": {"type": "keyword"}}},
+  {"iggy_header_data_double": {"path_match": "iggy_headers.*.data", "match_mapping_type": "double", "mapping": {"type": "keyword"}}},
+  {"iggy_stream_string": {"path_match": "iggy_stream", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+  {"iggy_topic_string": {"path_match": "iggy_topic", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+  {"iggy_message_id_string": {"path_match": "iggy_message_id", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+  {"iggy_checksum_string": {"path_match": "iggy_checksum", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
 ]
 ```
 
@@ -389,8 +400,12 @@ OpenSearch Dashboards Dev Tools syntax:
          "dynamic_templates": [
            {"iggy_header_data": {"path_match": "iggy_headers.*.data", "match_mapping_type": "string", "mapping": {"type": "keyword"}}},
            {"iggy_header_data_date": {"path_match": "iggy_headers.*.data", "match_mapping_type": "date", "mapping": {"type": "keyword"}}},
-           {"iggy_stream_date": {"path_match": "iggy_stream", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
-           {"iggy_topic_date": {"path_match": "iggy_topic", "match_mapping_type": "date", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
+           {"iggy_header_data_long": {"path_match": "iggy_headers.*.data", "match_mapping_type": "long", "mapping": {"type": "keyword"}}},
+           {"iggy_header_data_double": {"path_match": "iggy_headers.*.data", "match_mapping_type": "double", "mapping": {"type": "keyword"}}},
+           {"iggy_stream_string": {"path_match": "iggy_stream", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+           {"iggy_topic_string": {"path_match": "iggy_topic", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+           {"iggy_message_id_string": {"path_match": "iggy_message_id", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}},
+           {"iggy_checksum_string": {"path_match": "iggy_checksum", "match_mapping_type": "*", "mapping": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}}}
          ]
        }
      }
@@ -400,7 +415,7 @@ OpenSearch Dashboards Dev Tools syntax:
    It holds what `index_mapping` would, under its `template` object. The
    field limit stands in for any setting of your own and is optional. Its
    `priority` must be higher than that of any other template matching
-   `orders-*`, or that other template applies instead. The four metadata
+   `orders-*`, or that other template applies instead. The eight metadata
    templates come first in `dynamic_templates`, since OpenSearch applies the
    first one that matches. The alias goes on the first index in setup step 3,
    never in the `aliases` of this template or of its component templates, or

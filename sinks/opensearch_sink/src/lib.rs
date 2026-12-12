@@ -1470,10 +1470,17 @@ struct BulkActionTarget<'a> {
     id: &'a str,
 }
 
-/// Concatenates the `_bulk` NDJSON payload (alternating `index` action line
-/// and document line per document) into one `Bytes` buffer. Takes references
-/// so a retry can rebuild just the rejected subset without cloning documents.
+/// Concatenates the `_bulk` NDJSON payload (alternating action line and
+/// document line per document) into one `Bytes` buffer, or shares the lines of
+/// a single document. Takes references so a retry can rebuild just the
+/// rejected subset without cloning documents.
 fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
+    // A single document's lines already form a whole body, so share them
+    // instead of copying. This matters most for a document larger than
+    // `max_bulk_bytes`, which `BulkChunks` sends alone.
+    if let [document] = documents {
+        return document.lines.clone();
+    }
     let capacity: usize = documents.iter().map(|document| document.bulk_bytes()).sum();
     let mut buffer = BytesMut::with_capacity(capacity);
     for document in documents {
@@ -3926,6 +3933,26 @@ mod tests {
 
         assert_eq!(action_line["index"]["_index"], index);
         assert_eq!(action_line["index"]["_id"], document.id);
+    }
+
+    #[test]
+    fn given_single_document_should_share_its_lines_instead_of_copying() {
+        let document = prepared_document("a", 0, json!({ "value": 1 }));
+
+        let body = build_bulk_body(&[&document]);
+
+        assert_eq!(body, document.lines);
+        assert_eq!(body.as_ptr(), document.lines.as_ptr());
+    }
+
+    #[test]
+    fn given_several_documents_should_concatenate_their_lines_in_order() {
+        let first = prepared_document("a", 0, json!({ "value": 1 }));
+        let second = prepared_document("b", 1, json!({ "value": 2 }));
+
+        let body = build_bulk_body(&[&first, &second]);
+
+        assert_eq!(body, [first.lines.as_ref(), second.lines.as_ref()].concat());
     }
 
     fn fast_retry_config(max_open_retries: u32) -> OpenSearchSinkConfig {

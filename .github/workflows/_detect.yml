@@ -74,6 +74,7 @@ jobs:
               - 'about.toml'
               - 'about.hbs'
               - 'scripts/ci/connector-plugins.sh'
+              - 'scripts/ci/install-cargo-about.sh'
               - 'scripts/ci/third-party-licenses.sh'
               - 'scripts/ci/apt-install.sh'
               - '.github/actions/utils/validate-third-party-licenses/**'
@@ -95,7 +96,10 @@ jobs:
             sudo mv /tmp/yq /usr/local/bin/yq
           fi
           echo "components=$(yq -o=json -I=0 '.' .github/config/components.yml | jq -c)" >> "$GITHUB_OUTPUT"
-          matrix=$(yq -o=json -I=0 '.components.rust-connectors | {"platform": .platforms, "flavor": .flavors}' .github/config/publish.yml)
+          matrix=$(yq -o=json -I=0 '.components.rust-connectors | {
+            "flavor": (.flavors // [{"name": "fat", "suffix": "", "stage": ""}]),
+            "platform": .platforms
+          }' .github/config/publish.yml)
           echo "docker_matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Build matrices

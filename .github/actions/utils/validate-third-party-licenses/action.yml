@@ -33,15 +33,7 @@ runs:
 
     - name: Install cargo-about
       shell: bash
-      run: |
-        TARGET="$(uname -m)-unknown-linux-musl"
-        tarball="$(mktemp)"
-        # Staged to a file because curl --retry cannot rewind a pipe.
-        curl -sSfL --retry 5 --retry-all-errors -o "$tarball" \
-          "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/cargo-about-0.9.0-${TARGET}.tar.gz"
-        tar -xzf "$tarball" -C "$HOME/.cargo/bin" --strip-components=1 \
-          "cargo-about-0.9.0-${TARGET}/cargo-about"
-        rm -f "$tarball"
+      run: ./scripts/ci/install-cargo-about.sh "$HOME/.cargo/bin"
 
     - name: Validate iggy-connect bundle (runtime + connector plugins)
       shell: bash

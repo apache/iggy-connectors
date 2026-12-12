@@ -19,10 +19,16 @@
         "about.toml",
         "about.hbs",
         "runtime/Dockerfile",
-        "sinks/**",
-        "sources/**",
+        "runtime/config.toml",
+        "sinks/*/Cargo.toml",
+        "sinks/*/build.rs",
+        "sinks/*/src/**",
+        "sources/*/Cargo.toml",
+        "sources/*/build.rs",
+        "sources/*/src/**",
         "scripts/extract-version.sh",
         "scripts/ci/connector-plugins.sh",
+        "scripts/ci/install-cargo-about.sh",
         "scripts/ci/third-party-licenses.sh"
       ]
     }

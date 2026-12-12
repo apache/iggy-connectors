@@ -138,18 +138,14 @@ ARG PROFILE=release
 ARG TARGETPLATFORM
 ARG LIBC=glibc
 
-# Only this branch reads the derived plugin set, so adding a connector leaves
-# the slim branch's cooked dependency layer untouched. Two lists, because cargo
-# selects a plugin by package name while the artifact is lib<target name>.so.
 COPY --from=planner /app/connector-plugins.txt connector-plugins.txt
 COPY --from=planner /app/connector-packages.txt connector-packages.txt
 COPY --from=planner /app/connector-manifests.txt connector-manifests.txt
 
-#
-# Cook dependencies
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
+# Keep the two flavors' Cargo caches separate. Concurrent builds on one
+# builder can race while unpacking the same crate into a shared registry.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/app/target,id=cargo-target-fat-${TARGETPLATFORM}-${LIBC} \
     RUST_TARGET="$(cat /rust-target)" && \
     PLUGIN_FLAGS="$(cat connector-packages.txt)" && \
@@ -170,8 +166,8 @@ COPY . .
 #
 # Build
 #
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/app/target,id=cargo-target-fat-${TARGETPLATFORM}-${LIBC} \
     RUST_TARGET="$(cat /rust-target)" && \
     PLUGIN_FLAGS="$(cat connector-packages.txt)" && \
@@ -193,8 +189,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 # image ships the manifest that matches what it actually bundles, so the slim
 # image never over-declares plugin dependencies it does not carry.
 #
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
     MANIFEST_FLAGS="$(cat connector-manifests.txt)" && \
     ./scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
       --manifest runtime/Cargo.toml $MANIFEST_FLAGS --output /app/LICENSE-binary --notice-output /app/NOTICE-binary

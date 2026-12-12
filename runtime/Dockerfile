@@ -18,36 +18,13 @@
 ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.23
 
-FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
 WORKDIR /app
-# bash + jq back scripts/ci/connector-plugins.sh, which the planner runs to
-# derive the connector plugin set (see below).
-RUN apk add --no-cache musl-dev pkgconfig bash jq
 
-FROM --platform=$BUILDPLATFORM chef AS planner
-COPY . .
-# Prepare the chef recipe and, from the same source snapshot, derive the
-# connector plugin set (crate names + manifest paths) so the cook, build and
-# license steps below stay in sync with the workspace without a hardcoded list.
-RUN cargo chef prepare --recipe-path recipe.json && \
-    scripts/ci/connector-plugins.sh --names > connector-plugins.txt && \
-    scripts/ci/connector-plugins.sh --package-flags > connector-packages.txt && \
-    scripts/ci/connector-plugins.sh --manifest-flags > connector-manifests.txt
-
-#
-# Shared build toolchain. Everything below it that both image flavors need:
-# the cross toolchain, cargo-zigbuild, cargo-about, and the chef recipe.
-#
-FROM --platform=$BUILDPLATFORM chef AS toolchain
-# The base image tag and rust-toolchain.toml agree only while the pinned
-# channel is an x.y.z with z > 0: scripts/ci/sync-rustc-version.sh rewrites an
-# x.y.0 channel to the floating x.y tag, which then resolves to whatever patch
-# the base image publishes. Bring the pin in before rustup runs so the cross
-# targets land on the toolchain cargo selects once the sources arrive, whichever
-# of the two it turns out to be.
+# Install cross targets on the pinned toolchain even if the image's minor tag
+# has moved to a newer patch.
 COPY rust-toolchain.toml rust-toolchain.toml
-
-RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
+RUN apk add --no-cache bash curl tar jq musl-dev zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
     cargo install cargo-zigbuild --version '=0.23.2' --locked && \
     rustup target add \
     x86_64-unknown-linux-musl \
@@ -55,19 +32,11 @@ RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfi
     x86_64-unknown-linux-gnu \
     aarch64-unknown-linux-gnu
 
-# cargo-about backs scripts/ci/third-party-licenses.sh, which both flavors run
-# to generate the license manifest they ship.
-RUN TARGET="$(uname -m)-unknown-linux-musl" && \
-    curl -sSfL "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/cargo-about-0.9.0-${TARGET}.tar.gz" \
-      | tar -xz -C /usr/local/bin --strip-components=1 "cargo-about-0.9.0-${TARGET}/cargo-about"
+COPY scripts/ci/install-cargo-about.sh scripts/ci/
+RUN scripts/ci/install-cargo-about.sh /usr/local/bin
 
-# Allow pkg-config to work in cross-compilation mode (needed for hwlocality-sys)
+# hwlocality-sys uses pkg-config when cross-compiling.
 ENV PKG_CONFIG_ALLOW_CROSS=1
-
-COPY --from=planner /app/recipe.json recipe.json
-
-# Resolved once here so the expensive layers stay platform-independent and
-# adding a platform is a single edit. The builders read the result.
 ARG TARGETPLATFORM
 ARG LIBC=glibc
 RUN case "$TARGETPLATFORM:$LIBC" in \
@@ -78,122 +47,48 @@ RUN case "$TARGETPLATFORM:$LIBC" in \
     *) echo "Unsupported platform/libc combination: $TARGETPLATFORM/$LIBC" >&2 && exit 1 ;; \
     esac > /rust-target
 
-#
-# Slim builder - runtime binary and its license manifest, nothing else.
-#
-# This is a sibling of fat-builder, not its ancestor: a stage resolves to its
-# final filesystem, so anything the fat flavor needs that lived here would be
-# built by a `--target runtime` build too, and then discarded.
-#
-FROM --platform=$BUILDPLATFORM toolchain AS builder
 ARG PROFILE=release
-ARG TARGETPLATFORM
-ARG LIBC=glibc
-
-#
-# Cook dependencies
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC} \
-    RUST_TARGET="$(cat /rust-target)" && \
-    if [ "$PROFILE" = "debug" ]; then \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild \
-      --bin iggy-connectors; \
-    else \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild --release \
-      --bin iggy-connectors; \
-    fi
+RUN case "$PROFILE" in \
+    debug) echo dev ;; \
+    release) echo release ;; \
+    *) echo "Unsupported profile: $PROFILE" >&2 && exit 1 ;; \
+    esac > /cargo-profile
 
 COPY . .
 
-#
-# Build
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC} \
-    RUST_TARGET="$(cat /rust-target)" && \
-    if [ "$PROFILE" = "debug" ]; then PROFILE_DIR=debug; PROFILE_FLAG=""; else PROFILE_DIR=release; PROFILE_FLAG="--release"; fi && \
-    cargo zigbuild --locked --target ${RUST_TARGET} --bin iggy-connectors $PROFILE_FLAG && \
-    cp /app/target/${RUST_TARGET}/${PROFILE_DIR}/iggy-connectors /app/iggy-connectors
+# Build the same runtime for both images. Selecting its package prevents
+# workspace-wide feature unification from pulling in unscanned dependencies.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    target="$(cat /rust-target)" && \
+    cargo zigbuild --locked --target "$target" --profile "$(cat /cargo-profile)" -p iggy-connectors --bin iggy-connectors && \
+    cp "target/$target/$PROFILE/iggy-connectors" /app/iggy-connectors
 
-#
-# Generate the third-party license manifest. Required by ASF release policy:
-# convenience binaries that statically link third-party code MUST include the
-# full license text of every bundled crate inside the artifact. This one covers
-# the runtime only, which is all the slim image ships.
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    ./scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+FROM builder AS slim-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
       --manifest runtime/Cargo.toml --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
 
-#
-# Fat builder - runtime binary plus every connector plugin cdylib, and a
-# license manifest covering all of them.
-#
-FROM --platform=$BUILDPLATFORM toolchain AS fat-builder
-ARG PROFILE=release
-ARG TARGETPLATFORM
-ARG LIBC=glibc
-
-COPY --from=planner /app/connector-plugins.txt connector-plugins.txt
-COPY --from=planner /app/connector-packages.txt connector-packages.txt
-COPY --from=planner /app/connector-manifests.txt connector-manifests.txt
-
-# Keep the two flavors' Cargo caches separate. Concurrent builds on one
-# builder can race while unpacking the same crate into a shared registry.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-fat-${TARGETPLATFORM}-${LIBC} \
-    RUST_TARGET="$(cat /rust-target)" && \
-    PLUGIN_FLAGS="$(cat connector-packages.txt)" && \
-    if [ "$PROFILE" = "debug" ]; then \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild \
-      --bin iggy-connectors && \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild \
-      $PLUGIN_FLAGS; \
-    else \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild --release \
-      --bin iggy-connectors && \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild --release \
-      $PLUGIN_FLAGS; \
-    fi
-
-COPY . .
-
-#
-# Build
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-fat-${TARGETPLATFORM}-${LIBC} \
-    RUST_TARGET="$(cat /rust-target)" && \
-    PLUGIN_FLAGS="$(cat connector-packages.txt)" && \
-    if [ "$PROFILE" = "debug" ]; then PROFILE_DIR=debug; PROFILE_FLAG=""; else PROFILE_DIR=release; PROFILE_FLAG="--release"; fi && \
-    cargo zigbuild --locked --target ${RUST_TARGET} --bin iggy-connectors $PROFILE_FLAG && \
-    cargo zigbuild --locked --target ${RUST_TARGET} $PLUGIN_FLAGS $PROFILE_FLAG && \
-    cp /app/target/${RUST_TARGET}/${PROFILE_DIR}/iggy-connectors /app/iggy-connectors && \
-    mkdir -p /app/plugins && \
+FROM builder AS fat-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    target="$(cat /rust-target)" && \
+    packages="$(scripts/ci/connector-plugins.sh --package-flags)" && \
+    cargo zigbuild --locked --target "$target" --profile "$(cat /cargo-profile)" $packages && \
+    scripts/ci/connector-plugins.sh --names > connector-plugins.txt && \
+    mkdir /app/plugins && \
     while IFS= read -r name; do \
-      [ -z "$name" ] && continue; \
-      so_file="/app/target/${RUST_TARGET}/${PROFILE_DIR}/lib${name}.so"; \
-      if [ ! -f "$so_file" ]; then echo "expected plugin artifact missing: $so_file" >&2 && exit 1; fi; \
-      cp "$so_file" /app/plugins/ || exit 1; \
+      cp "target/$target/$PROFILE/lib${name}.so" /app/plugins/ || exit 1; \
     done < connector-plugins.txt
 
-#
-# Generate the third-party license manifest covering the runtime plus every
-# bundled plugin closure. Same ASF policy as the slim manifest above; each
-# image ships the manifest that matches what it actually bundles, so the slim
-# image never over-declares plugin dependencies it does not carry.
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-fat-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-fat-${TARGETPLATFORM}-${LIBC} \
-    MANIFEST_FLAGS="$(cat connector-manifests.txt)" && \
-    ./scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
-      --manifest runtime/Cargo.toml $MANIFEST_FLAGS --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    manifests="$(scripts/ci/connector-plugins.sh --manifest-flags)" && \
+    scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+      --manifest runtime/Cargo.toml $manifests --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
 
 #
 # Runtime base - Debian trixie Slim, shared by both published flavors.
@@ -208,28 +103,18 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY LICENSE /usr/share/doc/iggy-connect/
+COPY --from=builder /app/iggy-connectors /usr/local/bin/iggy-connectors
 
 ENTRYPOINT ["iggy-connectors"]
 
-#
-# Slim runtime - runtime binary only, no plugins. Published as the `-slim`
-# image flavor. Built explicitly with `--target runtime`.
-#
+# Build the runtime-only image with --target runtime.
 FROM runtime-base AS runtime
+LABEL org.apache.iggy.flavor=slim
+COPY --from=slim-builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=slim-builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE
 
-COPY --from=builder /app/iggy-connectors /usr/local/bin/iggy-connectors
-COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
-COPY --from=builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE
-
-#
-# Fat runtime - runtime plus every connector plugin baked into /usr/local/lib,
-# which is already on the runtime plugin search path, so a config can load a
-# plugin by name with no path. This is the default build target (last stage)
-# and the default published image flavor.
-#
 FROM runtime-base AS runtime-fat
-
-COPY --from=fat-builder /app/iggy-connectors /usr/local/bin/iggy-connectors
+LABEL org.apache.iggy.flavor=fat
 COPY --from=fat-builder /app/plugins/ /usr/local/lib/
 COPY --from=fat-builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
 COPY --from=fat-builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE

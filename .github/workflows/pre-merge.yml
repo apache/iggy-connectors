@@ -105,7 +105,6 @@ jobs:
           task: build
           component: rust-connectors
           target: ${{ matrix.flavor.stage }}
-          flavor: ${{ matrix.flavor.name }}
           flavor_suffix: ${{ matrix.flavor.suffix }}
           platform: ${{ matrix.platform }}
           dry_run: "true"

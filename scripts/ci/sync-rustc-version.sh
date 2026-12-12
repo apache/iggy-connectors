@@ -81,7 +81,6 @@ fi
 
 # Strip trailing ".0" -> e.g., 1.89.0 -> 1.89 (no change if it doesn't end in .0)
 RUST_VERSION_SHORT=$(echo "$RUST_VERSION" | sed -E 's/^([0-9]+)\.([0-9]+)\.0$/\1.\2/')
-RUST_IMAGE_VARIANT="slim-trixie"
 RUST_IMAGE_PATTERN="FROM[[:space:]]+(.*[^[:alnum:]_])?rust:"
 RUST_IMAGE_TAG_PATTERN="(rust:[^-[:space:]]+)"
 
@@ -97,6 +96,12 @@ TOTAL_FILES=0
 FIXED_FILES=0
 
 for dockerfile in $DOCKERFILES; do
+    # The runtime cross-compiles with Alpine's Zig package.
+    if [[ "$dockerfile" == ./runtime/Dockerfile ]]; then
+        RUST_IMAGE_VARIANT="alpine\${ALPINE_VERSION}"
+    else
+        RUST_IMAGE_VARIANT="slim-trixie"
+    fi
     SOURCE=""
     CURRENT_VERSION=""
     EXPECTED_VERSION=""
@@ -124,7 +129,9 @@ for dockerfile in $DOCKERFILES; do
 
     if grep -qE "$RUST_IMAGE_PATTERN" "$dockerfile" 2>/dev/null; then
         HAS_RUST_IMAGE="true"
-        if grep -E "$RUST_IMAGE_PATTERN" "$dockerfile" | grep -qvE -- "-$RUST_IMAGE_VARIANT([[:space:]]|$)"; then
+        if grep -E "$RUST_IMAGE_PATTERN" "$dockerfile" \
+            | sed -E "s#.*$RUST_IMAGE_TAG_PATTERN-?([^[:space:]]*).*#\\2#" \
+            | grep -qxvF "$RUST_IMAGE_VARIANT"; then
             RUST_IMAGE_MISMATCH="true"
         fi
     fi
@@ -166,9 +173,7 @@ for dockerfile in $DOCKERFILES; do
                 rm -f "$dockerfile.bak"
             fi
             if [ "$RUST_IMAGE_MISMATCH" = "true" ]; then
-                sed -i.bak -E "/$RUST_IMAGE_PATTERN/ s#$RUST_IMAGE_TAG_PATTERN-[^[:space:]]+#\\1-$RUST_IMAGE_VARIANT#g" "$dockerfile"
-                rm -f "$dockerfile.bak"
-                sed -i.bak -E "/$RUST_IMAGE_PATTERN/ { /-$RUST_IMAGE_VARIANT([[:space:]]|$)/! s#$RUST_IMAGE_TAG_PATTERN([[:space:]]|$)#\\1-$RUST_IMAGE_VARIANT\\2#g; }" "$dockerfile"
+                sed -i.bak -E "/$RUST_IMAGE_PATTERN/ s#$RUST_IMAGE_TAG_PATTERN(-[^[:space:]]+)?#\\1-$RUST_IMAGE_VARIANT#g" "$dockerfile"
                 rm -f "$dockerfile.bak"
             fi
             FIXED_FILES=$((FIXED_FILES + 1))

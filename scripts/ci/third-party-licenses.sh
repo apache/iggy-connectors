@@ -35,6 +35,7 @@
 # its own cargo-about run against the real workspace, so the lockfile pins
 # every version and bin-only crates are covered. --generate merges the runs
 # into one deduplicated manifest.
+# --target limits the dependency scan to one Rust target triple.
 
 set -euo pipefail
 
@@ -137,17 +138,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Run cargo-about against one manifest, writing the result to the supplied
-# path. Always invoked from REPO_ROOT so that `--config about.toml` and the
-# about.hbs template resolve correctly. `--fail` makes a disallowed license
-# abort with a non-zero exit code. With format "json" there is no template:
-# the scan data is written as-is so several runs can be merged.
+# Both validation and generation use the same locked dependency graph.
 run_cargo_about() {
   local target_manifest="$1"
   local out="$2"
-  local format="${3:-handlebars}"
-  local template=(about.hbs)
-  [[ "$format" == "json" ]] && template=()
   require_cmd cargo-about
 
   local attempt
@@ -156,10 +150,8 @@ run_cargo_about() {
       cargo about generate \
         --config about.toml \
         --manifest-path "$target_manifest" \
-        --locked --fail "${TARGET_ARGS[@]}" \
-        --format "$format" \
-        -o "$out" \
-        ${template[@]+"${template[@]}"} ); then
+        --locked --fail ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
+        --format json -o "$out" ); then
       return 0
     fi
     if ((attempt < CARGO_ABOUT_ATTEMPTS)); then
@@ -237,12 +229,12 @@ render_rust_union() {
   local scans=() index=0 m
   for m in "${RUST_MANIFESTS[@]}"; do
     echo "Scanning Rust manifest: $m"
-    run_cargo_about "$m" "$JSON_DIR/$index.json" json || return 1
+    run_cargo_about "$m" "$JSON_DIR/$index.json" || die "scan failed for: $m"
     scans+=("$JSON_DIR/$index.json")
     index=$((index + 1))
   done
 
-  sed '/^{{#each overview}}/,$d' "$REPO_ROOT/about.hbs" >> "$out"
+  sed '/^{{#each overview}}/,$d' "$REPO_ROOT/about.hbs" > "$out"
   jq -rjs "$UNION_JQ" "${scans[@]}" >> "$out"
   if [[ -n "$NOTICE_OUTPUT" ]]; then
     render_notices "${scans[@]}" > "$NOTICE_OUTPUT"
@@ -260,13 +252,8 @@ case "$ACTION" in
     ;;
 
   generate)
-    : > "$OUTPUT"
     echo "Generating Rust manifest section: ${RUST_MANIFESTS[*]}"
-    if (( ${#RUST_MANIFESTS[@]} == 1 )) && [[ -z "$NOTICE_OUTPUT" ]]; then
-      run_cargo_about "${RUST_MANIFESTS[0]}" "$OUTPUT"
-    else
-      render_rust_union "$OUTPUT"
-    fi
+    render_rust_union "$OUTPUT"
     echo "Done. Wrote $OUTPUT"
     ;;
 esac

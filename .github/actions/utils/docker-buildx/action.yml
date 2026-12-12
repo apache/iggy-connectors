@@ -66,6 +66,9 @@ outputs:
   image:
     description: "Registry image name"
     value: ${{ steps.config.outputs.image }}
+  local_image_id:
+    description: "Docker image ID for a loaded dry run"
+    value: ${{ steps.build-only.outputs.imageid }}
 
 runs:
   using: "composite"

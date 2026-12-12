@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# PR gate: detects changed components and runs the common checks, the Rust
-# checks, the Rust tests and the image build only for affected parts.
+# PR gate: runs common checks and selects Rust checks, tests and docs
+# for the affected components.
 # All jobs must pass before merge.
 
 name: Pre-merge
@@ -84,38 +84,6 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-  # Builds each platform natively, without a push. It waits for the common
-  # checks to keep the workflow at 20 concurrent jobs or fewer, the ASF limit.
-  docker:
-    name: Docker / ${{ matrix.flavor.name }} / ${{ matrix.platform }}
-    needs: [detect, common]
-    if: ${{ !cancelled() && needs.detect.outputs.docker == 'true' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix: ${{ fromJSON(needs.detect.outputs.docker_matrix) }}
-    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Build apache/iggy-connect
-        uses: ./.github/actions/utils/docker-buildx
-        with:
-          task: build
-          component: rust-connectors
-          target: ${{ matrix.flavor.stage }}
-          flavor_suffix: ${{ matrix.flavor.suffix }}
-          platform: ${{ matrix.platform }}
-          dry_run: "true"
-          load: "true"
-
-      - name: Smoke check apache/iggy-connect
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          FLAVOR: ${{ matrix.flavor.name }}
-        run: ./scripts/ci/runtime-image-smoke.sh "apache/iggy-connect:test-${PLATFORM##*/}" "$FLAVOR"
-
   # Docs pages, built with apache/iggy-website
   test-docs:
     name: Docs
@@ -131,7 +99,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read # job durations for the summary
-    needs: [common, detect, test-server, rust-test-build, test-rust, test-rust-runtime, docker, test-docs]
+    needs: [common, detect, test-server, rust-test-build, test-rust, test-rust-runtime, test-docs]
     if: ${{ !cancelled() }}
     steps:
       # The durations only fill the summary table. A GitHub API error here
@@ -154,7 +122,7 @@ jobs:
               return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
             };
             const groups = {
-              rust: 'Rust', rust_tests: 'Rust tests', docker: 'Docker', docs: 'Docs',
+              rust: 'Rust', rust_tests: 'Rust tests', docs: 'Docs',
               common: 'Common checks', detect: 'Detect changes', test_server: 'Test server',
               rust_test_build: 'Rust test artifacts',
             };
@@ -235,7 +203,6 @@ jobs:
           rust_test_build_status=$(format_status "${{ needs.rust-test-build.result }}")
           rust_status=$(format_status "${{ needs.test-rust.result }}")
           rust_tests_status=$(format_status "${{ needs.test-rust-runtime.result }}")
-          docker_status=$(format_status "${{ needs.docker.result }}")
           docs_status=$(format_status "${{ needs.test-docs.result }}")
 
           echo "| 🔍 Detection | $detect_status | ${{ steps.times.outputs.detect_time }} |" >> "$GITHUB_STEP_SUMMARY"
@@ -244,7 +211,6 @@ jobs:
           echo "| Rust test artifacts | $rust_test_build_status | ${{ steps.times.outputs.rust_test_build_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 🦀 Rust | $rust_status | ${{ steps.times.outputs.rust_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 🦀 Rust tests | $rust_tests_status | ${{ steps.times.outputs.rust_tests_time }} |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 🐳 Docker | $docker_status | ${{ steps.times.outputs.docker_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| 📖 Docs | $docs_status | ${{ steps.times.outputs.docs_time }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Total workflow time:** ${{ steps.times.outputs.total_time }}" >> "$GITHUB_STEP_SUMMARY"

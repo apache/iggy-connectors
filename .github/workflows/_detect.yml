@@ -28,12 +28,6 @@ on:
       rust_tests:
         description: "Whether the Rust tests run, which need the test server and the test archive"
         value: ${{ jobs.detect.outputs.rust_tests }}
-      docker:
-        description: "Whether the apache/iggy-connect image gets a test build"
-        value: ${{ jobs.detect.outputs.docker }}
-      docker_matrix:
-        description: "Platforms and flavors of apache/iggy-connect"
-        value: ${{ jobs.detect.outputs.docker_matrix }}
       docs:
         description: "Whether the docs pages get a test build"
         value: ${{ jobs.detect.outputs.docs }}
@@ -49,8 +43,6 @@ jobs:
       third_party_licenses: ${{ github.event_name != 'pull_request' || steps.changed.outputs.third_party_licenses == 'true' }}
       rust_plan: ${{ steps.mk.outputs.rust_plan }}
       rust_tests: ${{ steps.mk.outputs.rust_tests }}
-      docker: ${{ steps.mk.outputs.docker }}
-      docker_matrix: ${{ steps.config.outputs.docker_matrix }}
       docs: ${{ steps.mk.outputs.docs }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -96,11 +88,6 @@ jobs:
             sudo mv /tmp/yq /usr/local/bin/yq
           fi
           echo "components=$(yq -o=json -I=0 '.' .github/config/components.yml | jq -c)" >> "$GITHUB_OUTPUT"
-          matrix=$(yq -o=json -I=0 '.components.rust-connectors | {
-            "flavor": (.flavors // [{"name": "fat", "suffix": "", "stage": ""}]),
-            "platform": .platforms
-          }' .github/config/publish.yml)
-          echo "docker_matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Build matrices
         id: mk
@@ -240,7 +227,7 @@ jobs:
               console.log(`Total files changed: ${files.length}`);
             }
 
-            const groups = { rust: [], docker: [], docs: [] };
+            const groups = { rust: [], docs: [] };
 
             // Process affected components and generate tasks
             console.log('');
@@ -262,7 +249,6 @@ jobs:
               taskedComponents.push({ name, tasks: cfg.tasks, trigger });
 
               if (name === 'rust' || name.startsWith('rust-')) groups.rust.push(...entries);
-              else if (name.startsWith('docker-')) groups.docker.push(...entries);
               else if (name === 'docs') groups.docs.push(...entries);
               else core.setFailed(`Component ${name} has tasks but no task group`);
             }
@@ -297,7 +283,6 @@ jobs:
 
             const jobSummary = [
               { name: 'Rust', tasks: groups.rust },
-              { name: 'Docker', tasks: groups.docker },
               { name: 'Docs', tasks: groups.docs },
             ];
 
@@ -324,5 +309,4 @@ jobs:
             const rustChecks = groups.rust.filter(({task}) => task !== 'test');
             setOutput('rust_plan', rustChecks.length ? JSON.stringify({checks: rustChecks}) : '');
             setOutput('rust_tests', String(groups.rust.some(({task}) => task === 'test')));
-            setOutput('docker', String(groups.docker.length > 0));
             setOutput('docs', String(groups.docs.length > 0));

@@ -231,6 +231,7 @@ jobs:
                | $component.flavors[] as $flavor
                | $component.platforms[]
                | {key: $component.key, platform: ., arch: (split("/")[1]), runner: $runners[.],
+                  flavor_name: $flavor.name,
                   flavor_suffix: ($flavor.suffix // ""),
                   flavor_stage: ($flavor.stage // ""), timeout_minutes: ($flavor.timeout_minutes // 60)}]
             | if any(.[]; .runner == null) then error("publish.yml names a platform without a runner") else {include: .} end' <<< "$docker_components")
@@ -300,7 +301,15 @@ jobs:
           version: ${{ steps.ver.outputs.version }}
           platform: ${{ matrix.platform }}
           dry_run: ${{ inputs.dry_run }}
+          load: ${{ inputs.dry_run }}
           gha-cache: "false" # Registry cache only, to save GHA cache space
+
+      - name: Smoke check apache/iggy-connect
+        if: matrix.key == 'rust-connectors'
+        env:
+          IMAGE: ${{ steps.docker.outputs.local_image_id || format('{0}@{1}', steps.docker.outputs.image, steps.docker.outputs.digest) }}
+          FLAVOR: ${{ matrix.flavor_name || 'fat' }}
+        run: ./scripts/ci/runtime-image-smoke.sh "$IMAGE" "$FLAVOR"
 
       - name: Export digest
         if: ${{ !inputs.dry_run }}

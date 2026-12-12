@@ -21,7 +21,9 @@ The [`apache/iggy-connect:0.6.0` image](https://hub.docker.com/r/apache/iggy-con
 - `edge` bundles all sink and source plugins. From 0.7.0, the plan is for `latest` and version tags such as `0.7.0` to do the same.
 - `edge-slim` contains only the runtime. If you mount your own plugins, use `latest-slim` or a versioned tag such as `0.7.0-slim` once available.
 
-Both rolling tags refresh when a merge to `master` changes the image inputs. The default image stores plugins in `/usr/local/lib`. For example, set `path = "libiggy_connector_stdout_sink"` in the Stdout sink configuration. The runtime finds the library and adds the `.so` extension.
+Both rolling tags refresh when a merge to `master` changes the image inputs. The default (fat) image stores plugins in `/usr/local/lib`. For example, set `path = "libiggy_connector_stdout_sink"` in the Stdout sink configuration. The runtime finds the library and adds the `.so` extension.
+
+Follow the [Docker quick start](/docs/connectors/introduction#run-the-fat-image) to send messages from the bundled Random source to the Stdout sink. To list the plugins in an image, run `docker run --rm --entrypoint ls apache/iggy-connect:edge /usr/local/lib`.
 
 Some plugins require additional software. For example, the [Oracle XStream source](/docs/connectors/sources/oracle_xstream) still needs an Oracle client supplied by the operator.
 

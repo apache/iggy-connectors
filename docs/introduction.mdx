@@ -65,6 +65,49 @@ The [BigQuery sink](/docs/connectors/sinks/bigquery) writes through the Storage 
 
 ## Quick Start
 
+### Run the fat image
+
+The default (fat) `apache/iggy-connect` image bundles every sink and source. Try the [Random source](/docs/connectors/sources/random) and [Stdout sink](/docs/connectors/sinks/stdout) with Docker and curl. Only the two TOML files come from your machine. The runtime loads both plugins from the image.
+
+Start in an empty directory. Use `edge` for both images. The server in `apache/iggy:0.10.0` speaks an older protocol than this runtime. The temporary server has no published ports. The command relaxes its seccomp profile for this local demo so the server can use `io_uring`.
+
+```bash
+docker run -d --rm --pull=always --name iggy-demo --network none \
+  --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
+  -e IGGY_ROOT_USERNAME=iggy -e IGGY_ROOT_PASSWORD=iggy \
+  apache/iggy:edge
+```
+
+Once `docker logs iggy-demo` shows `Root user initialization complete`, create a stream and a persisted topic. Download only the two connector configurations for this example.
+
+```bash
+docker exec iggy-demo iggy -u iggy -p iggy stream create example_stream
+docker exec iggy-demo iggy -u iggy -p iggy topic create example_stream example_topic 1 none 1d --durability persisted
+
+mkdir -p connectors
+examples=https://raw.githubusercontent.com/apache/iggy-connectors/master/runtime/example_config/connectors
+curl -fsSL "$examples/random_source_v1.toml" -o connectors/random.toml
+curl -fsSL "$examples/stdout_sink.toml" -o connectors/stdout.toml
+```
+
+Run the fat image on the server's network so the default broker address, `localhost:8090`, reaches Iggy. The two `PATH` overrides replace the example files' local build paths with the names of the bundled libraries.
+
+```bash
+docker pull apache/iggy-connect:edge
+docker run --rm --network container:iggy-demo \
+  -v "$PWD/connectors:/connectors:ro" \
+  -e IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR=/connectors \
+  -e IGGY_CONNECTORS_SOURCE_RANDOM_PATH=libiggy_connector_random_source \
+  -e IGGY_CONNECTORS_SINK_STDOUT_PATH=libiggy_connector_stdout_sink \
+  apache/iggy-connect:edge
+```
+
+The Random source writes JSON to `example_stream/example_topic`. Look for payloads containing `test_field` and `message` in the Stdout sink logs. Press Ctrl+C to stop the runtime, then run `docker stop iggy-demo` to remove the temporary server and its data.
+
+If the published `edge` tag predates the fat image, build it from the root of the [connectors repository](https://github.com/apache/iggy-connectors) with `docker build -f runtime/Dockerfile -t iggy-connect:local .`. Skip the pull and substitute `iggy-connect:local` for `apache/iggy-connect:edge` in the run command above.
+
+### Build from the Iggy 0.10.0 source release
+
 Run these commands from the root of the same Iggy source checkout used for the server and plugins. This guide targets server 0.10.0.
 
 1. Build the server, CLI, runtime and quick-start plugins:

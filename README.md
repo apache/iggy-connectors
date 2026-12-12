@@ -21,6 +21,10 @@ The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker
 
 ## Quick start
 
+To try the **fat image** with Docker and curl, follow [Run the fat image](docs/introduction.mdx#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
+
+### Build from source
+
 Run these commands from the root of this repository. You need Docker and the Rust toolchain.
 
 1. Build the runtime and the two plugins of this example:
@@ -30,7 +34,7 @@ Run these commands from the root of this repository. You need Docker and the Rus
       -p iggy_connector_random_source -p iggy_connector_stdout_sink
     ```
 
-2. Start an Iggy server with the credentials of the example configuration:
+2. Start the Iggy edge server with the credentials of the example configuration. The 0.10.0 server uses an older protocol than this checkout.
 
     ```bash
     docker run -d --name iggy \
@@ -39,7 +43,7 @@ Run these commands from the root of this repository. You need Docker and the Rus
       -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
       -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
       -p 8090:8090 -p 3000:3000 \
-      apache/iggy
+      apache/iggy:edge
     ```
 
     The [Docker page](https://iggy.apache.org/docs/server/docker) of the Iggy documentation explains the options.
@@ -122,7 +126,7 @@ The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) 
 
 Merges to `master` that change image inputs refresh `edge` and `edge-slim`. If you supply your own plugins, switch from `latest` to `latest-slim` when 0.7.0 ships.
 
-The default image places every plugin in `/usr/local/lib`. In a connector configuration, use the library name without a directory or extension. For example, set the following field in the [Stdout sink configuration](runtime/example_config/connectors/stdout_sink.toml).
+The default (fat) image places every plugin in `/usr/local/lib`. In a connector configuration, use the library name without a directory or extension. For example, set the following field in the [Stdout sink configuration](runtime/example_config/connectors/stdout_sink.toml).
 
 ```toml
 path = "libiggy_connector_stdout_sink"

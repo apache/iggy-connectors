@@ -49,7 +49,7 @@ on:
         required: false
         default: ""
       create_edge_docker_tag:
-        description: "Create rolling :edge Docker tag"
+        description: "Refresh the rolling edge and edge-slim Docker tags"
         type: boolean
         required: false
         default: false
@@ -217,21 +217,23 @@ jobs:
           # stage, with an empty suffix, so its tags stay unchanged.
           docker_components=$(jq -nc --argjson cfg "$COMPONENTS" --arg list "$docker" '
             [$list | split("\n")[] | select(. != "")
-             | {key: ., image: $cfg[.].image,
+             | {key: ., image: $cfg[.].image, platforms: $cfg[.].platforms,
                 flavors: ($cfg[.].flavors // [{name: "", suffix: "", stage: ""}])}]
-            | if any(.[]; (.flavors | map(.suffix // "") | unique | length) != (.flavors | length))
+            | if any(.[]; (.platforms | length) == 0 or (.flavors | length) == 0)
+              then error("publish.yml needs at least one platform and flavor per image")
+              elif any(.[]; (.flavors | map(.suffix // "") | unique | length) != (.flavors | length))
               then error("publish.yml has duplicate flavor suffixes")
               elif any(.[].flavors[]; (.suffix // "") != "" and (.stage // "") == "")
               then error("publish.yml has a flavor with a suffix and no stage") else {include: .} end')
-          docker_matrix=$(jq -nc --argjson cfg "$COMPONENTS" --arg list "$docker" '
+          docker_matrix=$(jq -c '
             {"linux/amd64": "ubuntu-26.04", "linux/arm64": "ubuntu-26.04-arm"} as $runners
-            | [$list | split("\n")[] | select(. != "") as $key
-               | ($cfg[$key].flavors // [{name: "", suffix: "", stage: ""}])[] as $flavor
-               | $cfg[$key].platforms[]
-               | {key: $key, platform: ., arch: (split("/")[1]), runner: $runners[.],
+            | [.include[] as $component
+               | $component.flavors[] as $flavor
+               | $component.platforms[]
+               | {key: $component.key, platform: ., arch: (split("/")[1]), runner: $runners[.],
                   flavor_name: $flavor.name, flavor_suffix: ($flavor.suffix // ""),
                   flavor_stage: ($flavor.stage // ""), timeout_minutes: ($flavor.timeout_minutes // 60)}]
-            | if any(.[]; .runner == null) then error("publish.yml names a platform without a runner") else {include: .} end')
+            | if any(.[]; .runner == null) then error("publish.yml names a platform without a runner") else {include: .} end' <<< "$docker_components")
 
           {
             echo "crates=$(paste -sd, <<< "$crates")"
@@ -399,16 +401,14 @@ jobs:
           AUTO_PUBLISH: ${{ inputs.create_edge_docker_tag }}
           MATRIX_KEY: ${{ matrix.key }}
           FLAVORS_JSON: ${{ toJSON(matrix.flavors) }}
+          PLATFORMS_JSON: ${{ toJSON(matrix.platforms) }}
         run: |
           set -euo pipefail
 
-          # Each flavor owns two per-arch digest artifacts, downloaded without
-          # merging so every one lands in its own directory. Assert that the
-          # directories match the configured flavors before pushing anything,
-          # so a missing digest or a pattern prefix collision cannot ship a
-          # partial release.
-          expected=$(jq -r --arg key "$MATRIX_KEY" \
-            '.[] | "docker-digest-\($key)\(.suffix // "")-amd64", "docker-digest-\($key)\(.suffix // "")-arm64"' \
+          # Validate every flavor before publishing the first tag.
+          arches=$(jq -c 'map(split("/")[1])' <<<"$PLATFORMS_JSON")
+          expected=$(jq -r --arg key "$MATRIX_KEY" --argjson arches "$arches" \
+            '.[] | "docker-digest-\($key)\(.suffix // "")-\($arches[])"' \
             <<<"$FLAVORS_JSON" | sort)
           found=$(find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
           if [[ "$expected" != "$found" ]]; then
@@ -420,12 +420,23 @@ jobs:
             exit 1
           fi
 
+          declare -A digests
+          while IFS= read -r dir; do
+            files=("$dir"/*)
+            digest=${files[0]##*/}
+            if [[ ${#files[@]} != 1 || ! -f "${files[0]}" || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Expected one SHA-256 digest in $dir"
+              exit 1
+            fi
+            digests[$dir]=$digest
+          done <<< "$expected"
+
+          mapfile -t architectures < <(jq -r '.[]' <<<"$arches")
           while IFS= read -r SUFFIX; do
             sources=()
-            for arch in amd64 arm64; do
-              for digest_file in "docker-digest-${MATRIX_KEY}${SUFFIX}-${arch}"/*; do
-                sources+=("${IMAGE}@sha256:$(basename "$digest_file")")
-              done
+            for arch in "${architectures[@]}"; do
+              dir="docker-digest-${MATRIX_KEY}${SUFFIX}-${arch}"
+              sources+=("${IMAGE}@sha256:${digests[$dir]}")
             done
             echo "Creating manifests for ${IMAGE} (flavor '${SUFFIX:-default}') from ${sources[*]}"
 

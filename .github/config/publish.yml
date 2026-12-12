@@ -26,10 +26,9 @@ components:
     version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
 
   # ── DockerHub images ───────────────────────────────────────────────────────
-  # Post-merge refreshes an image's :edge tag only when its row in
-  # .github/config/edge-image-variants.json selects it, and never for a
-  # release_only image. Every dockerhub component needs a row that lists its
-  # dockerfile. The common checks run
+  # Post-merge refreshes each image's edge tags only when its row in
+  # .github/config/edge-image-variants.json selects it. Every dockerhub
+  # component needs a row that lists its dockerfile. The common checks run
   # scripts/ci/edge-image-catalog.sh --check to enforce that.
   rust-connectors:
     tag_pattern: "^connectors-([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)$"
@@ -39,15 +38,7 @@ components:
     platforms: ["linux/amd64", "linux/arm64"]
     version_file: "runtime/Cargo.toml"
     version_regex: '(?m)^\s*version\s*=\s*"([^"]+)"'
-    # Never refreshed by post-merge. Built only by a manual publish.yml run, so
-    # the heavy fat build stays off every merge to master and every edge refresh.
-    release_only: true
-    # Two published flavors from one Dockerfile. The fat flavor (empty suffix,
-    # runtime-fat stage) bundles every connector plugin and is the default;
-    # -slim (runtime stage) ships the runtime binary only. Each flavor keeps
-    # its own per-arch digest set and manifest tags. Components without a
-    # flavors list build their single default stage. Manifests are pushed in
-    # list order, so slim comes first and latest moves only after it succeeded.
+    # Push slim first so a failure leaves the default tags untouched.
     flavors:
       - name: slim
         suffix: "-slim"

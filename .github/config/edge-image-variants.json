@@ -19,6 +19,8 @@
         "about.toml",
         "about.hbs",
         "runtime/Dockerfile",
+        "sinks/**",
+        "sources/**",
         "scripts/extract-version.sh",
         "scripts/ci/connector-plugins.sh",
         "scripts/ci/third-party-licenses.sh"

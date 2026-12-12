@@ -31,6 +31,9 @@ on:
       docker:
         description: "Whether the apache/iggy-connect image gets a test build"
         value: ${{ jobs.detect.outputs.docker }}
+      docker_matrix:
+        description: "Platforms and flavors of apache/iggy-connect"
+        value: ${{ jobs.detect.outputs.docker_matrix }}
       docs:
         description: "Whether the docs pages get a test build"
         value: ${{ jobs.detect.outputs.docs }}
@@ -47,6 +50,7 @@ jobs:
       rust_plan: ${{ steps.mk.outputs.rust_plan }}
       rust_tests: ${{ steps.mk.outputs.rust_tests }}
       docker: ${{ steps.mk.outputs.docker }}
+      docker_matrix: ${{ steps.config.outputs.docker_matrix }}
       docs: ${{ steps.mk.outputs.docs }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -69,6 +73,7 @@ jobs:
               - '**/NOTICE*'
               - 'about.toml'
               - 'about.hbs'
+              - 'scripts/ci/connector-plugins.sh'
               - 'scripts/ci/third-party-licenses.sh'
               - 'scripts/ci/apt-install.sh'
               - '.github/actions/utils/validate-third-party-licenses/**'
@@ -90,6 +95,8 @@ jobs:
             sudo mv /tmp/yq /usr/local/bin/yq
           fi
           echo "components=$(yq -o=json -I=0 '.' .github/config/components.yml | jq -c)" >> "$GITHUB_OUTPUT"
+          matrix=$(yq -o=json -I=0 '.components.rust-connectors | {"platform": .platforms, "flavor": .flavors}' .github/config/publish.yml)
+          echo "docker_matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Build matrices
         id: mk

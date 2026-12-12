@@ -21,8 +21,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "${BASH_SOURCE[0]}")/lib/init.sh"
 
-# runtime-image-smoke.sh -- Check that an apache/iggy-connect image can build
-# the runtime's HTTP client.
+# Check the image contents, plugin dependencies and runtime HTTP client.
 #
 # reqwest verifies TLS against the system CA store and refuses to build a
 # client when the store is empty, even for http:// URLs. Host-based tests
@@ -34,20 +33,43 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/init.sh"
 # runtime logs that the client was built. No Iggy server or state server is
 # needed, because the runtime builds the client without connecting to either.
 #
-# Usage: runtime-image-smoke.sh <image>
-# Exit codes: 0 = the client was built, 1 = it was not, or an error.
+# Usage: runtime-image-smoke.sh <image> [fat|slim]
 
 readonly SUCCESS_LINE="State will be stored via HTTP"
 readonly CA_FAILURE_LINE="Failed to build the state HTTP client"
 readonly TIMEOUT_SECONDS=30
 
-if [ "$#" -ne 1 ]; then
-  echo "Usage: $0 <image>" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! ${2-fat} =~ ^(fat|slim)$ ]]; then
+  echo "Usage: $0 <image> [fat|slim]" >&2
   exit 1
 fi
 image="$1"
+flavor="${2-fat}"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$repo_root"
+expected=""
+if [[ "$flavor" == fat ]]; then
+  expected="$(scripts/ci/connector-plugins.sh --names | sed 's/^/lib/;s/$/.so/' | LC_ALL=C sort)"
+fi
+
+actual=$(docker run --rm --entrypoint sh "$image" -ec '
+  test -s /usr/share/doc/iggy-connect/LICENSE-binary
+  test -s /usr/share/doc/iggy-connect/NOTICE
+  for plugin in /usr/local/lib/*.so; do
+    [ -f "$plugin" ] || continue
+    deps=$(ldd "$plugin" 2>&1) || { echo "$plugin: $deps" >&2; exit 1; }
+    case "$deps" in
+      *"not found"*) echo "$plugin: $deps" >&2; exit 1 ;;
+    esac
+    echo "${plugin##*/}"
+  done
+' | LC_ALL=C sort)
+if ! diff -u <(echo "$expected") <(echo "$actual"); then
+  echo "FAIL: unexpected plugin set in $image ($flavor)" >&2
+  exit 1
+fi
+
 container="iggy-connect-smoke-$$"
 
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT

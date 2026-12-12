@@ -16,6 +16,7 @@
 // under the License.
 
 mod benchmark;
+mod config_versions;
 mod error_isolation;
 mod http_state;
 mod schema_tagging;

@@ -231,7 +231,7 @@ jobs:
                | $component.flavors[] as $flavor
                | $component.platforms[]
                | {key: $component.key, platform: ., arch: (split("/")[1]), runner: $runners[.],
-                  flavor_name: $flavor.name, flavor_suffix: ($flavor.suffix // ""),
+                  flavor_suffix: ($flavor.suffix // ""),
                   flavor_stage: ($flavor.stage // ""), timeout_minutes: ($flavor.timeout_minutes // 60)}]
             | if any(.[]; .runner == null) then error("publish.yml names a platform without a runner") else {include: .} end' <<< "$docker_components")
 
@@ -296,7 +296,6 @@ jobs:
           task: publish
           component: ${{ matrix.key }}
           target: ${{ matrix.flavor_stage }}
-          flavor: ${{ matrix.flavor_name }}
           flavor_suffix: ${{ matrix.flavor_suffix }}
           version: ${{ steps.ver.outputs.version }}
           platform: ${{ matrix.platform }}
@@ -348,6 +347,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.validate.outputs.commit }}
+          fetch-depth: 0 # Compare both rolling tags with the requested commit.
 
       - name: Extract version & tag
         id: ver
@@ -392,6 +392,42 @@ jobs:
           username: ${{ env.DOCKERHUB_USER }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
+      # The publish queue serializes runs, but a rerun can target an older commit.
+      # Check both tags before moving either, including after a partial publish.
+      - name: Check rolling image revisions
+        if: inputs.create_edge_docker_tag
+        id: rolling
+        env:
+          IMAGE: ${{ matrix.image }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          FLAVORS_JSON: ${{ toJSON(matrix.flavors) }}
+        run: |
+          set -euo pipefail
+          mapfile -t suffixes < <(jq -r '.[] | .suffix // ""' <<<"$FLAVORS_JSON")
+          for suffix in "${suffixes[@]}"; do
+            tag="${IMAGE}:edge${suffix}"
+            if ! config=$(docker buildx imagetools inspect --format '{{json .Image}}' "$tag" 2>&1); then
+              # A new flavor has no rolling tag until its first publish.
+              if [[ "$config" == *"$tag: not found" ]]; then continue; fi
+              echo "::error::Failed to inspect $tag: $config"
+              exit 1
+            fi
+            revision=$(jq -er '
+              if has("config") then [.] else [.[]] end
+              | map(.config.Labels["org.opencontainers.image.revision"]) | unique
+              | if length == 1 and (.[0] | strings | test("^[0-9a-f]{40}$"))
+                then .[0] else error("Missing or inconsistent image revision") end
+            ' <<<"$config")
+            if git merge-base --is-ancestor "$revision" "$COMMIT"; then continue; fi
+            if git merge-base --is-ancestor "$COMMIT" "$revision"; then
+              echo "::notice::$tag already points to newer commit $revision. Keeping both rolling tags."
+              echo "stale=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Cannot order $tag revision $revision and $COMMIT"
+            exit 1
+          done
+
       - name: Create and push manifests
         working-directory: ${{ runner.temp }}/digests
         env:
@@ -399,6 +435,7 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           SHOULD_TAG: ${{ steps.ver.outputs.should_tag }}
           AUTO_PUBLISH: ${{ inputs.create_edge_docker_tag }}
+          STALE: ${{ steps.rolling.outputs.stale }}
           MATRIX_KEY: ${{ matrix.key }}
           FLAVORS_JSON: ${{ toJSON(matrix.flavors) }}
           PLATFORMS_JSON: ${{ toJSON(matrix.platforms) }}
@@ -432,7 +469,8 @@ jobs:
           done <<< "$expected"
 
           mapfile -t architectures < <(jq -r '.[]' <<<"$arches")
-          while IFS= read -r SUFFIX; do
+          mapfile -t suffixes < <(jq -r '.[] | .suffix // ""' <<<"$FLAVORS_JSON")
+          for SUFFIX in "${suffixes[@]}"; do
             sources=()
             for arch in "${architectures[@]}"; do
               dir="docker-digest-${MATRIX_KEY}${SUFFIX}-${arch}"
@@ -446,7 +484,7 @@ jobs:
             }
 
             if [[ "$AUTO_PUBLISH" == true ]]; then
-              push edge
+              if [[ "$STALE" != true ]]; then push edge; fi
               # The :version manifest ships only with a new git tag.
               if [[ "$SHOULD_TAG" == true ]]; then
                 push "$VERSION"
@@ -457,9 +495,10 @@ jobs:
                 push latest
               fi
             fi
-          done < <(jq -r '.[].suffix // ""' <<<"$FLAVORS_JSON")
+          done
 
       - name: Inspect manifests
+        if: steps.rolling.outputs.stale != 'true' || steps.ver.outputs.should_tag == 'true'
         env:
           IMAGE: ${{ matrix.image }}
           VERSION: ${{ steps.ver.outputs.version }}
@@ -468,13 +507,14 @@ jobs:
           FLAVORS_JSON: ${{ toJSON(matrix.flavors) }}
         run: |
           set -euo pipefail
-          while IFS= read -r SUFFIX; do
+          mapfile -t suffixes < <(jq -r '.[] | .suffix // ""' <<<"$FLAVORS_JSON")
+          for SUFFIX in "${suffixes[@]}"; do
             if [[ "$AUTO_PUBLISH" == true && "$SHOULD_TAG" != true ]]; then
               docker buildx imagetools inspect "${IMAGE}:edge${SUFFIX}"
             else
               docker buildx imagetools inspect "${IMAGE}:${VERSION}${SUFFIX}"
             fi
-          done < <(jq -r '.[].suffix // ""' <<<"$FLAVORS_JSON")
+          done
 
       # The git release tag does not depend on the flavor. It is created once
       # per component, after every flavor's manifests are pushed, so a failed

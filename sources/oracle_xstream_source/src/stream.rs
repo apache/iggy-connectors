@@ -179,6 +179,17 @@ pub enum SetupError {
         column: String,
         data_type: String,
     },
+    #[error(
+        "the Oracle client {library} has no data library (libociei.so) next to it and ORACLE_HOME is not set, so \
+         the client cannot create its environment and would crash the process. Use an Instant Client Basic package, \
+         or set ORACLE_HOME to a home that holds nls/data and oracore/zoneinfo"
+    )]
+    ClientWithoutData { library: String },
+    #[error(
+        "ORACLE_HOME {home} has no {missing}, so the Oracle client cannot create its environment and would crash \
+         the process. Point ORACLE_HOME at a complete database home or client home"
+    )]
+    OracleHomeIncomplete { home: String, missing: &'static str },
 }
 
 impl StreamError {

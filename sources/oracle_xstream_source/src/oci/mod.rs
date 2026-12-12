@@ -20,10 +20,12 @@
 
 mod checks;
 mod connection;
+mod install;
 mod loader;
 mod session;
 mod statement;
 mod value;
 
+pub use install::check_configured_client;
 pub use loader::Client;
 pub use session::Session;

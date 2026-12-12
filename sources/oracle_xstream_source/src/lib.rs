@@ -39,7 +39,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Client, Session};
+use oci::{Client, Session, check_configured_client};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -310,6 +310,8 @@ impl OracleSource {
     async fn try_open(&mut self) -> Result<(), Error> {
         self.settings()?;
         self.validate_state()?;
+        check_configured_client(self.config.oci_library_path.as_deref())
+            .map_err(|error| Error::InitError(error.to_string()))?;
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -619,6 +621,34 @@ mod tests {
             max_reattach_attempts: Some(2),
             allow_position_reset: None,
             verbose_logging: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn given_a_client_without_its_data_library_when_opening_should_refuse_before_loading_it()
+    {
+        let directory =
+            std::env::temp_dir().join(format!("iggy-oracle-open-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create the client directory");
+        let library = directory.join("libclntsh.so");
+        std::fs::write(&library, b"not a library").expect("create the library file");
+        let mut config = test_config();
+        config.oci_library_path = Some(library.display().to_string());
+
+        let outcome = OracleSource::new(1, config, None).open().await;
+        std::fs::remove_dir_all(&directory).expect("remove the client directory");
+
+        let Err(Error::InitError(message)) = outcome else {
+            panic!("open must refuse the client, got {outcome:?}");
+        };
+        let data_library_is_reachable = std::env::var_os("ORACLE_HOME").is_some()
+            || unsafe { libloading::Library::new("libociei.so") }.is_ok();
+        if !data_library_is_reachable {
+            assert!(
+                message.contains("libociei.so") && message.contains("ORACLE_HOME"),
+                "unexpected error: {message}"
+            );
         }
     }
 

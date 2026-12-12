@@ -23,7 +23,7 @@ mod stream;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,7 +32,7 @@ use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source, source_connector,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
@@ -41,7 +41,7 @@ use config::Settings;
 use event::{StagedMessage, build_message};
 use oci::{Client, Session};
 use state::{STATE_VERSION, State};
-use stream::{Change, Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
+use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
 source_connector!(OracleSource);
 
@@ -68,6 +68,8 @@ pub struct OracleSource {
     receiving: Arc<Mutex<()>>,
     fatal: Mutex<Option<Error>>,
     receive_failures: AtomicU32,
+    /// Whether `state` holds the source database, so a poll asks the stream for it only until it is bound.
+    database_bound: AtomicBool,
     close_wait: Duration,
     client: Option<Arc<Client>>,
 }
@@ -110,6 +112,9 @@ impl OracleSource {
                 );
             });
         let fresh = State::new(&config.outbound_server);
+        let database_bound = restored
+            .as_ref()
+            .is_some_and(|restored| restored.source_database.is_some());
         Self {
             id,
             state_unreadable: state_given && restored.is_none(),
@@ -122,6 +127,7 @@ impl OracleSource {
             receiving: Arc::new(Mutex::new(())),
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
+            database_bound: AtomicBool::new(database_bound),
             close_wait: CLOSE_WAIT_TIMEOUT,
             client: None,
         }
@@ -162,19 +168,34 @@ impl OracleSource {
         Ok(())
     }
 
-    async fn take_session(&self) -> Result<BoxedStream, Error> {
-        if let Some(session) = self.session.lock().await.take() {
-            return Ok(session);
+    /// The caller holds `receiving` first, so `close` waits for an attach that a cancelled poll left running.
+    async fn take_session(
+        &self,
+        receiving: OwnedMutexGuard<()>,
+    ) -> Result<(OwnedMutexGuard<()>, BoxedStream), Error> {
+        let stored = self.session.lock().await.take();
+        if let Some(session) = stored {
+            return Ok((receiving, session));
         }
-        self.connect().await
+        // The slot lock must be free here: the attach task stores its session in the slot.
+        let receiving = self.connect(receiving).await?;
+        match self.session.lock().await.take() {
+            Some(session) => Ok((receiving, session)),
+            None => Err(Error::Connection(
+                "the attach task stored no session".to_owned(),
+            )),
+        }
     }
 
     /// A saved position below the server's processed low position stops the connector, because resuming from the
     /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
-    /// account.
-    async fn connect(&self) -> Result<BoxedStream, Error> {
+    /// account. The attached session is stored in `self.session`, and the `receiving` guard comes back with it.
+    async fn connect(
+        &self,
+        mut receiving: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
@@ -195,12 +216,20 @@ impl OracleSource {
                 position.clone(),
                 database.clone(),
             );
-            let outcome = blocking("attach", move || {
-                Session::connect(client, &config, from.as_deref(), database.as_deref())
-            })
-            .await?;
+            let slot = Arc::clone(&self.session);
+            let (reply, result) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let outcome =
+                    Session::connect(client, &config, from.as_deref(), database.as_deref())
+                        .map(|session| *slot.blocking_lock() = Some(Box::new(session)));
+                let _ = reply.send((receiving, outcome));
+            });
+            let (guard, outcome) = result.await.map_err(|_| {
+                Error::Connection("the attach task ended without a result".to_owned())
+            })?;
+            receiving = guard;
             let error = match outcome {
-                Ok(session) => return Ok(Box::new(session)),
+                Ok(()) => return Ok(receiving),
                 Err(error) => error,
             };
             if error.is_position_below_low_position() && position.is_some() {
@@ -240,10 +269,6 @@ impl OracleSource {
         if changes.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
-        let first_database = changes.first().map(|change| match change {
-            Change::Row(row) => row.source_database.clone(),
-            Change::Ddl(ddl) => ddl.source_database.clone(),
-        });
         let messages = changes
             .into_iter()
             .map(build_message)
@@ -251,9 +276,6 @@ impl OracleSource {
             .map_err(|error| Error::Serialization(format!("failed to build a message: {error}")))?;
         let mut candidate = self.state.lock().await.clone();
         candidate.messages_produced += messages.len() as u64;
-        if candidate.source_database.is_none() {
-            candidate.source_database = first_database;
-        }
         if let Some(position) = &last_commit {
             candidate.last_acked_position = Some(position.clone());
         }
@@ -284,11 +306,10 @@ impl OracleSource {
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
-        let session = self
-            .connect()
+        let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        self.connect(receiving)
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
-        *self.session.lock().await = Some(session);
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
             self.id, self.config.outbound_server, self.config.tables
@@ -347,8 +368,9 @@ impl Source for OracleSource {
         if let Some(error) = self.fatal.lock().await.clone() {
             return Err(error);
         }
-        let session = match self.take_session().await {
-            Ok(session) => session,
+        let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        let (receiving, session) = match self.take_session(receiving).await {
+            Ok(taken) => taken,
             Err(error) => {
                 warn!(
                     "{CONNECTOR_NAME} ID: {} could not attach and will stop after this empty batch is acknowledged: {error}",
@@ -363,26 +385,45 @@ impl Source for OracleSource {
             budget: settings.poll_budget,
         };
         let filter = Arc::clone(&self.filter);
-        let receiving = Arc::clone(&self.receiving).lock_owned().await;
         let slot = Arc::clone(&self.session);
+        let bind_pending = !self.database_bound.load(Ordering::Relaxed);
         let (reply, result) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
             let outcome = drain_batch(session.as_mut(), limits, &filter);
+            // Read before a failed session is dropped: a receive that fails after the first record has bound the
+            // stream must not lose the database, or the next session would accept a change of another one.
+            let bound = bind_pending
+                .then(|| session.source_database().map(str::to_owned))
+                .flatten();
             // A live session is stored here, never sent through the channel: when shutdown cancels the poll, a
             // session still in the channel would be dropped on an async thread, which makes network calls. `close`
-            // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped.
+            // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped. A failed
+            // session ends here, before the reply, so its teardown cannot overlap the attach of the next poll.
             if outcome.is_ok() {
                 *slot.blocking_lock() = Some(session);
+            } else {
+                drop(session);
             }
-            let _ = reply.send(outcome);
+            let _ = reply.send((outcome, bound));
         });
-        let outcome = result.await.unwrap_or_else(|_| {
-            Err(StreamError::Protocol(
-                "the receive task ended without a result".to_owned(),
-            ))
+        let (outcome, bound) = result.await.unwrap_or_else(|_| {
+            (
+                Err(StreamError::Protocol(
+                    "the receive task ended without a result".to_owned(),
+                )),
+                None,
+            )
         });
+        if let Some(database) = bound {
+            self.state
+                .lock()
+                .await
+                .source_database
+                .get_or_insert(database);
+            self.database_bound.store(true, Ordering::Relaxed);
+        }
         match outcome {
             Ok(drained) => {
                 self.receive_failures.store(0, Ordering::Relaxed);
@@ -990,6 +1031,11 @@ mod tests {
         let source = OracleSource::new(1, test_config(), None);
         let batch = source.poll().await.expect("an empty batch");
         assert!(batch.messages.is_empty());
+        assert!(source.fatal.lock().await.is_some());
+        assert!(
+            source.receiving.try_lock().is_ok(),
+            "a failed attach must not keep the receive lock"
+        );
         let stop = source
             .on_batch_result(SourceBatchResult::Ack)
             .await
@@ -1017,6 +1063,23 @@ mod tests {
             .await
             .expect_err("the ack stops the source");
         assert!(matches!(stop, Error::Connection(_)), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn given_receive_failing_after_a_skipped_record_when_polling_should_keep_the_bound_database()
+     {
+        let failure = StreamError::Oci {
+            operation: "OCIXStreamOutLCRReceive",
+            code: 3113,
+            message: "end-of-file on communication channel".to_owned(),
+        };
+        let (source, _) = source_with(vec![Ok(Received::Skipped), Err(failure)]).await;
+        source.poll().await.expect_err("the receive fails");
+        assert_eq!(
+            source.state.lock().await.source_database.as_deref(),
+            Some("PDB1"),
+            "the failed session took the database with it"
+        );
     }
 
     #[tokio::test]
@@ -1160,5 +1223,57 @@ mod tests {
         *source.session.lock().await = Some(Box::new(stream));
         let batch = source.poll().await.expect("poll");
         assert_eq!(batch.messages.len(), 1);
+        let event: serde_json::Value =
+            serde_json::from_slice(&batch.messages[0].payload).expect("json payload");
+        assert_eq!(event["table"], "APP.T");
+        assert_eq!(event["after"]["ID"], 2);
+    }
+
+    #[tokio::test]
+    async fn given_only_skipped_rows_and_a_commit_when_polling_should_bind_the_database() {
+        let mut config = test_config();
+        config.tables = Some(vec!["APP.T".to_owned()]);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![Ok(insert("APP.OTHER", "1.1.1", 1)), Ok(commit(1))];
+        let (stream, _) = ScriptedStream::new(script);
+        *source.session.lock().await = Some(Box::new(stream));
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.is_empty());
+        let saved = batch
+            .state
+            .expect("the commit moves the position")
+            .deserialize::<State>(CONNECTOR_NAME, 1)
+            .expect("state");
+        assert_eq!(saved.source_database.as_deref(), Some("PDB1"));
+    }
+
+    #[tokio::test]
+    async fn given_skipped_rows_without_a_commit_when_polling_should_still_bind_the_database() {
+        let mut config = test_config();
+        config.tables = Some(vec!["APP.T".to_owned()]);
+        let source = OracleSource::new(1, config, None);
+        let (stream, _) = ScriptedStream::new(vec![Ok(insert("APP.OTHER", "1.1.1", 1))]);
+        *source.session.lock().await = Some(Box::new(stream));
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.is_empty() && batch.state.is_none());
+        assert_eq!(
+            source.state.lock().await.source_database.as_deref(),
+            Some("PDB1"),
+            "a reconnect must expect the database of the lost session"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_receive_error_when_polling_should_finish_dropping_the_session_before_returning()
+    {
+        let (stream, _) = ScriptedStream::new(vec![Err(StreamError::Protocol("lost".to_owned()))]);
+        let dropped = stream.dropped();
+        let source = OracleSource::new(1, test_config(), None);
+        *source.session.lock().await = Some(Box::new(stream));
+        source.poll().await.expect_err("receive failure");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the teardown must end before the next attach can start"
+        );
     }
 }

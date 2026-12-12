@@ -281,6 +281,7 @@ fn require_select(statement_type: u16) -> Result<(), StreamError> {
 mod tests {
     use std::sync::Arc;
 
+    use super::super::connection::Credentials;
     use super::super::loader::Client;
     use super::*;
 
@@ -300,8 +301,10 @@ mod tests {
         Connection::login(
             Arc::new(client),
             &variable("ORACLE_XSTREAM_CONNECT"),
-            &variable("ORACLE_XSTREAM_USER"),
-            &variable("ORACLE_XSTREAM_PASSWORD"),
+            &Credentials::Password {
+                username: &variable("ORACLE_XSTREAM_USER"),
+                password: &variable("ORACLE_XSTREAM_PASSWORD"),
+            },
         )
         .unwrap()
     }

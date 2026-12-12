@@ -38,6 +38,7 @@ const ATTR_USERNAME: u32 = 22;
 const ATTR_PASSWORD: u32 = 23;
 const ATTR_CALL_TIMEOUT: u32 = 531;
 const CRED_RDBMS: u32 = 1;
+const CRED_EXT: u32 = 2;
 /// Oracle character set id of AL32UTF8. Passing it to `OCIEnvNlsCreate` makes the client independent of `NLS_LANG`.
 const CHARSET_AL32UTF8: u16 = 873;
 const ERROR_MESSAGE_CAPACITY: usize = 1024;
@@ -65,12 +66,21 @@ pub(super) struct Connection {
 // OCI_THREADED, and the owner never uses them from two threads at once (see the type documentation).
 unsafe impl Send for Connection {}
 
+/// `External` sends no identity: the client takes it from the wallet or the TLS certificate. Oracle ignores a user
+/// name and a password for it, so the type does not carry them.
+pub(super) enum Credentials<'a> {
+    Password {
+        username: &'a str,
+        password: &'a str,
+    },
+    External,
+}
+
 impl Connection {
     pub(super) fn login(
         client: Arc<Client>,
         connect_string: &str,
-        username: &str,
-        password: &str,
+        credentials: &Credentials,
     ) -> Result<Self, StreamError> {
         let mut connection = Self {
             client,
@@ -82,16 +92,11 @@ impl Connection {
             server_attached: false,
             session_begun: false,
         };
-        connection.open(connect_string, username, password)?;
+        connection.open(connect_string, credentials)?;
         Ok(connection)
     }
 
-    fn open(
-        &mut self,
-        connect_string: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<(), StreamError> {
+    fn open(&mut self, connect_string: &str, credentials: &Credentials) -> Result<(), StreamError> {
         let client = Arc::clone(&self.client);
         // SAFETY: every pointer passed below is either null where OCI documents null, or a handle allocated
         // in this function, or a buffer that outlives the call.
@@ -144,23 +149,29 @@ impl Connection {
             )?;
             self.server_attached = true;
             self.set_service_attr(self.server, ATTR_SERVER, "OCIAttrSet server")?;
-            for (kind, text) in [(ATTR_USERNAME, username), (ATTR_PASSWORD, password)] {
-                let rc = (client.attr_set)(
-                    self.user,
-                    HTYPE_SESSION,
-                    text.as_ptr() as Handle,
-                    text.len() as u32,
-                    kind,
-                    self.error,
-                );
-                self.check(rc, "OCIAttrSet credentials")?;
-            }
+            let credential_type = match credentials {
+                Credentials::Password { username, password } => {
+                    for (kind, text) in [(ATTR_USERNAME, username), (ATTR_PASSWORD, password)] {
+                        let rc = (client.attr_set)(
+                            self.user,
+                            HTYPE_SESSION,
+                            text.as_ptr() as Handle,
+                            text.len() as u32,
+                            kind,
+                            self.error,
+                        );
+                        self.check(rc, "OCIAttrSet credentials")?;
+                    }
+                    CRED_RDBMS
+                }
+                Credentials::External => CRED_EXT,
+            };
             self.check(
                 (client.session_begin)(
                     self.service,
                     self.error,
                     self.user,
-                    CRED_RDBMS,
+                    credential_type,
                     OCI_DEFAULT,
                 ),
                 "OCISessionBegin",

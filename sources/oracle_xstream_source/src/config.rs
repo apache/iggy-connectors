@@ -35,8 +35,14 @@ const MAX_SERVER_NAME_BYTES: usize = 30;
 pub struct OracleSourceConfig {
     /// Easy Connect string, for example `dbhost:1521/ORCLCDB`. The outbound server lives in the root of a CDB.
     pub connect_string: String,
-    pub username: String,
-    pub password: SecretString,
+    /// Required unless `external_auth` is true.
+    pub username: Option<String>,
+    /// Required unless `external_auth` is true.
+    pub password: Option<SecretString>,
+    /// Log in with the identity that the client takes from its wallet or TLS certificate, as set up in `sqlnet.ora`
+    /// and the connect string. `username` and `password` must then be absent. It is explicit, so that a forgotten
+    /// password cannot turn into an external login.
+    pub external_auth: Option<bool>,
     pub outbound_server: String,
     pub oci_library_path: Option<String>,
     /// `OWNER.TABLE` names to forward. Empty or absent forwards everything the outbound server captures.
@@ -64,16 +70,39 @@ pub struct Settings {
 }
 
 impl OracleSourceConfig {
+    pub fn uses_external_auth(&self) -> bool {
+        self.external_auth.unwrap_or(false)
+    }
+
+    fn validate_credentials(&self) -> Result<(), Error> {
+        let username = self.username.as_deref().unwrap_or_default();
+        let password = self
+            .password
+            .as_ref()
+            .map_or("", |password| password.expose_secret());
+        if self.uses_external_auth() {
+            if !username.trim().is_empty() || !password.is_empty() {
+                return Err(invalid(
+                    "external_auth = true needs username and password to be absent, the client takes the identity \
+                     from the wallet",
+                ));
+            }
+            return Ok(());
+        }
+        if username.trim().is_empty() {
+            return Err(invalid("username must not be empty"));
+        }
+        if password.is_empty() {
+            return Err(invalid("password must not be empty"));
+        }
+        Ok(())
+    }
+
     pub fn settings(&self) -> Result<Settings, Error> {
         if self.connect_string.trim().is_empty() {
             return Err(invalid("connect_string must not be empty"));
         }
-        if self.username.trim().is_empty() {
-            return Err(invalid("username must not be empty"));
-        }
-        if self.password.expose_secret().is_empty() {
-            return Err(invalid("password must not be empty"));
-        }
+        self.validate_credentials()?;
         let server_bytes = self.outbound_server.len();
         if server_bytes == 0 || server_bytes > MAX_SERVER_NAME_BYTES {
             return Err(invalid(&format!(
@@ -156,8 +185,9 @@ mod tests {
     fn config() -> OracleSourceConfig {
         OracleSourceConfig {
             connect_string: "localhost:1521/ORCLCDB".to_owned(),
-            username: "c##xstrmadmin".to_owned(),
-            password: SecretString::from("secret".to_owned()),
+            username: Some("c##xstrmadmin".to_owned()),
+            password: Some(SecretString::from("secret".to_owned())),
+            external_auth: None,
             outbound_server: "IGGY_XOUT".to_owned(),
             oci_library_path: None,
             tables: None,
@@ -222,13 +252,68 @@ mod tests {
     }
 
     #[test]
+    fn given_external_auth_without_credentials_when_building_settings_should_succeed() {
+        let mut config = config();
+        config.external_auth = Some(true);
+        config.username = None;
+        config.password = None;
+        config.settings().expect("valid external login");
+        assert!(config.uses_external_auth());
+    }
+
+    #[test]
+    fn given_external_auth_with_a_credential_when_building_settings_should_name_the_field() {
+        let mut with_both = config();
+        with_both.external_auth = Some(true);
+        let mut with_username = config();
+        with_username.external_auth = Some(true);
+        with_username.password = None;
+        let mut with_password = config();
+        with_password.external_auth = Some(true);
+        with_password.username = None;
+        for config in [with_both, with_username, with_password] {
+            let error = config.settings().expect_err("must be rejected").to_string();
+            assert!(
+                error.contains("external_auth = true needs username and password to be absent"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_old_config_without_external_auth_when_deserializing_should_use_a_password_login() {
+        let config: OracleSourceConfig = serde_json::from_value(serde_json::json!({
+            "connect_string": "localhost:1521/ORCLCDB",
+            "username": "c##xstrmadmin",
+            "password": "secret",
+            "outbound_server": "IGGY_XOUT",
+        }))
+        .expect("an existing configuration still loads");
+        config.settings().expect("valid");
+        assert!(!config.uses_external_auth());
+    }
+
+    #[test]
+    fn given_a_wallet_config_without_credential_keys_when_deserializing_should_load() {
+        let config: OracleSourceConfig = serde_json::from_value(serde_json::json!({
+            "connect_string": "tcps://dbhost:1522/ORCLCDB?wallet_location=\"/opt/wallet\"",
+            "external_auth": true,
+            "outbound_server": "IGGY_XOUT",
+        }))
+        .expect("keys absent");
+        config.settings().expect("valid");
+    }
+
+    #[test]
     fn given_invalid_values_when_building_settings_should_name_the_field() {
-        let cases: [(&str, Mutation); 10] = [
+        let cases: [(&str, Mutation); 12] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
-            ("username", |c| c.username.clear()),
+            ("username", |c| c.username = Some(String::new())),
+            ("username", |c| c.username = None),
             ("password", |c| {
-                c.password = SecretString::from(String::new())
+                c.password = Some(SecretString::from(String::new()))
             }),
+            ("password", |c| c.password = None),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
             ("outbound_server", |c| c.outbound_server.clear()),
             ("max_batch_events", |c| c.max_batch_events = Some(0)),

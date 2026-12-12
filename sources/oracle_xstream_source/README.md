@@ -32,7 +32,9 @@ Before you use the connector for an application, test it against your own licens
 ## Configuration
 
 - `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
-- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
+- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
+- `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent. It is a separate field so that a forgotten password cannot become an external login.
+- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process. This login has not been tested against a database: tests cover only the validation and the credential type that is passed to OCI.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.

@@ -63,8 +63,9 @@ tables = ["APP.ORDERS"]
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `connect_string` | string | **required** | Easy Connect string of the CDB root service |
-| `username` | string | **required** | User that ran `CREATE_OUTBOUND` |
-| `password` | string | **required** | Secret. Not logged |
+| `username` | string | **required** unless `external_auth` | User that ran `CREATE_OUTBOUND` |
+| `password` | string | **required** unless `external_auth` | Secret. Not logged |
+| `external_auth` | bool | `false` | Log in with the wallet identity of the Oracle client. `username` and `password` must be absent. Not tested against a database yet |
 | `outbound_server` | string | **required** | Outbound server name, at most 30 bytes |
 | `oci_library_path` | string | platform default | Path of `libclntsh` |
 | `tables` | list | all captured tables | `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart |

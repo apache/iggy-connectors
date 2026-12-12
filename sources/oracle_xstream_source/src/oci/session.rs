@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use secrecy::ExposeSecret;
 
 use super::checks;
-use super::connection::{Connection, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS, succeeded};
+use super::connection::{
+    Connection, Credentials, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS, succeeded,
+};
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
     DateTimeParts, SQLT_TIMESTAMP_LTZ, SQLT_TIMESTAMP_TZ, decode_date, decode_scalar,
@@ -146,12 +148,18 @@ impl Session {
         expected_database: Option<&str>,
         check: bool,
     ) -> Result<Self, StreamError> {
-        let connection = Connection::login(
-            client,
-            &config.connect_string,
-            &config.username,
-            config.password.expose_secret(),
-        )?;
+        let credentials = if config.uses_external_auth() {
+            Credentials::External
+        } else {
+            Credentials::Password {
+                username: config.username.as_deref().unwrap_or_default(),
+                password: config
+                    .password
+                    .as_ref()
+                    .map_or("", |password| password.expose_secret()),
+            }
+        };
+        let connection = Connection::login(client, &config.connect_string, &credentials)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
         if check {
             let server_database = checks::outbound_server(&connection, &config.outbound_server)?;

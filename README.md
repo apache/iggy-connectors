@@ -17,7 +17,7 @@ This repository holds the runtime, the plugin SDK, the sinks and the sources. Th
 - **Observability**: Prometheus metrics with per-stage latency histograms, and an opt-in per-batch timing log.
 - **Logging**: text or JSON logs, selected in the `[logging]` configuration.
 
-The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker.com/r/apache/iggy-connect). Run `docker pull apache/iggy-connect` to fetch it. The image comes in two flavors, described in [Docker image](#docker-image).
+The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker.com/r/apache/iggy-connect). See [Docker image](#docker-image) to choose a tag with or without bundled plugins.
 
 ## Quick start
 
@@ -113,24 +113,18 @@ Only `iggy_connector_sdk` goes to crates.io. The runtime ships only as the Docke
 
 ## Docker image
 
-The image is published to Docker Hub as [`apache/iggy-connect`](https://hub.docker.com/r/apache/iggy-connect) in two flavors:
+The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) image contains only the runtime. **0.7.0 is the first stable release planned to bundle plugins.** Until that release, `latest` still points to a runtime-only image.
 
-| Tag                         | Contents                                              |
-| --------------------------- | ----------------------------------------------------- |
-| `x.y.z`, `latest`           | Runtime plus every bundled connector plugin (default) |
-| `x.y.z-slim`, `latest-slim` | Runtime binary only                                   |
+| Contents                      | Rolling tag | Stable tags from 0.7.0 (planned) |
+| ----------------------------- | ----------- | -------------------------------- |
+| Runtime and all plugins       | `edge`      | `x.y.z`, `latest`                |
+| Runtime only                  | `edge-slim` | `x.y.z-slim`, `latest-slim`      |
 
-> [!NOTE]
-> Up to and including the last release before flavors, `latest` and `x.y.z` were the runtime-only image. From the first release that ships flavors, they are the full image, and the runtime-only image is `latest-slim` or `x.y.z-slim`.
->
-> Both flavors are built only by a manual release. The `edge` tag is no longer refreshed on merge.
+Merges to `master` that change image inputs refresh `edge` and `edge-slim`. If you supply your own plugins, switch from `latest` to `latest-slim` when 0.7.0 ships.
 
-The default image places every connector plugin in `/usr/local/lib`, which is on the runtime plugin search path. A connector configuration loads a bundled plugin by its library file name, with no directory and no extension:
+The default image places every plugin in `/usr/local/lib`. In a connector configuration, use the library name without a directory or extension. For example, set the following field in the [Stdout sink configuration](runtime/example_config/connectors/stdout_sink.toml).
 
 ```toml
-type = "sink"
-key = "stdout"
-name = "Stdout sink"
 path = "libiggy_connector_stdout_sink"
 ```
 
@@ -140,7 +134,7 @@ Run the image with a configuration mounted in. `config.toml` must set `[connecto
 docker run --rm \
   -v "$PWD/my_config:/config" \
   -e IGGY_CONNECTORS_CONFIG_PATH=/config/config.toml \
-  apache/iggy-connect
+  apache/iggy-connect:edge
 ```
 
 Use a `-slim` tag when you supply your own plugins. Mount the plugin `.so` files into a search path directory such as `/usr/local/lib`.

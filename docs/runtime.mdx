@@ -14,7 +14,16 @@ By default, runtime will look for the configuration file, to decide which connec
 
 Set the broker credentials and connector configuration directory before starting the runtime. The embedded default has an empty connector directory and cannot start unchanged. For a complete setup, follow the [quick start](/docs/connectors/introduction#quick-start).
 
-The [Docker image](https://hub.docker.com/r/apache/iggy-connect) for this release is `apache/iggy-connect:0.6.0`.
+## Docker images
+
+The [`apache/iggy-connect:0.6.0` image](https://hub.docker.com/r/apache/iggy-connect) contains only the runtime. The first stable release planned to bundle plugins is **0.7.0**. Until then, `latest` is runtime-only.
+
+- `edge` bundles all sink and source plugins. From 0.7.0, the plan is for `latest` and version tags such as `0.7.0` to do the same.
+- `edge-slim` contains only the runtime. If you mount your own plugins, use `latest-slim` or a versioned tag such as `0.7.0-slim` once available.
+
+Both rolling tags refresh when a merge to `master` changes the image inputs. The default image stores plugins in `/usr/local/lib`. For example, set `path = "libiggy_connector_stdout_sink"` in the Stdout sink configuration. The runtime finds the library and adds the `.so` extension.
+
+Some plugins require additional software. For example, the [Oracle XStream source](/docs/connectors/sources/oracle_xstream) still needs an Oracle client supplied by the operator.
 
 ## How configuration is resolved
 

@@ -23,6 +23,8 @@ use tracing::warn;
 use super::statement::{Select, Statement};
 use crate::stream::{SCHEMA_WILDCARD_SUFFIX, SetupError, StreamError};
 
+/// Bounds the log line of a schema with many undecoded columns.
+const MAX_LISTED_COLUMNS: usize = 20;
 const OUTBOUND_SERVER_COLUMNS: usize = 4;
 const SUPPORT_MODE_COLUMNS: usize = 3;
 const TABLE_COLUMNS_COLUMNS: usize = 4;
@@ -109,6 +111,7 @@ pub(super) fn tables(
     entries: &[String],
     source_database: &str,
 ) -> Result<(), StreamError> {
+    let mut undecoded = Vec::new();
     for entry in entries.iter().map(|entry| entry.to_uppercase()) {
         let Some((owner, table)) = split_entry(&entry) else {
             continue;
@@ -128,7 +131,10 @@ pub(super) fn tables(
             .query(TABLE_COLUMNS, &binds, TABLE_COLUMNS_COLUMNS)
             .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?;
         let columns = read_rows(&mut columns, COLUMNS_VIEW)?;
-        judge_columns(&columns).map_err(StreamError::Setup)?;
+        undecoded.extend(undecoded_columns(&columns));
+    }
+    if !undecoded.is_empty() {
+        warn!("{}", undecoded_warning(&undecoded));
     }
     Ok(())
 }
@@ -167,19 +173,40 @@ fn judge_support(rows: &[Vec<Option<String>>]) -> Result<(), SetupError> {
     Ok(())
 }
 
-fn judge_columns(rows: &[Vec<Option<String>>]) -> Result<(), SetupError> {
-    for row in rows {
-        if let [Some(owner), Some(table), Some(column), Some(data_type)] = row.as_slice()
-            && !is_decoded(data_type)
-        {
-            return Err(SetupError::UnsupportedColumn {
-                table: format!("{owner}.{table}"),
-                column: column.clone(),
-                data_type: data_type.clone(),
-            });
-        }
-    }
-    Ok(())
+fn undecoded_columns(rows: &[Vec<Option<String>>]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| match row.as_slice() {
+            [Some(owner), Some(table), Some(column), Some(data_type)] if !is_decoded(data_type) => {
+                Some(format!("{owner}.{table}.{column} ({data_type})"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A column that the connector cannot decode does not stop `open`: the column check reads every table of an entry,
+/// and the outbound server may capture only some of them. A captured row that carries such a column stops the
+/// connector at that row with an error that names the column, so no change is lost.
+fn undecoded_warning(columns: &[String]) -> String {
+    let listed = columns
+        .iter()
+        .take(MAX_LISTED_COLUMNS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = columns.len().saturating_sub(MAX_LISTED_COLUMNS);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "UNSUPPORTED COLUMN TYPES: {} column(s) of the configured tables cannot be decoded and are NOT RETRIEVED: \
+         {listed}{more}. The connector starts anyway, because the outbound server may not capture these tables. If a \
+         captured row of one of them arrives, the connector delivers the commits before it and then stops with an \
+         error that names the column. To avoid that, remove the table from `tables` or drop the column.",
+        columns.len()
+    )
 }
 
 fn is_decoded(data_type: &str) -> bool {
@@ -260,11 +287,11 @@ mod tests {
         .iter()
         .map(|data_type| texts(&["APP", "T", "C", data_type]))
         .collect();
-        assert_eq!(judge_columns(&rows), Ok(()));
+        assert!(undecoded_columns(&rows).is_empty());
     }
 
     #[test]
-    fn given_undecoded_type_when_judging_columns_should_name_table_column_and_type() {
+    fn given_undecoded_type_when_listing_columns_should_name_table_column_and_type() {
         for data_type in [
             "CLOB",
             "BLOB",
@@ -278,15 +305,26 @@ mod tests {
         ] {
             let rows = [texts(&["APP", "T", "C", data_type])];
             assert_eq!(
-                judge_columns(&rows),
-                Err(SetupError::UnsupportedColumn {
-                    table: "APP.T".to_owned(),
-                    column: "C".to_owned(),
-                    data_type: data_type.to_owned(),
-                }),
+                undecoded_columns(&rows),
+                vec![format!("APP.T.C ({data_type})")],
                 "{data_type}"
             );
         }
+    }
+
+    #[test]
+    fn given_many_undecoded_columns_when_warning_should_list_a_bounded_number() {
+        let columns: Vec<String> = (0..MAX_LISTED_COLUMNS + 5)
+            .map(|index| format!("APP.T.C{index} (BLOB)"))
+            .collect();
+        let warning = undecoded_warning(&columns);
+        assert!(warning.contains("NOT RETRIEVED"), "{warning}");
+        assert!(warning.contains("APP.T.C0 (BLOB)"), "{warning}");
+        assert!(
+            !warning.contains(&format!("APP.T.C{MAX_LISTED_COLUMNS} ")),
+            "{warning}"
+        );
+        assert!(warning.contains("and 5 more"), "{warning}");
     }
 
     #[test]

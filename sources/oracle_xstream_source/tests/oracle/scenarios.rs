@@ -442,12 +442,14 @@ async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_
     );
 }
 
-/// A configured table with a column that the connector cannot decode is a setup error: `open` must name the table,
-/// the column and the type, and must not retry.
+/// A configured table with a column that the connector cannot decode does not stop `open`, because the outbound server
+/// may not capture that table. A row that carries the column stops the poll with the column named, which
+/// `given_unsupported_type_when_polling...` and the test of the unsupported CLOB cover. The log warning itself is
+/// checked by a unit test of its text.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_configured_table_with_unsupported_column_when_opening_should_name_the_column() {
+async fn given_configured_table_with_unsupported_column_when_opening_should_still_open() {
     let Some(env) = OracleEnv::require() else {
         return;
     };
@@ -458,25 +460,14 @@ async fn given_configured_table_with_unsupported_column_when_opening_should_name
             ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
         ],
     );
-    let clob_table = fixture.table("WITH_CLOB");
-    let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &clob_table]));
-
-    let started = Instant::now();
-    let error = OracleSource::new(1, config, None)
-        .open()
-        .await
-        .expect_err("open must fail");
-
-    assert!(
-        matches!(&error, Error::InitError(message)
-            if message.contains(&format!("column {UNSUPPORTED_COLUMN} of {clob_table} has type CLOB"))),
-        "unexpected error: {error}"
+    let config = fixture.config(
+        None,
+        Some(&[&fixture.table("PLAIN"), &fixture.table("WITH_CLOB")]),
     );
-    assert!(
-        started.elapsed() < SETUP_REFUSAL_LIMIT,
-        "the refusal was retried: {:?}",
-        started.elapsed()
-    );
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    source.close().await.expect("close");
 }
 
 /// Configured tables of decodable types, listed by name and by schema wildcard, must open.

@@ -171,15 +171,6 @@ pub enum SetupError {
     )]
     UnsupportedTable { table: String },
     #[error(
-        "column {column} of {table} has type {data_type}, which the connector cannot decode. Remove the table \
-         from `tables` or drop the column from the captured table"
-    )]
-    UnsupportedColumn {
-        table: String,
-        column: String,
-        data_type: String,
-    },
-    #[error(
         "the Oracle client {library} has no data library (libociei.so) next to it and ORACLE_HOME is not set, so \
          the client cannot create its environment and would crash the process. Use an Instant Client Basic package, \
          or set ORACLE_HOME to a home that holds nls/data and oracore/zoneinfo"
@@ -259,7 +250,10 @@ pub struct Drained {
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum Unsupported {
-    #[error("unsupported column type in {table}.{column}")]
+    #[error(
+        "unsupported column type in {table}.{column}: the column cannot be retrieved. Remove the table from `tables` \
+         or drop the column from the captured table"
+    )]
     Column { table: String, column: String },
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },

@@ -93,7 +93,10 @@ One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `A
 At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
 
 - The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
-- Every `tables` entry is checked in the PDB that the outbound server captures: a table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE`, or with a column type that is not listed under [Limits](#limits), is refused. An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under Limits.
+- Every `tables` entry is checked in the PDB that the outbound server captures. A table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE` is refused.
+- A column of a type that is not listed under [Limits](#limits) does not stop `open`. A warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
+- The column check reads every table that an entry matches, and the outbound server may capture only some of them, so the warning can name a column of a table whose rows never arrive. List tables by name in `tables`, or drop the column, to avoid the warning.
+- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits).
 - The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. On 19.3 the setup above leaves the administrator with `SELECT_CATALOG_ROLE`, which covers them. Without the grant, `open` fails with the name of the view.
 - With no `tables`, only the outbound server is checked.
 

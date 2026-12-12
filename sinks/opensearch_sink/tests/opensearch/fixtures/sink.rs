@@ -17,7 +17,7 @@
 
 use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2, OpenSearchContainer,
-    OpenSearchOps, create_http_client,
+    OpenSearchOps, create_http_client, fixture_index_name,
 };
 use super::{POLL_ATTEMPTS, POLL_INTERVAL};
 use async_trait::async_trait;
@@ -27,7 +27,6 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use tokio::time::sleep;
 use tracing::info;
-use uuid::Uuid;
 
 const ENV_SINK_URL: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_URL";
 const ENV_SINK_INDEX: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_INDEX";
@@ -61,7 +60,6 @@ const ENV_SINK_DELIVERY_RETRY_INITIAL_BACKOFF: &str =
 const ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_DELIVERY_RETRY_MAX_BACKOFF";
 
-const SINK_INDEX_PREFIX: &str = "iggy_messages";
 const FIRST_BACKING_INDEX_SUFFIX: &str = "-000001";
 
 pub struct OpenSearchSinkFixture {
@@ -190,7 +188,7 @@ impl TestFixture for OpenSearchSinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
         let container = OpenSearchContainer::start().await?;
         let http_client = create_http_client();
-        let index = format!("{SINK_INDEX_PREFIX}_{}", Uuid::new_v4().simple());
+        let index = fixture_index_name("messages");
 
         Ok(Self {
             container,

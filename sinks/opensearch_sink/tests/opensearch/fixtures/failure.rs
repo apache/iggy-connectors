@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::container::{OpenSearchContainer, OpenSearchOps, create_http_client};
+use super::container::{
+    OpenSearchContainer, OpenSearchOps, create_http_client, fixture_index_name,
+};
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use std::collections::HashMap;
-use uuid::Uuid;
 
 const PLUGIN_PATH: &str = "libiggy_connector_opensearch_sink";
 
@@ -92,9 +93,9 @@ impl TestFixture for OpenSearchFailureFixture {
         Ok(Self {
             container,
             http_client,
-            missing_index: format!("iggy_missing_{}", Uuid::new_v4().simple()),
-            mapping_conflict_index: format!("iggy_conflict_{}", Uuid::new_v4().simple()),
-            healthy_index: format!("iggy_healthy_{}", Uuid::new_v4().simple()),
+            missing_index: fixture_index_name("missing"),
+            mapping_conflict_index: fixture_index_name("conflict"),
+            healthy_index: fixture_index_name("healthy"),
         })
     }
 

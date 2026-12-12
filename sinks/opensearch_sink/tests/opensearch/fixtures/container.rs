@@ -29,6 +29,7 @@ use testcontainers_modules::testcontainers::{
 };
 use tokio::time::sleep;
 use tracing::{info, warn};
+use uuid::{Uuid, fmt::Simple};
 
 const OPENSEARCH_IMAGE: &str = "opensearchproject/opensearch";
 // Pinned rather than a floating major tag: verified against this exact tag
@@ -50,12 +51,30 @@ const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch-sink";
 // the sweep cannot race it. Under plain `cargo test`, or with a test paused
 // in a debugger past this age, another run can delete a live index.
 const STALE_INDEX_MAX_AGE: Duration = Duration::from_secs(30 * 60);
-// Every index the fixtures create starts with this, so the sweep never touches others.
-const STALE_INDEX_PATTERN: &str = "iggy_*";
+// Every index a fixture creates starts with this, and nothing else should.
+const FIXTURE_INDEX_NAMESPACE: &str = "iggy_test_";
+// Narrows the listing. `is_fixture_index` decides what is deleted.
+const STALE_INDEX_PATTERN: &str = "iggy_test_*";
+// OpenSearch pads the rollover number of a backing index to six digits, and a
+// number past 999999 grows longer.
+const ROLLOVER_SUFFIX_MIN_DIGITS: usize = 6;
 
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
 pub const DEFAULT_TEST_TOPIC: &str = "test_topic";
 pub const DEFAULT_TEST_TOPIC_2: &str = "test_topic_2";
+
+/// An alias's backing index adds `-` and a rollover number to this name.
+pub fn fixture_index_name(kind: &str) -> String {
+    let name = format!(
+        "{FIXTURE_INDEX_NAMESPACE}{kind}_{}",
+        Uuid::new_v4().simple()
+    );
+    debug_assert!(
+        is_fixture_index(&name),
+        "kind '{kind}' gives an index name the stale index sweep would never delete"
+    );
+    name
+}
 
 #[derive(Debug, Deserialize)]
 pub struct OpenSearchCountResponse {
@@ -218,6 +237,7 @@ impl OpenSearchContainer {
         let max_age_ms = STALE_INDEX_MAX_AGE.as_millis();
         let stale: Vec<String> = entries
             .into_iter()
+            .filter(|entry| is_fixture_index(&entry.index))
             .filter_map(|entry| {
                 let created_ms = entry.creation_date.as_deref()?.parse::<u128>().ok()?;
                 (now_ms.saturating_sub(created_ms) > max_age_ms).then_some(entry.index)
@@ -413,6 +433,80 @@ pub trait OpenSearchOps: Sync {
                 });
             }
             Ok(rollover.new_index)
+        }
+    }
+}
+
+/// Whether `name` has the shape of [`fixture_index_name`], so that the sweep
+/// never deletes an index someone made by hand in the shared container.
+fn is_fixture_index(name: &str) -> bool {
+    let base = match name.rsplit_once('-') {
+        Some((base, number))
+            if number.len() >= ROLLOVER_SUFFIX_MIN_DIGITS
+                && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
+    };
+    let Some((kind, uuid)) = base
+        .strip_prefix(FIXTURE_INDEX_NAMESPACE)
+        .and_then(|rest| rest.rsplit_once('_'))
+    else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        && uuid.len() == Simple::LENGTH
+        && uuid
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fixture_index_name, is_fixture_index};
+
+    const SAMPLE_UUID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn given_fixture_index_names_should_match() {
+        for kind in ["messages", "missing", "conflict", "healthy"] {
+            let name = fixture_index_name(kind);
+            assert!(is_fixture_index(&name), "{name}");
+        }
+        for name in [
+            format!("iggy_test_messages_{SAMPLE_UUID}"),
+            format!("iggy_test_messages_{SAMPLE_UUID}-000000"),
+            format!("iggy_test_messages_{SAMPLE_UUID}-000001"),
+            format!("iggy_test_messages_{SAMPLE_UUID}-1000000"),
+            format!("iggy_test_mapping_conflict_{SAMPLE_UUID}"),
+        ] {
+            assert!(is_fixture_index(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn given_other_names_should_not_match() {
+        for name in [
+            "iggy_messages".to_string(),
+            format!("iggy_messages_{SAMPLE_UUID}"),
+            "iggy_test_messages".to_string(),
+            "iggy_test_messages_backup".to_string(),
+            format!("iggy_test_{SAMPLE_UUID}"),
+            format!("iggy_test__{SAMPLE_UUID}"),
+            format!("iggy_test_messages_{SAMPLE_UUID}x"),
+            format!("iggy_test_messages_{}", &SAMPLE_UUID[..31]),
+            format!("iggy_test_messages_{}", SAMPLE_UUID.to_uppercase()),
+            "iggy_test_messages_01234567-89ab-cdef-0123-456789abcdef".to_string(),
+            format!("iggy_test_messages_{SAMPLE_UUID}-1"),
+            format!("iggy_test_messages_{SAMPLE_UUID}-restored"),
+            format!("iggy_test_messages_{SAMPLE_UUID}-000001-000002"),
+            format!("restored-iggy_test_messages_{SAMPLE_UUID}"),
+        ] {
+            assert!(!is_fixture_index(&name), "{name}");
         }
     }
 }

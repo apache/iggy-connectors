@@ -84,7 +84,7 @@ const FIRST_RECONNECT_WAIT: &str = "so the connector connects again in 1s";
 const PRODUCED: &str = " produced ";
 const PRODUCED_END: &str = " messages from table";
 const OTHER_TABLE: &str = "the saved state was read from table";
-const EARLIEST_OFFSET: i64 = -2;
+const REPLACED_CLIENTS_WAITING: &str = "since 3 clients it replaced still wait on Apache Fluss";
 
 #[derive(Debug, Deserialize)]
 struct FlussRecord {
@@ -1198,6 +1198,106 @@ async fn given_table_replaced_while_connections_are_silent_should_stop_connectin
     );
 }
 
+/// fluss-rs 1.0 ignores the error a scanner gets for a table that is gone, so its polls come
+/// back empty and only the check of which table goes by the name shows the change.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_table_created_again_while_reading_should_refuse_it(
+    harness: &TestHarness,
+    fixture: FlussSourceSilentConnectionFixture,
+) {
+    let payloads = numbered_payloads("before-recreate", TEST_ROW_COUNT);
+    fixture
+        .append_rows(&payloads)
+        .await
+        .expect("Failed to append rows");
+    let client = harness.root_client().await.unwrap();
+    let received = poll_records(&client, payloads.len(), POLL_ATTEMPTS).await;
+    assert_rows_delivered(&received, &payloads, 0);
+    wait_for_saved_offset(&state_path(harness), 0, TEST_ROW_COUNT as i64).await;
+
+    fixture
+        .recreate_table()
+        .await
+        .expect("Failed to recreate the table");
+
+    wait_for_runtime_log(harness, OTHER_TABLE, OUTAGE_TIMEOUT).await;
+}
+
+/// fluss-rs 1.0 lets the requests of a replaced client wait on a silent connection for good, so
+/// every reconnect would leave its sockets behind. Once three replaced clients still wait, the
+/// source keeps the client it has.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_connections_that_keep_going_silent_should_stop_connecting_at_three_replaced_clients(
+    harness: &TestHarness,
+    fixture: FlussSourceSilentConnectionFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let mut delivered = 0;
+    for round in 0..4 {
+        let payloads = numbered_payloads(&format!("round-{round}"), TEST_ROW_COUNT);
+        fixture
+            .append_rows(&payloads)
+            .await
+            .expect("Failed to append rows");
+        let received = drain_records_and_settle(&client, payloads.len(), RECOVERY_TIMEOUT).await;
+        assert_each_row_once(&received, &payloads);
+        delivered += TEST_ROW_COUNT as i64;
+        wait_for_saved_offset(&state_path(harness), 0, delivered).await;
+        assert!(
+            !runtime_log(harness).contains(REPLACED_CLIENTS_WAITING),
+            "Round {round} should still connect again"
+        );
+        fixture.silence_source_connections();
+    }
+
+    fixture
+        .append_rows(&numbered_payloads("after-the-cap", TEST_ROW_COUNT))
+        .await
+        .expect("Failed to append rows");
+    wait_for_runtime_log(harness, REPLACED_CLIENTS_WAITING, OUTAGE_TIMEOUT).await;
+}
+
+/// A replaced client lets go once its connections close, so the cap holds back only clients
+/// that still wait and the source goes on connecting again after a silence ends.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_silent_connections_that_close_should_release_the_replaced_clients(
+    harness: &TestHarness,
+    fixture: FlussSourceSilentConnectionFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let mut delivered = 0;
+    for round in 0..5 {
+        if round == 4 {
+            fixture.cut_silenced_source_connections();
+        }
+        if round > 0 {
+            fixture.silence_source_connections();
+        }
+        let payloads = numbered_payloads(&format!("round-{round}"), TEST_ROW_COUNT);
+        fixture
+            .append_rows(&payloads)
+            .await
+            .expect("Failed to append rows");
+        let received = drain_records_and_settle(&client, payloads.len(), RECOVERY_TIMEOUT).await;
+        assert_each_row_once(&received, &payloads);
+        delivered += TEST_ROW_COUNT as i64;
+        wait_for_saved_offset(&state_path(harness), 0, delivered).await;
+    }
+    assert!(
+        !runtime_log(harness).contains(REPLACED_CLIENTS_WAITING),
+        "The clients replaced before the connections closed should not count"
+    );
+}
+
 /// The README says a column added after startup stays out of the output until the connector
 /// restarts.
 #[iggy_harness(
@@ -1270,7 +1370,9 @@ async fn given_empty_table_should_save_its_start_and_stay_idle_until_rows_arrive
     fixture: FlussSourceQuickPollFixture,
 ) {
     let state_path = state_path(harness);
-    let saved = wait_for_saved_offset(&state_path, 0, EARLIEST_OFFSET).await;
+    // `earliest` is saved as the offset the empty bucket starts at, not as the client's
+    // placeholder.
+    let saved = wait_for_saved_offset(&state_path, 0, 0).await;
     assert_eq!(saved.messages_produced, 0);
     assert!(
         saved.table.is_some(),
@@ -1418,7 +1520,7 @@ async fn given_runtime_killed_while_rows_arrive_when_it_restarts_should_lose_no_
         .expect("Failed to kill connectors runtime");
     let saved_at_kill = saved_state(&state_path(harness))
         .and_then(|state| state.bucket_offsets.get(&0).copied())
-        .unwrap_or(EARLIEST_OFFSET);
+        .unwrap_or(0);
     assert!(
         saved_at_kill < payloads.len() as i64,
         "The runtime should be killed before it read the whole table"

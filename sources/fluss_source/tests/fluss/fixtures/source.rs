@@ -1159,6 +1159,13 @@ impl FlussSourceSilentConnectionFixture {
         }
     }
 
+    /// Closes the connections silenced so far.
+    pub fn cut_silenced_source_connections(&self) {
+        if let Some(relay) = self.inner.container.relay() {
+            relay.cut_silenced_connections();
+        }
+    }
+
     /// How many connections the source made so far.
     pub fn source_connections(&self) -> u64 {
         self.inner

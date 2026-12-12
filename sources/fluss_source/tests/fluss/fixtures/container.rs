@@ -27,6 +27,7 @@ use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, Image
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener as RelayListener, TcpStream};
+use tokio::sync::watch;
 
 const FLUSS_IMAGE: &str = "apache/fluss";
 const FLUSS_VERSION: &str = "1.0.0";
@@ -359,10 +360,22 @@ impl RelayedListeners {
 /// Passes TCP connections on to the cluster until it is told to silence them. A silenced
 /// connection stays open on both sides and carries nothing any more, which is how a server
 /// looks that died without closing its sockets. Connections made afterwards pass again.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Relay {
     connections: Arc<AtomicU64>,
     silenced_through: Arc<AtomicU64>,
+    /// The silenced connections up to this one are closed.
+    cut_through: Arc<watch::Sender<u64>>,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            connections: Arc::default(),
+            silenced_through: Arc::default(),
+            cut_through: Arc::new(watch::Sender::new(0)),
+        }
+    }
 }
 
 impl Relay {
@@ -370,6 +383,13 @@ impl Relay {
     pub(super) fn silence_connections(&self) {
         self.silenced_through
             .store(self.connections.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Closes every silenced connection, as the sockets of a dead server are once its host
+    /// resets them.
+    pub(super) fn cut_silenced_connections(&self) {
+        self.cut_through
+            .send_replace(self.silenced_through.load(Ordering::SeqCst));
     }
 
     /// How many connections the relay took since it started.
@@ -397,15 +417,23 @@ impl Relay {
     }
 
     /// Copies one direction of a connection. Once the connection is silenced it keeps reading
-    /// and drops what it reads, and never returns, so neither socket is closed.
+    /// and drops what it reads, and returns only when it is cut, so neither socket is closed
+    /// until then.
     async fn pass(self, connection: u64, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
         let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
+        let mut cut = self.cut_through.subscribe();
         loop {
-            let read = from.read(&mut buffer).await;
+            let read = tokio::select! {
+                read = from.read(&mut buffer) => read,
+                _ = cut.wait_for(|cut_through| connection <= *cut_through) => return,
+            };
             let silenced = connection <= self.silenced_through.load(Ordering::SeqCst);
             match read {
                 Ok(count) if count > 0 && silenced => {}
-                _ if silenced => std::future::pending::<()>().await,
+                _ if silenced => {
+                    let _ = cut.wait_for(|cut_through| connection <= *cut_through).await;
+                    return;
+                }
                 Ok(count) if count > 0 => {
                     if to.write_all(&buffer[..count]).await.is_err() {
                         return;

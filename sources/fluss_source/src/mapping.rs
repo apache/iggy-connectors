@@ -78,28 +78,33 @@ impl<R: InternalRow> Serialize for JsonRow<'_, R> {
     }
 }
 
-/// Rejects column types with no JSON representation before the first poll, so a table with
-/// an unsupported column fails at startup instead of once per batch.
+/// fluss-rs 1.0 reads a `TIME` value as milliseconds of the day. Rows written through the row
+/// API hold nothing finer, but an appended Arrow batch can, and those digits would be dropped.
+const MAX_TIME_PRECISION: u32 = 3;
+
+/// Rejects column types with no JSON representation, or one the client cannot read in full,
+/// before the first poll, so a table with such a column fails at startup instead of once per
+/// batch.
 pub(crate) fn ensure_supported_types<'a>(
     fields: impl IntoIterator<Item = &'a DataField>,
 ) -> Result<(), Error> {
     for field in fields {
-        if !is_supported(field.data_type()) {
-            return Err(Error::SchemaMismatch(format!(
-                "column '{}' has type {}, which the Apache Fluss source cannot map to JSON",
-                field.name(),
-                field.data_type()
-            )));
-        }
+        let reason = match field.data_type() {
+            DataType::Array(_) | DataType::Map(_) | DataType::Row(_) => {
+                "which the Apache Fluss source cannot map to JSON"
+            }
+            DataType::Time(time) if time.precision() > MAX_TIME_PRECISION => {
+                "whose digits below a millisecond the Apache Fluss source cannot read yet"
+            }
+            _ => continue,
+        };
+        return Err(Error::SchemaMismatch(format!(
+            "column '{}' has type {}, {reason}",
+            field.name(),
+            field.data_type()
+        )));
     }
     Ok(())
-}
-
-fn is_supported(data_type: &DataType) -> bool {
-    !matches!(
-        data_type,
-        DataType::Array(_) | DataType::Map(_) | DataType::Row(_)
-    )
 }
 
 struct JsonField<'a, R: InternalRow> {
@@ -446,6 +451,34 @@ mod tests {
         ];
 
         assert!(ensure_supported_types(&fields).is_ok());
+    }
+
+    #[test]
+    fn given_time_column_up_to_millisecond_precision_when_validated_should_be_accepted() {
+        let fields = vec![
+            field("a", DataTypes::time()),
+            field("b", DataTypes::time_with_precision(MAX_TIME_PRECISION)),
+        ];
+
+        assert!(ensure_supported_types(&fields).is_ok());
+    }
+
+    #[test]
+    fn given_time_column_finer_than_a_millisecond_when_validated_should_be_rejected() {
+        for precision in [MAX_TIME_PRECISION + 1, 9] {
+            let fields = vec![
+                field("id", DataTypes::int()),
+                field("at", DataTypes::time_with_precision(precision)),
+            ];
+
+            let error = ensure_supported_types(&fields)
+                .expect_err("A time column finer than a millisecond should be rejected");
+
+            assert!(
+                matches!(&error, Error::SchemaMismatch(message) if message.contains("'at'")),
+                "{precision}: {error}"
+            );
+        }
     }
 
     #[test]

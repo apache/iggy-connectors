@@ -95,6 +95,10 @@ impl OracleEnv {
             !self.password.contains(['"', '&', '\n']),
             "{PASSWORD} must not hold a double quote, an ampersand or a line break"
         );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&self.password).is_err(),
+            "{PASSWORD} must not read as a JSON value (a number, true, false or null): the runtime test passes it through an environment variable that the runtime parses as JSON, and the configuration then rejects a number"
+        );
     }
 
     fn read() -> Result<Self, &'static str> {

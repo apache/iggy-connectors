@@ -23,7 +23,7 @@ mod stream;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -68,6 +68,8 @@ pub struct OracleSource {
     receiving: Arc<Mutex<()>>,
     fatal: Mutex<Option<Error>>,
     receive_failures: AtomicU32,
+    /// Whether `state` holds the source database, so a poll asks the stream for it only until it is bound.
+    database_bound: AtomicBool,
     close_wait: Duration,
     client: Option<Arc<Client>>,
 }
@@ -110,6 +112,9 @@ impl OracleSource {
                 );
             });
         let fresh = State::new(&config.outbound_server);
+        let database_bound = restored
+            .as_ref()
+            .is_some_and(|restored| restored.source_database.is_some());
         Self {
             id,
             state_unreadable: state_given && restored.is_none(),
@@ -122,6 +127,7 @@ impl OracleSource {
             receiving: Arc::new(Mutex::new(())),
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
+            database_bound: AtomicBool::new(database_bound),
             close_wait: CLOSE_WAIT_TIMEOUT,
             client: None,
         }
@@ -258,16 +264,8 @@ impl OracleSource {
         let Drained {
             changes,
             last_commit,
-            source_database,
             ..
         } = drained;
-        if let Some(database) = source_database {
-            self.state
-                .lock()
-                .await
-                .source_database
-                .get_or_insert(database);
-        }
         if changes.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
@@ -388,11 +386,17 @@ impl Source for OracleSource {
         };
         let filter = Arc::clone(&self.filter);
         let slot = Arc::clone(&self.session);
+        let bind_pending = !self.database_bound.load(Ordering::Relaxed);
         let (reply, result) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
             let outcome = drain_batch(session.as_mut(), limits, &filter);
+            // Read before a failed session is dropped: a receive that fails after the first record has bound the
+            // stream must not lose the database, or the next session would accept a change of another one.
+            let bound = bind_pending
+                .then(|| session.source_database().map(str::to_owned))
+                .flatten();
             // A live session is stored here, never sent through the channel: when shutdown cancels the poll, a
             // session still in the channel would be dropped on an async thread, which makes network calls. `close`
             // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped. A failed
@@ -402,13 +406,24 @@ impl Source for OracleSource {
             } else {
                 drop(session);
             }
-            let _ = reply.send(outcome);
+            let _ = reply.send((outcome, bound));
         });
-        let outcome = result.await.unwrap_or_else(|_| {
-            Err(StreamError::Protocol(
-                "the receive task ended without a result".to_owned(),
-            ))
+        let (outcome, bound) = result.await.unwrap_or_else(|_| {
+            (
+                Err(StreamError::Protocol(
+                    "the receive task ended without a result".to_owned(),
+                )),
+                None,
+            )
         });
+        if let Some(database) = bound {
+            self.state
+                .lock()
+                .await
+                .source_database
+                .get_or_insert(database);
+            self.database_bound.store(true, Ordering::Relaxed);
+        }
         match outcome {
             Ok(drained) => {
                 self.receive_failures.store(0, Ordering::Relaxed);
@@ -1016,6 +1031,11 @@ mod tests {
         let source = OracleSource::new(1, test_config(), None);
         let batch = source.poll().await.expect("an empty batch");
         assert!(batch.messages.is_empty());
+        assert!(source.fatal.lock().await.is_some());
+        assert!(
+            source.receiving.try_lock().is_ok(),
+            "a failed attach must not keep the receive lock"
+        );
         let stop = source
             .on_batch_result(SourceBatchResult::Ack)
             .await
@@ -1043,6 +1063,23 @@ mod tests {
             .await
             .expect_err("the ack stops the source");
         assert!(matches!(stop, Error::Connection(_)), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn given_receive_failing_after_a_skipped_record_when_polling_should_keep_the_bound_database()
+     {
+        let failure = StreamError::Oci {
+            operation: "OCIXStreamOutLCRReceive",
+            code: 3113,
+            message: "end-of-file on communication channel".to_owned(),
+        };
+        let (source, _) = source_with(vec![Ok(Received::Skipped), Err(failure)]).await;
+        source.poll().await.expect_err("the receive fails");
+        assert_eq!(
+            source.state.lock().await.source_database.as_deref(),
+            Some("PDB1"),
+            "the failed session took the database with it"
+        );
     }
 
     #[tokio::test]
@@ -1237,22 +1274,6 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "the teardown must end before the next attach can start"
-        );
-    }
-
-    #[tokio::test]
-    async fn given_unopened_source_when_polling_should_report_the_attach_failure_and_release_the_lock()
-     {
-        let source = OracleSource::new(1, test_config(), None);
-        let batch = source
-            .poll()
-            .await
-            .expect("an empty batch that stops the source");
-        assert!(batch.messages.is_empty());
-        assert!(source.fatal.lock().await.is_some());
-        assert!(
-            source.receiving.try_lock().is_ok(),
-            "a failed attach must not keep the receive lock"
         );
     }
 }

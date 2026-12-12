@@ -34,7 +34,8 @@ use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
 use crate::env::OracleEnv;
-use crate::fixture::{OracleFixture, STATE_CONNECTOR_NAME};
+use crate::fixture::OracleFixture;
+use crate::support::SavedState;
 
 const ENV_PREFIX: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_PLUGIN_CONFIG";
 const ENV_STREAM: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_STREAMS_0_STREAM";
@@ -47,7 +48,6 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const DELIVERY_DEADLINE: Duration = Duration::from_secs(120);
 const CONSUMER_NAME: &str = "oracle_test_consumer";
 const STATE_FILE: &str = "source_oracle_xstream.state";
-const STATE_PRODUCED_FIELD: usize = 3;
 
 struct OracleRuntimeFixture {
     oracle: OracleFixture,
@@ -87,10 +87,9 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     let table = fixture.oracle.table("T");
     let mut script = String::new();
     for id in 1..=ROW_COUNT {
-        script.push_str(&format!(
-            "INSERT INTO {table} VALUES ({id}, 'row_{id}');\nCOMMIT;\n"
-        ));
+        script.push_str(&format!("INSERT INTO {table} VALUES ({id}, 'row_{id}');\n"));
     }
+    script.push_str("COMMIT;\n");
     fixture.oracle.sql(&script);
 
     let client = harness.root_client().await.expect("root client");
@@ -157,11 +156,11 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     let acknowledged = timeout(DELIVERY_DEADLINE, async {
         loop {
             if let Ok(bytes) = fs::read(&state_file)
-                && let Some(state) =
-                    ConnectorState(bytes.clone()).deserialize::<Value>(STATE_CONNECTOR_NAME, 0)
-                && state[STATE_PRODUCED_FIELD] == ROW_COUNT
+                && let Some(state) = SavedState::decode(&ConnectorState(bytes))
+                && state.messages_produced == ROW_COUNT as u64
+                && let Some(position) = state.last_acked_position
             {
-                return ConnectorState(bytes);
+                return position;
             }
             sleep(RETRY_INTERVAL).await;
         }

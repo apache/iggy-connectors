@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Source};
+use serde_json::Value;
 use serial_test::serial;
 
 use crate::env::OracleEnv;
@@ -57,7 +58,7 @@ async fn given_insert_update_and_delete_of_one_row_when_polling_should_keep_the_
     assert_eq!(events[1].1["before"]["V"], "new");
     assert_eq!(events[1].1["after"]["V"], "changed");
     assert_eq!(events[2].1["before"]["V"], "changed");
-    assert!(events[2].1["after"].is_null());
+    assert_eq!(events[2].1.get("after"), Some(&Value::Null));
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
@@ -329,7 +330,7 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
     assert_eq!(after["BD"], -2.25);
     assert_eq!(after["V"], "calf\u{e9} \u{4e2d}");
     assert_eq!(after["C"], "ab  ");
-    assert!(after["EMPTY"].is_null());
+    assert_eq!(after.get("EMPTY"), Some(&Value::Null));
     settle(&source, &mut state).await;
 
     fixture.sql(&format!(

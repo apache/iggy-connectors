@@ -38,6 +38,9 @@ pub enum Value {
     Timestamp(String),
     /// A column type the connector does not decode (LOB, LONG, XMLType, INTERVAL and others).
     Unsupported,
+    /// A text column whose bytes are not valid UTF-8, although the client converts to AL32UTF8. The connector cannot
+    /// forward it as JSON text and stops at the row.
+    InvalidText,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,14 +184,17 @@ pub struct Drained {
     /// another database. `changes` then ends at `last_commit`, so the commits read before it can still be delivered
     /// and acknowledged.
     pub blocked: Option<Unsupported>,
-    /// The database that the stream has bound to. It is set also when the batch holds no forwarded change.
-    pub source_database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum Unsupported {
     #[error("unsupported column type in {table}.{column}")]
     Column { table: String, column: String },
+    #[error(
+        "invalid UTF-8 in {table}.{column}: the value cannot be decoded as text and the connector stops at this row. \
+         Fix the data or the character set conversion of the client"
+    )]
+    InvalidText { table: String, column: String },
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },
     #[error(
@@ -301,7 +307,6 @@ pub fn drain_batch(
             }
         }
     }
-    drained.source_database = stream.source_database().map(str::to_owned);
     Ok(drained)
 }
 
@@ -309,10 +314,16 @@ fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
     row.old
         .iter()
         .chain(&row.new)
-        .find(|column| column.value == Value::Unsupported)
-        .map(|column| Unsupported::Column {
-            table: row.table.clone(),
-            column: column.name.clone(),
+        .find_map(|column| match column.value {
+            Value::Unsupported => Some(Unsupported::Column {
+                table: row.table.clone(),
+                column: column.name.clone(),
+            }),
+            Value::InvalidText => Some(Unsupported::InvalidText {
+                table: row.table.clone(),
+                column: column.name.clone(),
+            }),
+            _ => None,
         })
 }
 
@@ -611,6 +622,24 @@ mod tests {
     }
 
     #[test]
+    fn given_invalid_text_column_when_draining_should_name_the_utf8_failure_and_not_the_type() {
+        let mut row = insert("APP.DOCS", "1.1.1", 1);
+        if let Received::Row(change) = &mut row {
+            change.new.push(column("TITLE", Value::InvalidText));
+        }
+        let drained = drain(vec![row], 100, &TableFilter::default()).expect("drain");
+        let blocked = drained.blocked.expect("blocked");
+        assert_eq!(
+            blocked,
+            Unsupported::InvalidText {
+                table: "APP.DOCS".to_owned(),
+                column: "TITLE".to_owned(),
+            }
+        );
+        assert!(blocked.to_string().contains("invalid UTF-8"), "{blocked}");
+    }
+
+    #[test]
     fn given_unsupported_column_after_a_commit_when_draining_should_keep_only_the_committed_changes()
      {
         let mut bad = insert("APP.DOCS", "2.2.2", 3);
@@ -669,7 +698,7 @@ mod tests {
         };
         let first = drain_batch(&mut stream, short, &filter).expect("first drain");
         assert!(first.changes.is_empty() && first.last_commit.is_none() && first.blocked.is_none());
-        assert_eq!(first.source_database.as_deref(), Some("PDB1"));
+        assert_eq!(stream.source_database(), Some("PDB1"));
         let second = drain_batch(&mut stream, short, &filter).expect("second drain");
         let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));

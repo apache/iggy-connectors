@@ -22,11 +22,36 @@ use std::time::{Duration, Instant};
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Source};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const STATE_CONNECTOR_NAME: &str = "Oracle source";
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
 /// Polls in a row that return nothing, which show that the stream has no more records to read.
 const QUIET_POLLS: u32 = 2;
+
+/// The state that the source saves, as the tests read and write it. The fields mirror `State` of the plugin.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SavedState {
+    pub version: u16,
+    pub server_name: String,
+    pub last_acked_position: Option<Vec<u8>>,
+    pub messages_produced: u64,
+    pub source_database: Option<String>,
+}
+
+impl SavedState {
+    pub fn decode(state: &ConnectorState) -> Option<Self> {
+        ConnectorState(state.0.clone()).deserialize(STATE_CONNECTOR_NAME, 0)
+    }
+
+    /// The commit position that an acknowledged batch saved.
+    pub fn acked_position(state: &ConnectorState) -> Vec<u8> {
+        Self::decode(state)
+            .and_then(|saved| saved.last_acked_position)
+            .expect("an acknowledged batch must save the commit position")
+    }
+}
 
 pub async fn acknowledge(source: &OracleSource) {
     source
@@ -60,8 +85,9 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
     }
 }
 
-/// Polls until `count` messages arrived and fails the test when the deadline passes first. Every batch is acknowledged,
-/// and `state` keeps the last checkpoint.
+/// Polls until `count` messages arrived and fails the test when the deadline passes first or more than `count` arrived,
+/// because a surplus message is a duplicate or an extra change. Every batch is acknowledged, and `state` keeps the last
+/// checkpoint.
 pub async fn collect(
     source: &OracleSource,
     state: &mut Option<ConnectorState>,
@@ -77,10 +103,10 @@ pub async fn collect(
         *state = batch.state.or(state.take());
         acknowledge(source).await;
     }
-    assert!(
-        events.len() >= count,
-        "expected {count} events within {DEFAULT_DEADLINE:?}, got {}",
-        events.len()
+    assert_eq!(
+        events.len(),
+        count,
+        "expected exactly {count} events within {DEFAULT_DEADLINE:?}"
     );
     events
 }

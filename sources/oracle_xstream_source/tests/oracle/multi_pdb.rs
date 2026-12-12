@@ -43,6 +43,10 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
     let (first_pdb, second_pdb) = (first_env.pdb.clone(), second_env.pdb.clone());
     let first = OracleFixture::start(first_env, &[TABLE]);
     let second = OracleFixture::start(second_env, &[TABLE]);
+    let (first_database, second_database) = (
+        first.global_name(&first_pdb),
+        second.global_name(&second_pdb),
+    );
     first.sql(&format!(
         "INSERT INTO {} VALUES (1);\nINSERT INTO {} VALUES (2);\nCOMMIT;\n",
         first.table("T"),
@@ -63,10 +67,13 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
     assert_eq!(first_events.len(), 2);
     assert_eq!(second_events.len(), 1);
     for (_, event) in &first_events {
-        assert_eq!(event["source_database"], first_pdb.as_str());
+        assert_eq!(event["source_database"], first_database.as_str());
         assert_eq!(event["table"], first.table("T"));
     }
-    assert_eq!(second_events[0].1["source_database"], second_pdb.as_str());
+    assert_eq!(
+        second_events[0].1["source_database"],
+        second_database.as_str()
+    );
     assert_eq!(second_events[0].1["table"], second.table("T"));
     settle(&first_source, &mut first_state).await;
     settle(&second_source, &mut second_state).await;
@@ -86,6 +93,10 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
     let (first_pdb, second_pdb) = (first_env.pdb.clone(), second_env.pdb.clone());
     let mut fixture = OracleFixture::start(first_env, &[TABLE]);
     fixture.add_pdb(&second_pdb, &[TABLE]);
+    let (first_database, second_database) = (
+        fixture.global_name(&first_pdb),
+        fixture.global_name(&second_pdb),
+    );
     let table = fixture.table("T");
     fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
     fixture.sql_in(
@@ -104,7 +115,7 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
     }
     let stop = stop.expect("the source did not stop");
     assert!(
-        matches!(&stop, Error::SchemaMismatch(message) if message.contains(&first_pdb) && message.contains(&second_pdb)),
+        matches!(&stop, Error::SchemaMismatch(message) if message.contains(&first_database) && message.contains(&second_database)),
         "{stop:?}"
     );
     let databases: std::collections::HashSet<_> = delivered

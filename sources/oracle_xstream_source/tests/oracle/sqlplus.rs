@@ -44,7 +44,26 @@ impl Sqlplus {
 
     /// Runs `script` after `connect` and fails on the first Oracle error.
     pub fn run(&self, connect: &str, script: &str) -> Result<String, String> {
-        let output = self.execute(connect, script)?;
+        self.run_within(connect, script, CALL_TIMEOUT)
+    }
+
+    /// Like `run`, and kills `sqlplus` when it is still running at `deadline`, so that one slow query cannot outlast
+    /// the wait that polls it. A result that comes after the deadline is an error and not a late answer.
+    pub fn run_until(
+        &self,
+        connect: &str,
+        script: &str,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or("the deadline passed before the query started")?;
+        self.run_within(connect, script, remaining.min(CALL_TIMEOUT))
+    }
+
+    fn run_within(&self, connect: &str, script: &str, timeout: Duration) -> Result<String, String> {
+        let output = self.execute(connect, script, timeout)?;
         match first_error(&output.text) {
             Some(line) => Err(format!("{line}\n--- output ---\n{}", output.text)),
             None if !output.success => Err(format!("sqlplus failed\n{}", output.text)),
@@ -52,7 +71,7 @@ impl Sqlplus {
         }
     }
 
-    fn execute(&self, connect: &str, script: &str) -> Result<Output, String> {
+    fn execute(&self, connect: &str, script: &str, timeout: Duration) -> Result<Output, String> {
         let input = format!(
             "{SETTINGS}\nWHENEVER SQLERROR EXIT FAILURE\nWHENEVER OSERROR EXIT FAILURE\nCONNECT {connect}\n{script}\nEXIT\n"
         );
@@ -69,7 +88,7 @@ impl Sqlplus {
         let stdout = read_in_thread(child.stdout.take().ok_or("no stdout")?);
         let stderr = read_in_thread(child.stderr.take().ok_or("no stderr")?);
 
-        let deadline = Instant::now() + CALL_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                 break status;
@@ -78,15 +97,26 @@ impl Sqlplus {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "sqlplus did not finish within {CALL_TIMEOUT:?}. The command that started it is stopped, but a \
+                    "sqlplus did not finish within {timeout:?}. The command that started it is stopped, but a \
                      `sqlplus` inside a container can keep running its statement"
                 ));
             }
             thread::sleep(WAIT_STEP);
         };
-        let _ = writer.join();
-        let mut text = stdout.join().unwrap_or_default();
-        text.push_str(&stderr.join().unwrap_or_default());
+        let written = writer
+            .join()
+            .map_err(|_| "the thread that writes the script to sqlplus panicked".to_owned())?;
+        let mut text = join_reader(stdout)?;
+        text.push_str(&join_reader(stderr)?);
+        // A failed `sqlplus` that closed its input early makes the write fail too, and its output names the cause. A
+        // clean exit with a failed write means that the script did not run to its end.
+        if let Err(error) = written
+            && status.success()
+        {
+            return Err(format!(
+                "the script was not written to sqlplus completely: {error}"
+            ));
+        }
         Ok(Output {
             text,
             success: status.success(),
@@ -99,12 +129,22 @@ struct Output {
     success: bool,
 }
 
-fn read_in_thread(mut source: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+type Reader = thread::JoinHandle<Result<String, String>>;
+
+fn read_in_thread(mut source: impl Read + Send + 'static) -> Reader {
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = source.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
+        source
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read the output of sqlplus: {error}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
+}
+
+fn join_reader(reader: Reader) -> Result<String, String> {
+    reader
+        .join()
+        .map_err(|_| "the thread that reads the output of sqlplus panicked".to_owned())?
 }
 
 fn first_error(text: &str) -> Option<&str> {

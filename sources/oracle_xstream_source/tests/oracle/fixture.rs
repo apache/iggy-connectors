@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iggy_connector_oracle_xstream_source::OracleSourceConfig;
-use iggy_connector_sdk::ConnectorState;
 use serde_json::{Value, json};
 
 use crate::env::OracleEnv;
@@ -40,8 +39,11 @@ const REGISTRY: &str = "IGGYT_OWNED";
 const SCHEMA_KIND: &str = "SCHEMA";
 const SERVER_KIND: &str = "SERVER";
 /// A recorded object older than this belongs to a dead run. The workflow limits the suite to 150 minutes, so a run that
-/// is still active is younger. The registry holds the creation time in seconds since the epoch, in UTC.
+/// is still active is younger. The registry holds the creation time in seconds since the epoch, in UTC, from the clock
+/// of the database, and the cutoff comes from the same clock.
 const STALE_AFTER_SECONDS: u64 = 6 * 60 * 60;
+const DATABASE_EPOCH_SECONDS: &str =
+    "ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE '1970-01-01') * 86400)";
 const RUN_ID_MASK: u128 = 0x00FF_FFFF;
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
@@ -49,8 +51,6 @@ const SCHEMA_PASSWORD: &str = "Iggy_test_1";
 const SCRIPT_PREVIEW_CHARS: usize = 300;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 const PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
-pub const STATE_CONNECTOR_NAME: &str = "Oracle source";
-const STATE_ACKED_POSITION_FIELD: usize = 2;
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static RUN_ID: OnceLock<String> = OnceLock::new();
@@ -125,31 +125,45 @@ impl OracleFixture {
         }
     }
 
-    /// Waits until Oracle's processed low position for this server covers the position that `state` saved. The
-    /// acknowledgement reaches Oracle after the checkpoint is saved, so a test that depends on the low position must
-    /// wait for it.
-    pub fn wait_until_processed(&self, state: &ConnectorState) {
-        let saved: serde_json::Value = ConnectorState(state.0.clone())
-            .deserialize(STATE_CONNECTOR_NAME, 0)
-            .expect("a saved state of the Oracle source");
-        let position: String = saved[STATE_ACKED_POSITION_FIELD]
-            .as_array()
-            .expect("an acknowledged batch must save the commit position")
-            .iter()
-            .map(|byte| format!("{:02X}", byte.as_u64().expect("position byte")))
-            .collect();
+    /// Like `query_root`, and fails when the query is still running at `deadline`.
+    pub fn query_root_until(&self, script: &str, deadline: Instant) -> String {
+        match self
+            .env
+            .sqlplus
+            .run_until(&self.env.admin_connect, script, deadline)
+        {
+            Ok(output) => output,
+            Err(error) => panic!("SQL failed for {}: {error}", self.name),
+        }
+    }
+
+    /// Waits until Oracle's processed low position for this server covers `position`, the commit position that a saved
+    /// state holds. The acknowledgement reaches Oracle after the checkpoint is saved, so a test that depends on the low
+    /// position must wait for it.
+    pub fn wait_until_processed(&self, position: &[u8]) {
+        let position: String = position.iter().map(|byte| format!("{byte:02X}")).collect();
         let query = format!(
             "SELECT COUNT(*) FROM dba_xstream_outbound_progress WHERE server_name = '{}' AND processed_low_position >= HEXTORAW('{position}');\n",
             self.name
         );
         let deadline = Instant::now() + PROGRESS_DEADLINE;
-        while self.query_root(&query).trim() != "1" {
+        while self.query_root_until(&query, deadline).trim() != "1" {
             assert!(
                 Instant::now() < deadline,
                 "Oracle did not reach the saved commit position {position} within {PROGRESS_DEADLINE:?}"
             );
             std::thread::sleep(PROGRESS_INTERVAL);
         }
+    }
+
+    /// The name that Oracle puts into the changes of `pdb` as their source database. It carries the database domain
+    /// when one is set, so it can differ from the PDB name.
+    pub fn global_name(&self, pdb: &str) -> String {
+        self.query_root(&format!(
+            "ALTER SESSION SET CONTAINER = {pdb};\nSELECT global_name FROM global_name;\n"
+        ))
+        .trim()
+        .to_owned()
     }
 
     /// Like `sql`, in another PDB. Use it for a PDB that `add_pdb` added.
@@ -216,12 +230,16 @@ impl OracleFixture {
     /// row with no user, which cleanup skips because it looks for the user first, and never a user without a row. A
     /// block can switch into a PDB once and not back, so the root registry is written before the switch.
     fn create_schema(&mut self, pdb: &str, tables: &[(&str, &str)]) {
-        self.sql_root(&format!(
+        let script = format!(
             "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE u.username = '{name}' AND p.pdb_name = '{pdb}';\n  IF found > 0 THEN\n    RAISE_APPLICATION_ERROR(-20010, 'user {name} already exists in {pdb}');\n  END IF;\n{record}  EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n  EXECUTE IMMEDIATE '{create_user}';\nEND;\n/\n",
             name = self.name,
             record = self.record_sql(SCHEMA_KIND, pdb),
             create_user = self.create_user_statement()
-        ));
+        );
+        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
+            self.forget_failed(SCHEMA_KIND, pdb);
+            panic!("cannot create the schema {} in {pdb}: {error}", self.name);
+        }
         self.schema_pdbs.push(pdb.to_owned());
         self.sql_in(pdb, &self.create_tables_sql(tables));
     }
@@ -231,6 +249,20 @@ impl OracleFixture {
             "INSERT INTO {}.{REGISTRY} (kind, name, pdb) VALUES ('{kind}', '{}', '{pdb}');\nCOMMIT;\n",
             self.env.user, self.name
         )
+    }
+
+    /// Removes the record of an object whose creation failed. Without this, the record of a name that another session
+    /// won would let a later cleanup drop that session's object. Only a record of this fixture can match, because its
+    /// name is unique.
+    fn forget_failed(&self, kind: &str, pdb: &str) {
+        let script = format!("{}COMMIT;\n", self.forget_sql(kind, pdb));
+        if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
+            eprintln!(
+                "cannot remove the record of {} after its creation failed, a later cleanup may drop an object of \
+                 another session with this name:\n{error}",
+                self.name
+            );
+        }
     }
 
     fn forget_sql(&self, kind: &str, pdb: &str) -> String {
@@ -278,6 +310,7 @@ impl OracleFixture {
             record = self.record_sql(SERVER_KIND, &self.env.pdb)
         );
         if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
+            self.forget_failed(SERVER_KIND, &self.env.pdb);
             panic!("cannot create the outbound server {}: {error}", self.name);
         }
         self.server_created = true;
@@ -290,10 +323,16 @@ impl OracleFixture {
     /// block, and a plain statement returns to the root before the registry is read again.
     fn drop_leftovers(&self) -> Result<(), String> {
         let registry = format!("{}.{REGISTRY}", self.env.user);
-        let cutoff = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs())
-            .saturating_sub(STALE_AFTER_SECONDS);
+        let cutoff = self
+            .env
+            .sqlplus
+            .run(
+                &self.env.admin_connect,
+                &format!("SELECT {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS} FROM dual;\n"),
+            )?
+            .trim()
+            .parse::<u64>()
+            .map_err(|error| format!("cannot read the cutoff from the database clock: {error}"))?;
         let stale = format!("created_at < {cutoff}");
         let create_registry = format!(
             "BEGIN\n  EXECUTE IMMEDIATE 'CREATE TABLE {REGISTRY} (kind VARCHAR2(6) NOT NULL, name VARCHAR2(128) NOT NULL, pdb VARCHAR2(128) NOT NULL, created_at NUMBER DEFAULT ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE ''1970-01-01'') * 86400) NOT NULL, PRIMARY KEY (kind, name, pdb))';\nEXCEPTION\n  WHEN OTHERS THEN\n    IF SQLCODE != -955 THEN\n      RAISE;\n    END IF;\nEND;\n/\n"

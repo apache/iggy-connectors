@@ -20,8 +20,11 @@
 -- Use a name that starts with c## on a CDB, and a plain name on a non-CDB. The script does not restart the database,
 -- so the database must already be in ARCHIVELOG mode.
 -- When it creates the administrator it also creates the table IGGYT_ADMIN_CREATED in that account. xstream_teardown.sql
--- drops the account only when it finds that table, so an administrator that existed before is never dropped. It runs again without harm, and a second run sets the password again.
--- The password must not contain a quote or an ampersand, because it is substituted into the SQL text.
+-- drops the account only when it finds that table, so an administrator that existed before is never dropped.
+-- It runs again without harm. An account that already exists keeps its password, because other connectors may use it.
+-- To reset the password, run ALTER USER yourself.
+-- The password is used only when the account is created. It must not contain a quote or an ampersand, because it is
+-- substituted into the SQL text.
 
 WHENEVER SQLERROR EXIT FAILURE
 SET SERVEROUTPUT ON VERIFY OFF
@@ -55,8 +58,6 @@ BEGIN
   IF existing = 0 THEN
     EXECUTE IMMEDIATE 'CREATE USER ' || admin || ' IDENTIFIED BY "&admin_password" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users' || everywhere;
     EXECUTE IMMEDIATE 'CREATE TABLE ' || admin || '.IGGYT_ADMIN_CREATED (created_by_setup NUMBER)';
-  ELSE
-    EXECUTE IMMEDIATE 'ALTER USER ' || admin || ' IDENTIFIED BY "&admin_password"' || everywhere;
   END IF;
   EXECUTE IMMEDIATE 'GRANT CREATE SESSION, CONNECT, RESOURCE TO ' || admin || everywhere;
   IF is_cdb = 'YES' THEN

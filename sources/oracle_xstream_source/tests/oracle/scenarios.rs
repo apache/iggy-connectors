@@ -28,7 +28,9 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, row_id, settle};
+use crate::support::{
+    DEFAULT_DEADLINE, STATE_CONNECTOR_NAME, SavedState, acknowledge, collect, row_id, settle,
+};
 
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
 const SPLIT_BATCH_EVENTS: usize = 100;
@@ -282,14 +284,6 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_state_of_another_database_when_polling_should_stop_without_delivering() {
-    #[derive(serde::Serialize)]
-    struct SavedState {
-        version: u16,
-        server_name: String,
-        last_acked_position: Option<Vec<u8>>,
-        messages_produced: u64,
-        source_database: Option<String>,
-    }
     let Some(env) = OracleEnv::require() else {
         return;
     };
@@ -306,7 +300,7 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
         messages_produced: 0,
         source_database: Some("NOT_THIS_DATABASE".to_owned()),
     };
-    let state = ConnectorState::serialize(&saved, "Oracle source", 1).expect("serialize");
+    let state = ConnectorState::serialize(&saved, STATE_CONNECTOR_NAME, 1).expect("serialize");
     let mut source = OracleSource::new(1, fixture.config(None, None), Some(state));
     source.open().await.expect("open");
     let (mut delivered, mut stop) = (0, None);
@@ -352,7 +346,9 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 
-    fixture.wait_until_processed(&state.take().expect("checkpoint of the second commit"));
+    fixture.wait_until_processed(&SavedState::acked_position(
+        &state.take().expect("checkpoint of the second commit"),
+    ));
 
     let saved = || Some(ConnectorState(first_state.0.clone()));
     let mut refused = OracleSource::new(1, fixture.config(None, None), saved());
@@ -452,10 +448,13 @@ async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attac
 fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
     let deadline = Instant::now() + STATUS_DEADLINE;
     loop {
-        let status = fixture.query_root(&format!(
-            "SELECT status FROM dba_xstream_outbound WHERE server_name = '{}';\n",
-            fixture.server()
-        ));
+        let status = fixture.query_root_until(
+            &format!(
+                "SELECT status FROM dba_xstream_outbound WHERE server_name = '{}';\n",
+                fixture.server()
+            ),
+            deadline,
+        );
         let attached = status.trim() == STATUS_ATTACHED;
         if attached == expected {
             return;

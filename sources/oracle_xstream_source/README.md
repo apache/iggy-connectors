@@ -19,7 +19,7 @@ Before you use the connector for an application, test it against your own licens
 
 - It has a `USERS` tablespace. The setup script does not create one.
 - The national character set of the database is AL16UTF16, which the test of national character columns needs.
-- The password of the administrator has no `"`, `&` or line break.
+- The password of the administrator has no `"`, `&` or line break, and is not a JSON number, `true`, `false` or `null`. The runtime test passes it through an environment variable that the runtime parses as JSON.
 - `ORACLE_XSTREAM_USER`, `ORACLE_XSTREAM_PDB` and `ORACLE_XSTREAM_PDB2` hold only letters, digits, `_`, `#` and `$`. The tests check these values before they run SQL.
 
 ## Requirements
@@ -127,6 +127,7 @@ A change from another database ends the stream with an error, also after a recon
 ## Limits
 
 - `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops.
+The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. Rows of tables excluded by `tables` are skipped and never stop the connector: list the tables you want without the offending one, then restart.
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.

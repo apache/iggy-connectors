@@ -234,8 +234,8 @@ message ID, and the natural-key ID is stable for a given `document_id_field`
 value.
 
 Either way, an `_id` is unique only within one concrete index, so an alias
-whose write index changes can hold two copies of one `_id` (see [Aliases and
-Rollover](#aliases-and-rollover)).
+whose write index changes can hold two copies of one `_id` (see [Duplicate
+IDs Across Backing Indices](#duplicate-ids-across-backing-indices)).
 
 If a user-provided `document_id_field` value collides across otherwise
 distinct messages, those messages will collapse into a single document in
@@ -352,11 +352,11 @@ one from another without converting first is off by a factor of 1000.
 `index` can name an alias, and the sink writes through it like an index. The
 sink does not create an alias or its backing indices: with
 `create_index_if_not_exists = true` and no alias yet, it creates a plain
-index under that name, which cannot be rolled over. Moving such an index
-behind an alias is covered after the setup steps. If the alias is removed
-later, `_bulk` creates the same plain index on the next write, unless
-`action.auto_create_index` forbids it, and that index matches no backing
-index template either.
+index under that name, which cannot be rolled over. [Moving an existing
+index behind the alias](#moving-an-existing-index-behind-the-alias) covers
+that case. If the alias is removed later, `_bulk` creates the same plain
+index on the next write, unless `action.auto_create_index` forbids it, and
+that index matches no backing index template either.
 
 `index_mapping` and the header templates from [Metadata](#metadata) apply
 only to an index the sink creates, so the backing indices get them only from
@@ -390,7 +390,7 @@ OpenSearch Dashboards Dev Tools syntax:
    `priority` must be higher than that of any other template matching
    `orders-*`, or that other template applies instead. The two header
    templates come first in `dynamic_templates`, since OpenSearch applies the
-   first one that matches. The alias goes on the first index in step 3,
+   first one that matches. The alias goes on the first index in setup step 3,
    never in the `aliases` of this template or of its component templates, or
    OpenSearch refuses to roll it over. A template that sets `data_stream`
    cannot be used: it only creates data streams, which the sink cannot write
@@ -434,21 +434,134 @@ OpenSearch Dashboards Dev Tools syntax:
 
 The sink needs no restart or config change on rollover.
 
-To move a plain `orders` index that the sink already created behind the
-alias, stop the sink first, so that no write is lost or re-creates the index
-mid-move. Do steps 1 and 2. In step 3, create `orders-000001` without the
-alias, since `orders` is still an index name, and copy the documents into it
-with `POST _reindex` from `orders` to `orders-000001`. Then add the alias and
-delete the old index in one atomic call, continue with step 4, and start the
-sink:
+#### Moving an Existing Index Behind the Alias
+
+To move a plain `orders` index that the sink already created, plan for
+downtime: the sink is stopped from migration step 1 to step 6, so the
+topic's retention (`message_expiry` and `max_topic_size`) must outlast it
+(see the runtime's [sink delivery
+guarantees](../../runtime/README.md#sink-delivery-guarantees)). The calls
+need cluster-admin rights, not the sink's credentials. Check with
+`GET _cat/allocation?v` that each node has room for a second copy of
+`orders`, since crossing the flood-stage disk watermark makes every index
+with a shard on that node read-only. Do setup steps 1 and 2, and check that
+`POST _index_template/_simulate_index/orders-000001` shows the template's
+mapping. Then:
+
+1. Stop the sink on every runtime that runs it. With the local config
+   provider, set `enabled = false` in the file of its active config version,
+   and in `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it
+   overrides the file. With the HTTP config provider, make a version with
+   `enabled = false` the active one on the config server. Then restart the
+   runtime process, or stop the runtime. Do not use
+   `POST /sinks/{key}/restart` for this: it never checks `enabled`, so it
+   starts the sink again. Wait for the log line
+   `Sink: <name> is disabled (<key>)` on each runtime, or for the process to
+   exit.
+
+   A sink still writing hits the write block set in migration step 2. With
+   `at_most_once` it drops every batch until it stops, and logs their
+   offsets. With `at_least_once` its delivery stops at the first rejected
+   batch and resumes from it after the restart in migration step 6.
+
+2. Block other writers and make every acknowledged write visible to
+   `_reindex`:
+
+   ```text
+   PUT orders/_block/write
+   POST orders/_refresh
+   ```
+
+3. Create the copy without the alias, since `orders` is still an index name,
+   and keep ISM off it until the swap, since its rollover fails without the
+   alias. Then copy into it as a task:
+
+   ```text
+   PUT orders-000001
+   {"settings": {"index.plugins.index_state_management.auto_manage": false}}
+
+   POST _reindex?refresh=true&wait_for_completion=false
+   {"source": {"index": "orders"}, "dest": {"index": "orders-000001"}}
+   ```
+
+   Go on only when `GET _tasks/<task id>` shows `"completed": true`, no
+   `error`, empty `response.failures`, and `response.created` equal to
+   `response.total`. Then check that both indices return the same `_count`,
+   and that `GET orders-000001/_mapping` maps each field as the template
+   intends, compared with `GET orders/_mapping`.
+
+4. Unless the data in `orders` is disposable, snapshot it, and go on only on
+   `"state": "SUCCESS"`:
+
+   ```text
+   PUT _snapshot/<repository>/<snapshot>?wait_for_completion=true
+   {"indices": "orders", "include_global_state": false}
+   ```
+
+   Then wait for the copy's replicas, and go on only on `"timed_out": false`.
+   On a single node, wait for `yellow` instead:
+
+   ```text
+   GET _cluster/health/orders-000001?wait_for_status=green&timeout=5m
+   ```
+
+5. Swap the alias, which deletes `orders` for good. First check that
+   `GET orders/_alias` lists no other alias you still need, since those go
+   with the index:
+
+   ```text
+   POST _aliases
+   {"actions": [
+     {"add": {"index": "orders-000001", "alias": "orders", "is_write_index": true}},
+     {"remove_index": {"index": "orders"}}
+   ]}
+   ```
+
+   Go on only if it returns `"acknowledged": true`.
+
+6. Check the write index as in setup step 4. With ISM, attach the policy
+   with `POST _plugins/_ism/add/orders-000001` and the body
+   `{"policy_id": "orders-rollover"}`. If the copy already meets a size or
+   document-count condition, ISM rolls it over within a few job runs.
+   `min_index_age` counts from the copy's creation. Apply setup step 5, and
+   undo migration step 1 on every runtime, wherever `enabled` was set. The
+   sink is back once `GET /sinks/{key}` stops returning 404.
+
+Before migration step 5, `orders` still holds every document:
+
+- If a check in migration step 3 fails, delete the copy with
+  `DELETE orders-000001`, since a wrong mapping needs a new index. Fix the
+  cause and retry from migration step 3.
+- If the snapshot or the health check in migration step 4 fails, fix the
+  cause and repeat that step.
+- To abort, delete the copy, lift the write block, and undo migration step 1
+  on every runtime. The template and policy from setup steps 1 and 2 stay in
+  place for a later attempt:
+
+  ```text
+  PUT orders/_settings
+  {"index.blocks.write": null}
+  ```
+
+After migration step 5, `orders` comes back only from the snapshot. Restore
+it with both `rename_pattern` and `rename_replacement`, since the alias now
+holds the name `orders`, under a name outside `orders-*`, such as
+`restored-orders`, so that the template and the ISM policy do not match it.
+Then copy it into the alias without overwriting what the sink wrote after
+migration step 6:
 
 ```text
-POST _aliases
-{"actions": [
-  {"add": {"index": "orders-000001", "alias": "orders", "is_write_index": true}},
-  {"remove_index": {"index": "orders"}}
-]}
+POST _reindex
+{"source": {"index": "restored-orders"}, "dest": {"index": "orders", "op_type": "create"}, "conflicts": "proceed"}
 ```
+
+Documents the sink already wrote again count as `version_conflicts`, so
+`created` does not equal `total` here. A document whose `_id` sits in an
+older backing index is still copied (see [Duplicate IDs Across Backing
+Indices](#duplicate-ids-across-backing-indices)). See [Restore
+snapshots](https://docs.opensearch.org/latest/tuning-your-cluster/availability-and-recovery/snapshots/snapshot-restore/).
+
+#### Duplicate IDs Across Backing Indices
 
 An `_id` is unique only within one concrete index. When the write index
 changes between two writes of the same `_id`, on rollover or a manual alias
@@ -505,7 +618,8 @@ it was not indexed, and after the first failed chunk it sends nothing more of
 that call, since the runtime hands the batch over again from its first
 unflushed message. Document IDs are deterministic, so a redelivered document
 overwrites itself instead of duplicating, as long as it lands in the same
-concrete index (see [Aliases and Rollover](#aliases-and-rollover)).
+concrete index (see [Duplicate IDs Across Backing
+Indices](#duplicate-ids-across-backing-indices)).
 
 - A transient failure (HTTP 429 or 5xx, a client-side `timeout`, a refused
   connection, an unreadable response) that outlasts `max_retries` is retried

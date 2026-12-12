@@ -115,7 +115,7 @@ An `_id` is unique only within one concrete index. When the write index of an al
 - Create the first backing index, for example `orders-000001`, with the alias marked `"is_write_index": true`.
 - Set `create_index_if_not_exists = false`, so that a missing alias fails startup.
 
-Without a write index, OpenSearch rejects every document while startup still succeeds. The [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#aliases-and-rollover) has the full steps, including ISM rollover, moving an existing index behind an alias, and deduplicating at query time.
+Without a write index, OpenSearch rejects every document while startup still succeeds. The [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#aliases-and-rollover) has the full steps, including ISM rollover, [moving an existing index behind an alias](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#moving-an-existing-index-behind-the-alias), and [deduplicating at query time](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#duplicate-ids-across-backing-indices). Moving an existing index stops the sink for the whole migration.
 
 ## Delivery semantics
 

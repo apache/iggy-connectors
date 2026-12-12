@@ -16,7 +16,7 @@ Set the broker credentials and connector configuration directory before starting
 
 ## Docker images
 
-The [`apache/iggy-connect:0.6.0` image](https://hub.docker.com/r/apache/iggy-connect) contains only the runtime. The first stable release planned to bundle plugins is **0.7.0**. Until then, `latest` is runtime-only.
+The [`apache/iggy-connect:0.6.0` image](https://hub.docker.com/r/apache/iggy-connect) contains only the runtime. The next stable release, planned for **0.7.0**, moves `latest` to the fat image. Edge builds leave `latest` unchanged.
 
 - `edge` bundles all sink and source plugins. From 0.7.0, the plan is for `latest` and version tags such as `0.7.0` to do the same.
 - `edge-slim` contains only the runtime. If you mount your own plugins, use `latest-slim` or a versioned tag such as `0.7.0-slim` once available.
@@ -29,7 +29,7 @@ Some plugins require additional software. For example, the [Oracle XStream sourc
 
 ## How configuration is resolved
 
-- The configuration file path defaults to `core/connectors/runtime/config.toml` and can be overridden by the `IGGY_CONNECTORS_CONFIG_PATH` environment variable.
+- The configuration file path defaults to `runtime/config.toml` relative to the working directory. Override it with `IGGY_CONNECTORS_CONFIG_PATH`.
 - A default configuration is embedded in the binary and always merged as the base, so omitted settings inherit its values. A local provider still needs a nonempty `connectors.config_dir`.
 - On startup the runtime loads environment variables from the first `.env` file found in the working directory or its parents, or from the file pointed to by `IGGY_CONNECTORS_ENV_PATH`.
 - Supported scalar fields and indexed list entries can be overridden by environment variables using the `IGGY_CONNECTORS_<SECTION>_<KEY>` convention (nested keys joined by underscores), e.g. `IGGY_CONNECTORS_IGGY_USERNAME` or `IGGY_CONNECTORS_HTTP_ADDRESS`.
@@ -48,6 +48,8 @@ The `path` field of a connector configuration accepts both `plugin.so` and `plug
 2. Directory of the runtime binary (filename only)
 3. Current working directory (filename only)
 4. `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/local/lib`, `/usr/local/lib64`
+
+To require your own plugin, set an absolute path inside the container. For example, if the mount is missing, `path = "/plugins/libiggy_connector_stdout_sink.so"` fails to load. With `path = "plugins/libiggy_connector_stdout_sink.so"`, the search continues and can load the copy in the fat image.
 
 A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors.
 

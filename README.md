@@ -21,7 +21,7 @@ The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker
 
 ## Quick start
 
-To try the **fat image** with Docker and curl, follow [Run the fat image](docs/introduction.mdx#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
+To try the **fat image** with Docker and curl, follow [Run the fat image](https://iggy.apache.org/docs/connectors/introduction#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
 
 ### Build from source
 
@@ -117,7 +117,7 @@ Only `iggy_connector_sdk` goes to crates.io. The runtime ships only as the Docke
 
 ## Docker image
 
-The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) image contains only the runtime. **0.7.0 is the first stable release planned to bundle plugins.** Until that release, `latest` still points to a runtime-only image.
+The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) image contains only the runtime. **0.7.0 is the first stable release planned to bundle plugins.** The next stable release moves `latest` to the fat image. Edge builds leave `latest` unchanged.
 
 | Contents                      | Rolling tag | Stable tags from 0.7.0 (planned) |
 | ----------------------------- | ----------- | -------------------------------- |
@@ -126,11 +126,20 @@ The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) 
 
 Merges to `master` that change image inputs refresh `edge` and `edge-slim`. If you supply your own plugins, switch from `latest` to `latest-slim` when 0.7.0 ships.
 
+To build locally from the repository root, use the default target for fat or the `runtime` target for slim.
+
+```bash
+docker build -f runtime/Dockerfile -t iggy-connect:local .
+docker build -f runtime/Dockerfile --target runtime -t iggy-connect:local-slim .
+```
+
 The default (fat) image places every plugin in `/usr/local/lib`. In a connector configuration, use the library name without a directory or extension. For example, set the following field in the [Stdout sink configuration](runtime/example_config/connectors/stdout_sink.toml).
 
 ```toml
 path = "libiggy_connector_stdout_sink"
 ```
+
+For a custom build, use an absolute path inside the container, such as `path = "/plugins/libiggy_connector_stdout_sink.so"`. If a relative path is missing, the runtime searches for the filename and can load the bundled plugin instead.
 
 Run the image with a configuration mounted in. `config.toml` must set `[connectors].config_dir` to a mounted directory of connector configurations, and `[iggy].address` to an Iggy server that the container can reach, because the default `localhost:8090` points at the container itself. The [runtime README](runtime/README.md) describes both settings.
 
@@ -140,6 +149,8 @@ docker run --rm \
   -e IGGY_CONNECTORS_CONFIG_PATH=/config/config.toml \
   apache/iggy-connect:edge
 ```
+
+The HTTP API listens on `127.0.0.1:8081` inside the container. To publish it, set `IGGY_CONNECTORS_HTTP_ADDRESS=0.0.0.0:8081` and a nonempty `IGGY_CONNECTORS_HTTP_API_KEY` together. Use TLS for remote access.
 
 Use a `-slim` tag when you supply your own plugins. Mount the plugin `.so` files into a search path directory such as `/usr/local/lib`.
 

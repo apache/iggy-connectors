@@ -18,6 +18,12 @@
 
 set -euo pipefail
 
+mode="${1---names}"
+if (( $# > 1 )) || [[ ! "$mode" =~ ^--(names|inventory|package-flags|manifest-flags)$ ]]; then
+    echo "usage: $0 [--names|--inventory|--package-flags|--manifest-flags]" >&2
+    exit 2
+fi
+
 # Cargo selects packages by name, but writes lib<target name>.so. A [lib]
 # name or hyphenated package makes the two names differ.
 PLUGINS=$(cargo metadata --format-version 1 --no-deps | jq -r '
@@ -36,21 +42,17 @@ if [[ -z "$PLUGINS" ]]; then
     exit 1
 fi
 
-case "${1:---names}" in
+case "$mode" in
     --names)
         cut -f1 <<<"$PLUGINS"
+        ;;
+    --inventory)
+        cut -f1,3 <<<"$PLUGINS" | cut -d/ -f1
         ;;
     --package-flags)
         cut -f2 <<<"$PLUGINS" | sed 's/^/-p /' | paste -sd' ' -
         ;;
-    --manifests)
-        cut -f3 <<<"$PLUGINS"
-        ;;
     --manifest-flags)
         cut -f3 <<<"$PLUGINS" | sed 's/^/--manifest /' | paste -sd' ' -
-        ;;
-    *)
-        echo "usage: $0 [--names|--package-flags|--manifests|--manifest-flags]" >&2
-        exit 2
         ;;
 esac

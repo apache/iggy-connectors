@@ -86,19 +86,6 @@ components:
       - "build-macos-aarch64"
       - "clippy-macos-aarch64"
 
-  # Image build of apache/iggy-connect, without a push
-  docker-connectors:
-    depends_on:
-      - "rust-workspace"
-    paths:
-      - "runtime/**"
-      - "sdk/**"
-      - ".dockerignore"
-      - ".github/actions/utils/docker-buildx/**"
-      - "scripts/ci/runtime-image-smoke.sh"
-    tasks:
-      - "build-image"
-
   # The docs pages, which apache/iggy-website builds into
   # iggy.apache.org/docs/connectors
   docs:

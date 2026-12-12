@@ -18,20 +18,13 @@
 ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.23
 
-FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
 WORKDIR /app
-RUN apk add --no-cache musl-dev pkgconfig
 
-FROM --platform=$BUILDPLATFORM chef AS planner
-COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM --platform=$BUILDPLATFORM chef AS builder
-ARG PROFILE=release
-ARG TARGETPLATFORM
-ARG LIBC=glibc
-
-RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
+# Install cross targets on the pinned toolchain even if the image's minor tag
+# has moved to a newer patch.
+COPY rust-toolchain.toml rust-toolchain.toml
+RUN apk add --no-cache bash curl tar jq musl-dev zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
     cargo install cargo-zigbuild --version '=0.23.2' --locked && \
     rustup target add \
     x86_64-unknown-linux-musl \
@@ -39,80 +32,89 @@ RUN apk add --no-cache bash curl tar zig make autoconf automake libtool pkgconfi
     x86_64-unknown-linux-gnu \
     aarch64-unknown-linux-gnu
 
-# Allow pkg-config to work in cross-compilation mode (needed for hwlocality-sys)
+COPY scripts/ci/install-cargo-about.sh scripts/ci/
+RUN scripts/ci/install-cargo-about.sh /usr/local/bin
+
+# hwlocality-sys uses pkg-config when cross-compiling.
 ENV PKG_CONFIG_ALLOW_CROSS=1
+ARG TARGETPLATFORM
+ARG LIBC=glibc
+RUN case "$TARGETPLATFORM:$LIBC" in \
+    "linux/amd64:musl") echo x86_64-unknown-linux-musl ;; \
+    "linux/arm64:musl") echo aarch64-unknown-linux-musl ;; \
+    "linux/amd64:glibc") echo x86_64-unknown-linux-gnu ;; \
+    "linux/arm64:glibc") echo aarch64-unknown-linux-gnu ;; \
+    *) echo "Unsupported platform/libc combination: $TARGETPLATFORM/$LIBC" >&2 && exit 1 ;; \
+    esac > /rust-target
 
-COPY --from=planner /app/recipe.json recipe.json
-
-#
-# Cook dependencies
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC} \
-    case "$TARGETPLATFORM:$LIBC" in \
-    "linux/amd64:musl") RUST_TARGET="x86_64-unknown-linux-musl" ;; \
-    "linux/arm64:musl") RUST_TARGET="aarch64-unknown-linux-musl" ;; \
-    "linux/amd64:glibc") RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
-    "linux/arm64:glibc") RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
-    *) echo "Unsupported platform/libc combination: $TARGETPLATFORM/$LIBC" && exit 1 ;; \
-    esac && \
-    if [ "$PROFILE" = "debug" ]; then \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild \
-      -p iggy-connectors; \
-    else \
-    cargo chef cook --recipe-path recipe.json --target ${RUST_TARGET} --zigbuild --release \
-      -p iggy-connectors; \
-    fi
+ARG PROFILE=release
+RUN case "$PROFILE" in \
+    debug) echo dev ;; \
+    release) echo release ;; \
+    *) echo "Unsupported profile: $PROFILE" >&2 && exit 1 ;; \
+    esac > /cargo-profile
 
 COPY . .
 
-#
-# Build
-#
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC} \
-    case "$TARGETPLATFORM:$LIBC" in \
-    "linux/amd64:musl") RUST_TARGET="x86_64-unknown-linux-musl" ;; \
-    "linux/arm64:musl") RUST_TARGET="aarch64-unknown-linux-musl" ;; \
-    "linux/amd64:glibc") RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
-    "linux/arm64:glibc") RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
-    *) echo "Unsupported platform/libc combination: $TARGETPLATFORM/$LIBC" && exit 1 ;; \
-    esac && \
-    if [ "$PROFILE" = "debug" ]; then \
-    cargo zigbuild --locked --target ${RUST_TARGET} --bin iggy-connectors && \
-    cp /app/target/${RUST_TARGET}/debug/iggy-connectors /app/iggy-connectors; \
-    else \
-    cargo zigbuild --locked --target ${RUST_TARGET} --bin iggy-connectors --release && \
-    cp /app/target/${RUST_TARGET}/release/iggy-connectors /app/iggy-connectors; \
-    fi
+# Build the same runtime for both images. Selecting its package prevents
+# workspace-wide feature unification from pulling in unscanned dependencies.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    target="$(cat /rust-target)" && \
+    cargo zigbuild --locked --target "$target" --profile "$(cat /cargo-profile)" -p iggy-connectors --bin iggy-connectors && \
+    cp "target/$target/$PROFILE/iggy-connectors" /app/iggy-connectors
+
+FROM builder AS slim-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+      --manifest runtime/Cargo.toml --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
+
+FROM builder AS fat-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/app/target,id=cargo-target-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    target="$(cat /rust-target)" && \
+    packages="$(scripts/ci/connector-plugins.sh --package-flags)" && \
+    cargo zigbuild --locked --target "$target" --profile "$(cat /cargo-profile)" $packages && \
+    scripts/ci/connector-plugins.sh --names > connector-plugins.txt && \
+    mkdir /app/plugins && \
+    while IFS= read -r name; do \
+      cp "target/$target/$PROFILE/lib${name}.so" /app/plugins/ || exit 1; \
+    done < connector-plugins.txt
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC},sharing=locked \
+    manifests="$(scripts/ci/connector-plugins.sh --manifest-flags)" && \
+    scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+      --manifest runtime/Cargo.toml $manifests --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
 
 #
-# Generate third-party license manifest. Required by ASF release policy:
-# convenience binaries that statically link third-party code MUST include
-# the full license text of every bundled crate inside the artifact.
+# Runtime base - Debian trixie Slim, shared by both published flavors.
 #
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
-    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    TARGET="$(uname -m)-unknown-linux-musl" && \
-    curl -sSfL "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.0/cargo-about-0.9.0-${TARGET}.tar.gz" \
-      | tar -xz -C /usr/local/bin --strip-components=1 "cargo-about-0.9.0-${TARGET}/cargo-about" && \
-    ./scripts/ci/third-party-licenses.sh --generate --manifest runtime/Cargo.toml --output /app/LICENSE-binary
-
-#
-# Final runtime - Debian trixie Slim
-#
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS runtime-base
 WORKDIR /app
 
-# reqwest cannot build an HTTP client without system CA certificates.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# reqwest 0.13 fails to build a client when the system trust store is empty,
+# even for plain http:// URLs, which breaks open() in several plugins.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
+COPY LICENSE /usr/share/doc/iggy-connect/
 COPY --from=builder /app/iggy-connectors /usr/local/bin/iggy-connectors
-COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
-COPY LICENSE NOTICE /usr/share/doc/iggy-connect/
 
 ENTRYPOINT ["iggy-connectors"]
+
+# Build the runtime-only image with --target runtime.
+FROM runtime-base AS runtime
+LABEL org.apache.iggy.flavor=slim
+COPY --from=slim-builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=slim-builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE
+
+FROM runtime-base AS runtime-fat
+LABEL org.apache.iggy.flavor=fat
+COPY --from=fat-builder /app/plugins/ /usr/local/lib/
+COPY --from=fat-builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=fat-builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE

@@ -28,7 +28,7 @@
 #
 # Examples:
 #   # Get version for the connectors runtime
-#   ./extract-version.sh rust-connectors                 # Output: 0.6.1-edge.1
+#   ./extract-version.sh rust-connectors                 # Output: 0.7.0-edge.1
 #
 #   # Get git tag for the connector SDK
 #   ./extract-version.sh rust-connector-sdk --tag        # Output: connectors-sdk-0.6.0

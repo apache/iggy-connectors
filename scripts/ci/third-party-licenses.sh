@@ -22,12 +22,14 @@
 # of the packages it actually bundles. This script drives cargo-about to
 # produce that enumeration.
 #
-# Usage: third-party-licenses.sh <action> --manifest <path> [--manifest <path> ...] [--output <file>]
+# Usage: third-party-licenses.sh <action> --manifest <path> [--manifest <path> ...]
+#        [--target <triple>] [--output <file>] [--notice-output <file>]
 #
 # Actions (exactly one required):
 #   --validate   Verify deps satisfy the accept list. No file written.
 #                Exits non-zero on disallowed license.
-#   --generate   Render the manifest to --output.
+#   --generate   Render the manifest to --output. With --notice-output, also
+#                append the bundled crates' notices to a copy of NOTICE.
 #
 # --manifest takes the path to a Cargo.toml. Each manifest is scanned by
 # its own cargo-about run against the real workspace, so the lockfile pins
@@ -49,6 +51,8 @@ CARGO_ABOUT_RETRY_DELAY_SECONDS=5
 ACTION=""
 MANIFESTS=()
 OUTPUT=""
+NOTICE_OUTPUT=""
+TARGET_ARGS=()
 
 usage() {
   sed -n '/^# Usage:/,/^set -euo/{/^set -euo/d;p}' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -81,6 +85,16 @@ while (($# > 0)); do
       OUTPUT="$2"
       shift 2
       ;;
+    --notice-output)
+      [[ $# -lt 2 ]] && die "--notice-output requires a file argument"
+      NOTICE_OUTPUT="$2"
+      shift 2
+      ;;
+    --target)
+      [[ $# -lt 2 ]] && die "--target requires a Rust target triple"
+      TARGET_ARGS=(--target "$2")
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -94,6 +108,11 @@ done
 [[ -z "$ACTION" ]] && { usage; die "missing action (--validate or --generate)"; }
 [[ ${#MANIFESTS[@]} -eq 0 ]] && die "at least one --manifest is required"
 [[ "$ACTION" == "generate" && -z "$OUTPUT" ]] && die "--generate requires --output"
+[[ "$ACTION" == "validate" && -n "$NOTICE_OUTPUT" ]] && die "--notice-output requires --generate"
+if [[ -n "$NOTICE_OUTPUT" ]]; then
+  [[ "$NOTICE_OUTPUT" != "$OUTPUT" && ! "$NOTICE_OUTPUT" -ef "$OUTPUT" ]] || die "license and notice outputs must differ"
+  [[ ! "$NOTICE_OUTPUT" -ef "$REPO_ROOT/NOTICE" ]] || die "cannot overwrite the repository NOTICE"
+fi
 
 RUST_MANIFESTS=()
 for m in "${MANIFESTS[@]}"; do
@@ -137,7 +156,7 @@ run_cargo_about() {
       cargo about generate \
         --config about.toml \
         --manifest-path "$target_manifest" \
-        --fail \
+        --locked --fail "${TARGET_ARGS[@]}" \
         --format "$format" \
         -o "$out" \
         ${template[@]+"${template[@]}"} ); then
@@ -177,6 +196,34 @@ def section:
 EOF
 )"
 
+# Cargo packages can share a NOTICE (for example the Arrow crates). Keep
+# distinct texts even when two versions of the same crate are bundled.
+render_notices() {
+  local manifest source dir notice digest
+  local -A seen=()
+  jq -er '.crates[].package | [.manifest_path, .source] | @tsv' "$@" \
+    | LC_ALL=C sort -u > "$JSON_DIR/crates"
+  cat "$REPO_ROOT/NOTICE"
+  while IFS=$'\t' read -r manifest source; do
+    [[ -f "$manifest" ]] || die "missing bundled crate manifest: $manifest"
+    dir="${manifest%/*}"
+    while :; do
+      for notice in "$dir"/NOTICE "$dir"/NOTICE.*; do
+        [[ -f "$notice" ]] || continue
+        digest=$(sha256sum < "$notice")
+        [[ -z "${seen[$digest]:-}" ]] || continue
+        seen[$digest]=1
+        printf '\n================================================================\n\n'
+        cat "$notice"
+        printf '\n'
+      done
+      # Git workspace members can inherit a repository-wide NOTICE.
+      [[ "$source" == git+* && ! -e "$dir/.git" && "$dir" == /*/* ]] || break
+      dir="${dir%/*}"
+    done
+  done < "$JSON_DIR/crates"
+}
+
 # Scan every Rust manifest on its own, against the real workspace and its
 # Cargo.lock, then append the merged manifest to the given file. A synthetic
 # root crate cannot do this: cargo drops bin-only members such as the
@@ -197,6 +244,9 @@ render_rust_union() {
 
   sed '/^{{#each overview}}/,$d' "$REPO_ROOT/about.hbs" >> "$out"
   jq -rjs "$UNION_JQ" "${scans[@]}" >> "$out"
+  if [[ -n "$NOTICE_OUTPUT" ]]; then
+    render_notices "${scans[@]}" > "$NOTICE_OUTPUT"
+  fi
 }
 
 case "$ACTION" in
@@ -212,7 +262,7 @@ case "$ACTION" in
   generate)
     : > "$OUTPUT"
     echo "Generating Rust manifest section: ${RUST_MANIFESTS[*]}"
-    if (( ${#RUST_MANIFESTS[@]} == 1 )); then
+    if (( ${#RUST_MANIFESTS[@]} == 1 )) && [[ -z "$NOTICE_OUTPUT" ]]; then
       run_cargo_about "${RUST_MANIFESTS[0]}" "$OUTPUT"
     else
       render_rust_union "$OUTPUT"

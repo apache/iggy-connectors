@@ -32,7 +32,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json && \
     scripts/ci/connector-plugins.sh --names > connector-plugins.txt && \
     scripts/ci/connector-plugins.sh --package-flags > connector-packages.txt && \
-    scripts/ci/connector-plugins.sh --manifests > connector-manifests.txt
+    scripts/ci/connector-plugins.sh --manifest-flags > connector-manifests.txt
 
 #
 # Shared build toolchain. Everything below it that both image flavors need:
@@ -126,7 +126,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 #
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    ./scripts/ci/third-party-licenses.sh --generate --manifest runtime/Cargo.toml --output /app/LICENSE-binary
+    ./scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+      --manifest runtime/Cargo.toml --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
 
 #
 # Fat builder - runtime binary plus every connector plugin cdylib, and a
@@ -194,8 +195,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 #
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETPLATFORM}-${LIBC} \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETPLATFORM}-${LIBC} \
-    MANIFEST_FLAGS="$(sed 's/^/--manifest /' connector-manifests.txt | tr '\n' ' ')" && \
-    ./scripts/ci/third-party-licenses.sh --generate --manifest runtime/Cargo.toml $MANIFEST_FLAGS --output /app/LICENSE-binary-fat
+    MANIFEST_FLAGS="$(cat connector-manifests.txt)" && \
+    ./scripts/ci/third-party-licenses.sh --generate --target "$(cat /rust-target)" \
+      --manifest runtime/Cargo.toml $MANIFEST_FLAGS --output /app/LICENSE-binary --notice-output /app/NOTICE-binary
 
 #
 # Runtime base - Debian trixie Slim, shared by both published flavors.
@@ -209,7 +211,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-COPY LICENSE NOTICE /usr/share/doc/iggy-connect/
+COPY LICENSE /usr/share/doc/iggy-connect/
 
 ENTRYPOINT ["iggy-connectors"]
 
@@ -221,6 +223,7 @@ FROM runtime-base AS runtime
 
 COPY --from=builder /app/iggy-connectors /usr/local/bin/iggy-connectors
 COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE
 
 #
 # Fat runtime - runtime plus every connector plugin baked into /usr/local/lib,
@@ -232,4 +235,5 @@ FROM runtime-base AS runtime-fat
 
 COPY --from=fat-builder /app/iggy-connectors /usr/local/bin/iggy-connectors
 COPY --from=fat-builder /app/plugins/ /usr/local/lib/
-COPY --from=fat-builder /app/LICENSE-binary-fat /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=fat-builder /app/LICENSE-binary /usr/share/doc/iggy-connect/LICENSE-binary
+COPY --from=fat-builder /app/NOTICE-binary /usr/share/doc/iggy-connect/NOTICE

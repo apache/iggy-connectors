@@ -360,22 +360,12 @@ impl RelayedListeners {
 /// Passes TCP connections on to the cluster until it is told to silence them. A silenced
 /// connection stays open on both sides and carries nothing any more, which is how a server
 /// looks that died without closing its sockets. Connections made afterwards pass again.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Relay {
     connections: Arc<AtomicU64>,
     silenced_through: Arc<AtomicU64>,
     /// The silenced connections up to this one are closed.
-    cut_through: Arc<watch::Sender<u64>>,
-}
-
-impl Default for Relay {
-    fn default() -> Self {
-        Self {
-            connections: Arc::default(),
-            silenced_through: Arc::default(),
-            cut_through: Arc::new(watch::Sender::new(0)),
-        }
-    }
+    cut_through: watch::Sender<u64>,
 }
 
 impl Relay {

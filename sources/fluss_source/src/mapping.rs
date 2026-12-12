@@ -99,7 +99,7 @@ pub(crate) fn ensure_supported_types<'a>(
             _ => continue,
         };
         return Err(Error::SchemaMismatch(format!(
-            "column '{}' has type {}, {reason}",
+            "column '{}' has type {}, {reason}. Leave it out of columns to read the others",
             field.name(),
             field.data_type()
         )));

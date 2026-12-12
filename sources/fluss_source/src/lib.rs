@@ -57,7 +57,7 @@ const MAX_WAIT_BEFORE_RECONNECT: Duration = Duration::from_secs(5 * 60);
 /// Replaced clients that still wait on the cluster, at which a due reconnect waits again.
 /// fluss-rs 1.0 lets a fetch or an offset request outlive its client, and on a connection that
 /// stays silent it never ends, so without a cap every reconnect would leave its sockets behind.
-const MAX_REPLACED_CLIENTS_IN_USE: usize = 3;
+const MAX_REPLACED_CLIENTS_WAITING: usize = 3;
 /// What an operator can do about a bucket that is set aside, for the error of the poll and for
 /// the reports after it.
 const SET_ASIDE_ADVICE: &str = "A bucket past its end is read again when the table reaches its \
@@ -185,10 +185,10 @@ trait TableClient: Send + Sync {
     /// The table that goes by the name now, which is another one once it was created again.
     async fn current_table(&self) -> fluss::error::Result<TableIdentity>;
 
-    /// What every fetch and offset request of the client holds on to until it ends. fluss-rs
+    /// What every fetch and offset request of the client holds on to while it waits. fluss-rs
     /// 1.0 does not cancel them when the client is dropped, so a replaced client has let go of
     /// its connections once this is gone.
-    fn in_flight(&self) -> Weak<dyn Send + Sync>;
+    fn waiting(&self) -> Weak<dyn Send + Sync>;
 }
 
 /// The scanner and the connection it reads through. The connection is kept for the offset
@@ -233,7 +233,7 @@ impl TableClient for ClusterTable {
         Ok(TableIdentity::new(&self.table_path, &table_info))
     }
 
-    fn in_flight(&self) -> Weak<dyn Send + Sync> {
+    fn waiting(&self) -> Weak<dyn Send + Sync> {
         let connections: Arc<dyn Send + Sync> = self.connection.get_connections();
         Arc::downgrade(&connections)
     }
@@ -333,9 +333,9 @@ fn invalid_starting_offset(value: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// The runtime turns an environment value made of digits, or `true`, into a JSON number or
-/// boolean, and serde's type error quotes the value it rejects, which the SDK logs. The error
-/// here leaves the value out.
+/// The runtime turns an environment value that reads as a number, a boolean or a bracketed list
+/// into that JSON type, and serde's type error quotes the value it rejects, which the SDK logs.
+/// The error here leaves the value out.
 fn deserialize_password<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<SecretString>, D::Error> {
@@ -382,7 +382,7 @@ pub struct FlussSource {
     /// The guard never spans an await, hence the `std::sync::Mutex`.
     reconnect_at: StdMutex<Option<Instant>>,
     /// Clients replaced by a reconnect that may still wait on the cluster. See
-    /// [`MAX_REPLACED_CLIENTS_IN_USE`].
+    /// [`MAX_REPLACED_CLIENTS_WAITING`].
     replaced_clients: StdMutex<Vec<Weak<dyn Send + Sync>>>,
     /// How many reconnects in a row were planned without an answer from the cluster in
     /// between. The wait before connecting again doubles with it, and an answered request for
@@ -666,23 +666,24 @@ impl FlussSource {
         let untracked: Vec<i32> = (0..bucket_count)
             .filter(|bucket| !tracked.contains_key(bucket))
             .collect();
-        let offset_spec = match start {
-            _ if untracked.is_empty() => None,
+        let starts = match start {
+            _ if untracked.is_empty() => HashMap::new(),
             StartingOffset::Explicit(offset) => {
-                let starts = untracked.iter().map(|bucket| (*bucket, offset)).collect();
-                return start_offsets(bucket_count, tracked, &starts, &self.table_path);
+                untracked.iter().map(|bucket| (*bucket, offset)).collect()
             }
-            StartingOffset::Earliest => Some(OffsetSpec::Earliest),
-            StartingOffset::Latest => Some(OffsetSpec::Latest),
-        };
-        let starts = match offset_spec {
-            Some(offset_spec) => connection
-                .get_admin()
-                .map_err(connection_error)?
-                .list_offsets(&self.table_path, &untracked, offset_spec)
-                .await
-                .map_err(connection_error)?,
-            None => HashMap::new(),
+            StartingOffset::Earliest | StartingOffset::Latest => {
+                let offset_spec = if start == StartingOffset::Earliest {
+                    OffsetSpec::Earliest
+                } else {
+                    OffsetSpec::Latest
+                };
+                connection
+                    .get_admin()
+                    .map_err(connection_error)?
+                    .list_offsets(&self.table_path, &untracked, offset_spec)
+                    .await
+                    .map_err(connection_error)?
+            }
         };
         start_offsets(bucket_count, tracked, &starts, &self.table_path)
     }
@@ -827,13 +828,15 @@ impl FlussSource {
         }
         let mut reader = self.reader.lock().await;
         if self.take_due_reconnect() {
-            let in_use = self.replaced_clients_in_use();
-            if in_use >= MAX_REPLACED_CLIENTS_IN_USE {
-                let wait = self.plan_reconnect();
+            let waiting = self.replaced_clients_waiting();
+            if waiting >= MAX_REPLACED_CLIENTS_WAITING {
+                // No reconnect is planned now, so the check below asks the reader in place. Its
+                // offset request also brings the client's leaders up to date, so a bucket whose
+                // leader moved off a silent server is read again, and one without an answer
+                // plans the next attempt.
                 warn!(
-                    "{CONNECTOR_NAME} connector with ID: {} keeps its client, since {in_use} \
-                     clients it replaced still wait on Apache Fluss, and tries to connect again \
-                     in {wait:?}",
+                    "{CONNECTOR_NAME} connector with ID: {} keeps its client, since {waiting} \
+                     clients it replaced still wait on Apache Fluss, and checks the one in place",
                     self.id
                 );
             } else {
@@ -850,8 +853,7 @@ impl FlussSource {
                     self.plan_reconnect();
                 })?);
                 if let Some(replaced) = replaced {
-                    self.lock_replaced_clients()
-                        .push(replaced.client.in_flight());
+                    self.lock_replaced_clients().push(replaced.client.waiting());
                 }
                 self.rewind_required.store(false, Ordering::Release);
                 info!(
@@ -985,7 +987,7 @@ impl FlussSource {
     }
 
     /// How many replaced clients still wait on the cluster. The ones that let go are dropped.
-    fn replaced_clients_in_use(&self) -> usize {
+    fn replaced_clients_waiting(&self) -> usize {
         let mut replaced = self.lock_replaced_clients();
         replaced.retain(|client| client.strong_count() > 0);
         replaced.len()
@@ -1018,12 +1020,14 @@ impl FlussSource {
             let state = self.state.lock().await;
             state.bucket_offsets.keys().copied().collect()
         };
-        let checked = self
+        // Both requests are awaited, so one that fails fast cannot hide the other going
+        // unanswered.
+        let (end_offsets, current_table) = self
             .answered(
                 "a request for its end offsets and table id",
                 self.request_timeout,
                 async {
-                    tokio::try_join!(
+                    tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Latest),
                         reader.client.current_table(),
                     )
@@ -1032,17 +1036,26 @@ impl FlussSource {
             .await?;
         self.unanswered.store(0, Ordering::Release);
         reader.checked_at = Some(Instant::now());
-        match checked {
-            Ok((end_offsets, current_table)) => {
+        match current_table {
+            Ok(current_table) => {
                 let opened_table = self.state.lock().await.table.clone();
                 self.remember_refusal(ensure_same_table(opened_table.as_ref(), &current_table))?;
+            }
+            Err(error) => warn!(
+                "{CONNECTOR_NAME} connector with ID: {} could not read the id of table '{}': \
+                 {error}",
+                self.id, self.table_path
+            ),
+        }
+        match end_offsets {
+            Ok(end_offsets) => {
                 reader.end_offsets = end_offsets;
                 self.review_buckets_set_aside(reader).await;
             }
             Err(error) => {
                 warn!(
-                    "{CONNECTOR_NAME} connector with ID: {} could not read the end offsets or \
-                     the id of table '{}': {error}",
+                    "{CONNECTOR_NAME} connector with ID: {} could not read the end offsets of \
+                     table '{}': {error}",
                     self.id, self.table_path
                 );
                 let set_aside = self.committed_offsets(reader, true).await;
@@ -1096,6 +1109,7 @@ impl FlussSource {
         let (earliest, latest) = match ranges {
             Ok(Ok(ranges)) => ranges,
             Ok(Err(_)) => return String::new(),
+            Err(Error::Connection(no_answer)) => return format!(". {no_answer}"),
             Err(no_answer) => return format!(". {no_answer}"),
         };
         let outside = out_of_range(&positions, &earliest, &latest);
@@ -1528,7 +1542,6 @@ fn names(buckets: &[OutOfRange]) -> String {
 }
 
 /// The buckets positioned before their earliest or after their latest offset, in bucket order.
-/// A negative position is a start that the client still resolves by itself.
 fn out_of_range(
     positions: &HashMap<i32, i64>,
     earliest: &HashMap<i32, i64>,
@@ -1538,7 +1551,7 @@ fn out_of_range(
         .iter()
         .filter_map(|(bucket, offset)| {
             let (earliest, latest) = (*earliest.get(bucket)?, *latest.get(bucket)?);
-            (*offset >= 0 && !(earliest..=latest).contains(offset)).then_some(OutOfRange {
+            (!(earliest..=latest).contains(offset)).then_some(OutOfRange {
                 bucket: *bucket,
                 offset: *offset,
                 earliest,
@@ -1694,7 +1707,6 @@ fn ensure_no_metadata_collision<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluss::client::EARLIEST_OFFSET;
     use fluss::metadata::{DataTypes, TableBucket};
     use fluss::record::{ArrowReader, ChangeType, RowAppendRecordBatchBuilder, ScanRecord};
     use fluss::row::{Date, GenericRow};
@@ -1852,12 +1864,13 @@ mod tests {
         earliest: Option<i64>,
         /// `None` leaves the request for the end offsets without an answer.
         latest: Option<Arc<AtomicI64>>,
-        /// The table that goes by the name, `events` with id 1 unless a test replaces it.
-        current_table: TableIdentity,
+        /// The table that goes by the name, `events` with id 1 unless a test replaces it. `None`
+        /// fails the request at once.
+        current_table: Option<TableIdentity>,
         requests: Arc<Requests>,
         /// Stands in for what the client's requests hold. A test that keeps a clone plays a
         /// request that is still waiting.
-        in_flight: Arc<()>,
+        waiting: Arc<()>,
     }
 
     impl ScriptedTable {
@@ -1867,9 +1880,9 @@ mod tests {
                 polls: std::sync::Mutex::new(polls.into()),
                 earliest: Some(0),
                 latest: latest.map(|latest| Arc::new(AtomicI64::new(latest))),
-                current_table: events_table(1),
+                current_table: Some(events_table(1)),
                 requests: Arc::default(),
-                in_flight: Arc::default(),
+                waiting: Arc::default(),
             }
         }
     }
@@ -1937,12 +1950,14 @@ mod tests {
         }
 
         async fn current_table(&self) -> fluss::error::Result<TableIdentity> {
-            Ok(self.current_table.clone())
+            self.current_table
+                .clone()
+                .ok_or_else(|| scripted_failure("no table".to_owned()))
         }
 
-        fn in_flight(&self) -> Weak<dyn Send + Sync> {
-            let in_flight: Arc<dyn Send + Sync> = self.in_flight.clone();
-            Arc::downgrade(&in_flight)
+        fn waiting(&self) -> Weak<dyn Send + Sync> {
+            let waiting: Arc<dyn Send + Sync> = self.waiting.clone();
+            Arc::downgrade(&waiting)
         }
     }
 
@@ -2651,7 +2666,7 @@ mod tests {
     #[test]
     fn given_table_created_again_while_reading_should_refuse_it_at_the_next_check() {
         let mut table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(1)]);
-        table.current_table = events_table(2);
+        table.current_table = Some(events_table(2));
         let mut source = source_reading(table, test_config(), 0);
         source.state.get_mut().table = Some(events_table(1));
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
@@ -2703,13 +2718,14 @@ mod tests {
         assert_eq!(requests.offset_requests.load(Ordering::Acquire), asked);
     }
 
-    /// Each replaced client that a silent server keeps waiting holds its sockets, so a due
-    /// reconnect waits again once enough of them are left, and the reader in place reads on.
-    #[test]
-    fn given_replaced_clients_still_waiting_at_the_cap_should_keep_the_reader() {
-        let table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(1)]);
-        let source = source_reading(table, test_config(), 0);
-        let waiting: Vec<Arc<dyn Send + Sync>> = (0..MAX_REPLACED_CLIENTS_IN_USE)
+    /// A source at the cap with a due reconnect, reading `table` with bucket 0 at offset 0. The
+    /// returned handles play replaced clients that still wait, so keep them alive.
+    fn source_at_the_cap(
+        table: ScriptedTable,
+        config: FlussSourceConfig,
+    ) -> (FlussSource, Vec<Arc<dyn Send + Sync>>, Instant) {
+        let source = source_reading(table, config, 0);
+        let waiting: Vec<Arc<dyn Send + Sync>> = (0..MAX_REPLACED_CLIENTS_WAITING)
             .map(|_| Arc::new(()) as Arc<dyn Send + Sync>)
             .collect();
         source
@@ -2717,6 +2733,15 @@ mod tests {
             .extend(waiting.iter().map(Arc::downgrade));
         let due = Instant::now();
         *source.lock_reconnect_at() = Some(due);
+        (source, waiting, due)
+    }
+
+    /// Each replaced client that a silent server keeps waiting holds its sockets, so at the cap
+    /// a due reconnect checks the reader in place instead. An answer means it can read on.
+    #[test]
+    fn given_replaced_clients_still_waiting_at_the_cap_should_read_on_once_the_check_answers() {
+        let table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(1)]);
+        let (source, waiting, _) = source_at_the_cap(table, test_config());
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
         let Ok(records) = runtime.block_on(source.read()) else {
@@ -2724,11 +2749,55 @@ mod tests {
         };
 
         assert_eq!(records.count(), 1);
+        assert!(!source.reconnect_planned());
+        drop(waiting);
+    }
+
+    /// The check of the reader in place keeps running at the cap, so a table created again is
+    /// still refused.
+    #[test]
+    fn given_replaced_clients_still_waiting_at_the_cap_should_still_check_the_table() {
+        let mut table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(1)]);
+        table.current_table = Some(events_table(2));
+        let (mut source, waiting, _) = source_at_the_cap(table, test_config());
+        source.state.get_mut().table = Some(events_table(1));
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let Err(error) = runtime.block_on(source.read()) else {
+            panic!("A table created again should be refused at the cap");
+        };
+
+        assert!(
+            matches!(&error, Error::InitError(message) if message.contains("not from table")),
+            "unexpected error: {error}"
+        );
+        drop(waiting);
+    }
+
+    #[test]
+    fn given_replaced_clients_still_waiting_at_the_cap_when_the_reader_is_silent_should_plan_the_next_check()
+     {
+        let table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1)]);
+        let mut config = test_config();
+        config.request_timeout = Some("50ms".to_owned());
+        let (source, waiting, due) = source_at_the_cap(table, config);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let Err(error) = runtime.block_on(source.read()) else {
+            panic!("A silent reader should fail the check");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer a request for its end offsets and table id"),
+            "unexpected error: {error}"
+        );
         assert!(
             source
                 .lock_reconnect_at()
                 .is_some_and(|reconnect_at| reconnect_at > due),
-            "The reconnect should be planned again"
+            "The next attempt should be planned"
         );
         drop(waiting);
     }
@@ -2743,8 +2812,32 @@ mod tests {
             .extend([Arc::downgrade(&waiting), Arc::downgrade(&released)]);
         drop(released);
 
-        assert_eq!(source.replaced_clients_in_use(), 1);
+        assert_eq!(source.replaced_clients_waiting(), 1);
         assert_eq!(source.lock_replaced_clients().len(), 1);
+    }
+
+    /// A coordinator that refuses connections fails the table request at once, which must not
+    /// end the check before a silent leader is noticed.
+    #[test]
+    fn given_table_request_that_fails_fast_should_still_wait_for_the_end_offsets() {
+        let mut table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1)]);
+        table.current_table = None;
+        let mut config = test_config();
+        config.request_timeout = Some("50ms".to_owned());
+        let source = source_reading(table, config, 0);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let Err(error) = runtime.block_on(source.read()) else {
+            panic!("A silent leader should fail the check");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer a request for its end offsets and table id"),
+            "unexpected error: {error}"
+        );
+        assert!(source.reconnect_planned());
     }
 
     #[test]
@@ -3244,7 +3337,7 @@ mod tests {
 
     #[test]
     fn given_offsets_outside_what_buckets_hold_should_list_those_buckets_in_order() {
-        let positions = HashMap::from([(3, 10), (2, EARLIEST_OFFSET), (1, 40), (0, 5)]);
+        let positions = HashMap::from([(3, 10), (2, 5), (1, 40), (0, 5)]);
         let earliest = HashMap::from([(0, 20), (1, 0), (2, 0), (3, 0)]);
         let latest = HashMap::from([(0, 45), (1, 30), (2, 9), (3, 10)]);
 

@@ -500,3 +500,30 @@ async fn given_configured_tables_of_supported_types_when_opening_should_succeed(
         source.close().await.expect("close");
     }
 }
+
+/// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and
+/// `SQLNET.WALLET_OVERRIDE = TRUE`, and the wallet maps the alias in `ORACLE_XSTREAM_WALLET_CONNECT` to the XStream
+/// administrator. It skips when the variable is missing, also under `ORACLE_XSTREAM_REQUIRE_ALL`, because a wallet is
+/// extra setup that the other tests do not need.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a wallet, see the README"]
+async fn given_external_auth_with_a_wallet_when_opening_should_attach_without_a_password() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let Some(wallet_connect_string) = env.wallet_connect_string.clone() else {
+        eprintln!("skipped: set ORACLE_XSTREAM_WALLET_CONNECT to run the wallet login");
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.connect_string = wallet_connect_string;
+    config.username = None;
+    config.password = None;
+    config.external_auth = Some(true);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open with the wallet login");
+    source.close().await.expect("close");
+}

@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-/// Invalid credentials, a locked or expired account, and a missing CREATE SESSION privilege. Retrying these cannot
-/// succeed and can lock the account.
-const ORA_REJECTED_LOGIN: [i32; 4] = [1017, 1045, 28000, 28001];
+/// Invalid credentials, a locked or expired account, a missing CREATE SESSION privilege, and a wallet that cannot be
+/// opened (ORA-12578, measured with a missing wallet on 19c). Retrying these cannot succeed, and can lock the account.
+const ORA_REJECTED_LOGIN: [i32; 5] = [1017, 1045, 12578, 28000, 28001];
 pub const ORA_POSITION_BELOW_LOW_POSITION: i32 = 21560;
 /// ORA-00942 and ORA-01031: the account cannot read a dictionary view. A grant does not appear by itself.
 const ORA_MISSING_PRIVILEGE: [i32; 2] = [942, 1031];
@@ -877,7 +877,7 @@ mod tests {
             code,
             message: String::new(),
         };
-        for code in [1017, 1045, 28000, 28001] {
+        for code in [1017, 1045, 12578, 28000, 28001] {
             assert!(oci(code).is_login_rejected(), "ORA-{code}");
         }
         for code in [1033, 1034, 12528, 26804, 26812, 26947] {

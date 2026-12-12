@@ -27,6 +27,7 @@ const SQLPLUS: &str = "ORACLE_XSTREAM_SQLPLUS";
 const ADMIN_CONNECT: &str = "ORACLE_XSTREAM_ADMIN_CONNECT";
 const DEFAULT_ADMIN_CONNECT: &str = "/ as sysdba";
 const SQLPLUS_CONNECT: &str = "ORACLE_XSTREAM_SQLPLUS_CONNECT";
+const WALLET_CONNECT: &str = "ORACLE_XSTREAM_WALLET_CONNECT";
 const REQUIRE_ALL: &str = "ORACLE_XSTREAM_REQUIRE_ALL";
 const IDENTIFIER_SYMBOLS: &str = "_#$";
 
@@ -47,6 +48,8 @@ pub struct OracleEnv {
     pub password: String,
     pub library: String,
     pub second_pdb: Option<String>,
+    /// A connect string whose login the Oracle client takes from a wallet. Only the wallet tests need it.
+    pub wallet_connect_string: Option<String>,
 }
 
 impl OracleEnv {
@@ -112,6 +115,7 @@ impl OracleEnv {
             password: setting(PASSWORD)?,
             library: setting(LIBRARY)?,
             second_pdb: std::env::var(SECOND_PDB).ok(),
+            wallet_connect_string: std::env::var(WALLET_CONNECT).ok(),
         })
     }
 }

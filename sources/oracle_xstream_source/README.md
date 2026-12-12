@@ -34,7 +34,8 @@ Before you use the connector for an application, test it against your own licens
 - `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
 - `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent. It is a separate field so that a forgotten password cannot become an external login.
-- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process. This login has not been tested against a database: tests cover only the validation and the credential type that is passed to OCI.
+- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
+- Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
@@ -195,6 +196,7 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_LIBRARY`: the path of `libclntsh`.
 - `ORACLE_XSTREAM_PDB`: the PDB that holds the test schemas.
 - `ORACLE_XSTREAM_SQLPLUS`: the command that starts `sqlplus` for the DBA session. The password goes to it on standard input.
+- `ORACLE_XSTREAM_WALLET_CONNECT`: optional. A connect string or alias whose login the client takes from a wallet, with `TNS_ADMIN` set for the test process. Only the wallet login test uses it, and that test skips without it, also under `ORACLE_XSTREAM_REQUIRE_ALL`.
 - `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
 - `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.

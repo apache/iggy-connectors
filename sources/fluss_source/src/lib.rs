@@ -97,11 +97,12 @@ pub struct FlussSourceConfig {
     /// Columns written to each message. Omit to write every column. An empty list or a repeated
     /// name is rejected. The runtime encodes each JSON object again, so the order is not kept.
     pub columns: Option<Vec<String>>,
-    /// Delay before each poll, `1s` by default.
+    /// Delay before each poll, `1s` by default. It never runs past a planned reconnect.
     pub poll_interval: Option<String>,
     /// How long one poll waits on the server for records, `5s` by default.
     pub poll_timeout: Option<String>,
-    /// How long the cluster may take to answer, when the connector opens and while it reads.
+    /// How long the cluster may take to answer, when the connector opens and while it reads,
+    /// `30s` by default.
     pub request_timeout: Option<String>,
     /// Most records one poll returns, 500 by default.
     pub batch_size: Option<u32>,
@@ -109,14 +110,14 @@ pub struct FlussSourceConfig {
     /// offset-tracking path, so it is rejected rather than quietly downgraded.
     pub payload_format: Option<String>,
     /// Adds the bucket, offset and timestamp of each row under the `_fluss_` prefix, so a column
-    /// under that prefix is rejected while it is on.
+    /// under that prefix is rejected while it is on. Off by default.
     pub include_metadata: Option<bool>,
     /// Turns SASL/PLAIN on together with `sasl_password`.
     pub sasl_username: Option<String>,
     /// Password for SASL/PLAIN.
     #[serde(default, deserialize_with = "deserialize_password")]
     pub sasl_password: Option<SecretString>,
-    /// Logs the count of each batch at info instead of debug.
+    /// Logs the count of each batch at info instead of debug. Off by default.
     pub verbose_logging: Option<bool>,
 }
 
@@ -403,11 +404,10 @@ pub struct FlussSource {
     /// between. The wait before connecting again doubles with it, and an answered request for
     /// the end offsets clears it.
     unanswered: AtomicU32,
-    /// Set when a read failed before it polled the scanner, as a reconnect or a check without
-    /// an answer does. The next read polls the scanner in place before it connects or checks
-    /// again. The pause after a failed read is at least `poll_interval`, so with a long one the
-    /// next attempt would always be due by then, and the buckets that still answer would never
-    /// be read.
+    /// Set when `replace_or_check` fails, as a reconnect or a check without an answer does. The
+    /// next read polls the scanner in place before it connects or checks again. The pause after
+    /// a failed read is at least `poll_interval`, so with a long one the next attempt would always
+    /// be due by then, and the buckets that still answer would never be read.
     poll_owed: AtomicBool,
     /// Set while the last read failed. See [`Self::pause_before_poll`].
     read_failed: AtomicBool,
@@ -528,8 +528,15 @@ impl FlussSource {
     /// there would cap the source at one fetch response per interval. An idle table still waits
     /// on the server for up to `poll_timeout`. Start offsets that are not on disk yet go out
     /// at once too, since nothing is read until they are.
+    ///
+    /// No pause runs past a planned reconnect. After a failed attempt the read in between polls
+    /// the scanner, and a full pause after it would put the attempt up to one interval later
+    /// than planned. After a failed read the pause still lasts at least
+    /// [`MIN_PAUSE_AFTER_FAILED_POLL`]. A refusal keeps the full pause, since no reconnect clears
+    /// it.
     fn pause_before_poll(&self) -> Duration {
-        if self.read_failed.load(Ordering::Acquire) {
+        let read_failed = self.read_failed.load(Ordering::Acquire);
+        let pause = if read_failed {
             self.pause_after_failure()
         } else if self.start_offsets_unsaved.load(Ordering::Acquire)
             || self.backlog_likely.load(Ordering::Acquire)
@@ -537,7 +544,23 @@ impl FlussSource {
             Duration::ZERO
         } else {
             self.poll_interval
+        };
+        let Some(reconnect_at) = *self.lock_reconnect_at() else {
+            return pause;
+        };
+        if self.refusal.get().is_some() {
+            return pause;
         }
+        let floor = if read_failed {
+            MIN_PAUSE_AFTER_FAILED_POLL
+        } else {
+            Duration::ZERO
+        };
+        pause.min(
+            reconnect_at
+                .saturating_duration_since(Instant::now())
+                .max(floor),
+        )
     }
 
     fn pause_after_failure(&self) -> Duration {
@@ -859,17 +882,17 @@ impl FlussSource {
             return Err(Error::InitError(refusal.clone()));
         }
         let mut reader = self.reader.lock().await;
-        if !self.poll_owed.swap(false, Ordering::AcqRel) {
-            self.replace_or_check(&mut reader)
-                .await
-                .inspect_err(|_| self.poll_owed.store(true, Ordering::Release))?;
-        }
         let Some(reader) = reader.as_mut() else {
             return Err(Error::InitError(format!(
                 "{CONNECTOR_NAME} connector with ID: {} polled before it was opened",
                 self.id
             )));
         };
+        if !self.poll_owed.swap(false, Ordering::AcqRel) {
+            self.replace_or_check(reader)
+                .await
+                .inspect_err(|_| self.poll_owed.store(true, Ordering::Release))?;
+        }
 
         if self.rewind_required.load(Ordering::Acquire) {
             let committed = self.committed_offsets(reader, false).await;
@@ -922,9 +945,9 @@ impl FlussSource {
         }
     }
 
-    /// Replaces the client when that is due. Otherwise, as at the cap where it keeps the client,
-    /// it checks the reader in place, at most once per `request_timeout`.
-    async fn replace_or_check(&self, slot: &mut Option<Reader>) -> Result<(), Error> {
+    /// Replaces the client when that is due, or at the cap keeps it. Then, unless a reconnect is
+    /// planned, it checks the reader it has, at most once per `request_timeout`.
+    async fn replace_or_check(&self, reader: &mut Reader) -> Result<(), Error> {
         if self.take_due_reconnect() {
             let waiting = self.replaced_clients_waiting();
             if waiting >= MAX_REPLACED_CLIENTS_WAITING {
@@ -947,12 +970,13 @@ impl FlussSource {
                         self.connect_at_committed_offsets(),
                     )
                     .await?;
-                let replaced = slot.replace(connected.inspect_err(|_| {
-                    let _: Duration = self.plan_reconnect();
-                })?);
-                if let Some(replaced) = replaced {
-                    self.lock_replaced_clients().push(replaced.client.waiting());
-                }
+                let replaced = std::mem::replace(
+                    reader,
+                    connected.inspect_err(|_| {
+                        let _: Duration = self.plan_reconnect();
+                    })?,
+                );
+                self.lock_replaced_clients().push(replaced.client.waiting());
                 self.rewind_required.store(false, Ordering::Release);
                 info!(
                     "{CONNECTOR_NAME} connector with ID: {} connected again and reads on from \
@@ -963,15 +987,14 @@ impl FlussSource {
         }
         // A reader that is about to be replaced already left a request unanswered, and asking
         // it again would only wait out the limit once more.
-        if let Some(reader) = slot.as_mut()
-            && !self.reconnect_planned()
-        {
+        if !self.reconnect_planned() {
             self.ensure_cluster_answers(reader).await?;
         }
         Ok(())
     }
 
-    /// Waits for `call` up to `limit`. Past it the client is due for replacement.
+    /// Waits for `call` up to `limit`. Past it the client is due for a reconnect, or for a check
+    /// at the cap.
     async fn answered<T>(
         &self,
         request: &str,
@@ -1018,12 +1041,9 @@ impl FlussSource {
     /// Whether the client is to be replaced now. Taking the time leaves the next request
     /// without an answer free to set a later one.
     fn take_due_reconnect(&self) -> bool {
-        let mut reconnect_at = self.lock_reconnect_at();
-        let due = reconnect_at.is_some_and(|reconnect_at| reconnect_at <= Instant::now());
-        if due {
-            *reconnect_at = None;
-        }
-        due
+        self.lock_reconnect_at()
+            .take_if(|reconnect_at| *reconnect_at <= Instant::now())
+            .is_some()
     }
 
     fn reconnect_planned(&self) -> bool {
@@ -1205,9 +1225,18 @@ impl FlussSource {
                 reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
             )
             .await;
-        let Ok(Ok(earliest)) = earliest else {
+        let unreviewed = |reason: &dyn std::fmt::Display| {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID: {} could not read the earliest offsets of \
+                 table '{}': {reason}",
+                self.id, self.table_path
+            );
             self.report_set_aside_unreviewed(&positions);
-            return;
+        };
+        let earliest = match earliest {
+            Ok(Ok(earliest)) => earliest,
+            Ok(Err(error)) => return unreviewed(&error),
+            Err(no_answer) => return unreviewed(&no_answer),
         };
         let outside = out_of_range(&positions, &earliest, &reader.end_offsets);
         let mut back_in_range = positions;
@@ -3644,6 +3673,36 @@ mod tests {
             .block_on(source.read())
             .expect("The read after the failed connection should poll the scanner");
         assert_eq!(records.count(), 2);
+    }
+
+    /// The read after a failed attempt polls the scanner, and no pause after it runs past the
+    /// reconnect that is planned. A failed read still pauses at least the minimum, and a refusal,
+    /// which no reconnect clears, the whole pause.
+    #[test]
+    fn given_planned_reconnect_should_pause_no_longer_than_until_then() {
+        let mut config = test_config();
+        config.poll_interval = Some("10m".to_owned());
+        let source = FlussSource::new(1, config, None);
+        assert_eq!(source.pause_before_poll(), source.poll_interval);
+
+        *source.lock_reconnect_at() = Some(Instant::now() + Duration::from_secs(60));
+        let pause = source.pause_before_poll();
+        assert!(
+            pause <= Duration::from_secs(60) && pause > Duration::from_secs(50),
+            "The pause should end at the reconnect, got {pause:?}"
+        );
+
+        *source.lock_reconnect_at() = Some(Instant::now());
+        assert_eq!(source.pause_before_poll(), Duration::ZERO);
+
+        source.read_failed.store(true, Ordering::Release);
+        assert_eq!(source.pause_before_poll(), MIN_PAUSE_AFTER_FAILED_POLL);
+
+        source
+            .refusal
+            .set("refused".to_owned())
+            .expect("No refusal should be set yet");
+        assert_eq!(source.pause_before_poll(), source.pause_after_failure());
     }
 
     #[test]

@@ -1236,20 +1236,28 @@ impl MySqlSource {
         };
 
         // The built-in query selects these by name, so a missing one would fail every poll.
-        if strict {
-            for (option, column) in self.projected_bound_columns() {
-                let exists = column_exists(pool, schema, table_name, column)
-                    .await
-                    .map_err(|e| {
-                        ProbeError::Query(format!(
-                            "failed to probe {option} '{column}' on table '{table}': {e}"
-                        ))
-                    })?;
-                if !exists {
-                    return Err(ProbeError::Rejected(format!(
-                        "{option} '{column}' not found on table '{table}'"
-                    )));
-                }
+        let mut required_columns = if strict {
+            self.projected_bound_columns()
+        } else {
+            Vec::new()
+        };
+        // Needed under a custom_query too: the mark only fails after the rows are
+        // published, and the saved cleanup then refuses a restart with the name corrected.
+        if let Some(column) = self.config.processed_column.as_deref() {
+            required_columns.push(("processed_column", column));
+        }
+        for (option, column) in required_columns {
+            let exists = column_exists(pool, schema, table_name, column)
+                .await
+                .map_err(|e| {
+                    ProbeError::Query(format!(
+                        "failed to probe {option} '{column}' on table '{table}': {e}"
+                    ))
+                })?;
+            if !exists {
+                return Err(ProbeError::Rejected(format!(
+                    "{option} '{column}' not found on table '{table}'"
+                )));
             }
         }
 

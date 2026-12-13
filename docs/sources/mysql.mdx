@@ -90,7 +90,7 @@ After a polling cycle, read the produced records:
 | `payload_column` | string | none | Column to extract directly as the message payload |
 | `payload_format` | string | none | `bytea` (or `raw`), `text`, or `json_direct` (or `jsonb`). Required when `payload_column` is set |
 | `delete_after_read` | bool | `false` | Delete delivered rows. Takes precedence over marking |
-| `processed_column` | string | none | Boolean column set on delivered rows. The built-in query also filters on it |
+| `processed_column` | string | none | Boolean column set on delivered rows. Must exist on every table. The built-in query also filters on it |
 | `primary_key_column` | string | `tracking_column` | Key for delete and mark. Must back a single-column `PRIMARY KEY` or `UNIQUE` index |
 | `custom_query` | string | none | Custom SQL with parameter substitution |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |

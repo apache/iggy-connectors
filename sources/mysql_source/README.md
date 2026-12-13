@@ -58,7 +58,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `payload_column` | string | none | Column to extract directly as payload |
 | `payload_format` | string | `json` (invalid if `payload_column` is set — `payload_format` is required in that case) | Format of payload_column: `bytea`, `text`, or `json_direct` |
 | `delete_after_read` | bool | `false` | Delete rows after reading |
-| `processed_column` | string | none | Boolean column to mark as processed |
+| `processed_column` | string | none | Boolean column to mark as processed; must exist on every table |
 | `primary_key_column` | string | tracking_column | Key for delete/mark operations; must back a single-column `PRIMARY KEY` or `UNIQUE` index (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)) |
 | `custom_query` | string | none | Custom SQL with parameter substitution; must be a read, and must either filter on `$offset` with an `ORDER BY` or consume its rows (see [What the query has to be](#what-the-query-has-to-be)) |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
@@ -442,6 +442,10 @@ is set. Do not alias a different expression to a column's own name (such as
 `created_at AS seq`), since the connector cannot detect it.
 
 When `processed_column` is set, the connector adds a `WHERE is_processed = FALSE` filter to **the query it builds itself**, so only unprocessed rows are fetched. It cannot do that for a `custom_query`, which it substitutes as text without parsing: there, marking rows is all it does, and the query has to exclude them itself.
+
+`processed_column` must exist on every table, also with a `custom_query`. A missing
+column fails startup, or disables a table created later until restart, before any
+row is published.
 
 ### Delivery semantics
 

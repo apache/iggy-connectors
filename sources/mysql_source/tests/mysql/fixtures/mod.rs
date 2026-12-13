@@ -35,5 +35,6 @@ pub use source::{
     MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
     MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
     MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
-    MySqlSourceWritingQueryFixture,
+    MySqlSourceWritingQueryFixture, MySqlSourceWrongProcessedColumnAtPollFixture,
+    MySqlSourceWrongProcessedColumnAtStartupFixture,
 };

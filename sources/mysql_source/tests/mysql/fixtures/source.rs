@@ -856,6 +856,99 @@ impl TestFixture for MySqlSourceMarkFixture {
     }
 }
 
+/// MySQL source fixture whose `processed_column` does not exist while its `custom_query`
+/// filters on the real column.
+///
+/// The query works, so without a schema check the rows are published before the mark
+/// fails. `TABLE_AT_STARTUP` decides which check sees it: `open()` when the table
+/// already exists, or the first poll after it is created when it does not.
+pub struct MySqlSourceWrongProcessedColumnFixture<const TABLE_AT_STARTUP: bool> {
+    container: MySqlContainer,
+}
+
+pub type MySqlSourceWrongProcessedColumnAtStartupFixture =
+    MySqlSourceWrongProcessedColumnFixture<true>;
+pub type MySqlSourceWrongProcessedColumnAtPollFixture =
+    MySqlSourceWrongProcessedColumnFixture<false>;
+
+impl<const TABLE_AT_STARTUP: bool> MySqlOps
+    for MySqlSourceWrongProcessedColumnFixture<TABLE_AT_STARTUP>
+{
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl<const TABLE_AT_STARTUP: bool> MySqlSourceOps
+    for MySqlSourceWrongProcessedColumnFixture<TABLE_AT_STARTUP>
+{
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl<const TABLE_AT_STARTUP: bool> MySqlSourceWrongProcessedColumnFixture<TABLE_AT_STARTUP> {
+    const TABLE: &'static str = "test_wrong_processed_column";
+
+    pub async fn create_table(pool: &Pool<MySql>) -> Result<(), sqlx::Error> {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS `{}` (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                is_processed BOOLEAN NOT NULL DEFAULT FALSE
+            )",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn insert_row(&self, pool: &Pool<MySql>, name: &str) {
+        let query = format!("INSERT INTO `{}` (name) VALUES (?)", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+    }
+}
+
+#[async_trait]
+impl<const TABLE_AT_STARTUP: bool> TestFixture
+    for MySqlSourceWrongProcessedColumnFixture<TABLE_AT_STARTUP>
+{
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        if TABLE_AT_STARTUP {
+            let pool = container.create_pool().await?;
+            Self::create_table(&pool)
+                .await
+                .map_err(|e| TestBinaryError::FixtureSetup {
+                    fixture_type: "MySqlSourceWrongProcessedColumnFixture".to_string(),
+                    message: format!("Failed to create table: {e}"),
+                })?;
+            pool.close().await;
+        }
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(
+            ENV_SOURCE_PROCESSED_COLUMN.to_string(),
+            "processed".to_string(),
+        );
+        envs.insert(
+            ENV_SOURCE_CUSTOM_QUERY.to_string(),
+            "SELECT * FROM $table WHERE is_processed = FALSE ORDER BY id LIMIT $limit".to_string(),
+        );
+        envs
+    }
+}
+
 /// MySQL source fixture that marks by a natural key whose unique index can be dropped.
 ///
 /// `sku` is the `primary_key_column` and `seq` the tracking column. The table is

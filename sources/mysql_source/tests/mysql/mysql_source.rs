@@ -32,7 +32,8 @@ use crate::fixtures::{
     MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
     MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
     MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
-    MySqlSourceWritingQueryFixture,
+    MySqlSourceWritingQueryFixture, MySqlSourceWrongProcessedColumnAtPollFixture,
+    MySqlSourceWrongProcessedColumnAtStartupFixture,
 };
 use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
@@ -625,6 +626,68 @@ async fn computed_tracking_column_with_delete_after_read_disables_a_late_table(
     assert!(
         logs.contains("Table disabled until restart"),
         "Expected the table to be disabled, since the query cannot correct itself"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn wrong_processed_column_with_custom_query_fails_startup(
+    harness: &TestHarness,
+    fixture: MySqlSourceWrongProcessedColumnAtStartupFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    for i in 0..TEST_MESSAGE_COUNT {
+        fixture.insert_row(&pool, &format!("row_{i}")).await;
+    }
+    pool.close().await;
+
+    let received = count_published_messages(harness, "wrong_processed_startup_consumer").await;
+
+    assert_eq!(received, 0, "Expected no messages, got {received}");
+    let (stdout, stderr) = harness
+        .connectors_runtime()
+        .expect("connectors runtime should be running")
+        .collect_logs();
+    assert!(
+        format!("{stdout}{stderr}").contains("Plugin initialization failed"),
+        "Expected the connector to refuse to start"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn wrong_processed_column_with_custom_query_disables_a_late_table(
+    harness: &TestHarness,
+    fixture: MySqlSourceWrongProcessedColumnAtPollFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    MySqlSourceWrongProcessedColumnAtPollFixture::create_table(&pool)
+        .await
+        .expect("Failed to create table");
+    for i in 0..TEST_MESSAGE_COUNT {
+        fixture.insert_row(&pool, &format!("row_{i}")).await;
+    }
+    pool.close().await;
+
+    let received = count_published_messages(harness, "wrong_processed_poll_consumer").await;
+
+    assert_eq!(received, 0, "Expected no messages, got {received}");
+    let (stdout, stderr) = harness
+        .connectors_runtime()
+        .expect("connectors runtime should be running")
+        .collect_logs();
+    let logs = format!("{stdout}{stderr}");
+    assert!(
+        logs.contains("processed_column 'processed' not found on table"),
+        "Expected the late table's check to name the missing column"
+    );
+    assert!(
+        logs.contains("Table disabled until restart"),
+        "Expected the table to be disabled before anything was published"
     );
 }
 

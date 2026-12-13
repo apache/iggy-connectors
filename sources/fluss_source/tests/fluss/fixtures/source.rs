@@ -1371,18 +1371,9 @@ impl FlussSourceProjectedFixture {
     /// Appends one row per payload, with the row index as its id and a note in the column the
     /// projection leaves out.
     pub async fn append_rows(&self, payloads: &[String]) -> Result<(), TestBinaryError> {
-        let rows: Vec<GenericRow> = payloads
-            .iter()
-            .enumerate()
-            .map(|(index, payload)| {
-                let mut row = GenericRow::new(3);
-                row.set_field(0, index as i32);
-                row.set_field(1, payload.as_str());
-                row.set_field(2, "left out by the projection");
-                row
-            })
-            .collect();
-        self.inner.append(&rows).await
+        self.inner
+            .append_rows_with_note(0, payloads, "left out by the projection")
+            .await
     }
 }
 

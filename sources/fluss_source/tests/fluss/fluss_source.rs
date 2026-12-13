@@ -66,6 +66,7 @@ const CRASH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 const SETTLE_TIME: Duration = Duration::from_secs(2);
 const DRAIN_BATCH: u32 = 1000;
 const DRAIN_IDLE_PAUSE: Duration = Duration::from_millis(100);
+const READ_TRIES: usize = 5;
 const BUCKETED_ROW_COUNT: usize = 90;
 const MANY_ROW_COUNT: usize = 500;
 const CRASH_ROW_COUNT: usize = 3000;
@@ -1907,28 +1908,38 @@ fn distinct_rows(received: &[PolledMessage]) -> usize {
 }
 
 /// One read of the topic. The consumer commits what it reads, so the next read continues
-/// after it.
+/// after it. A read that fails is tried again, and the test stops with the last error once
+/// none succeeds, so an empty result always comes from a read.
 async fn poll_once(client: &IggyClient, count: u32) -> Vec<PolledMessage> {
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
     let consumer_id: Identifier = "fluss_test_consumer".try_into().unwrap();
 
-    let Ok(polled) = client
-        .poll_messages(
-            &stream_id,
-            &topic_id,
-            DEFAULT_PARTITION_ID,
-            &Consumer::new(consumer_id),
-            &PollingStrategy::next(),
-            PollOptions {
-                count,
-                commit: CommitPolicy::OnRead,
-                ..PollOptions::default()
-            },
-        )
-        .await
-    else {
-        return Vec::new();
+    let consumer = Consumer::new(consumer_id);
+    let mut tries = 1;
+    let polled = loop {
+        let read = client
+            .poll_messages(
+                &stream_id,
+                &topic_id,
+                DEFAULT_PARTITION_ID,
+                &consumer,
+                &PollingStrategy::next(),
+                PollOptions {
+                    count,
+                    commit: CommitPolicy::OnRead,
+                    ..PollOptions::default()
+                },
+            )
+            .await;
+        match read {
+            Ok(polled) => break polled,
+            Err(error) if tries == READ_TRIES => {
+                panic!("No read of the Apache Iggy topic succeeded in {tries} tries: {error}")
+            }
+            Err(_) => tries += 1,
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     };
     polled
         .messages

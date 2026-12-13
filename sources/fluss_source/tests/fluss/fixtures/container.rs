@@ -142,11 +142,11 @@ impl FlussContainer {
         sasl_user: Option<(&str, &str)>,
         behind_relay: bool,
     ) -> Result<Self, TestBinaryError> {
-        let [coordinator_port, tablet_port] = reserve_host_ports()?;
-        let relayed = if behind_relay {
-            Some(RelayedListeners::reserve()?)
+        let ([coordinator_port, tablet_port], relayed) = if behind_relay {
+            let (ports, relayed) = RelayedListeners::reserve()?;
+            (ports, Some(relayed))
         } else {
-            None
+            (reserve_host_ports()?, None)
         };
         let coordinator_relayed = relayed.as_ref().map(|relayed| relayed.coordinator);
         let tablet_relayed = relayed.as_ref().map(|relayed| relayed.tablet);
@@ -334,22 +334,31 @@ struct RelayedListeners {
 }
 
 impl RelayedListeners {
-    fn reserve() -> Result<Self, TestBinaryError> {
-        let [coordinator_port, tablet_port] = reserve_host_ports()?;
+    /// Binds both relay sockets, then reserves every port the container publishes in one go
+    /// while they stay bound, so no two of the six ports can be the same. Returns the ports of
+    /// the servers' own listeners with the relayed ones.
+    fn reserve() -> Result<([u16; 2], Self), TestBinaryError> {
         let coordinator_relay = TcpListener::bind("127.0.0.1:0").map_err(relay_error)?;
         let tablet_relay = TcpListener::bind("127.0.0.1:0").map_err(relay_error)?;
-        Ok(Self {
+        let [
+            coordinator_port,
+            tablet_port,
+            relayed_coordinator_port,
+            relayed_tablet_port,
+        ] = reserve_host_ports()?;
+        let relayed = Self {
             coordinator: RelayedListener {
-                port: coordinator_port,
+                port: relayed_coordinator_port,
                 relay_port: coordinator_relay.local_addr().map_err(relay_error)?.port(),
             },
             tablet: RelayedListener {
-                port: tablet_port,
+                port: relayed_tablet_port,
                 relay_port: tablet_relay.local_addr().map_err(relay_error)?.port(),
             },
             coordinator_relay,
             tablet_relay,
-        })
+        };
+        Ok(([coordinator_port, tablet_port], relayed))
     }
 
     /// Returns the relay and the bootstrap address that goes through it.

@@ -839,7 +839,7 @@ mod tests {
         });
         let mut compared = 0;
 
-        for (millis, nanos) in edges.into_iter().chain(sampled.collect::<Vec<_>>()) {
+        for (millis, nanos) in edges.into_iter().chain(sampled) {
             let Some(expected) = instant(millis, nanos) else {
                 continue;
             };

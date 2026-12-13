@@ -1295,7 +1295,8 @@ impl PreparedDocument {
 /// Splits documents into bulk requests of at most `max_documents` documents
 /// and `max_bytes` bytes, since a body above the cluster's
 /// `http.max_content_length` is rejected whole with a 413. A document larger
-/// than `max_bytes` goes alone.
+/// than `max_bytes` cannot be split, so it goes alone, and one above the
+/// cluster's limit still gets a 413.
 struct BulkChunks<'a> {
     documents: &'a [PreparedDocument],
     max_documents: usize,
@@ -5575,6 +5576,90 @@ mod tests {
         assert!(message.contains("single document"), "{message}");
         assert!(!message.contains("lower max_bulk_bytes"), "{message}");
         assert_eq!(failed_offsets, [60]);
+    }
+
+    /// Indexes `a`, then a document over `max_bulk_bytes`, then `c`, so each
+    /// goes in a request of its own, and answers the oversized one with a 413.
+    async fn index_oversized_document_between_siblings(at_least_once: bool) -> PartialIndexError {
+        let max_bytes = 200;
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_bulk_bytes = Some(max_bytes);
+        let mut sink = sink_with_config(config);
+        if at_least_once {
+            sink.enable_at_least_once()
+                .expect("the sink supports at-least-once delivery");
+        }
+        let client = mock_client(&sink);
+        let documents = vec![
+            at_offset("a", 20),
+            prepared_document("big", 21, json!({ "blob": "x".repeat(500) })),
+            at_offset("c", 22),
+        ];
+        assert!(documents[1].bulk_bytes() > max_bytes);
+        let created = |id: &str| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": id, "status": 201, "result": "created" } }]
+            }))
+        };
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(build_bulk_body(&[&documents[0]])))
+            .respond_with(created("a"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(build_bulk_body(&[&documents[1]])))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(build_bulk_body(&[&documents[2]])))
+            .respond_with(created("c"))
+            .expect(if at_least_once { 0 } else { 1 })
+            .mount(&server)
+            .await;
+
+        sink.index_documents(&client, documents)
+            .await
+            .expect_err("the 413 should surface an error")
+    }
+
+    fn assert_single_document_too_large(error: &Error) {
+        let Error::PermanentHttpError(message) = error else {
+            panic!("a 413 is permanent: {error:?}");
+        };
+        assert!(message.contains("single document"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn given_at_most_once_when_an_oversized_document_gets_413_should_index_its_siblings() {
+        let error = index_oversized_document_between_siblings(false).await;
+
+        assert_single_document_too_large(&error.error);
+        assert_eq!(error.indexed, 2);
+        assert_eq!(error.failed_offsets, [21]);
+        assert_eq!(error.not_attempted, 0);
+    }
+
+    // At least once, the runtime redelivers from the failed offset, so `c`
+    // would only be indexed twice.
+    #[tokio::test]
+    async fn given_at_least_once_when_an_oversized_document_gets_413_should_not_send_later_documents()
+     {
+        let error = index_oversized_document_between_siblings(true).await;
+
+        assert_single_document_too_large(&error.error);
+        assert_eq!(error.indexed, 1);
+        assert_eq!(error.failed_offsets, [21]);
+        assert_eq!(error.not_attempted, 1);
     }
 
     #[test]

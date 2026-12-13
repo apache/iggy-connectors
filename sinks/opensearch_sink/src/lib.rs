@@ -841,19 +841,12 @@ impl OpenSearchSink {
             max_bytes: self.config.max_bulk_bytes,
         };
         for chunk in chunks {
-            match self.index_chunk(client, chunk).await {
-                Ok(outcome) => {
-                    indexed += outcome.indexed;
-                    if let Some(error) = outcome.error(&self.config.index) {
-                        first_error = first_error.take().or(Some(error));
-                    }
-                    failed_offsets.extend(outcome.failed_offsets);
-                }
-                Err(error) => {
-                    failed_offsets.extend(chunk.iter().map(|document| document.offset));
-                    first_error = first_error.take().or(Some(error));
-                }
+            let outcome = self.index_chunk(client, chunk).await;
+            indexed += outcome.indexed;
+            if let Some(error) = outcome.error(&self.config.index) {
+                first_error = first_error.take().or(Some(error));
             }
+            failed_offsets.extend(outcome.failed_offsets);
             debug!(
                 "OpenSearch sink with ID: {} indexed {}/{} documents",
                 self.id,
@@ -876,11 +869,13 @@ impl OpenSearchSink {
         }
     }
 
+    /// Every failure goes into the returned outcome, so documents an earlier
+    /// attempt indexed still count.
     async fn index_chunk(
         &self,
         client: &OpenSearch,
         documents: &[PreparedDocument],
-    ) -> Result<BulkOutcome, Error> {
+    ) -> BulkOutcome {
         // Only the documents OpenSearch has not yet accepted. A per-item
         // transient rejection (429 under load, most commonly) shrinks this to
         // just those documents rather than resending the whole chunk.
@@ -928,7 +923,7 @@ impl OpenSearchSink {
                                 transient: false,
                                 first_failure: Some(error.to_string()),
                             });
-                            return Ok(outcome);
+                            return outcome;
                         }
                         error.to_string()
                     } else {
@@ -941,7 +936,7 @@ impl OpenSearchSink {
                                         || retries >= self.config.max_retries
                                     {
                                         outcome.merge(attempt.into_outcome(&pending));
-                                        return Ok(outcome);
+                                        return outcome;
                                     }
 
                                     // Only the permanent half is final; the retryable half
@@ -1011,8 +1006,6 @@ impl OpenSearchSink {
                 Err(_) => format!("timed out after {:?}", self.config.timeout),
             };
 
-            // Reported through the outcome rather than `Err` so documents
-            // accepted by earlier attempts still count as indexed.
             if retries >= self.config.max_retries {
                 outcome.merge(BulkOutcome {
                     indexed: 0,
@@ -1023,7 +1016,7 @@ impl OpenSearchSink {
                         self.config.max_retries
                     )),
                 });
-                return Ok(outcome);
+                return outcome;
             }
 
             retries += 1;
@@ -2297,10 +2290,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("bulk request carrying the configured refresh query param should succeed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 1);
     }
@@ -4480,10 +4470,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("bulk retry should eventually succeed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 2);
         assert_eq!(outcome.failed_offsets.len(), 0);
@@ -4526,10 +4513,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("the retry should settle the transient item");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 2);
         assert_eq!(outcome.failed_offsets, [40]);
@@ -4576,10 +4560,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("the resent body should be indexed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 3);
         assert!(outcome.failed_offsets.is_empty());
@@ -4623,10 +4604,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("the retry should settle every document");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 2);
         assert_eq!(outcome.failed_offsets, [42]);
@@ -4690,8 +4668,7 @@ mod tests {
             sink.index_chunk(&client, &documents),
         )
         .await
-        .expect("retries should stop at max_retries")
-        .expect("the outcome should report the rejection");
+        .expect("retries should stop at max_retries");
 
         assert_eq!(outcome.failed_offsets, [70]);
         assert!(outcome.transient);
@@ -4719,10 +4696,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("a timeout is reported through the outcome");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.failed_offsets, [80]);
         assert!(outcome.transient, "a timeout is retried by the runtime");
@@ -4766,10 +4740,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("resending the identical body should eventually succeed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 2);
         assert_eq!(outcome.failed_offsets.len(), 0);
@@ -4810,10 +4781,7 @@ mod tests {
             .await;
 
         let start = std::time::Instant::now();
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("resending after the named wait should succeed");
+        let outcome = sink.index_chunk(&client, &documents).await;
         let elapsed = start.elapsed();
 
         assert_eq!(outcome.indexed, 1);
@@ -4826,7 +4794,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_bulk_retries_exhausted_should_return_ok_with_partial_outcome() {
+    async fn given_bulk_retries_exhausted_should_fail_transiently() {
         let server = MockServer::start().await;
         let sink = mock_bulk_sink(&server, 1);
         let client = mock_client(&sink);
@@ -4839,14 +4807,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("exhausted retries should report Ok with a transient failure, not Err");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 0);
         assert_eq!(outcome.failed_offsets.len(), 1);
         assert!(outcome.transient);
+        let error = outcome
+            .error(&sink.config.index)
+            .expect("a failed outcome must produce an error");
+        assert!(matches!(error, Error::HttpRequestFailed(_)));
     }
 
     #[tokio::test]
@@ -4865,10 +4834,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("a permanent bulk status is reported through the outcome, not Err");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 0);
         assert_eq!(outcome.failed_offsets.len(), 1);
@@ -4879,10 +4845,9 @@ mod tests {
         assert!(matches!(error, Error::PermanentHttpError(_)));
     }
 
-    // Attempt 1 partially succeeds (document `a` indexed,
-    // `b` rejected transiently) and only the retry of `b` hits a permanent
-    // whole-request status. `a`'s success must survive into the final
-    // outcome instead of being discarded by the early `Err` return.
+    // Attempt 1 partially succeeds (document `a` indexed, `b` rejected
+    // transiently) and only the retry of `b` hits a permanent whole-request
+    // status. `a`'s success must survive into the final outcome.
     #[tokio::test]
     async fn given_permanent_bulk_status_after_partial_retry_should_keep_earlier_indexed_count() {
         let server = MockServer::start().await;
@@ -4913,10 +4878,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("a permanent failure on retry is reported through the outcome, not Err");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(
             outcome.indexed, 1,
@@ -4924,6 +4886,50 @@ mod tests {
         );
         assert_eq!(outcome.failed_offsets.len(), 1);
         assert!(!outcome.transient);
+    }
+
+    #[tokio::test]
+    async fn given_retries_exhausted_after_partial_retry_should_keep_earlier_indexed_count() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 10), at_offset("b", 11)];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1]]);
+        let retry_body = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } },
+                    { "index": { "_id": "b", "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let outcome = sink.index_chunk(&client, &documents).await;
+
+        assert_eq!(
+            outcome.indexed, 1,
+            "document `a` from the first attempt must still count as indexed"
+        );
+        assert_eq!(outcome.failed_offsets, [11]);
+        assert!(outcome.transient);
+        let error = outcome
+            .error(&sink.config.index)
+            .expect("a failed outcome must produce an error");
+        assert!(matches!(error, Error::HttpRequestFailed(_)));
     }
 
     #[tokio::test]
@@ -4952,10 +4958,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("an unparsable 200 body should be retried, not hard-failed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);
@@ -4990,10 +4993,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("a response missing `items` should be retried, not silently dropped");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);
@@ -5030,10 +5030,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("an item without a status should be retried, not failed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);
@@ -5071,10 +5068,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let outcome = sink
-            .index_chunk(&client, &documents)
-            .await
-            .expect("a flag that contradicts the items should be retried, not failed");
+        let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);

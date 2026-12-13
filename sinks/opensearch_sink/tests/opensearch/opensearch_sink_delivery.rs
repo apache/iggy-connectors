@@ -16,20 +16,102 @@
 // under the License.
 
 //! At-least-once delivery against a live server: a rejected document stops
-//! the topic, and a restart once writes are accepted indexes it.
+//! the topic, and a restart once writes are accepted indexes it. A failed
+//! `consume` call stores no offset of its messages, including copies of an
+//! `_id` that the sink dropped in favor of a later one.
 
 use crate::fixtures::{
     OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, POLL_ATTEMPTS, POLL_INTERVAL,
+    SINK_CONSUMER_GROUP,
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
-use iggy_common::{Identifier, MessageClient};
+use iggy_common::{Consumer, ConsumerOffsetClient, Identifier, MessageClient};
 use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
+use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 const SINK_KEY: &str = "opensearch";
+
+// The sink sends only the last copy of an `_id` in a batch, so an earlier
+// copy is safe to drop only while a failed `consume` call stores no offset of
+// its messages. The stored-offset check guards that runtime behavior: if it
+// changed, the dropped copy's offset would be stored although OpenSearch
+// never received it.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_should_store_no_offset_of_the_batch(
+    harness: &TestHarness,
+    fixture: OpenSearchAtLeastOnceSinkFixture,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Running).await;
+
+    // Maps `v` as `long`, so the last copy of K below is rejected.
+    send_all(&client, &[(1, json!({ "order_id": "D-1", "v": 1 }))]).await;
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the message before the batch should be indexed");
+    assert_eq!(
+        wait_for_stored_offset(&client, Some(0)).await,
+        Some(0),
+        "the message before the batch should be committed"
+    );
+
+    // One send, so both copies reach the sink in one `consume` call.
+    send_all(
+        &client,
+        &[
+            (2, json!({ "order_id": "K", "v": 2 })),
+            (3, json!({ "order_id": "K", "v": "not a number" })),
+        ],
+    )
+    .await;
+    let stopped = wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Error).await;
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let ids: Vec<&str> = documents["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .filter_map(|hit| hit["_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["D-1"],
+        "neither copy of K should be indexed: one with K means the copies arrived in separate batches"
+    );
+
+    let error = stopped
+        .last_error
+        .expect("a stopped sink reports its error")
+        .message;
+    assert!(
+        error.contains("at offset: 1"),
+        "the batch should fail from its first message, the dropped copy: {error}"
+    );
+    assert!(
+        error.contains("with status: 2"),
+        "the mapping conflict should be classified as permanent: {error}"
+    );
+
+    assert_eq!(
+        stored_offset(&client).await,
+        Some(0),
+        "the stored offset must not cover the dropped copy at offset 1"
+    );
+}
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
@@ -98,18 +180,23 @@ async fn given_at_least_once_when_a_stopped_sink_restarts_should_index_the_rejec
 }
 
 async fn send(client: &IggyClient, order_id: &str, message_id: u128) {
+    send_all(client, &[(message_id, json!({ "order_id": order_id }))]).await;
+}
+
+/// Sends `messages` as (message ID, payload) pairs in one call.
+async fn send_all(client: &IggyClient, messages: &[(u128, Value)]) {
     let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
     let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
-    let mut messages = vec![
-        IggyMessage::builder()
-            .id(message_id)
-            .payload(Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "order_id": order_id }))
-                    .expect("serialize"),
-            ))
-            .build()
-            .expect("build message"),
-    ];
+    let mut messages: Vec<IggyMessage> = messages
+        .iter()
+        .map(|(message_id, payload)| {
+            IggyMessage::builder()
+                .id(*message_id)
+                .payload(Bytes::from(serde_json::to_vec(payload).expect("serialize")))
+                .build()
+                .expect("build message")
+        })
+        .collect();
     client
         .send_messages(
             &stream_id,
@@ -119,6 +206,28 @@ async fn send(client: &IggyClient, order_id: &str, message_id: u128) {
         )
         .await
         .expect("send message");
+}
+
+async fn stored_offset(client: &IggyClient) -> Option<u64> {
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
+    let group = Consumer::group(Identifier::named(SINK_CONSUMER_GROUP).expect("valid group name"));
+    client
+        .get_consumer_offset(&group, &stream_id, &topic_id, Some(0))
+        .await
+        .expect("consumer offset request should complete")
+        .map(|info| info.stored_offset)
+}
+
+async fn wait_for_stored_offset(client: &IggyClient, expected: Option<u64>) -> Option<u64> {
+    for _ in 0..POLL_ATTEMPTS {
+        let offset = stored_offset(client).await;
+        if offset == expected {
+            return offset;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    stored_offset(client).await
 }
 
 async fn sink_info(harness: &TestHarness) -> SinkInfoResponse {

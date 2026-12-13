@@ -30,5 +30,5 @@ pub use container::OpenSearchOps;
 pub use failure::OpenSearchFailureFixture;
 pub use sink::{
     OpenSearchAliasSinkFixture, OpenSearchAtLeastOnceSinkFixture, OpenSearchIdFieldSinkFixture,
-    OpenSearchSinkFixture,
+    OpenSearchSinkFixture, SINK_CONSUMER_GROUP,
 };

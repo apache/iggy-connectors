@@ -1492,6 +1492,9 @@ fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
 /// Keeps only the last document for each `_id`. A per-item retry resends just
 /// the rejected documents, so an older copy rejected transiently would
 /// otherwise be re-indexed after a newer copy with the same `_id` succeeded.
+/// At least once, dropping the older copies is safe only because the runtime
+/// stores no offset from a failed `consume` call. At most once, a rejected
+/// newest copy leaves the older copies unwritten too.
 fn retain_last_per_id(documents: &mut Vec<PreparedDocument>) {
     let mut seen = HashSet::with_capacity(documents.len());
     let mut keep: Vec<bool> = documents

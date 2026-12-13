@@ -62,6 +62,8 @@ const ENV_SINK_DELIVERY_RETRY_MAX_BACKOFF: &str =
 
 const FIRST_BACKING_INDEX_SUFFIX: &str = "-000001";
 
+pub const SINK_CONSUMER_GROUP: &str = "opensearch_sink";
+
 pub struct OpenSearchSinkFixture {
     container: OpenSearchContainer,
     http_client: HttpClient,
@@ -217,7 +219,7 @@ impl TestFixture for OpenSearchSinkFixture {
             (ENV_SINK_STREAMS_0_SCHEMA.to_string(), "json".to_string()),
             (
                 ENV_SINK_STREAMS_0_CONSUMER_GROUP.to_string(),
-                "opensearch_sink".to_string(),
+                SINK_CONSUMER_GROUP.to_string(),
             ),
             (
                 ENV_SINK_STREAMS_1_STREAM.to_string(),

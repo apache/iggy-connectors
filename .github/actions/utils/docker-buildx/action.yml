@@ -46,6 +46,14 @@ inputs:
     description: "Load a dry-run build into the local Docker daemon so later steps can run it. Needs a single platform."
     required: false
     default: "false"
+  target:
+    description: "Dockerfile stage to build. Empty builds the default (last) stage. Used to select an image flavor from a multi-flavor Dockerfile."
+    required: false
+    default: ""
+  flavor_suffix:
+    description: "Image flavor suffix (e.g. -slim). Scopes the layer cache, since two flavors of one component build different graphs concurrently on the same arch. Empty for single-flavor components, which keeps their cache refs unchanged."
+    required: false
+    default: ""
   gha-cache:
     description: "Whether to use GitHub Actions cache for Docker layers (disable to save cache space)"
     required: false
@@ -58,6 +66,9 @@ outputs:
   image:
     description: "Registry image name"
     value: ${{ steps.config.outputs.image }}
+  local_image_id:
+    description: "Docker image ID for a loaded dry run"
+    value: ${{ steps.build-only.outputs.imageid }}
 
 runs:
   using: "composite"
@@ -202,74 +213,30 @@ runs:
         fi
         echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
 
-    - name: Compose cache config (no registry on dry-run)
-      id: cachecfg
+    - name: Compose cache config
       shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+        IMAGE: ${{ steps.config.outputs.image }}
+        FLAVOR_SUFFIX: ${{ inputs.flavor_suffix }}
+        PUSH: ${{ steps.config.outputs.should_push }}
+        GHA_CACHE: ${{ inputs.gha-cache }}
       run: |
         set -euo pipefail
-        comp="${{ inputs.component }}"
-        os="${{ runner.os }}"
-        arch="${{ runner.arch }}"
-        img="${{ steps.config.outputs.image }}"
+        registry="type=registry,ref=${IMAGE}:buildcache${FLAVOR_SUFFIX}-${RUNNER_ARCH}"
+        gha="type=gha,scope=buildkit-${COMPONENT}${FLAVOR_SUFFIX}-${RUNNER_OS}-${RUNNER_ARCH}"
 
-        # Include architecture in cache scope to prevent collisions between
-        # native amd64 and arm64 builds (both have runner.os = "Linux")
-        scope_arch="${comp}-${os}-${arch}"
-        scope_os="${comp}-${os}"
-
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
-          # dry-run/forks: avoid Docker Hub completely, use shared GHA scope for deps
-          CACHE_TO=$(
-            printf '%s\n' \
-              "type=gha,scope=buildkit-deps-${os}-${arch},mode=max" \
-              "type=gha,scope=buildkit-${scope_arch},mode=max" \
-              "type=inline"
-          )
-          CACHE_FROM=$(
-            printf '%s\n' \
-              "type=gha,scope=buildkit-deps-${os}-${arch}" \
-              "type=gha,scope=buildkit-${scope_arch}" \
-              "type=gha,scope=buildkit-${scope_os}"
-          )
-        else
-          # CI on upstream: registry cache of the image + GHA scopes
-          CACHE_TO=$(
-            printf '%s\n' \
-              "type=registry,ref=${img}:buildcache-${arch},mode=max" \
-              "type=inline" \
-              "type=gha,scope=buildkit-deps-${os}-${arch},mode=max" \
-              "type=gha,scope=buildkit-${scope_arch},mode=max"
-          )
-          CACHE_FROM=$(
-            printf '%s\n' \
-              "type=registry,ref=${img}:buildcache-${arch}" \
-              "type=registry,ref=${img}:buildcache" \
-              "type=registry,ref=${img}:latest" \
-              "type=gha,scope=buildkit-deps-${os}-${arch}" \
-              "type=gha,scope=buildkit-${scope_arch}" \
-              "type=gha,scope=buildkit-${scope_os}"
-          )
-        fi
-
-        # Filter out GHA cache entries if gha-cache is disabled
-        if [ "${{ inputs.gha-cache }}" = "false" ]; then
-          CACHE_TO=$(echo "$CACHE_TO" | grep -v "type=gha" || true)
-          CACHE_FROM=$(echo "$CACHE_FROM" | grep -v "type=gha" || true)
-        fi
-
+        # Fork builds can read the public cache. Only publish jobs write it.
         {
-          echo 'CACHE_TO<<EOF'
-          echo "$CACHE_TO"
-          echo 'EOF'
           echo 'CACHE_FROM<<EOF'
-          echo "$CACHE_FROM"
+          echo "$registry"
+          if [[ "$GHA_CACHE" == true ]]; then echo "$gha"; fi
+          echo 'EOF'
+          echo 'CACHE_TO<<EOF'
+          if [[ "$PUSH" == true ]]; then echo "$registry,mode=max"; fi
+          if [[ "$GHA_CACHE" == true ]]; then echo "$gha,mode=max"; fi
           echo 'EOF'
         } >> "$GITHUB_ENV"
-
-        echo "Computed cache-to:"
-        printf '%s\n' "$CACHE_TO"
-        echo "Computed cache-from:"
-        printf '%s\n' "$CACHE_FROM"
 
     # The image builds with the toolchain that rust-toolchain.toml pins.
     - name: Compose build args
@@ -306,6 +273,7 @@ runs:
       with:
         context: ${{ steps.ctx.outputs.context }}
         file: ${{ steps.config.outputs.dockerfile }}
+        target: ${{ inputs.target }}
         platforms: ${{ steps.platforms.outputs.platforms }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: ${{ env.CACHE_FROM }}
@@ -321,6 +289,7 @@ runs:
       with:
         context: ${{ steps.ctx.outputs.context }}
         file: ${{ steps.config.outputs.dockerfile }}
+        target: ${{ inputs.target }}
         platforms: ${{ steps.platforms.outputs.platforms }}
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}

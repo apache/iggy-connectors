@@ -7,7 +7,9 @@ The random source connector generates random messages and sends them to Iggy str
 
 ## Configuration
 
-Use the broker credentials and runtime setup from the [source guide](/docs/connectors/sources/source#configuration). Save the configuration below in that runtime's connector directory. From the matching 0.10.0 repository root, build the plugin:
+Use the broker credentials and runtime setup from the [source guide](/docs/connectors/sources/source#configuration). Save the configuration below in that runtime's connector directory.
+
+The [fat Docker image](/docs/connectors/introduction#run-the-fat-image) includes the Random source. Set `path = "libiggy_connector_random_source"` in the TOML below and skip the build. For a local build, run this command from the connectors repository root.
 
 ```bash
 cargo build --release -p iggy_connector_random_source

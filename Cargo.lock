@@ -5754,7 +5754,7 @@ dependencies = [
 
 [[package]]
 name = "iggy-connectors"
-version = "0.6.1-edge.1"
+version = "0.7.0-edge.1"
 dependencies = [
  "apache-avro 0.23.0",
  "assert_cmd",
@@ -6610,6 +6610,7 @@ dependencies = [
  "ctor 1.0.14",
  "dashmap",
  "dtor 1.0.7",
+ "flate2",
  "humantime",
  "iggy",
  "iggy_common",
@@ -6625,6 +6626,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+ "zstd 0.14.5",
 ]
 
 [[package]]

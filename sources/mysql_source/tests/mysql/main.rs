@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Exercises `MySQL` polling, cleanup and recovery.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod mysql_source;
 

@@ -91,7 +91,7 @@ pub trait MySqlSourceOps: MySqlOps {
 }
 
 pub struct MySqlContainer {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "Dropping the handle stops the container")]
     container: ContainerAsync<mysql::Mysql>,
     pub(super) connection_string: String,
 }

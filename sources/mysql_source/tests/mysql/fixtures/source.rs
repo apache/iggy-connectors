@@ -24,6 +24,7 @@ use super::container::{
     ENV_SOURCE_TABLES, ENV_SOURCE_TRACKING_COLUMN, MySqlContainer, MySqlOps, MySqlSourceOps,
 };
 use async_trait::async_trait;
+use iggy_connector_testing::TestMessage;
 use integration::harness::{TestBinaryError, TestFixture};
 use sqlx::{MySql, Pool};
 use std::collections::HashMap;
@@ -50,6 +51,22 @@ fn base_envs(container: &MySqlContainer, table: &str, schema: &str) -> HashMap<S
         ENV_SOURCE_PLUGIN_PATH.to_string(),
     );
     envs
+}
+
+async fn insert_message(pool: &Pool<MySql>, table: &str, row: &TestMessage) {
+    let query = format!(
+        "INSERT INTO `{table}` (id, name, `count`, amount, active, `timestamp`) VALUES (?, ?, ?, ?, ?, ?)"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(row.id)
+        .bind(&row.name)
+        .bind(row.count)
+        .bind(row.amount)
+        .bind(row.active)
+        .bind(row.timestamp)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
 }
 
 /// MySQL source fixture for JSON rows with metadata.
@@ -95,31 +112,8 @@ impl MySqlSourceJsonFixture {
             .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_row(
-        &self,
-        pool: &Pool<MySql>,
-        id: i32,
-        name: &str,
-        count: i32,
-        amount: f64,
-        active: bool,
-        timestamp: i64,
-    ) {
-        let query = format!(
-            "INSERT INTO `{}` (id, name, `count`, amount, active, `timestamp`) VALUES (?, ?, ?, ?, ?, ?)",
-            Self::TABLE
-        );
-        sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(id)
-            .bind(name)
-            .bind(count)
-            .bind(amount)
-            .bind(active)
-            .bind(timestamp)
-            .execute(pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+    pub async fn insert_row(&self, pool: &Pool<MySql>, row: &TestMessage) {
+        insert_message(pool, Self::TABLE, row).await;
     }
 }
 
@@ -179,31 +173,8 @@ impl MySqlSourceNoMetadataFixture {
             .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_row(
-        &self,
-        pool: &Pool<MySql>,
-        id: i32,
-        name: &str,
-        count: i32,
-        amount: f64,
-        active: bool,
-        timestamp: i64,
-    ) {
-        let query = format!(
-            "INSERT INTO `{}` (id, name, `count`, amount, active, `timestamp`) VALUES (?, ?, ?, ?, ?, ?)",
-            Self::TABLE
-        );
-        sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(id)
-            .bind(name)
-            .bind(count)
-            .bind(amount)
-            .bind(active)
-            .bind(timestamp)
-            .execute(pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+    pub async fn insert_row(&self, pool: &Pool<MySql>, row: &TestMessage) {
+        insert_message(pool, Self::TABLE, row).await;
     }
 }
 
@@ -1161,7 +1132,7 @@ impl<const ALIASED_CURSOR: bool> TestFixture for MySqlSourceTextTrackingFixture<
     }
 }
 
-/// MySQL source fixture tracking a `DECIMAL(65,30)` column, wider than rust_decimal's
+/// MySQL source fixture tracking a `DECIMAL(65,30)` column, wider than `rust_decimal`'s
 /// 28 places. A cursor rounded up past an unread value strands that row forever.
 pub struct MySqlSourceDecimalTrackingFixture {
     container: MySqlContainer,

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls MySQL tables into Iggy with a tracking-column cursor.
+
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{NaiveDate, NaiveDateTime};
@@ -28,11 +30,11 @@ use iggy_connector_sdk::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::mysql::types::MySqlTime;
-use sqlx::mysql::{MySqlColumn, MySqlDatabaseError, MySqlRow};
+use sqlx::mysql::{MySqlColumn, MySqlDatabaseError, MySqlQueryResult, MySqlRow};
 use sqlx::types::BigDecimal;
 use sqlx::{
-    AssertSqlSafe, Column, Connection, Executor, MySql, Pool, Row, SqlSafeStr, Statement, Type,
-    TypeInfo, mysql::MySqlPoolOptions,
+    AssertSqlSafe, Column, Connection, Decode, Executor, MySql, Pool, Row, SqlSafeStr, Statement,
+    Type, TypeInfo, mysql::MySqlPoolOptions,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering as CmpOrdering;
@@ -54,7 +56,7 @@ const DEFAULT_RETRY_DELAY: &str = "1s";
 /// Fixed namespace so a given (source, table, key) always hashes to the same message id
 /// across restarts. This is what makes a replayed row idempotent for downstream
 /// dedup, so the value must never change once connectors are in the field.
-const MESSAGE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x8f3b1e6a4c9d4f2a9b7c0d1e2f3a4b5c);
+const MESSAGE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x8f3b_1e6a_4c9d_4f2a_9b7c_0d1e_2f3a_4b5c);
 
 /// A disabled table is skipped before anything is logged, so without a reminder the
 /// only evidence a connector went dark is the single line written when it happened.
@@ -83,9 +85,10 @@ const CLEANUP_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// operations stay in the persisted state and run again on restart.
 const MAX_CONSECUTIVE_CLEANUP_FAILURES: u32 = 3;
 
+/// Stages `MySQL` rows and advances the cursor once the batch is acknowledged.
 #[derive(Debug)]
 pub struct MySqlSource {
-    pub id: u32,
+    id: u32,
     pool: Option<Pool<MySql>>,
     config: MySqlSourceConfig,
     state: Mutex<State>,
@@ -105,32 +108,51 @@ pub struct MySqlSource {
     cursor_regressions: Mutex<HashMap<String, u32>>,
 }
 
+/// Runtime configuration of the polling source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MySqlSourceConfig {
+    /// `MySQL` connection URL, including authentication details.
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
+    /// Tables to poll, each optionally qualified as `database.table`.
     pub tables: Vec<String>,
+    /// Delay between polls when caught up.
     pub poll_interval: Option<String>,
+    /// Row limit per table and poll.
     pub batch_size: Option<u32>,
+    /// Unique, increasing column used to order rows and resume polling.
     pub tracking_column: Option<String>,
+    /// Starting cursor for tables without a saved offset.
     pub initial_offset: Option<String>,
+    /// Upper bound on open connections in the database pool.
     pub max_connections: Option<u32>,
+    /// Read query that replaces the built-in polling query.
     pub custom_query: Option<String>,
+    /// Convert column names to snake case when building the payload.
     pub snake_case_columns: Option<bool>,
+    /// Include table and operation details in the emitted record.
     pub include_metadata: Option<bool>,
+    /// Delete delivered rows. Takes precedence over marking them.
     pub delete_after_read: Option<bool>,
+    /// Boolean column set on delivered rows.
     pub processed_column: Option<String>,
+    /// Unique key used to delete or mark rows. Defaults to the tracking column.
     pub primary_key_column: Option<String>,
+    /// Read message bytes from this column instead of serializing the row.
     pub payload_column: Option<String>,
+    /// How `payload_column` is encoded: `bytea`, `text` or `json_direct`.
     pub payload_format: Option<String>,
+    /// Log per-batch progress at info level instead of debug.
     pub verbose_logging: Option<bool>,
+    /// Retry limit for transient database failures.
     pub max_retries: Option<u32>,
+    /// Base delay multiplied by the number of failed attempts.
     pub retry_delay: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PayloadFormat {
+enum PayloadFormat {
     #[default]
     Json,
     Bytea,
@@ -168,7 +190,7 @@ enum FetchError {
 
 impl From<Error> for FetchError {
     fn from(error: Error) -> Self {
-        FetchError::Other(error)
+        Self::Other(error)
     }
 }
 
@@ -180,10 +202,19 @@ struct TrackingColumn {
 }
 
 impl TrackingColumn {
-    const UNKNOWN: TrackingColumn = TrackingColumn {
+    const UNKNOWN: Self = Self {
         kind: OffsetKind::Unknown,
         verifiable_collation: false,
     };
+}
+
+/// A tracking column as `information_schema` describes it.
+struct TrackingColumnSchema {
+    is_nullable: String,
+    data_type: String,
+    column_type: String,
+    /// `None` for every type that is not text.
+    collation_name: Option<String>,
 }
 
 /// What the schema probe learned about a table's tracking column.
@@ -203,7 +234,7 @@ enum ProbeError {
 impl From<ProbeError> for Error {
     fn from(error: ProbeError) -> Self {
         match error {
-            ProbeError::Query(reason) | ProbeError::Rejected(reason) => Error::InitError(reason),
+            ProbeError::Query(reason) | ProbeError::Rejected(reason) => Self::InitError(reason),
         }
     }
 }
@@ -417,13 +448,12 @@ async fn prepared_tracking_kind(
 /// the type, and the cursor must not be taken from it.
 fn ensure_tracking_type_usable(column: &MySqlColumn) -> Result<(), FetchError> {
     let tracking_column = column.name();
-    match unusable_result_type(column) {
-        Some(reason) => Err(FetchError::UnusableTrackingType(format!(
+    unusable_result_type(column).map_or(Ok(()), |reason| {
+        Err(FetchError::UnusableTrackingType(format!(
             "tracking_column '{tracking_column}' has type '{}' in the result set: {reason}",
             column.type_info().name()
-        ))),
-        None => Ok(()),
-    }
+        )))
+    })
 }
 
 /// `unusable_tracking_type` for a result-set column, which sqlx names from the wire
@@ -471,7 +501,7 @@ fn inspect_result_columns(
     config: &RowProcessingConfig,
 ) -> Result<ResultColumns, FetchError> {
     let columns = first.columns();
-    let projected: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+    let projected: Vec<&str> = columns.iter().map(Column::name).collect();
     ensure_tracking_column_projected(projected.iter().copied(), config.tracking_column)?;
     ensure_bound_columns_unique(
         &projected,
@@ -538,7 +568,7 @@ fn ensure_output_names_unique(projected: &[&str], published: &[String]) -> Resul
     let mut first_index: HashMap<&str, usize> = HashMap::with_capacity(published.len());
     for (index, name) in published.iter().enumerate() {
         let Some(&earlier) = first_index.get(name.as_str()) else {
-            first_index.insert(name, index);
+            let _: Option<usize> = first_index.insert(name, index);
             continue;
         };
         let cause = if projected[earlier] == projected[index] {
@@ -585,13 +615,13 @@ enum OrderingViolation {
 }
 
 impl<'a> OrderingGuard<'a> {
-    fn new(
+    const fn new(
         tracking_column: &'a str,
         kind: OffsetKind,
         check_order: bool,
         cursor: Option<String>,
     ) -> Self {
-        OrderingGuard {
+        Self {
             tracking_column,
             kind,
             check_order,
@@ -639,11 +669,11 @@ struct TableBatch {
 
 impl PayloadFormat {
     fn from_config(s: Option<&str>) -> Self {
-        match s.map(|s| s.to_lowercase()).as_deref() {
-            Some("bytea") | Some("raw") => PayloadFormat::Bytea,
-            Some("text") => PayloadFormat::Text,
-            Some("json_direct") | Some("jsonb") => PayloadFormat::JsonDirect,
-            _ => PayloadFormat::Json,
+        match s.map(str::to_lowercase).as_deref() {
+            Some("bytea" | "raw") => Self::Bytea,
+            Some("text") => Self::Text,
+            Some("json_direct" | "jsonb") => Self::JsonDirect,
+            _ => Self::Json,
         }
     }
 }
@@ -662,20 +692,21 @@ enum PkValue {
 impl PkValue {
     fn as_key(&self) -> String {
         match self {
-            PkValue::Text(text) => text.clone(),
-            PkValue::Bytes(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+            Self::Text(text) => text.clone(),
+            Self::Bytes(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
         }
     }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct DatabaseRecord {
-    pub table_name: String,
-    pub operation_type: String,
-    pub timestamp: DateTime<Utc>,
-    pub data: serde_json::Value,
-    pub old_data: Option<serde_json::Value>,
+struct DatabaseRecord {
+    table_name: String,
+    operation_type: String,
+    timestamp: DateTime<Utc>,
+    data: serde_json::Value,
+    old_data: Option<serde_json::Value>,
 }
+
 #[derive(Clone, Copy)]
 struct RowProcessingConfig<'a> {
     source: &'a SourceIdentity,
@@ -779,99 +810,7 @@ impl Source for MySqlSource {
             self.id, self.config.tables
         );
 
-        if self.config.tables.is_empty() {
-            return Err(Error::InitError(
-                "tables must not be empty, list the table even when custom_query hardcodes it"
-                    .to_string(),
-            ));
-        }
-
-        if self.config.batch_size == Some(0) {
-            return Err(Error::InitError(
-                "batch_size must be greater than 0; omit it to use the default of 1000".to_string(),
-            ));
-        }
-
-        if let Some(batch_size) = self.config.batch_size
-            && batch_size > MAX_CLEANUP_BATCH_SIZE
-            && self.cleanup_target().is_some()
-        {
-            return Err(Error::InitError(format!(
-                "batch_size {batch_size} exceeds {MAX_CLEANUP_BATCH_SIZE} with delete_after_read or \
-                 processed_column set, MySQL allows at most {MAX_CLEANUP_BATCH_SIZE} placeholders \
-                 in the statement that marks or deletes a batch"
-            )));
-        }
-
-        if self.config.batch_size == Some(1)
-            && self
-                .config
-                .custom_query
-                .as_deref()
-                .is_some_and(|query| query.contains("$offset"))
-        {
-            return Err(Error::InitError(
-                "batch_size must be greater than 1 when custom_query filters on $offset"
-                    .to_string(),
-            ));
-        }
-
-        if self
-            .config
-            .tracking_column
-            .as_deref()
-            .is_none_or(str::is_empty)
-        {
-            let guidance = if self.config.custom_query.is_some() {
-                "name the column custom_query orders by and filters with $offset"
-            } else {
-                "use a unique, monotonically increasing column"
-            };
-            return Err(Error::InitError(format!(
-                "tracking_column must be set, {guidance}"
-            )));
-        }
-
-        if let Some(ref col) = self.config.payload_column
-            && !col.is_empty()
-            && PayloadFormat::from_config(self.config.payload_format.as_deref())
-                == PayloadFormat::Json
-        {
-            return Err(Error::InitError(
-                "payload_format must be 'bytea', 'text', or 'json_direct' when payload_column is set"
-                    .to_string(),
-            ));
-        }
-
-        // custom_query never changes after startup, so validate it once here
-        if let Some(ref query) = self.config.custom_query {
-            self.validate_custom_query(query)?;
-
-            if query.contains("$offset") && self.config.initial_offset.is_none() {
-                let state = self.state.lock().await;
-                let missing: Vec<&str> = self
-                    .config
-                    .tables
-                    .iter()
-                    .filter(|t| !state.tracking_offsets.contains_key(*t))
-                    .map(String::as_str)
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(Error::InitError(format!(
-                        "custom_query uses $offset but initial_offset is not set and no stored offset exists for table(s): {}",
-                        missing.join(", ")
-                    )));
-                }
-            }
-        }
-
-        if self.config.delete_after_read.unwrap_or(false) && self.config.processed_column.is_some()
-        {
-            warn!(
-                "both delete_after_read and processed_column are set; delete_after_read takes precedence, so rows are deleted and processed_column only acts as a poll filter"
-            );
-        }
-
+        self.validate_config().await?;
         self.validate_pending_cleanup()?;
         self.connect().await?;
         let identity = fetch_source_identity(self.get_pool()?)
@@ -969,6 +908,10 @@ impl Source for MySqlSource {
         })
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the pending batch locked through the acknowledgement decision"
+    )]
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
         if result == SourceBatchResult::Nack {
             // Dropping the candidate leaves the live offsets where they were, so the
@@ -978,7 +921,7 @@ impl Source for MySqlSource {
                 .as_ref()
                 .is_some_and(|pending| !pending.acknowledged && !pending.retiring)
             {
-                pending.take();
+                let _: Option<PendingBatch> = pending.take();
             }
             return Ok(());
         }
@@ -1002,7 +945,7 @@ impl Source for MySqlSource {
                     retiring: true,
                 });
             } else {
-                pending.take();
+                let _: Option<PendingBatch> = pending.take();
             }
         } else {
             state.pending_operations = failed_operations;
@@ -1016,6 +959,10 @@ impl Source for MySqlSource {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Report final counters while holding the state guard"
+    )]
     async fn close(&mut self) -> Result<(), Error> {
         if let Some(pool) = self.pool.take() {
             pool.close().await;
@@ -1032,9 +979,11 @@ impl Source for MySqlSource {
 }
 
 impl MySqlSource {
-    pub fn new(id: u32, config: MySqlSourceConfig, state: Option<ConnectorState>) -> Self {
+    /// Construct a source and restore any saved offsets and pending cleanup.
+    #[must_use]
+    pub fn new(id: u32, config: MySqlSourceConfig, checkpoint: Option<ConnectorState>) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
-        let restored_state = state
+        let restored_state = checkpoint
             .and_then(|s| s.deserialize::<State>(CONNECTOR_NAME, id))
             .inspect(|s| {
                 info!(
@@ -1045,14 +994,12 @@ impl MySqlSource {
             });
 
         let delay_str = config.retry_delay.as_deref().unwrap_or(DEFAULT_RETRY_DELAY);
-        let retry_delay = HumanDuration::from_str(delay_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(1));
+        let retry_delay =
+            HumanDuration::from_str(delay_str).map_or_else(|_| Duration::from_secs(1), Into::into);
         let interval_str = config.poll_interval.as_deref().unwrap_or("10s");
         let poll_interval = HumanDuration::from_str(interval_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(10));
-        let state = restored_state.unwrap_or(State {
+            .map_or_else(|_| Duration::from_secs(10), Into::into);
+        let state = restored_state.unwrap_or_else(|| State {
             tracking_offsets: HashMap::new(),
             processed_rows: 0,
             pending_operations: Vec::new(),
@@ -1065,7 +1012,7 @@ impl MySqlSource {
             acknowledged: true,
             retiring: false,
         });
-        MySqlSource {
+        Self {
             id,
             pool: None,
             config,
@@ -1085,6 +1032,103 @@ impl MySqlSource {
         }
     }
 
+    /// Everything that can be judged before connecting.
+    async fn validate_config(&self) -> Result<(), Error> {
+        if self.config.tables.is_empty() {
+            return Err(Error::InitError(
+                "tables must not be empty, list the table even when custom_query hardcodes it"
+                    .to_string(),
+            ));
+        }
+
+        if self.config.batch_size == Some(0) {
+            return Err(Error::InitError(
+                "batch_size must be greater than 0; omit it to use the default of 1000".to_string(),
+            ));
+        }
+
+        if let Some(batch_size) = self.config.batch_size
+            && batch_size > MAX_CLEANUP_BATCH_SIZE
+            && self.cleanup_target().is_some()
+        {
+            return Err(Error::InitError(format!(
+                "batch_size {batch_size} exceeds {MAX_CLEANUP_BATCH_SIZE} with delete_after_read or \
+                 processed_column set, MySQL allows at most {MAX_CLEANUP_BATCH_SIZE} placeholders \
+                 in the statement that marks or deletes a batch"
+            )));
+        }
+
+        if self.config.batch_size == Some(1)
+            && self
+                .config
+                .custom_query
+                .as_deref()
+                .is_some_and(|query| query.contains("$offset"))
+        {
+            return Err(Error::InitError(
+                "batch_size must be greater than 1 when custom_query filters on $offset"
+                    .to_string(),
+            ));
+        }
+
+        if self
+            .config
+            .tracking_column
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            let guidance = if self.config.custom_query.is_some() {
+                "name the column custom_query orders by and filters with $offset"
+            } else {
+                "use a unique, monotonically increasing column"
+            };
+            return Err(Error::InitError(format!(
+                "tracking_column must be set, {guidance}"
+            )));
+        }
+
+        if let Some(ref col) = self.config.payload_column
+            && !col.is_empty()
+            && PayloadFormat::from_config(self.config.payload_format.as_deref())
+                == PayloadFormat::Json
+        {
+            return Err(Error::InitError(
+                "payload_format must be 'bytea', 'text', or 'json_direct' when payload_column is set"
+                    .to_string(),
+            ));
+        }
+
+        // custom_query never changes after startup, so validate it once here
+        if let Some(ref query) = self.config.custom_query {
+            self.validate_custom_query(query)?;
+
+            if query.contains("$offset") && self.config.initial_offset.is_none() {
+                let state = self.state.lock().await;
+                let missing: Vec<&str> = self
+                    .config
+                    .tables
+                    .iter()
+                    .filter(|t| !state.tracking_offsets.contains_key(*t))
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Error::InitError(format!(
+                        "custom_query uses $offset but initial_offset is not set and no stored offset exists for table(s): {}",
+                        missing.join(", ")
+                    )));
+                }
+            }
+        }
+
+        if self.config.delete_after_read.unwrap_or(false) && self.config.processed_column.is_some()
+        {
+            warn!(
+                "both delete_after_read and processed_column are set; delete_after_read takes precedence, so rows are deleted and processed_column only acts as a poll filter"
+            );
+        }
+        Ok(())
+    }
+
     async fn connect(&mut self) -> Result<(), Error> {
         let max_connections = self.config.max_connections.unwrap_or(10);
         let redacted = redact_connection_string(self.config.connection_string.expose_secret());
@@ -1097,7 +1141,7 @@ impl MySqlSource {
             // would reach MySQL as literal characters and filter on the wrong cursor.
             .after_connect(|connection, _| {
                 Box::pin(async move {
-                    sqlx::query(
+                    let _: MySqlQueryResult = sqlx::query(
                         "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
                     )
                     .execute(&mut *connection)
@@ -1105,7 +1149,7 @@ impl MySqlSource {
                     // The first token of a custom_query cannot prove it is a read:
                     // `WITH ... DELETE` and a SELECT calling a writing function both
                     // pass. Only the cleanup opens a READ WRITE transaction.
-                    sqlx::query("SET SESSION TRANSACTION READ ONLY")
+                    let _: MySqlQueryResult = sqlx::query("SET SESSION TRANSACTION READ ONLY")
                         .execute(&mut *connection)
                         .await?;
                     Ok(())
@@ -1115,7 +1159,7 @@ impl MySqlSource {
             .await
             .map_err(|e| Error::InitError(format!("Failed to connect to MySQL: {e}")))?;
 
-        sqlx::query("SELECT 1")
+        let _: MySqlQueryResult = sqlx::query("SELECT 1")
             .execute(&pool)
             .await
             .map_err(|e| Error::InitError(format!("Database connectivity test failed: {e}")))?;
@@ -1145,7 +1189,7 @@ impl MySqlSource {
         for table in &self.config.tables {
             match self.probe_tracking_column(pool, table).await? {
                 TrackingColumnProbe::Resolved(column) => {
-                    columns.insert(table.clone(), column);
+                    let _: Option<TrackingColumn> = columns.insert(table.clone(), column);
                 }
                 // A table created after the connector starts is legitimate, so its
                 // validation waits for the table rather than disabling the source.
@@ -1154,8 +1198,9 @@ impl MySqlSource {
                         "table '{table}' does not exist yet; deferring tracking_column \
                          '{tracking_column}' validation until the table is created"
                     );
-                    columns.insert(table.clone(), TrackingColumn::UNKNOWN);
-                    deferred.insert(table.clone());
+                    let _: Option<TrackingColumn> =
+                        columns.insert(table.clone(), TrackingColumn::UNKNOWN);
+                    let _: bool = deferred.insert(table.clone());
                 }
             }
         }
@@ -1177,22 +1222,10 @@ impl MySqlSource {
         // `CREATE TABLE` committing between them would otherwise read as a table that
         // lacks the column. MySQL 8 commits a table and its columns atomically, so once
         // the table is visible its columns are too.
-        let table_exists = sqlx::query(
-            "SELECT 1 FROM information_schema.tables \
-             WHERE table_schema = IF(? = '', DATABASE(), ?) \
-               AND table_name = ?",
-        )
-        .bind(schema)
-        .bind(schema)
-        .bind(table_name)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
+        let exists = table_exists(pool, schema, table_name).await.map_err(|e| {
             ProbeError::Query(format!("failed to probe existence of table '{table}': {e}"))
-        })?
-        .is_some();
-
-        if !table_exists {
+        })?;
+        if !exists {
             return Ok(TrackingColumnProbe::TableMissing);
         }
 
@@ -1235,8 +1268,49 @@ impl MySqlSource {
             return Ok(TrackingColumnProbe::Resolved(TrackingColumn::UNKNOWN));
         };
 
+        self.ensure_required_columns(pool, table).await?;
+
+        // Read by position: MySQL returns information_schema column names
+        // uppercased (IS_NULLABLE, ...), so try_get by lowercase name misses.
+        let is_nullable: String = row.try_get(0).map_err(|e| {
+            ProbeError::Query(format!(
+                "failed to read is_nullable for table '{table}': {e}"
+            ))
+        })?;
+        let data_type: String = row.try_get(1).map_err(|e| {
+            ProbeError::Query(format!("failed to read data_type for table '{table}': {e}"))
+        })?;
+        let column_type: String = row.try_get(2).map_err(|e| {
+            ProbeError::Query(format!(
+                "failed to read column_type for table '{table}': {e}"
+            ))
+        })?;
+        let collation_name: Option<String> = row.try_get(3).map_err(|e| {
+            ProbeError::Query(format!(
+                "failed to read collation_name for table '{table}': {e}"
+            ))
+        })?;
+
+        self.judge_tracking_column(
+            table,
+            &TrackingColumnSchema {
+                is_nullable,
+                data_type,
+                column_type,
+                collation_name,
+            },
+        )
+        .map(TrackingColumnProbe::Resolved)
+    }
+
+    async fn ensure_required_columns(
+        &self,
+        pool: &Pool<MySql>,
+        table: &str,
+    ) -> Result<(), ProbeError> {
+        let (schema, table_name) = table.split_once('.').unwrap_or(("", table));
         // The built-in query selects these by name, so a missing one would fail every poll.
-        let mut required_columns = if strict {
+        let mut required_columns = if self.config.custom_query.is_none() {
             self.projected_bound_columns()
         } else {
             Vec::new()
@@ -1260,33 +1334,25 @@ impl MySqlSource {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // Read by position: MySQL returns information_schema column names
-        // uppercased (IS_NULLABLE, ...), so try_get by lowercase name misses.
-        let is_nullable: String = row.try_get(0).map_err(|e| {
-            ProbeError::Query(format!(
-                "failed to read is_nullable for table '{table}': {e}"
-            ))
-        })?;
-        let data_type: String = row.try_get(1).map_err(|e| {
-            ProbeError::Query(format!("failed to read data_type for table '{table}': {e}"))
-        })?;
-        let column_type: String = row.try_get(2).map_err(|e| {
-            ProbeError::Query(format!(
-                "failed to read column_type for table '{table}': {e}"
-            ))
-        })?;
-        // NULL for every type that is not text.
-        let collation_name: Option<String> = row.try_get(3).map_err(|e| {
-            ProbeError::Query(format!(
-                "failed to read collation_name for table '{table}': {e}"
-            ))
-        })?;
+    fn judge_tracking_column(
+        &self,
+        table: &str,
+        schema: &TrackingColumnSchema,
+    ) -> Result<TrackingColumn, ProbeError> {
+        let tracking_column = self.tracking_column();
+        let TrackingColumnSchema {
+            data_type,
+            column_type,
+            ..
+        } = schema;
 
         // The column's type survives a plain projection, so it is worth rejecting
         // whatever the query looks like. A custom_query aliasing an expression onto
         // a name the table also uses is the one false positive, hence the hint.
-        if let Some(reason) = unusable_tracking_type(&data_type) {
+        if let Some(reason) = unusable_tracking_type(data_type) {
             let aliasing_hint = if self.config.custom_query.is_some() {
                 " If custom_query aliases a different expression to this name, rename the \
                   alias so it does not collide with the column."
@@ -1300,8 +1366,8 @@ impl MySqlSource {
             )));
         }
 
-        if is_nullable.eq_ignore_ascii_case("YES") {
-            if strict {
+        if schema.is_nullable.eq_ignore_ascii_case("YES") {
+            if self.config.custom_query.is_none() {
                 return Err(ProbeError::Rejected(format!(
                     "tracking_column '{tracking_column}' on table '{table}' is nullable; \
                      a NULL value stalls offset tracking. Declare it NOT NULL."
@@ -1314,8 +1380,8 @@ impl MySqlSource {
             );
         }
 
-        let collation_ordered = is_collation_ordered(&data_type);
-        let collation = collation_name.as_deref().unwrap_or("");
+        let collation_ordered = is_collation_ordered(data_type);
+        let collation = schema.collation_name.as_deref().unwrap_or("");
         let verifiable_collation = collation_ordered && is_verifiable_collation(collation);
         if collation_ordered {
             warn!(
@@ -1332,10 +1398,10 @@ impl MySqlSource {
             );
         }
 
-        Ok(TrackingColumnProbe::Resolved(TrackingColumn {
-            kind: offset_kind_for_data_type(&data_type),
+        Ok(TrackingColumn {
+            kind: offset_kind_for_data_type(data_type),
             verifiable_collation,
-        }))
+        })
     }
 
     fn payload_format(&self) -> PayloadFormat {
@@ -1366,7 +1432,7 @@ impl MySqlSource {
         self.config
             .primary_key_column
             .as_deref()
-            .unwrap_or(self.tracking_column())
+            .unwrap_or_else(|| self.tracking_column())
     }
 
     fn cleanup_target(&self) -> Option<CleanupTarget> {
@@ -1442,7 +1508,7 @@ impl MySqlSource {
                 })?;
             match check {
                 CleanupKeyCheck::Unique => {
-                    verified.insert(table.clone(), Instant::now());
+                    let _: Option<Instant> = verified.insert(table.clone(), Instant::now());
                 }
                 CleanupKeyCheck::NotUnique => {
                     return Err(Error::InitError(not_unique_key_message(
@@ -1488,7 +1554,8 @@ impl MySqlSource {
             })?;
         match check {
             CleanupKeyCheck::Unique => {
-                self.verified_cleanup_keys
+                let _: Option<Instant> = self
+                    .verified_cleanup_keys
                     .lock()
                     .await
                     .insert(table.to_string(), Instant::now());
@@ -1512,7 +1579,6 @@ impl MySqlSource {
     }
 
     fn extract_payload_column(
-        &self,
         row: &MySqlRow,
         column_index: usize,
         format: PayloadFormat,
@@ -1566,11 +1632,12 @@ impl MySqlSource {
         match self.probe_tracking_column(pool, table).await? {
             TrackingColumnProbe::TableMissing => Ok(false),
             TrackingColumnProbe::Resolved(column) => {
-                self.tracking_columns
+                let _: Option<TrackingColumn> = self
+                    .tracking_columns
                     .lock()
                     .await
                     .insert(table.to_string(), column);
-                self.deferred_tracking_checks.lock().await.remove(table);
+                let _: bool = self.deferred_tracking_checks.lock().await.remove(table);
                 Ok(true)
             }
         }
@@ -1598,30 +1665,28 @@ impl MySqlSource {
     /// polling query always filters on it; a `custom_query` does so only if it
     /// interpolates `$offset`.
     fn cursor_gates_query(&self) -> bool {
-        match &self.config.custom_query {
-            Some(query) => query.contains("$offset"),
-            None => true,
-        }
+        self.config
+            .custom_query
+            .as_ref()
+            .is_none_or(|query| query.contains("$offset"))
     }
 
     /// The offset a poll actually resumes from: the stored cursor, or the configured
     /// starting point before anything has been stored.
-    fn effective_offset(&self, last_offset: &Option<String>) -> Option<String> {
-        last_offset
-            .clone()
-            .or_else(|| self.config.initial_offset.clone())
+    fn effective_offset<'a>(&'a self, last_offset: Option<&'a str>) -> Option<&'a str> {
+        last_offset.or(self.config.initial_offset.as_deref())
     }
 
     fn substitute_query_params(
         &self,
         query: &str,
         table: &str,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
         batch_size: u32,
         kind: OffsetKind,
     ) -> Result<String, Error> {
         let offset_value = self.effective_offset(last_offset).unwrap_or_default();
-        let offset = format_offset_value(&offset_value, kind);
+        let offset = format_offset_value(offset_value, kind);
         let quoted_table = quote_qualified_identifier(table)?;
         let limit = batch_size.to_string();
         let now = Utc::now();
@@ -1704,23 +1769,21 @@ impl MySqlSource {
         &self,
         table: &str,
         tracking_column: &str,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
         batch_size: u32,
         kind: OffsetKind,
     ) -> Result<String, Error> {
-        match &self.config.custom_query {
-            Some(custom_query) => {
-                self.substitute_query_params(custom_query, table, last_offset, batch_size, kind)
-            }
-            None => self.build_polling_query(table, tracking_column, last_offset, batch_size, kind),
-        }
+        self.config.custom_query.as_deref().map_or_else(
+            || self.build_polling_query(table, tracking_column, last_offset, batch_size, kind),
+            |query| self.substitute_query_params(query, table, last_offset, batch_size, kind),
+        )
     }
 
     fn build_polling_query(
         &self,
         table: &str,
         tracking_column: &str,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
         batch_size: u32,
         kind: OffsetKind,
     ) -> Result<String, Error> {
@@ -1734,7 +1797,7 @@ impl MySqlSource {
         if let Some(offset) = self.effective_offset(last_offset) {
             conditions.push(format!(
                 "{quoted_tracking} > {}",
-                format_offset_value(&offset, kind)
+                format_offset_value(offset, kind)
             ));
         }
 
@@ -1951,14 +2014,11 @@ impl MySqlSource {
                 Ok(overreach)
             },
             self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
+            self.retry_delay,
         )
         .await?;
 
-        match overreach {
-            Some(reason) => Err(Error::InvalidRecordValue(reason)),
-            None => Ok(()),
-        }
+        overreach.map_or(Ok(()), |reason| Err(Error::InvalidRecordValue(reason)))
     }
 
     async fn poll_tables(&self) -> Result<PolledBatch, Error> {
@@ -1998,7 +2058,6 @@ impl MySqlSource {
         // re-run the same query, re-decode the same rows, and hit the same failure
         // forever, so the table is latched off instead of being retried each cycle.
         let mut batches: Vec<TableBatch> = Vec::with_capacity(self.config.tables.len());
-        let mut any_batch_full = false;
 
         let poll_number = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
         let poisoned = { self.poisoned_tables.lock().await.clone() };
@@ -2038,7 +2097,7 @@ impl MySqlSource {
                     &row_config,
                     tracking_column,
                     batch_size,
-                    &last_offset,
+                    last_offset.as_deref(),
                 )
                 .await
             {
@@ -2049,108 +2108,142 @@ impl MySqlSource {
                         debug!("Fetched {} rows from table '{table}'", batch.messages.len());
                     }
                     if !batch.messages.is_empty() {
-                        self.cursor_regressions.lock().await.remove(table);
+                        let _: Option<u32> = self.cursor_regressions.lock().await.remove(table);
                     }
                     batches.push(batch);
                 }
-                Err(
-                    FetchError::Ordering(reason)
-                    | FetchError::MissingTrackingColumn(reason)
-                    | FetchError::AmbiguousColumns(reason)
-                    | FetchError::UnusableTrackingType(reason),
-                ) => {
-                    error!(
-                        "Table '{table}' at offset {}: {reason}. Table disabled until restart.",
-                        last_offset.as_deref().unwrap_or("<start>")
-                    );
-                    newly_poisoned.push(table.clone());
-                }
-                Err(FetchError::CursorRegression(reason)) => {
-                    // Cleared only by a batch that carried rows, so the run counts polls
-                    // since the table last published anything. An idle poll produces as
-                    // little as a rejected one does and must not read as recovery.
-                    let consecutive = {
-                        let mut regressions = self.cursor_regressions.lock().await;
-                        let consecutive = regressions.entry(table.clone()).or_insert(0);
-                        *consecutive += 1;
-                        *consecutive
-                    };
-                    let offset = last_offset.as_deref().unwrap_or("<start>");
-                    if consecutive >= CURSOR_REGRESSION_ERROR_THRESHOLD {
-                        error!(
-                            "Table '{table}' at offset {offset}: {reason}. Skipping this poll \
-                             ({consecutive} consecutive polls)."
-                        );
-                    } else {
-                        warn!("Table '{table}' at offset {offset}: {reason}. Skipping this poll.");
+                Err(error) => {
+                    let permanent = self
+                        .report_fetch_failure(table, last_offset.as_deref(), error)
+                        .await;
+                    if permanent {
+                        newly_poisoned.push(table.clone());
                     }
                 }
-                Err(FetchError::StaleOffsetKind(reason)) => {
-                    warn!(
-                        "Table '{table}' at offset {}: {reason}. Retrying on the next poll.",
-                        last_offset.as_deref().unwrap_or("<start>")
-                    );
-                }
-                Err(FetchError::UnusableTrackingValue(reason)) => {
-                    error!(
-                        "Table '{table}' at offset {}: {reason}. Retrying each poll until the row \
-                         is fixed.",
-                        last_offset.as_deref().unwrap_or("<start>")
-                    );
-                }
-                Err(FetchError::Other(error)) => {
-                    error!(
-                        "Failed to process table '{table}' at offset {}, skipping this cycle: {error}",
-                        last_offset.as_deref().unwrap_or("<start>")
-                    );
-                }
             }
         }
 
-        if !newly_poisoned.is_empty() {
-            let mut poisoned_tables = self.poisoned_tables.lock().await;
-            poisoned_tables.extend(newly_poisoned);
-            if self
-                .config
-                .tables
-                .iter()
-                .all(|table| poisoned_tables.contains(table))
-            {
-                error!(
-                    "All configured tables are disabled because their batches cannot yield a \
-                     cursor; {CONNECTOR_NAME} connector with ID: {} is idle until restarted",
-                    self.id
-                );
-            }
-        }
-
-        // From the next poll on a disabled table is skipped before anything is logged,
-        // so the one line written when it was disabled can scroll out of the operator's
-        // log window and leave a dark connector looking healthy.
+        self.disable_tables(newly_poisoned).await;
         if poll_number.is_multiple_of(DISABLED_TABLES_LOG_INTERVAL) {
-            let poisoned_tables = self.poisoned_tables.lock().await;
-            if !poisoned_tables.is_empty() {
-                let mut disabled: Vec<&str> = poisoned_tables.iter().map(String::as_str).collect();
-                disabled.sort_unstable();
+            self.log_disabled_tables().await;
+        }
+
+        self.stage_batches(pool, batches).await
+    }
+
+    /// Logs why a table produced no batch. `true` when retrying cannot help, so the
+    /// table has to be disabled.
+    async fn report_fetch_failure(
+        &self,
+        table: &str,
+        last_offset: Option<&str>,
+        failure: FetchError,
+    ) -> bool {
+        let offset = last_offset.unwrap_or("<start>");
+        match failure {
+            FetchError::Ordering(reason)
+            | FetchError::MissingTrackingColumn(reason)
+            | FetchError::AmbiguousColumns(reason)
+            | FetchError::UnusableTrackingType(reason) => {
                 error!(
-                    "{} of {} configured table(s) are still disabled and are not being polled by \
-                     {CONNECTOR_NAME} connector with ID: {}, and will stay that way until it is \
-                     restarted: {}",
-                    disabled.len(),
-                    self.config.tables.len(),
-                    self.id,
-                    disabled.join(", ")
+                    "Table '{table}' at offset {offset}: {reason}. Table disabled until restart."
+                );
+                return true;
+            }
+            FetchError::CursorRegression(reason) => {
+                // Cleared only by a batch that carried rows, so the run counts polls
+                // since the table last published anything. An idle poll produces as
+                // little as a rejected one does and must not read as recovery.
+                let consecutive = *self
+                    .cursor_regressions
+                    .lock()
+                    .await
+                    .entry(table.to_string())
+                    .and_modify(|polls| *polls += 1)
+                    .or_insert(1);
+                if consecutive >= CURSOR_REGRESSION_ERROR_THRESHOLD {
+                    error!(
+                        "Table '{table}' at offset {offset}: {reason}. Skipping this poll \
+                         ({consecutive} consecutive polls)."
+                    );
+                } else {
+                    warn!("Table '{table}' at offset {offset}: {reason}. Skipping this poll.");
+                }
+            }
+            FetchError::StaleOffsetKind(reason) => {
+                warn!("Table '{table}' at offset {offset}: {reason}. Retrying on the next poll.");
+            }
+            FetchError::UnusableTrackingValue(reason) => {
+                error!(
+                    "Table '{table}' at offset {offset}: {reason}. Retrying each poll until the row \
+                     is fixed."
+                );
+            }
+            FetchError::Other(error) => {
+                error!(
+                    "Failed to process table '{table}' at offset {offset}, skipping this cycle: {error}"
                 );
             }
         }
+        false
+    }
 
-        // Phase 2: stage each table's batch. Nothing touches MySQL or the live state
-        // here: the offsets and the mark/delete are applied in `on_batch_result` once
-        // the runtime has sent the batch and saved this candidate state, and a Nack
-        // throws the candidate away so the same rows are read again.
+    async fn disable_tables(&self, newly_poisoned: Vec<String>) {
+        if newly_poisoned.is_empty() {
+            return;
+        }
+        let mut poisoned_tables = self.poisoned_tables.lock().await;
+        poisoned_tables.extend(newly_poisoned);
+        let all_disabled = self
+            .config
+            .tables
+            .iter()
+            .all(|table| poisoned_tables.contains(table));
+        drop(poisoned_tables);
+        if all_disabled {
+            error!(
+                "All configured tables are disabled because their batches cannot yield a \
+                 cursor; {CONNECTOR_NAME} connector with ID: {} is idle until restarted",
+                self.id
+            );
+        }
+    }
+
+    /// From the next poll on a disabled table is skipped before anything is logged, so
+    /// the one line written when it was disabled can scroll out of the operator's log
+    /// window and leave a dark connector looking healthy.
+    async fn log_disabled_tables(&self) {
+        let mut disabled: Vec<String> = self.poisoned_tables.lock().await.iter().cloned().collect();
+        if disabled.is_empty() {
+            return;
+        }
+        disabled.sort_unstable();
+        error!(
+            "{} of {} configured table(s) are still disabled and are not being polled by \
+             {CONNECTOR_NAME} connector with ID: {}, and will stay that way until it is \
+             restarted: {}",
+            disabled.len(),
+            self.config.tables.len(),
+            self.id,
+            disabled.join(", ")
+        );
+    }
+
+    /// Phase 2: stage each table's batch. Nothing touches MySQL or the live state
+    /// here: the offsets and the mark/delete are applied in `on_batch_result` once
+    /// the runtime has sent the batch and saved this candidate state, and a Nack
+    /// throws the candidate away so the same rows are read again.
+    async fn stage_batches(
+        &self,
+        pool: &Pool<MySql>,
+        batches: Vec<TableBatch>,
+    ) -> Result<PolledBatch, Error> {
+        let batch_size = self.config.batch_size.unwrap_or(1000) as usize;
+        let pk_column = self.primary_key_column();
         let cleanup_target = self.cleanup_target();
         let tracking_column = self.tracking_column();
         let mut candidate_state = self.state.lock().await.clone();
+        let mut any_batch_full = false;
         let mut operations = Vec::new();
         let mut messages = Vec::new();
         let mut total_processed: u64 = 0;
@@ -2182,7 +2275,7 @@ impl MySqlSource {
                 };
                 if let Some(reason) = unusable {
                     error!("{reason}. Table disabled until restart.");
-                    self.poisoned_tables.lock().await.insert(batch.table);
+                    let _: bool = self.poisoned_tables.lock().await.insert(batch.table);
                     continue;
                 }
 
@@ -2200,11 +2293,12 @@ impl MySqlSource {
             // A full batch means the LIMIT was hit, so more rows are waiting. Counted
             // only once staged: a discarded batch moved no offset, so skipping the
             // pause would re-fetch the same rows in a tight loop.
-            any_batch_full |= batch.messages.len() as u32 >= batch_size;
+            any_batch_full |= batch.messages.len() >= batch_size;
             total_processed += batch.messages.len() as u64;
             messages.append(&mut batch.messages);
             if let Some(offset) = batch.max_offset {
-                candidate_state.tracking_offsets.insert(batch.table, offset);
+                let _: Option<String> =
+                    candidate_state.tracking_offsets.insert(batch.table, offset);
             }
         }
 
@@ -2229,7 +2323,7 @@ impl MySqlSource {
         row_config: &RowProcessingConfig<'_>,
         tracking_column: &str,
         batch_size: u32,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
     ) -> Result<TableBatch, FetchError> {
         let pool = self.get_pool()?;
         let table_config = RowProcessingConfig {
@@ -2265,7 +2359,7 @@ impl MySqlSource {
                     .try_collect::<Vec<_>>()
             },
             self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
+            self.retry_delay,
         )
         .await?;
 
@@ -2276,7 +2370,7 @@ impl MySqlSource {
             .unwrap_or_default();
 
         let resume_from = if self.cursor_gates_query() {
-            self.effective_offset(last_offset)
+            self.effective_offset(last_offset).map(str::to_string)
         } else {
             None
         };
@@ -2316,8 +2410,7 @@ impl MySqlSource {
         let check_order = !result_columns.collated_text || known.verifiable_collation;
         let mut ordering = OrderingGuard::new(tracking_column, kind, check_order, resume_from);
         for row in rows {
-            let processed = self
-                .process_row(&row, &table_config, &result_columns.published_names)
+            let processed = Self::process_row(&row, &table_config, &result_columns.published_names)
                 .map_err(|e| {
                     error!(
                         "Failed to decode row in table '{table}' (pk {}): {e}",
@@ -2351,7 +2444,6 @@ impl MySqlSource {
     }
 
     fn process_row(
-        &self,
         row: &MySqlRow,
         config: &RowProcessingConfig,
         column_names: &[String],
@@ -2368,7 +2460,7 @@ impl MySqlSource {
                 let name = column.name();
                 if name.eq_ignore_ascii_case(config.payload_col) {
                     extracted_payload =
-                        Some(self.extract_payload_column(row, i, config.payload_format)?);
+                        Some(Self::extract_payload_column(row, i, config.payload_format)?);
                 }
                 let is_tracking = name.eq_ignore_ascii_case(config.tracking_column);
                 let is_pk = name.eq_ignore_ascii_case(config.pk_column);
@@ -2406,7 +2498,7 @@ impl MySqlSource {
             if name.eq_ignore_ascii_case(config.pk_column) {
                 row_pk = pk_value_from_decoded(row, i, &value)?;
             }
-            data.insert(column_name.clone(), value);
+            let _: Option<serde_json::Value> = data.insert(column_name.clone(), value);
         }
 
         // Not simd_json: other workspace crates enable serde_json's `arbitrary_precision`,
@@ -2497,151 +2589,70 @@ fn binary_pk_value(row: &MySqlRow, column_index: usize) -> Result<Option<PkValue
     Ok(bytes.map(PkValue::Bytes))
 }
 
+/// `None` for a NULL, whatever the column type.
+fn decode_column<'r, T>(row: &'r MySqlRow, column_index: usize) -> Result<Option<T>, Error>
+where
+    T: Decode<'r, MySql> + Type<MySql>,
+{
+    row.try_get(column_index).map_err(|e| {
+        let column = &row.columns()[column_index];
+        Error::InvalidRecordValue(format!(
+            "column '{}' (MySQL type '{}'): {e}",
+            column.name(),
+            column.type_info().name()
+        ))
+    })
+}
+
 fn extract_column_value(row: &MySqlRow, column_index: usize) -> Result<serde_json::Value, Error> {
     let column = &row.columns()[column_index];
     let type_name = column.type_info().name();
 
-    let to_err = |e: sqlx::Error| {
-        Error::InvalidRecordValue(format!(
-            "column '{}' (MySQL type '{type_name}'): {e}",
-            column.name()
-        ))
-    };
-
-    match type_name {
-        "BOOLEAN" => {
-            let value: Option<bool> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::Bool)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TINYINT" => {
-            let value: Option<i8> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as i64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "SMALLINT" => {
-            let value: Option<i16> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as i64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "MEDIUMINT" | "INT" => {
-            let value: Option<i32> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as i64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "BIGINT" => {
-            let value: Option<i64> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TINYINT UNSIGNED" => {
-            let value: Option<u8> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as u64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "SMALLINT UNSIGNED" => {
-            let value: Option<u16> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as u64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "MEDIUMINT UNSIGNED" | "INT UNSIGNED" => {
-            let value: Option<u32> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as u64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "BIGINT UNSIGNED" => {
-            let value: Option<u64> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "FLOAT" => {
-            let value: Option<f32> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as f64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "DOUBLE" => {
-            let value: Option<f64> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "DECIMAL" => {
-            let value: Option<BigDecimal> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|d| serde_json::Value::String(d.to_plain_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "BIT" => {
-            let value: Option<u64> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "YEAR" => {
-            let value: Option<u16> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as u64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "DATE" => {
-            let value: Option<NaiveDate> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|d| serde_json::Value::String(d.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIME" => {
-            let value: Option<MySqlTime> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|time| serde_json::Value::String(time.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "DATETIME" => {
-            let value: Option<NaiveDateTime> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|dt| serde_json::Value::String(dt.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMESTAMP" => {
-            let value: Option<DateTime<Utc>> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|dt| serde_json::Value::String(dt.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
+    Ok(match type_name {
+        "BOOLEAN" => decode_column::<bool>(row, column_index)?.into(),
+        "TINYINT" => decode_column::<i8>(row, column_index)?.into(),
+        "SMALLINT" => decode_column::<i16>(row, column_index)?.into(),
+        "MEDIUMINT" | "INT" => decode_column::<i32>(row, column_index)?.into(),
+        "BIGINT" => decode_column::<i64>(row, column_index)?.into(),
+        "TINYINT UNSIGNED" => decode_column::<u8>(row, column_index)?.into(),
+        "SMALLINT UNSIGNED" | "YEAR" => decode_column::<u16>(row, column_index)?.into(),
+        "MEDIUMINT UNSIGNED" | "INT UNSIGNED" => decode_column::<u32>(row, column_index)?.into(),
+        "BIGINT UNSIGNED" | "BIT" => decode_column::<u64>(row, column_index)?.into(),
+        // Widened first: serde_json's `arbitrary_precision`, which other workspace crates
+        // enable, renders an f32 with different digits.
+        "FLOAT" => decode_column::<f32>(row, column_index)?
+            .map(f64::from)
+            .into(),
+        "DOUBLE" => decode_column::<f64>(row, column_index)?.into(),
+        "DECIMAL" => decode_column::<BigDecimal>(row, column_index)?
+            .map(|decimal| decimal.to_plain_string())
+            .into(),
+        "DATE" => decode_column::<NaiveDate>(row, column_index)?
+            .map(|date| date.to_string())
+            .into(),
+        "TIME" => decode_column::<MySqlTime>(row, column_index)?
+            .map(|time| time.to_string())
+            .into(),
+        "DATETIME" => decode_column::<NaiveDateTime>(row, column_index)?
+            .map(|datetime| datetime.to_string())
+            .into(),
+        "TIMESTAMP" => decode_column::<DateTime<Utc>>(row, column_index)?
+            .map(|timestamp| timestamp.to_string())
+            .into(),
         "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB"
             if is_binary_column(column) =>
         {
-            let value: Option<Vec<u8>> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(|bytes| {
-                    serde_json::Value::String(
-                        base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
+            decode_column::<Vec<u8>>(row, column_index)?
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                .into()
         }
         // The binary names that reach this arm are `_bin`-collated text.
         "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET"
         | "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
-            let value: Option<String> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null))
+            decode_column::<String>(row, column_index)?.into()
         }
-        "JSON" => {
-            let value: Option<serde_json::Value> = row.try_get(column_index).map_err(to_err)?;
-            Ok(value.unwrap_or(serde_json::Value::Null))
-        }
-        "NULL" => Ok(serde_json::Value::Null),
+        "JSON" => decode_column::<serde_json::Value>(row, column_index)?.into(),
+        "NULL" => serde_json::Value::Null,
         _ => {
             let column_name = column.name();
             warn!(
@@ -2649,27 +2660,21 @@ fn extract_column_value(row: &MySqlRow, column_index: usize) -> Result<serde_jso
                  attempting text extraction"
             );
             if let Ok(text) = row.try_get::<Option<String>, _>(column_index) {
-                return Ok(text
-                    .map(serde_json::Value::String)
-                    .unwrap_or(serde_json::Value::Null));
+                return Ok(text.into());
             }
             if let Ok(bytes) = row.try_get::<Option<Vec<u8>>, _>(column_index) {
                 return Ok(bytes
-                    .map(|b| {
-                        serde_json::Value::String(
-                            base64::engine::general_purpose::STANDARD.encode(&b),
-                        )
-                    })
-                    .unwrap_or(serde_json::Value::Null));
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                    .into());
             }
             // Publishing null here would advance the cursor past a value that was
             // never delivered, and delete_after_read would then drop the source row.
-            Err(Error::InvalidRecordValue(format!(
+            return Err(Error::InvalidRecordValue(format!(
                 "column '{column_name}' has unsupported MySQL type '{type_name}' \
                  that decodes as neither text nor bytes"
-            )))
+            )));
         }
-    }
+    })
 }
 
 /// Best-effort primary-key value for diagnostics when a row fails to decode.
@@ -2688,7 +2693,10 @@ fn value_as_string(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),
-        _ => None,
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => None,
     }
 }
 
@@ -2729,7 +2737,7 @@ fn build_processed_row(
     tracking_value: Option<String>,
     row_pk: Option<PkValue>,
 ) -> ProcessedRow {
-    let now = Utc::now().timestamp_micros() as u64;
+    let now = Utc::now().timestamp_micros().cast_unsigned();
     // Changing how `column_value_as_string` renders a type re-keys its rows and breaks
     // dedup for rows replayed across the upgrade.
     let pk_key = row_pk.as_ref().map(PkValue::as_key);
@@ -2849,6 +2857,24 @@ fn redact_connection_string(conn_str: &str) -> String {
     }
     let preview: String = conn_str.chars().take(3).collect();
     format!("{preview}***")
+}
+
+async fn table_exists(
+    pool: &Pool<MySql>,
+    schema: &str,
+    table_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = IF(? = '', DATABASE(), ?) \
+           AND table_name = ?",
+    )
+    .bind(schema)
+    .bind(schema)
+    .bind(table_name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
 }
 
 async fn column_exists(
@@ -2984,7 +3010,7 @@ fn quote_qualified_identifier(name: &str) -> Result<String, Error> {
 /// implicit cast also costs the column's index.
 fn format_offset_value(value: &str, kind: OffsetKind) -> String {
     let bare = kind != OffsetKind::Lexical
-        && (value.parse::<i64>().is_ok() || value.parse::<f64>().is_ok_and(|v| v.is_finite()));
+        && (value.parse::<i64>().is_ok() || value.parse::<f64>().is_ok_and(f64::is_finite));
     if bare {
         value.to_string()
     } else {
@@ -3080,12 +3106,11 @@ fn offset_decreased(previous: &str, next: &str, kind: OffsetKind) -> bool {
         // disabled. ("100", "99") is a real decrease numerically and an increase
         // lexically, so it passes: a missed violation is recoverable, a table
         // disabled in error is not.
-        OffsetKind::Unknown => match compare_offsets_numeric(previous, next) {
-            Some(ordering) => {
-                ordering == CmpOrdering::Greater && lexically_decreased(previous, next)
-            }
-            None => lexically_decreased(previous, next),
-        },
+        OffsetKind::Unknown => {
+            compare_offsets_numeric(previous, next)
+                .is_none_or(|ordering| ordering == CmpOrdering::Greater)
+                && lexically_decreased(previous, next)
+        }
     }
 }
 
@@ -3116,34 +3141,30 @@ fn lexically_decreased(previous: &str, next: &str) -> bool {
 }
 
 fn is_transient_error(e: &sqlx::Error) -> bool {
-    match e {
-        sqlx::Error::Io(_) => true,
-        sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::PoolClosed => false,
-        sqlx::Error::Protocol(_) => false,
-        // MySQL surfaces a numeric error code (e.g. 1213) and a SQLSTATE (e.g. "40001").
-        // `DatabaseError::code()` returns the SQLSTATE, so matching it against MySQL error
-        // numbers never fires. Downcast to the driver error and compare `number()` instead.
-        sqlx::Error::Database(db_err) => db_err
-            .try_downcast_ref::<MySqlDatabaseError>()
-            .is_some_and(|mysql_err| {
-                matches!(
-                    mysql_err.number(),
-                    // concurrency
-                    1213 | 1205 |
-                    // server unavailability
-                    1053 | 1152 | 1080 |
-                    // connection/network
-                    1158 | 1159 | 1160 | 1161 |
-                    // resource exhaustion
-                    1040 | 1041
-                )
-            }),
-        _ => false,
+    if matches!(e, sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) {
+        return true;
     }
+    // MySQL surfaces a numeric error code (e.g. 1213) and a SQLSTATE (e.g. "40001").
+    // `DatabaseError::code()` returns the SQLSTATE, so matching it against MySQL error
+    // numbers never fires. Downcast to the driver error and compare `number()` instead.
+    e.as_database_error()
+        .and_then(|db_err| db_err.try_downcast_ref::<MySqlDatabaseError>())
+        .is_some_and(|mysql_err| {
+            matches!(
+                mysql_err.number(),
+                // concurrency
+                1213 | 1205 |
+                // server unavailability
+                1053 | 1152 | 1080 |
+                // connection/network
+                1158 | 1159 | 1160 | 1161 |
+                // resource exhaustion
+                1040 | 1041
+            )
+        })
 }
 
-async fn with_retry<T, F, Fut>(operation: F, max_retries: u32, delay_ms: u64) -> Result<T, Error>
+async fn with_retry<T, F, Fut>(operation: F, max_retries: u32, delay: Duration) -> Result<T, Error>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
@@ -3167,15 +3188,19 @@ where
                     });
                 }
                 warn!(
-                    "Transient database error (attempt {attempts}/{max_attempts}): {e}. Retrying in {delay_ms}ms..."
+                    "Transient database error (attempt {attempts}/{max_attempts}): {e}. Retrying in {delay:?}..."
                 );
-                tokio::time::sleep(Duration::from_millis(delay_ms * attempts as u64)).await;
+                tokio::time::sleep(delay.saturating_mul(attempts)).await;
             }
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "Tests seed the source's maps and ignore the replaced values"
+)]
 mod tests {
     use super::*;
 
@@ -3494,9 +3519,9 @@ mod tests {
         }
     }
 
-    fn source_with_saved_state(state: State) -> MySqlSource {
+    fn source_with_saved_state(state: &State) -> MySqlSource {
         let connector_state =
-            ConnectorState::serialize(&state, "test", 1).expect("Failed to serialize state");
+            ConnectorState::serialize(state, "test", 1).expect("Failed to serialize state");
         MySqlSource::new(1, test_config(), Some(connector_state))
     }
 
@@ -3504,7 +3529,7 @@ mod tests {
     fn given_offsets_from_another_server_when_opening_should_fail() {
         let mut state = candidate_state("42", Vec::new());
         state.source_identity = Some(identity("server-a", "db"));
-        let mut source = source_with_saved_state(state);
+        let mut source = source_with_saved_state(&state);
 
         let error = source
             .bind_source_identity(identity("server-b", "db"))
@@ -3525,7 +3550,7 @@ mod tests {
             )],
         );
         state.source_identity = Some(identity("server-a", "shop_a"));
-        let mut source = source_with_saved_state(state);
+        let mut source = source_with_saved_state(&state);
 
         let error = source
             .bind_source_identity(identity("server-a", "shop_b"))
@@ -3546,7 +3571,7 @@ mod tests {
             )],
         );
         state.source_identity = Some(identity("server-a", "db"));
-        let mut source = source_with_saved_state(state);
+        let mut source = source_with_saved_state(&state);
 
         assert!(
             source
@@ -3603,7 +3628,7 @@ mod tests {
             let live = source.state.lock().await;
             assert!(live.tracking_offsets.is_empty());
             assert_eq!(live.processed_rows, 0);
-            assert!(live.pending_operations.is_empty());
+            assert_eq!(live.pending_operations, []);
         });
     }
 
@@ -3681,7 +3706,7 @@ mod tests {
                 .expect("retiring poll must persist state")
                 .deserialize("test", 1)
                 .expect("Failed to deserialize state");
-            assert!(persisted.pending_operations.is_empty());
+            assert_eq!(persisted.pending_operations, []);
             assert_eq!(
                 persisted.tracking_offsets.get("users"),
                 Some(&"42".to_string())
@@ -3779,13 +3804,7 @@ mod tests {
         // ordered ascending by the tracking column, capped at the batch size.
         let source = MySqlSource::new(1, test_config(), None);
         let query = source
-            .build_polling_query(
-                "users",
-                "id",
-                &Some("100".to_string()),
-                500,
-                OffsetKind::Numeric,
-            )
+            .build_polling_query("users", "id", Some("100"), 500, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert_eq!(
             query,
@@ -3801,7 +3820,7 @@ mod tests {
         config.initial_offset = Some("1000".to_string());
         let source = MySqlSource::new(1, config, None);
         let query = source
-            .build_polling_query("users", "id", &None, 500, OffsetKind::Numeric)
+            .build_polling_query("users", "id", None, 500, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert_eq!(
             query,
@@ -3815,7 +3834,7 @@ mod tests {
         // no WHERE filter, but ordering + limit still bound the batch.
         let source = MySqlSource::new(1, test_config(), None);
         let query = source
-            .build_polling_query("users", "id", &None, 500, OffsetKind::Numeric)
+            .build_polling_query("users", "id", None, 500, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert_eq!(query, "SELECT * FROM `users` ORDER BY `id` ASC LIMIT 500");
     }
@@ -3828,7 +3847,7 @@ mod tests {
         config.processed_column = Some("is_processed".to_string());
         let source = MySqlSource::new(1, config, None);
         let query = source
-            .build_polling_query("events", "id", &None, 100, OffsetKind::Numeric)
+            .build_polling_query("events", "id", None, 100, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert!(query.contains("`is_processed` = FALSE"));
     }
@@ -3840,13 +3859,7 @@ mod tests {
         let source = MySqlSource::new(1, test_config(), None);
 
         let numeric = source
-            .build_polling_query(
-                "users",
-                "id",
-                &Some("42".to_string()),
-                100,
-                OffsetKind::Numeric,
-            )
+            .build_polling_query("users", "id", Some("42"), 100, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert!(numeric.contains("`id` > 42"));
         assert!(!numeric.contains("'42'"));
@@ -3855,7 +3868,7 @@ mod tests {
             .build_polling_query(
                 "users",
                 "updated_at",
-                &Some("2024-01-01".to_string()),
+                Some("2024-01-01"),
                 100,
                 OffsetKind::Lexical,
             )
@@ -3879,7 +3892,7 @@ mod tests {
                 .build_polling_query(
                     "prices",
                     "amount",
-                    &Some(rendered),
+                    Some(&rendered),
                     100,
                     OffsetKind::Numeric,
                 )
@@ -3897,7 +3910,7 @@ mod tests {
         // dot stays a schema separator, not part of a single quoted name.
         let source = MySqlSource::new(1, test_config(), None);
         let query = source
-            .build_polling_query("mydb.users", "id", &None, 100, OffsetKind::Numeric)
+            .build_polling_query("mydb.users", "id", None, 100, OffsetKind::Numeric)
             .expect("Failed to build query");
         assert!(query.contains("FROM `mydb`.`users`"));
     }
@@ -3909,13 +3922,7 @@ mod tests {
         let source = MySqlSource::new(1, test_config(), None);
         let query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit";
         let result = source
-            .substitute_query_params(
-                query,
-                "events",
-                &Some("100".to_string()),
-                50,
-                OffsetKind::Numeric,
-            )
+            .substitute_query_params(query, "events", Some("100"), 50, OffsetKind::Numeric)
             .unwrap();
         assert!(result.contains("FROM `events`"));
         assert!(result.contains("id > 100"));
@@ -3929,9 +3936,9 @@ mod tests {
         let source = MySqlSource::new(1, test_config(), None);
         let query = "SELECT * FROM $table WHERE created_at < '$now' OR ts < $now_unix";
         let result = source
-            .substitute_query_params(query, "logs", &None, 100, OffsetKind::Numeric)
+            .substitute_query_params(query, "logs", None, 100, OffsetKind::Numeric)
             .unwrap();
-        println!("{}", result);
+        println!("{result}");
         assert!(result.contains("FROM `logs`"));
         assert!(!result.contains("$now"));
         assert!(!result.contains("_unix"));
@@ -3948,7 +3955,7 @@ mod tests {
             .substitute_query_params(
                 "SELECT * FROM $table WHERE id > $offset",
                 "data",
-                &None,
+                None,
                 100,
                 OffsetKind::Numeric,
             )
@@ -3974,7 +3981,7 @@ mod tests {
         let source = MySqlSource::new(1, config, None);
         match source.validate_custom_query("SELECT * FROM events WHERE id > $offset ORDER BY id") {
             Err(Error::InitError(message)) => {
-                assert!(message.contains("users, orders"), "message was: {message}")
+                assert!(message.contains("users, orders"), "message was: {message}");
             }
             other => panic!("expected InitError, got {other:?}"),
         }
@@ -4166,11 +4173,11 @@ mod tests {
         let source = MySqlSource::new(1, config, None);
         assert_eq!(source.payload_format(), PayloadFormat::Json);
 
-        let mut config = test_config();
-        config.payload_column = Some("data".to_string());
-        config.payload_format = Some("bytea".to_string());
-        let source = MySqlSource::new(1, config, None);
-        assert_eq!(source.payload_format(), PayloadFormat::Bytea);
+        let mut payload_config = test_config();
+        payload_config.payload_column = Some("data".to_string());
+        payload_config.payload_format = Some("bytea".to_string());
+        let payload_source = MySqlSource::new(1, payload_config, None);
+        assert_eq!(payload_source.payload_format(), PayloadFormat::Bytea);
     }
 
     #[test]
@@ -4388,12 +4395,12 @@ mod tests {
     fn given_no_key_should_still_yield_an_id() {
         // The contract-unreachable fallback must return an id rather than
         // panic; it is random, so we only assert it produces a value.
-        let _ = message_id(&identity("server-a", "db"), "users", &[]);
+        let _: u128 = message_id(&identity("server-a", "db"), "users", &[]);
     }
 
     #[test]
     fn given_produced_row_should_stamp_timestamps_in_microseconds() {
-        let before = Utc::now().timestamp_micros() as u64;
+        let before = Utc::now().timestamp_micros().cast_unsigned();
         let source = identity("server-a", "db");
         let config = RowProcessingConfig {
             source: &source,
@@ -4406,7 +4413,7 @@ mod tests {
             include_metadata: true,
         };
         let row = build_processed_row(&config, b"{}".to_vec(), Some("1".to_owned()), None);
-        let after = Utc::now().timestamp_micros() as u64;
+        let after = Utc::now().timestamp_micros().cast_unsigned();
 
         let timestamp = row.message.timestamp.expect("timestamp should be set");
         let origin_timestamp = row
@@ -4721,8 +4728,9 @@ mod tests {
         assert!(error.starts_with("below_cursor:"), "{error}");
 
         // Disorder inside the batch stays the latching variant even when resumed.
-        let error = resume_guard("id", OffsetKind::Numeric, Some("10"), &["30", "20"]).unwrap_err();
-        assert!(error.starts_with("within_batch:"), "{error}");
+        let disorder =
+            resume_guard("id", OffsetKind::Numeric, Some("10"), &["30", "20"]).unwrap_err();
+        assert!(disorder.starts_with("within_batch:"), "{disorder}");
     }
 
     #[test]

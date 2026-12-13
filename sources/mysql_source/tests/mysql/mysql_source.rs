@@ -62,17 +62,7 @@ async fn json_rows_source_produces_messages_to_iggy(
     let window_start_micros = IggyTimestamp::now().as_micros();
     let test_messages = create_test_messages(TEST_MESSAGE_COUNT);
     for msg in &test_messages {
-        fixture
-            .insert_row(
-                &pool,
-                msg.id as i32,
-                &msg.name,
-                msg.count as i32,
-                msg.amount,
-                msg.active,
-                msg.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, msg).await;
     }
     pool.close().await;
 
@@ -165,17 +155,7 @@ async fn bare_payload_source_omits_metadata_envelope(
 
     let test_messages = create_test_messages(TEST_MESSAGE_COUNT);
     for msg in &test_messages {
-        fixture
-            .insert_row(
-                &pool,
-                msg.id as i32,
-                &msg.name,
-                msg.count as i32,
-                msg.amount,
-                msg.active,
-                msg.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, msg).await;
     }
     pool.close().await;
 
@@ -263,8 +243,8 @@ async fn raw_rows_source_produces_raw_messages_to_iggy(
             .expect("Failed to serialize json"),
     ];
 
-    for (i, payload) in payloads.iter().enumerate() {
-        fixture.insert_payload(&pool, (i + 1) as i32, payload).await;
+    for (id, payload) in (1..).zip(&payloads) {
+        fixture.insert_payload(&pool, id, payload).await;
     }
     pool.close().await;
 
@@ -326,10 +306,8 @@ async fn missing_payload_column_source_produces_no_messages(
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
-    for i in 0..TEST_MESSAGE_COUNT {
-        fixture
-            .insert_payload(&pool, (i + 1) as i32, b"hello world")
-            .await;
+    for id in 1..=i32::try_from(TEST_MESSAGE_COUNT).unwrap() {
+        fixture.insert_payload(&pool, id, b"hello world").await;
     }
     pool.close().await;
 
@@ -372,7 +350,7 @@ async fn missing_payload_column_source_produces_no_messages(
     );
 
     // The rows stay in MySQL so the operator can fix the config and replay them.
-    let pool = fixture
+    let check_pool = fixture
         .create_pool()
         .await
         .expect("Failed to recreate pool");
@@ -380,12 +358,13 @@ async fn missing_payload_column_source_produces_no_messages(
         "SELECT COUNT(*) FROM `{}`",
         fixture.table_name()
     )))
-    .fetch_one(&pool)
+    .fetch_one(&check_pool)
     .await
     .expect("Failed to count rows");
-    pool.close().await;
+    check_pool.close().await;
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Rows must be left untouched when the table fails to process"
     );
 }
@@ -408,8 +387,8 @@ async fn json_direct_rows_source_produces_json_messages_to_iggy(
         serde_json::json!({"nested": {"deep": {"value": 42}}}),
     ];
 
-    for (i, payload) in json_payloads.iter().enumerate() {
-        fixture.insert_json(&pool, (i + 1) as i32, payload).await;
+    for (id, payload) in (1..).zip(&json_payloads) {
+        fixture.insert_json(&pool, id, payload).await;
     }
     pool.close().await;
 
@@ -472,10 +451,8 @@ async fn delete_after_read_source_removes_rows_after_producing(
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
-    for i in 0..TEST_MESSAGE_COUNT {
-        fixture
-            .insert_row(&pool, &format!("row_{i}"), (i * 10) as i32)
-            .await;
+    for i in 0..i32::try_from(TEST_MESSAGE_COUNT).unwrap() {
+        fixture.insert_row(&pool, &format!("row_{i}"), i * 10).await;
     }
 
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
@@ -574,7 +551,8 @@ async fn computed_tracking_column_with_delete_after_read_fails_startup(
 
     assert_eq!(received, 0, "Expected no messages, got {received}");
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected every row to remain in MySQL, found {remaining}"
     );
     // open() errors reach the runtime only as a status code, so the reason is not
@@ -611,7 +589,8 @@ async fn computed_tracking_column_with_delete_after_read_disables_a_late_table(
 
     assert_eq!(received, 0, "Expected no messages, got {received}");
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected every row to remain in MySQL, found {remaining}"
     );
     let (stdout, stderr) = harness
@@ -722,6 +701,51 @@ async fn count_published_messages(harness: &TestHarness, consumer: &str) -> usiz
     received
 }
 
+async fn wait_for_log(harness: &TestHarness, expected: &str) -> bool {
+    for _ in 0..POLL_ATTEMPTS {
+        let (stdout, stderr) = harness
+            .connectors_runtime()
+            .expect("connectors runtime should be running")
+            .collect_logs();
+        if stdout.contains(expected) || stderr.contains(expected) {
+            return true;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    false
+}
+
+async fn wait_for_row(harness: &TestHarness, consumer: &Consumer, name: &str) -> bool {
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+    let client = harness.root_client().await.unwrap();
+    for _ in 0..POLL_ATTEMPTS {
+        if let Ok(polled) = client
+            .poll_messages(
+                &stream_id,
+                &topic_id,
+                DEFAULT_PARTITION_ID,
+                consumer,
+                &PollingStrategy::next(),
+                PollOptions {
+                    count: 10,
+                    commit: CommitPolicy::OnRead,
+                    ..PollOptions::default()
+                },
+            )
+            .await
+            && polled.messages.iter().any(|msg| {
+                serde_json::from_slice::<serde_json::Value>(&msg.payload)
+                    .is_ok_and(|json| json["name"] == name)
+            })
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    false
+}
+
 async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
     harness: &mut TestHarness,
     fixture: &MySqlSourceReusedKeyFixture<QUEUE_QUERY>,
@@ -781,20 +805,8 @@ async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
         "Expected the 3 original rows to be published"
     );
 
-    let mut cleanup_failed = false;
-    for _ in 0..POLL_ATTEMPTS {
-        let (stdout, stderr) = harness
-            .connectors_runtime()
-            .expect("connectors runtime should be running")
-            .collect_logs();
-        if format!("{stdout}{stderr}").contains("Failed to mark or delete") {
-            cleanup_failed = true;
-            break;
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
     assert!(
-        cleanup_failed,
+        wait_for_log(harness, "Failed to mark or delete").await,
         "Expected the blocked delete to leave the cleanup pending"
     );
 
@@ -813,32 +825,7 @@ async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
         .await
         .expect("Failed to restart connectors");
 
-    let mut replacement_published = false;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &consumer,
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-            && polled.messages.iter().any(|msg| {
-                serde_json::from_slice::<serde_json::Value>(&msg.payload)
-                    .is_ok_and(|json| json["name"] == "b-replacement")
-            })
-        {
-            replacement_published = true;
-            break;
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let replacement_published = wait_for_row(harness, &consumer, "b-replacement").await;
 
     let originals_deleted =
         !fixture.has_row(&pool, "a").await && !fixture.has_row(&pool, "c").await;
@@ -866,17 +853,16 @@ async fn processed_column_source_marks_rows_after_producing(
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
-    for i in 0..TEST_MESSAGE_COUNT {
-        fixture
-            .insert_row(&pool, &format!("row_{i}"), (i * 10) as i32)
-            .await;
+    for i in 0..i32::try_from(TEST_MESSAGE_COUNT).unwrap() {
+        fixture.insert_row(&pool, &format!("row_{i}"), i * 10).await;
     }
 
     // One query: the connector is already marking rows, so separate processed and
     // unprocessed counts can see the same row twice.
     let initial_count = fixture.count_rows(&pool).await;
     assert_eq!(
-        initial_count, TEST_MESSAGE_COUNT as i64,
+        initial_count,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected {TEST_MESSAGE_COUNT} total rows before processing, got {initial_count}"
     );
 
@@ -924,7 +910,7 @@ async fn processed_column_source_marks_rows_after_producing(
     for _ in 0..POLL_ATTEMPTS {
         final_unprocessed = fixture.count_unprocessed(&pool).await;
         final_processed = fixture.count_processed(&pool).await;
-        if final_unprocessed == 0 && final_processed == TEST_MESSAGE_COUNT as i64 {
+        if final_unprocessed == 0 && final_processed == i64::try_from(TEST_MESSAGE_COUNT).unwrap() {
             break;
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
@@ -934,13 +920,15 @@ async fn processed_column_source_marks_rows_after_producing(
         "Expected 0 unprocessed rows after processing, got {final_unprocessed}"
     );
     assert_eq!(
-        final_processed, TEST_MESSAGE_COUNT as i64,
+        final_processed,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected {TEST_MESSAGE_COUNT} processed rows after processing, got {final_processed}"
     );
 
     let total_count = fixture.count_rows(&pool).await;
     assert_eq!(
-        total_count, TEST_MESSAGE_COUNT as i64,
+        total_count,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Rows should not be deleted, expected {TEST_MESSAGE_COUNT}, got {total_count}"
     );
 
@@ -960,17 +948,7 @@ async fn state_persists_across_connector_restart(
 
     let first_batch = create_test_messages(TEST_MESSAGE_COUNT);
     for msg in &first_batch {
-        fixture
-            .insert_row(
-                &pool,
-                msg.id as i32,
-                &msg.name,
-                msg.count as i32,
-                msg.amount,
-                msg.active,
-                msg.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, msg).await;
     }
 
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
@@ -1016,19 +994,9 @@ async fn state_persists_across_connector_restart(
         .stop_dependents()
         .expect("Failed to stop connectors");
 
-    let second_batch_start_id = (TEST_MESSAGE_COUNT + 1) as i32;
-    for i in 0..TEST_MESSAGE_COUNT {
-        fixture
-            .insert_row(
-                &pool,
-                second_batch_start_id + i as i32,
-                &format!("user_batch2_{i}"),
-                ((TEST_MESSAGE_COUNT + i) * 10) as i32,
-                (TEST_MESSAGE_COUNT + i) as f64 * 99.99,
-                i % 2 == 0,
-                iggy_common::IggyTimestamp::now().as_micros() as i64,
-            )
-            .await;
+    let both_batches = create_test_messages(TEST_MESSAGE_COUNT * 2);
+    for msg in &both_batches[TEST_MESSAGE_COUNT..] {
+        fixture.insert_row(&pool, msg).await;
     }
 
     harness
@@ -1137,7 +1105,8 @@ async fn descending_custom_query_publishes_nothing_and_leaves_rows_in_place(
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to remain in MySQL, found {remaining}"
     );
 
@@ -1187,7 +1156,8 @@ async fn custom_query_that_writes_is_rejected_and_leaves_rows_in_place(
     pool.close().await;
 
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to survive the poll, found {remaining}"
     );
     assert!(refused, "Expected MySQL to refuse the writing custom_query");
@@ -1254,7 +1224,7 @@ async fn descending_computed_tracking_column_publishes_nothing_and_leaves_rows_i
     pool.close().await;
     assert_eq!(
         remaining,
-        IDS.len() as i64,
+        i64::try_from(IDS.len()).unwrap(),
         "Expected all {} rows to remain in MySQL, found {remaining}",
         IDS.len()
     );
@@ -1507,7 +1477,7 @@ async fn custom_query_aliasing_the_tracking_column_publishes_nothing_and_stays_d
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
-    let expected_rows = (TEST_MESSAGE_COUNT * 2) as i64;
+    let expected_rows = i64::try_from(TEST_MESSAGE_COUNT * 2).unwrap();
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
 
@@ -1634,7 +1604,8 @@ async fn null_tracking_value_publishes_nothing_until_the_row_is_repaired(
          were never published"
     );
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to remain in MySQL, found {remaining}"
     );
 }
@@ -1660,7 +1631,7 @@ async fn timestamp_tracking_column_resumes_from_the_cursor_it_published(
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
-            .insert_row(&pool, i as i64, &format!("row_{i}"))
+            .insert_row(&pool, i64::try_from(i).unwrap(), &format!("row_{i}"))
             .await;
     }
 
@@ -1710,7 +1681,7 @@ async fn timestamp_tracking_column_resumes_from_the_cursor_it_published(
     // are reachable only through the offset literal the connector wrote from it.
     for i in TEST_MESSAGE_COUNT..TEST_MESSAGE_COUNT * 2 {
         fixture
-            .insert_row(&pool, i as i64, &format!("row_{i}"))
+            .insert_row(&pool, i64::try_from(i).unwrap(), &format!("row_{i}"))
             .await;
     }
 
@@ -1757,7 +1728,7 @@ async fn timestamp_tracking_column_resumes_from_the_cursor_it_published(
     );
     assert_eq!(
         remaining,
-        (TEST_MESSAGE_COUNT * 2) as i64,
+        i64::try_from(TEST_MESSAGE_COUNT * 2).unwrap(),
         "Expected all {} rows to remain in MySQL, found {remaining}",
         TEST_MESSAGE_COUNT * 2
     );
@@ -1794,7 +1765,7 @@ async fn timestamp_primary_key_deletes_the_rows_it_published(
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture
-            .insert_row(&pool, i as i64, &format!("row_{i}"))
+            .insert_row(&pool, i64::try_from(i).unwrap(), &format!("row_{i}"))
             .await;
     }
 
@@ -1939,7 +1910,8 @@ async fn json_tracking_column_fails_startup_even_with_a_custom_query(
         "Expected no messages from a connector that must not start, got {received}"
     );
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to remain in MySQL, found {remaining}"
     );
 
@@ -2030,7 +2002,8 @@ async fn case_mismatched_tracking_column_publishes_every_row(
         "Expected every row to be published under a case-mismatched tracking_column, got {names:?}"
     );
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to remain in MySQL, found {remaining}"
     );
 }
@@ -2091,7 +2064,8 @@ async fn tinyint_tracking_value_under_a_custom_query_publishes_nothing(
         "Expected no messages from a tracking value with no ordered scalar form, got {received}"
     );
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected all {TEST_MESSAGE_COUNT} rows to remain in MySQL, found {remaining}"
     );
 
@@ -2165,7 +2139,8 @@ async fn non_unique_primary_key_column_publishes_and_deletes_nothing(
         "Expected no messages from a table keyed by a non-unique column, got {received}"
     );
     assert_eq!(
-        remaining, TEST_MESSAGE_COUNT as i64,
+        remaining,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected every row to survive, {remaining} of {TEST_MESSAGE_COUNT} remain"
     );
 }
@@ -2198,20 +2173,8 @@ async fn dropped_unique_index_on_primary_key_column_rolls_back_the_mark(
 
     fixture.drop_unique_key(&pool).await;
     fixture.insert_row(&pool, "sku-a").await;
-    let mut rolled_back = false;
-    for _ in 0..POLL_ATTEMPTS {
-        let (stdout, stderr) = harness
-            .connectors_runtime()
-            .expect("connectors runtime should be running")
-            .collect_logs();
-        if format!("{stdout}{stderr}").contains("hit 2 row(s) for 1 key(s) and was rolled back") {
-            rolled_back = true;
-            break;
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
     assert!(
-        rolled_back,
+        wait_for_log(harness, "hit 2 row(s) for 1 key(s) and was rolled back").await,
         "Expected the mark that matched both rows to be rolled back"
     );
 

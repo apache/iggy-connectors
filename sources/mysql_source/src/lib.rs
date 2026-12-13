@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 source_connector!(MySqlSource);
 
+const DEFAULT_BATCH_SIZE: u32 = 1000;
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
 
@@ -1042,9 +1043,10 @@ impl MySqlSource {
         }
 
         if self.config.batch_size == Some(0) {
-            return Err(Error::InitError(
-                "batch_size must be greater than 0; omit it to use the default of 1000".to_string(),
-            ));
+            return Err(Error::InitError(format!(
+                "batch_size must be greater than 0; omit it to use the default of \
+                 {DEFAULT_BATCH_SIZE}"
+            )));
         }
 
         if let Some(batch_size) = self.config.batch_size
@@ -1863,6 +1865,10 @@ impl MySqlSource {
         Ok(Cow::Owned(quoted.join(", ")))
     }
 
+    fn batch_size(&self) -> u32 {
+        self.config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)
+    }
+
     fn get_max_retries(&self) -> u32 {
         self.config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES)
     }
@@ -2024,7 +2030,7 @@ impl MySqlSource {
     async fn poll_tables(&self) -> Result<PolledBatch, Error> {
         let pool = self.get_pool()?;
 
-        let batch_size = self.config.batch_size.unwrap_or(1000);
+        let batch_size = self.batch_size();
         let tracking_column = self.tracking_column();
         let pk_column = self.primary_key_column();
 
@@ -2238,7 +2244,7 @@ impl MySqlSource {
         pool: &Pool<MySql>,
         batches: Vec<TableBatch>,
     ) -> Result<PolledBatch, Error> {
-        let batch_size = self.config.batch_size.unwrap_or(1000) as usize;
+        let batch_size = self.batch_size() as usize;
         let pk_column = self.primary_key_column();
         let cleanup_target = self.cleanup_target();
         let tracking_column = self.tracking_column();

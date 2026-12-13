@@ -977,14 +977,14 @@ impl OpenSearchSink {
                                             .unwrap_or("unknown")
                                     )
                                 }
-                                // A 200 whose `items` array can't be trusted to cover
-                                // every pending document leaves the true per-item
+                                // A 200 that can't be trusted to cover every
+                                // pending document leaves the true per-item
                                 // outcome unknown. Retrying is safe because indexing
                                 // is idempotent by `_id`, so this is treated as
                                 // transient rather than silently counting the chunk
                                 // as handled.
                                 Err(error) => {
-                                    format!("failed to parse bulk response items: {error}")
+                                    format!("untrusted bulk response: {error}")
                                 }
                             },
                             // A 200 with an unparsable body leaves the true
@@ -1536,13 +1536,21 @@ struct BulkItemErrorDetail {
     reason: Option<String>,
 }
 
-/// Why a `_bulk` response's `items` array could not be trusted to reflect
-/// what OpenSearch did with every pending document. A missing
-/// `items` field fails earlier, at `BulkResponseBody` deserialization.
+/// Why a `_bulk` response could not be trusted to reflect what OpenSearch did
+/// with every pending document. A missing `items` field fails earlier, at
+/// `BulkResponseBody` deserialization.
 #[derive(Debug)]
 enum BulkResponseError {
-    ItemCountMismatch { expected: usize, actual: usize },
-    MalformedItem { position: usize },
+    ItemCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    MalformedItem {
+        position: usize,
+    },
+    /// `errors: true` with every item successful. OpenSearch sets the flag
+    /// only when an item failed, so the items may have lost that failure.
+    ContradictoryErrorsFlag,
 }
 
 impl std::fmt::Display for BulkResponseError {
@@ -1555,15 +1563,18 @@ impl std::fmt::Display for BulkResponseError {
             Self::MalformedItem { position } => {
                 write!(f, "item at position {position} has no recognizable outcome")
             }
+            Self::ContradictoryErrorsFlag => {
+                f.write_str("response reports `errors: true` but every item succeeded")
+            }
         }
     }
 }
 
-/// Requires exactly one item per pending document. A short or malformed
-/// `items` array leaves the true per-item outcome unknown, so the whole
-/// response is rejected rather than silently under-accounted: a chunk that
-/// OpenSearch answered with fewer or unparsable items must not be treated as
-/// cleanly handled just because nothing came back marked failed.
+/// Requires exactly one item per pending document, and an `errors` flag that
+/// agrees with the items. A short or malformed `items` array, or a flag that
+/// contradicts it, leaves the true per-item outcome unknown, so the whole
+/// response is rejected rather than silently under-accounted: a chunk must not
+/// be treated as cleanly handled just because nothing came back marked failed.
 fn parse_bulk_response(
     response: &BulkResponseBody,
     expected: usize,
@@ -1624,6 +1635,12 @@ fn parse_bulk_response(
 
         attempt.permanent.push(position);
         attempt.first_permanent_failure.get_or_insert_with(failure);
+    }
+
+    // Only an explicit `true`: a missing flag claims nothing, so the items decide.
+    if response.errors == Some(true) && attempt.permanent.is_empty() && attempt.retryable.is_empty()
+    {
+        return Err(BulkResponseError::ContradictoryErrorsFlag);
     }
 
     Ok(attempt)
@@ -3429,14 +3446,13 @@ mod tests {
         );
     }
 
-    // Unlike the `errors: false` response in the test above, this forces the
-    // per-item scan by mixing a replay with a fresh insert under `errors: true`,
-    // proving that scan also ignores `result` and counts both as indexed.
+    // A replay overwrites with `result: "updated"` and status 200, which the
+    // item scan counts as indexed just like a fresh `created` insert.
     #[test]
     fn given_replayed_bulk_response_should_count_updates_as_indexed() {
         let response = json!({
             "took": 3,
-            "errors": true,
+            "errors": false,
             "items": [
                 { "index": { "_id": "iggy_abc", "_version": 2, "result": "updated", "status": 200 } },
                 { "index": { "_id": "iggy_def", "_version": 1, "result": "created", "status": 201 } }
@@ -3445,6 +3461,43 @@ mod tests {
 
         assert_eq!(
             parsed(&response, 2).expect("well-formed response").indexed,
+            2
+        );
+    }
+
+    #[test]
+    fn given_errors_true_bulk_response_with_only_successful_items_should_be_rejected_as_unparsable()
+    {
+        let response = json!({
+            "took": 3,
+            "errors": true,
+            "items": [
+                { "index": { "_id": "iggy_abc", "result": "created", "status": 201 } },
+                { "index": { "_id": "iggy_def", "result": "created", "status": 201 } }
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 2),
+            Err(BulkResponseError::ContradictoryErrorsFlag)
+        ));
+    }
+
+    #[test]
+    fn given_missing_errors_flag_with_only_successful_items_should_count_every_document_as_indexed()
+    {
+        let response = json!({
+            "took": 3,
+            "items": [
+                { "index": { "_id": "iggy_abc", "result": "created", "status": 201 } },
+                { "index": { "_id": "iggy_def", "result": "created", "status": 201 } }
+            ]
+        });
+
+        assert_eq!(
+            parsed(&response, 2)
+                .expect("a missing flag defers to the items")
+                .indexed,
             2
         );
     }
@@ -4869,6 +4922,47 @@ mod tests {
             .index_chunk(&client, &documents)
             .await
             .expect("an item without a status should be retried, not failed");
+
+        assert_eq!(outcome.indexed, 1);
+        assert_eq!(outcome.failed_offsets.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_errors_true_bulk_response_with_only_successful_items_should_be_retried_as_transient()
+     {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "a", "status": 201, "result": "created" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("a flag that contradicts the items should be retried, not failed");
 
         assert_eq!(outcome.indexed, 1);
         assert_eq!(outcome.failed_offsets.len(), 0);

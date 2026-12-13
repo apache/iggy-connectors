@@ -1183,10 +1183,10 @@ impl FlussSource {
             return;
         };
         let outside = out_of_range(&positions, &earliest, &reader.end_offsets);
-        let back_in_range: HashMap<i32, i64> = positions
-            .into_iter()
-            .filter(|(bucket, _)| outside.iter().all(|outside| outside.bucket != *bucket))
-            .collect();
+        let mut back_in_range = positions;
+        for bucket in &outside {
+            let _: Option<i64> = back_in_range.remove(&bucket.bucket);
+        }
         if !back_in_range.is_empty() {
             match timeout(self.request_timeout, reader.client.seek(&back_in_range)).await {
                 Ok(Ok(())) => {

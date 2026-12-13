@@ -750,16 +750,16 @@ impl OpenSearchSink {
         PreparedDocument::new(&self.config.index, id, message.offset, &document)
     }
 
-    fn log_invalid_record(&self, reason: &str) {
+    fn log_invalid_record(&self, error: &Error) {
         if self.invalid_record_warned.swap(true, Ordering::Relaxed) {
             debug!(
-                "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {reason}",
+                "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {error}",
                 self.id
             );
             return;
         }
         warn!(
-            "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {reason}. Further drops are counted and logged at debug level.",
+            "Dropping invalid OpenSearch sink record for connector ID: {}, reason: {error}. Further drops are counted and logged at debug level.",
             self.id
         );
     }
@@ -1163,7 +1163,7 @@ impl Sink for OpenSearchSink {
                 Ok(document) => documents.push(document),
                 Err(error) => {
                     lost_offsets.push(offset);
-                    self.log_invalid_record(&error.to_string());
+                    self.log_invalid_record(&error);
                     first_invalid.get_or_insert(error);
                 }
             }
@@ -3236,7 +3236,9 @@ mod tests {
         );
 
         for _ in 0..3 {
-            sink.log_invalid_record("unsupported payload");
+            sink.log_invalid_record(&Error::InvalidRecordValue(
+                "unsupported payload".to_string(),
+            ));
         }
 
         assert_eq!(warnings.load(Ordering::Relaxed), 1);

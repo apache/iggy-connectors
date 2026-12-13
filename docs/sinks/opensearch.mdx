@@ -84,6 +84,8 @@ tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"
 
 A request closes at whichever of `batch_size` and `max_bulk_bytes` it reaches first, and the stream's `batch_length` caps it too. With the defaults, an unreachable cluster can hold startup for about 3 minutes and each bulk request for about 2 minutes, and the runtime opens its sinks one at a time.
 
+A document larger than `max_bulk_bytes` is sent in a request of its own. One larger than the cluster's `http.max_content_length` (100 MiB by default, 10 MiB on some managed clusters) gets a 413 at any `max_bulk_bytes`. The document is larger than the message: the sink adds the `iggy_*` metadata and headers, and base64-encodes a raw payload. So raise that limit, or shrink the payload or set `include_metadata = false`. [Delivery semantics](#delivery-semantics) covers what happens to the document that got the 413.
+
 With the security plugin enabled, the user needs `cluster_composite_ops` at cluster scope, plus `crud`, `create_index` and `indices:admin/get` on the index pattern. For an alias, the pattern should cover the alias and its backing indices, for example `orders*`. `cluster:monitor/health` is not required: a 403 on the startup health check only logs a warning, while a 401 fails startup.
 
 ## Payload handling

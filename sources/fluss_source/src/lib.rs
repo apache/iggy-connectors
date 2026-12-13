@@ -56,7 +56,8 @@ const MIN_PAUSE_AFTER_FAILED_POLL: Duration = Duration::from_secs(1);
 /// The wait before connecting again doubles up to this. Every client replaced while a server
 /// stays silent is kept in memory by fluss-rs 1.0, so the attempts have to thin out.
 const MAX_WAIT_BEFORE_RECONNECT: Duration = Duration::from_mins(5);
-/// Replaced clients that still wait on the cluster, at which a due reconnect waits again.
+/// Replaced clients that still wait on the cluster, at which a due reconnect checks the client
+/// in place instead of replacing it.
 /// fluss-rs 1.0 lets a fetch or an offset request outlive its client, and on a connection that
 /// stays silent it never ends, so without a cap every reconnect would leave its sockets behind.
 const MAX_REPLACED_CLIENTS_WAITING: usize = 3;
@@ -402,6 +403,12 @@ pub struct FlussSource {
     /// between. The wait before connecting again doubles with it, and an answered request for
     /// the end offsets clears it.
     unanswered: AtomicU32,
+    /// Set when a read failed before it polled the scanner, as a reconnect or a check without
+    /// an answer does. The next read polls the scanner in place before it connects or checks
+    /// again. The pause after a failed read is at least `poll_interval`, so with a long one the
+    /// next attempt would always be due by then, and the buckets that still answer would never
+    /// be read.
+    poll_owed: AtomicBool,
     /// Set while the last read failed. See [`Self::pause_before_poll`].
     read_failed: AtomicBool,
     /// Why the table can no longer be read by a client made after `open()`. No retry clears it,
@@ -503,6 +510,7 @@ impl FlussSource {
             reconnect_at: StdMutex::new(None),
             replaced_clients: StdMutex::new(Vec::new()),
             unanswered: AtomicU32::new(0),
+            poll_owed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             refusal: OnceLock::new(),
             full_batch_read: AtomicBool::new(false),
@@ -833,58 +841,28 @@ impl FlussSource {
         Ok(Some((candidate, persisted)))
     }
 
-    /// Reads the next records. Before that it replaces the client if that is due, and points
-    /// the scanner back at the committed offsets if its last poll failed or was dropped at its
-    /// limit. fluss-rs 1.0 loses the records a poll collected in two ways: a later fetch in the
-    /// same poll fails, which ends the collection at once, or sending the next fetches fails.
-    /// Either way the scanner is already past them. A poll that is dropped can have collected
-    /// records too, and then it was waiting to send the next fetches. The rewind is safe in all
-    /// three: the scanner never fetches a bucket that still has buffered records, and sends
-    /// nothing between collecting them and failing, so no fetch is in flight for those buckets.
+    /// Reads the next records. Before that it replaces or checks the client, unless the read
+    /// before failed there, and points the scanner back at the committed offsets if its last
+    /// poll failed or was dropped at its limit. fluss-rs 1.0 loses the records a poll collected
+    /// in two ways: a later fetch in the same poll fails, which ends the collection at once, or
+    /// sending the next fetches fails. Either way the scanner is already past them. A poll that
+    /// is dropped can have collected records too, and then it was waiting to send the next
+    /// fetches. The rewind is safe in all three: the scanner never fetches a bucket that still
+    /// has buffered records, and sends nothing between collecting them and failing, so no fetch
+    /// is in flight for those buckets.
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "The reader stays locked for the whole read through the borrow taken from the guard"
+        reason = "The read keeps the reader locked through the borrow it takes from the guard"
     )]
     async fn read(&self) -> Result<ScanRecords, Error> {
         if let Some(refusal) = self.refusal.get() {
             return Err(Error::InitError(refusal.clone()));
         }
         let mut reader = self.reader.lock().await;
-        if self.take_due_reconnect() {
-            let waiting = self.replaced_clients_waiting();
-            if waiting >= MAX_REPLACED_CLIENTS_WAITING {
-                // No reconnect is planned now, so the check below asks the reader in place. Its
-                // offset request also brings the client's leaders up to date, so a bucket whose
-                // leader moved off a silent server is read again, and one without an answer
-                // plans the next attempt.
-                warn!(
-                    "{CONNECTOR_NAME} connector with ID: {} keeps its client, since {waiting} \
-                     clients it replaced still wait on Apache Fluss, and checks the one in place",
-                    self.id
-                );
-            } else {
-                // The reader in place is kept until the new one is there, so after an attempt
-                // that fails the buckets that still answer are read on.
-                let connected = self
-                    .answered(
-                        "the new connection",
-                        self.request_timeout,
-                        self.connect_at_committed_offsets(),
-                    )
-                    .await?;
-                let replaced = reader.replace(connected.inspect_err(|_| {
-                    let _: Duration = self.plan_reconnect();
-                })?);
-                if let Some(replaced) = replaced {
-                    self.lock_replaced_clients().push(replaced.client.waiting());
-                }
-                self.rewind_required.store(false, Ordering::Release);
-                info!(
-                    "{CONNECTOR_NAME} connector with ID: {} connected again and reads on from \
-                     the last acknowledged offsets",
-                    self.id
-                );
-            }
+        if !self.poll_owed.swap(false, Ordering::AcqRel) {
+            self.replace_or_check(&mut reader)
+                .await
+                .inspect_err(|_| self.poll_owed.store(true, Ordering::Release))?;
         }
         let Some(reader) = reader.as_mut() else {
             return Err(Error::InitError(format!(
@@ -892,11 +870,6 @@ impl FlussSource {
                 self.id
             )));
         };
-        // A reader that is about to be replaced already left a request unanswered, and asking
-        // it again would only wait out the limit once more.
-        if !self.reconnect_planned() {
-            self.ensure_cluster_answers(reader).await?;
-        }
 
         if self.rewind_required.load(Ordering::Acquire) {
             let committed = self.committed_offsets(reader, false).await;
@@ -949,6 +922,55 @@ impl FlussSource {
         }
     }
 
+    /// Replaces the client when that is due. Otherwise, as at the cap where it keeps the client,
+    /// it checks the reader in place, at most once per `request_timeout`.
+    async fn replace_or_check(&self, slot: &mut Option<Reader>) -> Result<(), Error> {
+        if self.take_due_reconnect() {
+            let waiting = self.replaced_clients_waiting();
+            if waiting >= MAX_REPLACED_CLIENTS_WAITING {
+                // No reconnect is planned now, so the check below asks the reader in place. Its
+                // offset request also brings the client's leaders up to date, so a bucket whose
+                // leader moved off a silent server is read again, and one without an answer
+                // plans the next attempt.
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {} keeps its client, since {waiting} \
+                     clients it replaced still wait on Apache Fluss, and checks the one in place",
+                    self.id
+                );
+            } else {
+                // The reader in place is kept until the new one is there, so after an attempt
+                // that fails the buckets that still answer are read on.
+                let connected = self
+                    .answered(
+                        "the new connection",
+                        self.request_timeout,
+                        self.connect_at_committed_offsets(),
+                    )
+                    .await?;
+                let replaced = slot.replace(connected.inspect_err(|_| {
+                    let _: Duration = self.plan_reconnect();
+                })?);
+                if let Some(replaced) = replaced {
+                    self.lock_replaced_clients().push(replaced.client.waiting());
+                }
+                self.rewind_required.store(false, Ordering::Release);
+                info!(
+                    "{CONNECTOR_NAME} connector with ID: {} connected again and reads on from \
+                     the last acknowledged offsets",
+                    self.id
+                );
+            }
+        }
+        // A reader that is about to be replaced already left a request unanswered, and asking
+        // it again would only wait out the limit once more.
+        if let Some(reader) = slot.as_mut()
+            && !self.reconnect_planned()
+        {
+            self.ensure_cluster_answers(reader).await?;
+        }
+        Ok(())
+    }
+
     /// Waits for `call` up to `limit`. Past it the client is due for replacement.
     async fn answered<T>(
         &self,
@@ -963,9 +985,14 @@ impl FlussSource {
             } else {
                 format!("in {wait:?}")
             };
+            let next = if self.replaced_clients_waiting() >= MAX_REPLACED_CLIENTS_WAITING {
+                "checks its client again"
+            } else {
+                "connects again"
+            };
             Error::Connection(format!(
-                "Apache Fluss did not answer {request} within {limit:?}, so the connector \
-                 connects again {when}"
+                "Apache Fluss did not answer {request} within {limit:?}, so the connector {next} \
+                 {when}"
             ))
         })
     }
@@ -2762,6 +2789,11 @@ mod tests {
                 .contains("did not answer a request for the offsets its buckets hold"),
             "unexpected error: {first}"
         );
+        assert_eq!(
+            first.to_string().matches("Connection error:").count(),
+            1,
+            "The error should carry one prefix: {first}"
+        );
         assert!(source.reconnect_planned());
         let asked = requests.offset_lookups.load(Ordering::Acquire);
 
@@ -2845,6 +2877,12 @@ mod tests {
                 .to_string()
                 .contains("did not answer a request for its end offsets and table id"),
             "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("so the connector checks its client again in"),
+            "At the cap the next due time checks the client in place: {error}"
         );
         assert!(
             source
@@ -3559,6 +3597,53 @@ mod tests {
             .block_on(source.read())
             .expect("The reader in place should still be read");
         assert_eq!(records.count(), 1);
+    }
+
+    /// The pause after a failed read is `poll_interval`, so with one past the longest wait the
+    /// reconnect is always due by the next read. Each read after a failed attempt still polls the
+    /// scanner in place, so the buckets that answer are read between the attempts.
+    #[test]
+    fn given_long_poll_interval_when_attempts_get_no_answer_should_poll_between_them() {
+        let table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1), ScriptedPoll::Rows(2)]);
+        let mut config = test_config();
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
+        config.request_timeout = Some("50ms".to_owned());
+        config.poll_interval = Some("10m".to_owned());
+        let source = source_reading(table, config, 0);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        let come_due = || *source.lock_reconnect_at() = Some(Instant::now());
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The first check of a reader should not get an answer");
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer a request for its end offsets"),
+            "unexpected error: {error}"
+        );
+        come_due();
+        let records = runtime
+            .block_on(source.read())
+            .expect("The read after the failed check should poll the scanner");
+        assert_eq!(records.count(), 1);
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The read after the poll should connect again");
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer the new connection"),
+            "unexpected error: {error}"
+        );
+        come_due();
+        let records = runtime
+            .block_on(source.read())
+            .expect("The read after the failed connection should poll the scanner");
+        assert_eq!(records.count(), 2);
     }
 
     #[test]

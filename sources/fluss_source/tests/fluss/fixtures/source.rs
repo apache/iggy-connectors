@@ -15,13 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::missing_const_for_fn,
+    clippy::unused_self,
+    reason = "A test reads the values its fixture was set up with from the fixture it is handed"
+)]
+
 use super::container::{
     ENV_SOURCE_BATCH_SIZE, ENV_SOURCE_BOOTSTRAP_SERVERS, ENV_SOURCE_COLUMNS, ENV_SOURCE_DATABASE,
     ENV_SOURCE_INCLUDE_METADATA, ENV_SOURCE_PATH, ENV_SOURCE_POLL_INTERVAL,
     ENV_SOURCE_POLL_TIMEOUT, ENV_SOURCE_REQUEST_TIMEOUT, ENV_SOURCE_SASL_PASSWORD,
     ENV_SOURCE_SASL_USERNAME, ENV_SOURCE_STARTING_OFFSET, ENV_SOURCE_STREAMS_0_SCHEMA,
     ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
-    ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, reserve_host_ports, start_silent_server,
+    ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports, start_silent_server,
 };
 use async_trait::async_trait;
 use fluss::client::FlussConnection;
@@ -394,10 +400,10 @@ impl FlussSourceFixture {
             ..Config::default()
         };
         if let Some((username, password)) = self.sasl_user {
-            config.security_protocol = "sasl".to_owned();
-            config.security_sasl_mechanism = "PLAIN".to_owned();
-            config.security_sasl_username = username.to_owned();
-            config.security_sasl_password = password.to_owned();
+            "sasl".clone_into(&mut config.security_protocol);
+            "PLAIN".clone_into(&mut config.security_sasl_mechanism);
+            username.clone_into(&mut config.security_sasl_username);
+            password.clone_into(&mut config.security_sasl_password);
         }
         FlussConnection::new(config)
             .await
@@ -408,6 +414,10 @@ impl FlussSourceFixture {
         TablePath::new(DATABASE, TABLE)
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Passed to map_err, which hands the error over by value"
+    )]
     fn error(&self, error: fluss::error::Error) -> TestBinaryError {
         TestBinaryError::FixtureSetup {
             fixture_type: "FlussSourceFixture".to_string(),
@@ -687,7 +697,7 @@ impl TestFixture for FlussSourceSmallBatchFixture {
 /// offset is set through an environment variable made of digits, which the runtime hands to
 /// the connector as a number rather than a string.
 pub struct FlussSourceExplicitOffsetFixture {
-    _inner: FlussSourceFixture,
+    inner: FlussSourceFixture,
     existing_payloads: Vec<String>,
 }
 
@@ -711,13 +721,13 @@ impl TestFixture for FlussSourceExplicitOffsetFixture {
             .collect();
         inner.append_rows(&existing_payloads).await?;
         Ok(Self {
-            _inner: inner,
+            inner,
             existing_payloads,
         })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        let mut envs = self._inner.connectors_runtime_envs();
+        let mut envs = self.inner.connectors_runtime_envs();
         envs.insert(
             ENV_SOURCE_STARTING_OFFSET.to_string(),
             EXPLICIT_START_OFFSET.to_string(),
@@ -1168,10 +1178,7 @@ impl FlussSourceSilentConnectionFixture {
 
     /// How many connections the source made so far.
     pub fn source_connections(&self) -> u64 {
-        self.inner
-            .container
-            .relay()
-            .map_or(0, |relay| relay.connections())
+        self.inner.container.relay().map_or(0, Relay::connections)
     }
 }
 
@@ -1338,19 +1345,19 @@ impl TestFixture for FlussSourceUnconvertibleRowFixture {
 /// A log table with a column under the `_fluss_` prefix that `include_metadata` reserves, read
 /// without a projection, so the source has to refuse to start.
 pub struct FlussSourceReservedColumnFixture {
-    _inner: FlussSourceFixture,
+    inner: FlussSourceFixture,
 }
 
 #[async_trait]
 impl TestFixture for FlussSourceReservedColumnFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
         Ok(Self {
-            _inner: FlussSourceFixture::start(noted_events_schema).await?,
+            inner: FlussSourceFixture::start(noted_events_schema).await?,
         })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        self._inner.connectors_runtime_envs()
+        self.inner.connectors_runtime_envs()
     }
 }
 

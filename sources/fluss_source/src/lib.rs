@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Reads an Apache Fluss log table bucket by bucket and produces each row as a JSON message.
+
 mod mapping;
 
 use async_trait::async_trait;
@@ -49,11 +51,11 @@ const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The client adds `poll_timeout` to the current instant and the connector adds the two limits
 /// together. Both additions panic on overflow, which this cap keeps out of reach.
-const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 const MIN_PAUSE_AFTER_FAILED_POLL: Duration = Duration::from_secs(1);
 /// The wait before connecting again doubles up to this. Every client replaced while a server
 /// stays silent is kept in memory by fluss-rs 1.0, so the attempts have to thin out.
-const MAX_WAIT_BEFORE_RECONNECT: Duration = Duration::from_secs(5 * 60);
+const MAX_WAIT_BEFORE_RECONNECT: Duration = Duration::from_mins(5);
 /// Replaced clients that still wait on the cluster, at which a due reconnect waits again.
 /// fluss-rs 1.0 lets a fetch or an offset request outlive its client, and on a connection that
 /// stays silent it never ends, so without a cap every reconnect would leave its sockets behind.
@@ -79,8 +81,11 @@ const MESSAGE_ID_TAG: u128 = 1 << 127;
 /// never serializes this struct, so leaving it out keeps `sasl_password` unserializable.
 #[derive(Debug, Deserialize)]
 pub struct FlussSourceConfig {
+    /// Coordinator server addresses, separated by commas.
     pub bootstrap_servers: String,
+    /// Database of the table.
     pub database: String,
+    /// Log table to read.
     pub table: String,
     /// Only `log` is accepted today. A primary-key table streams a changelog whose change
     /// types need their own mapping onto messages, so the value is validated rather than
@@ -91,10 +96,13 @@ pub struct FlussSourceConfig {
     /// Columns written to each message. Omit to write every column. An empty list or a repeated
     /// name is rejected. The runtime encodes each JSON object again, so the order is not kept.
     pub columns: Option<Vec<String>>,
+    /// Delay before each poll, `1s` by default.
     pub poll_interval: Option<String>,
+    /// How long one poll waits on the server for records, `5s` by default.
     pub poll_timeout: Option<String>,
     /// How long the cluster may take to answer, when the connector opens and while it reads.
     pub request_timeout: Option<String>,
+    /// Most records one poll returns, 500 by default.
     pub batch_size: Option<u32>,
     /// Only `json` is accepted today. `arrow_ipc` needs the batch scanner and a different
     /// offset-tracking path, so it is rejected rather than quietly downgraded.
@@ -102,9 +110,12 @@ pub struct FlussSourceConfig {
     /// Adds the bucket, offset and timestamp of each row under the `_fluss_` prefix, so a column
     /// under that prefix is rejected while it is on.
     pub include_metadata: Option<bool>,
+    /// Turns SASL/PLAIN on together with `sasl_password`.
     pub sasl_username: Option<String>,
+    /// Password for SASL/PLAIN.
     #[serde(default, deserialize_with = "deserialize_password")]
     pub sasl_password: Option<SecretString>,
+    /// Logs the count of each batch at info instead of debug.
     pub verbose_logging: Option<bool>,
 }
 
@@ -284,7 +295,9 @@ enum StartingOffset {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum StartingOffsetValue {
+    /// An offset given as a number.
     Offset(i64),
+    /// `earliest`, `latest`, or an offset given as text.
     Name(String),
 }
 
@@ -293,12 +306,12 @@ impl FromStr for StartingOffset {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "earliest" => Ok(StartingOffset::Earliest),
-            "latest" => Ok(StartingOffset::Latest),
+            "earliest" => Ok(Self::Earliest),
+            "latest" => Ok(Self::Latest),
             other => other
                 .parse::<i64>()
                 .map_err(|_| invalid_starting_offset(other))
-                .and_then(StartingOffset::try_from),
+                .and_then(Self::try_from),
         }
     }
 }
@@ -308,7 +321,7 @@ impl TryFrom<i64> for StartingOffset {
 
     fn try_from(offset: i64) -> Result<Self, Self::Error> {
         if offset >= 0 {
-            Ok(StartingOffset::Explicit(offset))
+            Ok(Self::Explicit(offset))
         } else {
             Err(invalid_starting_offset(offset))
         }
@@ -320,7 +333,7 @@ impl TryFrom<&StartingOffsetValue> for StartingOffset {
 
     fn try_from(value: &StartingOffsetValue) -> Result<Self, Self::Error> {
         match value {
-            StartingOffsetValue::Offset(offset) => StartingOffset::try_from(*offset),
+            StartingOffsetValue::Offset(offset) => Self::try_from(*offset),
             StartingOffsetValue::Name(name) => name.parse(),
         }
     }
@@ -344,6 +357,7 @@ fn deserialize_password<'de, D: Deserializer<'de>>(
         .map_err(|_| D::Error::custom("sasl_password must be a string"))
 }
 
+/// Reads one Apache Fluss log table for one connector instance.
 pub struct FlussSource {
     id: u32,
     config: FlussSourceConfig,
@@ -426,6 +440,9 @@ impl std::fmt::Debug for FlussSource {
 }
 
 impl FlussSource {
+    /// Builds the source from its configuration and the state an earlier run saved. Nothing
+    /// connects before `open()`.
+    #[must_use]
     pub fn new(id: u32, config: FlussSourceConfig, state: Option<ConnectorState>) -> Self {
         let poll_interval = parse_duration(
             config.poll_interval.as_deref(),
@@ -466,7 +483,7 @@ impl FlussSource {
             });
         let unreadable_state = state_handed_over && restored_state.is_none();
 
-        FlussSource {
+        Self {
             id,
             config,
             table_path,
@@ -539,7 +556,7 @@ impl FlussSource {
     /// Keeps a refusal that no retry can clear, so later polls do not connect to find it again.
     fn remember_refusal(&self, checked: Result<(), Error>) -> Result<(), Error> {
         if let Err(Error::InitError(reason)) = &checked {
-            let _ = self.refusal.set(reason.clone());
+            let _: &String = self.refusal.get_or_init(|| reason.clone());
         }
         checked
     }
@@ -553,10 +570,12 @@ impl FlussSource {
         if let (Some(username), Some(password)) =
             (&self.config.sasl_username, &self.config.sasl_password)
         {
-            config.security_protocol = "sasl".to_owned();
-            config.security_sasl_mechanism = "PLAIN".to_owned();
-            config.security_sasl_username = username.clone();
-            config.security_sasl_password = password.expose_secret().to_owned();
+            "sasl".clone_into(&mut config.security_protocol);
+            "PLAIN".clone_into(&mut config.security_sasl_mechanism);
+            config.security_sasl_username.clone_from(username);
+            password
+                .expose_secret()
+                .clone_into(&mut config.security_sasl_password);
         }
         config
     }
@@ -822,6 +841,10 @@ impl FlussSource {
     /// records too, and then it was waiting to send the next fetches. The rewind is safe in all
     /// three: the scanner never fetches a bucket that still has buffered records, and sends
     /// nothing between collecting them and failing, so no fetch is in flight for those buckets.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The reader stays locked for the whole read through the borrow taken from the guard"
+    )]
     async fn read(&self) -> Result<ScanRecords, Error> {
         if let Some(refusal) = self.refusal.get() {
             return Err(Error::InitError(refusal.clone()));
@@ -850,7 +873,7 @@ impl FlussSource {
                     )
                     .await?;
                 let replaced = reader.replace(connected.inspect_err(|_| {
-                    self.plan_reconnect();
+                    let _: Duration = self.plan_reconnect();
                 })?);
                 if let Some(replaced) = replaced {
                     self.lock_replaced_clients().push(replaced.client.waiting());
@@ -1122,7 +1145,7 @@ impl FlussSource {
             }
             match reader.client.unsubscribe(bucket.bucket).await {
                 Ok(()) => {
-                    reader.set_aside.insert(bucket.bucket);
+                    let _: bool = reader.set_aside.insert(bucket.bucket);
                 }
                 Err(error) => warn!(
                     "{CONNECTOR_NAME} connector with ID: {} could not stop fetching bucket {}: \
@@ -1218,6 +1241,10 @@ impl FlussSource {
     /// Builds a new client and subscribes it at the committed offsets. The columns chosen by
     /// `open()` stay in use, so the table has to be the one it opened, with those columns still
     /// in place. A column added since then stays out, as it does without a reconnect.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The scanner moves into the reader it returns"
+    )]
     async fn connect_at_committed_offsets(&self) -> Result<Reader, Error> {
         let connection = FlussConnection::new(self.client_config())
             .await
@@ -1279,40 +1306,7 @@ impl FlussSource {
                 .await
                 .map_err(connection_error)?;
             let table_info = table.get_table_info();
-
-            if table_info.has_primary_key() {
-                return Err(Error::InitError(format!(
-                    "table '{}' is a primary-key table. {CONNECTOR_NAME} supports log tables only",
-                    self.table_path
-                )));
-            }
-            if table_info.is_partitioned() {
-                return Err(Error::InitError(format!(
-                    "table '{}' is partitioned, which {CONNECTOR_NAME} does not support yet",
-                    self.table_path
-                )));
-            }
-
-            // `columns` is applied here rather than pushed down to the server. A projected scan
-            // in fluss-rs 1.0 decodes every remote batch with the schema it started with, so a
-            // batch tiered before a column was added fails on every poll. A full scan aligns
-            // each batch to that schema instead, and the columns are picked from the result.
-            let table_row_type = table_info.get_row_type();
-            let positions = match self.config.columns.as_deref() {
-                Some(columns) => projection_indices(table_row_type, columns, &self.table_path)?,
-                None => (0..table_row_type.fields().len()).collect(),
-            };
-            let columns: Vec<mapping::Column> = positions
-                .into_iter()
-                .map(|position| mapping::Column {
-                    position,
-                    field: table_row_type.fields()[position].clone(),
-                })
-                .collect();
-            mapping::ensure_supported_types(columns.iter().map(|column| &column.field))?;
-            if self.include_metadata {
-                ensure_no_metadata_collision(columns.iter().map(|column| &column.field))?;
-            }
+            let columns = self.readable_columns(table_info)?;
 
             let scanner = table.new_scan().create_log_scanner().map_err(|error| {
                 Error::InitError(format!("failed to create log scanner: {error}"))
@@ -1330,16 +1324,16 @@ impl FlussSource {
             (state.bucket_offsets.clone(), state.table.clone())
         };
         ensure_same_table(restored_table.as_ref(), &table)?;
-        let mut stale: Vec<i32> = restored
+        let mut missing_buckets: Vec<i32> = restored
             .keys()
             .copied()
             .filter(|bucket| !(0..bucket_count).contains(bucket))
             .collect();
-        if !stale.is_empty() {
-            stale.sort_unstable();
+        if !missing_buckets.is_empty() {
+            missing_buckets.sort_unstable();
             warn!(
                 "{CONNECTOR_NAME} connector with ID: {} ignores the saved offsets of buckets \
-                 {stale:?}, which table '{}' no longer has",
+                 {missing_buckets:?}, which table '{}' no longer has",
                 self.id, self.table_path
             );
         }
@@ -1383,6 +1377,45 @@ impl FlussSource {
         );
         Ok(())
     }
+
+    /// Checks that the connector can read the table and picks the columns it writes.
+    ///
+    /// `columns` is applied here rather than pushed down to the server. A projected scan in
+    /// fluss-rs 1.0 decodes every remote batch with the schema it started with, so a batch
+    /// tiered before a column was added fails on every poll. A full scan aligns each batch to
+    /// that schema instead, and the columns are picked from the result.
+    fn readable_columns(&self, table_info: &TableInfo) -> Result<Vec<mapping::Column>, Error> {
+        if table_info.has_primary_key() {
+            return Err(Error::InitError(format!(
+                "table '{}' is a primary-key table. {CONNECTOR_NAME} supports log tables only",
+                self.table_path
+            )));
+        }
+        if table_info.is_partitioned() {
+            return Err(Error::InitError(format!(
+                "table '{}' is partitioned, which {CONNECTOR_NAME} does not support yet",
+                self.table_path
+            )));
+        }
+
+        let table_row_type = table_info.get_row_type();
+        let positions = match self.config.columns.as_deref() {
+            Some(columns) => projection_indices(table_row_type, columns, &self.table_path)?,
+            None => (0..table_row_type.fields().len()).collect(),
+        };
+        let columns: Vec<mapping::Column> = positions
+            .into_iter()
+            .map(|position| mapping::Column {
+                position,
+                field: table_row_type.fields()[position].clone(),
+            })
+            .collect();
+        mapping::ensure_supported_types(columns.iter().map(|column| &column.field))?;
+        if self.include_metadata {
+            ensure_no_metadata_collision(columns.iter().map(|column| &column.field))?;
+        }
+        Ok(columns)
+    }
 }
 
 #[async_trait]
@@ -1413,13 +1446,12 @@ impl Source for FlussSource {
             ScanRecords::empty()
         } else {
             let replayed = self.replay.lock().await.take();
-            match replayed {
-                Some(records) => records,
-                None => {
-                    let read = self.read().await;
-                    self.read_failed.store(read.is_err(), Ordering::Release);
-                    read?
-                }
+            if let Some(records) = replayed {
+                records
+            } else {
+                let read = self.read().await;
+                self.read_failed.store(read.is_err(), Ordering::Release);
+                read?
             }
         };
         let (messages, state) = self.build_batch(records).await?;
@@ -1476,11 +1508,14 @@ impl Source for FlussSource {
         // `FlussConnection::close` only drains the writer client, which a source never creates,
         // so dropping the scanner and the connection is what releases the client.
         *self.reader.get_mut() = None;
-        let state = self.state.lock().await;
+        let (produced, skipped) = {
+            let state = self.state.lock().await;
+            (state.messages_produced, state.rows_skipped)
+        };
         info!(
-            "Closed {CONNECTOR_NAME} connector with ID: {}, total messages produced: {}, rows \
-             skipped: {}",
-            self.id, state.messages_produced, state.rows_skipped
+            "Closed {CONNECTOR_NAME} connector with ID: {}, total messages produced: {produced}, \
+             rows skipped: {skipped}",
+            self.id
         );
         Ok(())
     }
@@ -1491,7 +1526,7 @@ impl Source for FlussSource {
 /// at-least-once redelivery. The Apache Iggy server does not dedupe on it. The offset fills the
 /// low 64 bits, the bucket the next 32, and [`MESSAGE_ID_TAG`] keeps the id from being zero.
 fn message_id(bucket: i32, offset: i64) -> u128 {
-    MESSAGE_ID_TAG | ((bucket as u32 as u128) << 64) | (offset as u64 as u128)
+    MESSAGE_ID_TAG | (u128::from(bucket.cast_unsigned()) << 64) | u128::from(offset.cast_unsigned())
 }
 
 /// The offset after the last record of each bucket that has records.
@@ -1587,6 +1622,10 @@ fn parse_duration(value: Option<&str>, default: Duration, field: &str, id: u32) 
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Passed to map_err, which hands the error over by value"
+)]
 fn connection_error(error: fluss::error::Error) -> Error {
     Error::Connection(format!("Apache Fluss client failure: {error}"))
 }
@@ -1672,18 +1711,20 @@ fn ensure_same_columns(
     table_path: &TablePath,
 ) -> Result<(), Error> {
     let fields = current.fields();
-    match opened.iter().find(|column| {
-        fields.get(column.position).is_none_or(|field| {
-            field.name() != column.field.name() || field.data_type() != column.field.data_type()
+    opened
+        .iter()
+        .find(|column| {
+            fields.get(column.position).is_none_or(|field| {
+                field.name() != column.field.name() || field.data_type() != column.field.data_type()
+            })
         })
-    }) {
-        Some(column) => Err(Error::InitError(format!(
-            "column '{}' of table '{table_path}' changed since the connector opened. Restart the \
-             connector to read the table as it is now",
-            column.field.name()
-        ))),
-        None => Ok(()),
-    }
+        .map_or(Ok(()), |column| {
+            Err(Error::InitError(format!(
+                "column '{}' of table '{table_path}' changed since the connector opened. Restart \
+                 the connector to read the table as it is now",
+                column.field.name()
+            )))
+        })
 }
 
 /// `include_metadata` writes its fields into the same object as the columns, so a column under
@@ -1691,20 +1732,32 @@ fn ensure_same_columns(
 fn ensure_no_metadata_collision<'a>(
     fields: impl IntoIterator<Item = &'a DataField>,
 ) -> Result<(), Error> {
-    match fields
+    fields
         .into_iter()
         .find(|field| field.name().starts_with(METADATA_PREFIX))
-    {
-        Some(field) => Err(Error::InitError(format!(
-            "column '{}' starts with '{METADATA_PREFIX}', which include_metadata reserves for its \
-             own fields. Rename the column, leave it out of columns, or turn include_metadata off",
-            field.name()
-        ))),
-        None => Ok(()),
-    }
+        .map_or(Ok(()), |field| {
+            Err(Error::InitError(format!(
+                "column '{}' starts with '{METADATA_PREFIX}', which include_metadata reserves for \
+                 its own fields. Rename the column, leave it out of columns, or turn \
+                 include_metadata off",
+                field.name()
+            )))
+        })
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Tests drive the source through scripted tables and then look at what it kept"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "Test offsets, counts and instants stay within the types they are cast to"
+)]
 mod tests {
     use super::*;
     use fluss::metadata::{DataTypes, TableBucket};
@@ -1852,7 +1905,7 @@ mod tests {
     struct Requests {
         seeks: std::sync::Mutex<Vec<HashMap<i32, i64>>>,
         unsubscribed: std::sync::Mutex<Vec<i32>>,
-        offset_requests: AtomicUsize,
+        offset_lookups: AtomicUsize,
     }
 
     /// Bucket 0 of a table, standing in for the client. It keeps a position the way the scanner
@@ -1936,13 +1989,13 @@ mod tests {
             _buckets: &[i32],
             offset_spec: OffsetSpec,
         ) -> fluss::error::Result<HashMap<i32, i64>> {
-            self.requests.offset_requests.fetch_add(1, Ordering::AcqRel);
+            self.requests.offset_lookups.fetch_add(1, Ordering::AcqRel);
             match offset_spec {
                 OffsetSpec::Latest => match &self.latest {
                     Some(latest) => Ok(HashMap::from([(0, latest.load(Ordering::Acquire))])),
                     None => std::future::pending().await,
                 },
-                _ => self
+                OffsetSpec::Earliest | OffsetSpec::Timestamp(_) => self
                     .earliest
                     .map(|earliest| HashMap::from([(0, earliest)]))
                     .ok_or_else(|| scripted_failure("no earliest offset".to_owned())),
@@ -2190,7 +2243,7 @@ mod tests {
 
     /// The runtime hands plugin configuration over as JSON, where a TOML integer and an
     /// environment override made of digits both become numbers.
-    fn config_with_starting_offset(starting_offset: Value) -> FlussSourceConfig {
+    fn config_with_starting_offset(starting_offset: &Value) -> FlussSourceConfig {
         serde_json::from_value(serde_json::json!({
             "bootstrap_servers": "localhost:9123",
             "database": "analytics",
@@ -2202,7 +2255,7 @@ mod tests {
 
     #[test]
     fn given_numeric_starting_offset_should_be_parsed() {
-        let source = FlussSource::new(1, config_with_starting_offset(Value::from(128)), None);
+        let source = FlussSource::new(1, config_with_starting_offset(&Value::from(128)), None);
 
         let start = source
             .validate_config()
@@ -2213,7 +2266,7 @@ mod tests {
 
     #[test]
     fn given_negative_numeric_starting_offset_should_be_rejected() {
-        let source = FlussSource::new(1, config_with_starting_offset(Value::from(-5)), None);
+        let source = FlussSource::new(1, config_with_starting_offset(&Value::from(-5)), None);
 
         let error = source
             .validate_config()
@@ -2224,7 +2277,7 @@ mod tests {
 
     #[test]
     fn given_named_starting_offset_in_json_should_be_parsed() {
-        let source = FlussSource::new(1, config_with_starting_offset(Value::from("latest")), None);
+        let source = FlussSource::new(1, config_with_starting_offset(&Value::from("latest")), None);
 
         let start = source.validate_config().expect("latest should be accepted");
 
@@ -2710,12 +2763,12 @@ mod tests {
             "unexpected error: {first}"
         );
         assert!(source.reconnect_planned());
-        let asked = requests.offset_requests.load(Ordering::Acquire);
+        let asked = requests.offset_lookups.load(Ordering::Acquire);
 
         let Err(_) = runtime.block_on(source.read()) else {
             panic!("The second scripted poll should fail");
         };
-        assert_eq!(requests.offset_requests.load(Ordering::Acquire), asked);
+        assert_eq!(requests.offset_lookups.load(Ordering::Acquire), asked);
     }
 
     /// A source at the cap with a due reconnect, reading `table` with bucket 0 at offset 0. The
@@ -2994,6 +3047,10 @@ mod tests {
             .expect("Failed to read the listener's address")
             .port();
         thread::spawn(move || {
+            #[expect(
+                clippy::collection_is_never_read,
+                reason = "Holding each connection keeps it open without an answer"
+            )]
             let mut connections = Vec::new();
             while let Ok((connection, _)) = listener.accept() {
                 connections.push(connection);
@@ -4088,8 +4145,8 @@ mod tests {
     #[test]
     fn given_sasl_password_that_is_not_a_string_should_fail_without_quoting_it() {
         for password in [
-            serde_json::json!(918273645),
-            serde_json::json!(-918273645),
+            serde_json::json!(918_273_645),
+            serde_json::json!(-918_273_645),
             serde_json::json!(9182.7365),
             serde_json::json!(true),
         ] {
@@ -4119,7 +4176,7 @@ mod tests {
             config
                 .sasl_password
                 .as_ref()
-                .map(|password| password.expose_secret()),
+                .map(ExposeSecret::expose_secret),
             Some("918273645")
         );
     }

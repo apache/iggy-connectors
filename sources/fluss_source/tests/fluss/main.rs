@@ -15,6 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Apache Fluss source tests against a Fluss cluster in Docker.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "Row counts, ids and offsets in these tests stay far below every limit"
+)]
+
 mod fixtures;
 mod fluss_source;
 

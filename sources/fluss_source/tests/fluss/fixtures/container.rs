@@ -70,7 +70,7 @@ pub(super) const ENV_SOURCE_STREAMS_0_SCHEMA: &str =
     "IGGY_CONNECTORS_SOURCE_FLUSS_STREAMS_0_SCHEMA";
 pub(super) const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_FLUSS_PATH";
 
-/// A whole Fluss cluster (embedded ZooKeeper, coordinator server, tablet server) inside one
+/// A whole Fluss cluster (embedded `ZooKeeper`, coordinator server, tablet server) inside one
 /// container.
 ///
 /// The image ships `local-cluster.sh`, which starts the same three processes, but it rewrites
@@ -118,7 +118,7 @@ impl FlussContainer {
     }
 
     /// A cluster that is stopped and started again within a test. Stopping the container
-    /// kills the coordinator, whose leadership stays registered in ZooKeeper until its session
+    /// kills the coordinator, whose leadership stays registered in `ZooKeeper` until its session
     /// times out, so the timeout is kept short and the next coordinator takes over sooner.
     /// The tablet server flushes every append and writes its checkpoints every second, since
     /// with the defaults it can come back without the rows written just before the stop.
@@ -202,7 +202,7 @@ impl FlussContainer {
         })
     }
 
-    /// Stops ZooKeeper and both servers. The tables and their logs stay on the container's
+    /// Stops `ZooKeeper` and both servers. The tables and their logs stay on the container's
     /// disk, and the published ports stay the same for [`Self::start_again`].
     pub(super) async fn stop(&self) -> Result<(), TestBinaryError> {
         self.container
@@ -248,16 +248,18 @@ fn server_properties(
         None => String::new(),
     };
     let (internal_bind, internal_listener) = internal_listener(sasl_user.is_some());
-    let storage = match storage_dir {
-        Some(dir) => format!(
-            "data.dir: {dir}/data\n\
-             remote.data.dir: {dir}/remote\n\
-             log.segment.file-size: 1kb\n\
-             remote.log.task-interval-duration: 1s\n",
-            dir = dir.display()
-        ),
-        None => "data.dir: /tmp/fluss/data\nremote.data.dir: /tmp/fluss/remote-data\n".to_owned(),
-    };
+    let storage = storage_dir.map_or_else(
+        || "data.dir: /tmp/fluss/data\nremote.data.dir: /tmp/fluss/remote-data\n".to_owned(),
+        |dir| {
+            format!(
+                "data.dir: {dir}/data\n\
+                 remote.data.dir: {dir}/remote\n\
+                 log.segment.file-size: 1kb\n\
+                 remote.log.task-interval-duration: 1s\n",
+                dir = dir.display()
+            )
+        },
+    );
     format!(
         "zookeeper.address: localhost:2181\n\
          bind.listeners: {internal_bind}{CLIENT_LISTENER}://0.0.0.0:{coordinator_port}{relayed_bind}\n\
@@ -292,7 +294,7 @@ fn startup_script(tablet_port: u16, with_sasl: bool, relayed: Option<RelayedList
 /// The start of `bind.listeners` and the name of the listener the servers use among
 /// themselves. Without SASL that is the client listener. With SASL on the client listener
 /// they get a listener of their own on a port the container keeps to itself.
-fn internal_listener(with_sasl: bool) -> (&'static str, &'static str) {
+const fn internal_listener(with_sasl: bool) -> (&'static str, &'static str) {
     if with_sasl {
         ("INTERNAL://localhost:0,", "INTERNAL")
     } else {
@@ -303,13 +305,15 @@ fn internal_listener(with_sasl: bool) -> (&'static str, &'static str) {
 /// What a server adds to `bind.listeners` and to `advertised.listeners` for its relayed
 /// listener, if it has one.
 fn relayed_listeners(relayed: Option<RelayedListener>) -> (String, String) {
-    match relayed {
-        Some(listener) => (
-            format!(",{RELAYED_LISTENER}://0.0.0.0:{}", listener.port),
-            format!(",{RELAYED_LISTENER}://127.0.0.1:{}", listener.relay_port),
-        ),
-        None => (String::new(), String::new()),
-    }
+    relayed.map_or_else(
+        || (String::new(), String::new()),
+        |listener| {
+            (
+                format!(",{RELAYED_LISTENER}://0.0.0.0:{}", listener.port),
+                format!(",{RELAYED_LISTENER}://127.0.0.1:{}", listener.relay_port),
+            )
+        },
+    )
 }
 
 /// The port a server's relayed listener binds, and the port of the relay it advertises there.
@@ -421,7 +425,10 @@ impl Relay {
             match read {
                 Ok(count) if count > 0 && silenced => {}
                 _ if silenced => {
-                    let _ = cut.wait_for(|cut_through| connection <= *cut_through).await;
+                    let _: Option<_> = cut
+                        .wait_for(|cut_through| connection <= *cut_through)
+                        .await
+                        .ok();
                     return;
                 }
                 Ok(count) if count > 0 => {
@@ -442,6 +449,10 @@ pub(super) fn start_silent_server() -> Result<String, TestBinaryError> {
     listener.set_nonblocking(true).map_err(relay_error)?;
     let listener = RelayListener::from_std(listener).map_err(relay_error)?;
     tokio::spawn(async move {
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "Holding each connection keeps it open without an answer"
+        )]
         let mut connections = Vec::new();
         while let Ok((connection, _)) = listener.accept().await {
             connections.push(connection);
@@ -450,6 +461,10 @@ pub(super) fn start_silent_server() -> Result<String, TestBinaryError> {
     Ok(format!("127.0.0.1:{port}"))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Passed to map_err, which hands the error over by value"
+)]
 fn relay_error(error: std::io::Error) -> TestBinaryError {
     TestBinaryError::FixtureSetup {
         fixture_type: "Relay".to_string(),
@@ -462,6 +477,10 @@ fn relay_error(error: std::io::Error) -> TestBinaryError {
 /// same port twice. The ports are only reserved by convention until the container claims
 /// them, which is the same trade every fixture that needs a known port ahead of time makes.
 pub(super) fn reserve_host_ports<const N: usize>() -> Result<[u16; N], TestBinaryError> {
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "Holding each listener keeps its port taken until the last one is read"
+    )]
     let mut listeners = Vec::with_capacity(N);
     let mut ports = [0; N];
     for port in &mut ports {

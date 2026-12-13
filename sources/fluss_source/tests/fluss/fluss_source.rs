@@ -101,7 +101,7 @@ struct FlussRecord {
     message_id: u128,
 }
 
-/// The persisted part of the source state. MessagePack stores the struct as an array, so the
+/// The persisted part of the source state. `MessagePack` stores the struct as an array, so the
 /// fields keep the order of the connector's own `State`.
 #[derive(Debug, Deserialize)]
 struct SavedState {
@@ -1810,7 +1810,7 @@ fn assert_message_ids(received: &[FlussRecord]) {
 
 /// The offset fills the low 64 bits, the bucket the next 32, and the top bit is set so that
 /// no id is zero.
-fn expected_message_id(bucket: i32, offset: i64) -> u128 {
+const fn expected_message_id(bucket: i32, offset: i64) -> u128 {
     (1 << 127) | ((bucket as u128) << 64) | offset as u128
 }
 

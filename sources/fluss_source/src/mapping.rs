@@ -35,14 +35,18 @@ const NANOS_PER_MILLI: i64 = 1_000_000;
 /// PostgreSQL source formats them. A number of milliseconds would drop the microseconds of
 /// the default `TIMESTAMP(6)`. `TIMESTAMP` carries no timezone and is written without one,
 /// while `TIMESTAMP_LTZ` is an instant and is written in UTC.
-pub(crate) struct JsonRow<'a, R: InternalRow> {
+pub struct JsonRow<'a, R: InternalRow> {
     row: &'a R,
     columns: &'a [Column],
     metadata: &'a [(&'a str, i64)],
 }
 
 impl<'a, R: InternalRow> JsonRow<'a, R> {
-    pub(crate) fn new(row: &'a R, columns: &'a [Column], metadata: &'a [(&'a str, i64)]) -> Self {
+    pub(crate) const fn new(
+        row: &'a R,
+        columns: &'a [Column],
+        metadata: &'a [(&'a str, i64)],
+    ) -> Self {
         Self {
             row,
             columns,
@@ -54,7 +58,7 @@ impl<'a, R: InternalRow> JsonRow<'a, R> {
 /// A column written into the payload, with its position in the rows the scanner hands over.
 /// The scanner reads every column of the table, so a projected column keeps its table
 /// position rather than its place in the projection.
-pub(crate) struct Column {
+pub struct Column {
     pub(crate) position: usize,
     pub(crate) field: DataField,
 }
@@ -85,7 +89,7 @@ const MAX_TIME_PRECISION: u32 = 3;
 /// Rejects column types with no JSON representation, or one the client cannot read in full,
 /// before the first poll, so a table with such a column fails at startup instead of once per
 /// batch.
-pub(crate) fn ensure_supported_types<'a>(
+pub fn ensure_supported_types<'a>(
     fields: impl IntoIterator<Item = &'a DataField>,
 ) -> Result<(), Error> {
     for field in fields {
@@ -96,7 +100,22 @@ pub(crate) fn ensure_supported_types<'a>(
             DataType::Time(time) if time.precision() > MAX_TIME_PRECISION => {
                 "whose digits below a millisecond the Apache Fluss source cannot read yet"
             }
-            _ => continue,
+            DataType::Boolean(_)
+            | DataType::TinyInt(_)
+            | DataType::SmallInt(_)
+            | DataType::Int(_)
+            | DataType::BigInt(_)
+            | DataType::Float(_)
+            | DataType::Double(_)
+            | DataType::Char(_)
+            | DataType::String(_)
+            | DataType::Decimal(_)
+            | DataType::Date(_)
+            | DataType::Time(_)
+            | DataType::Timestamp(_)
+            | DataType::TimestampLTz(_)
+            | DataType::Bytes(_)
+            | DataType::Binary(_) => continue,
         };
         return Err(Error::SchemaMismatch(format!(
             "column '{}' has type {}, {reason}. Leave it out of columns to read the others",
@@ -245,6 +264,11 @@ fn time_of_day(millis: i32) -> Option<NaiveTime> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "The tests cut random 64-bit values down to the width of each column type"
+)]
 mod tests {
     use super::*;
     use base64::Engine;
@@ -736,19 +760,22 @@ mod tests {
             let mut local = GenericRow::new(2);
             local.set_field(0, TimestampNtz::new(millis));
             local.set_field(1, TimestampLtz::new(0));
-            let error = serde_json::to_vec(&JsonRow::new(&local, &columns(&fields), &[]))
+            let local_error = serde_json::to_vec(&JsonRow::new(&local, &columns(&fields), &[]))
                 .expect_err("A timestamp chrono cannot hold should fail");
             assert!(
-                error.to_string().contains("'created_at'"),
-                "{millis}: {error}"
+                local_error.to_string().contains("'created_at'"),
+                "{millis}: {local_error}"
             );
 
             let mut instant = GenericRow::new(2);
             instant.set_field(0, TimestampNtz::new(0));
             instant.set_field(1, TimestampLtz::new(millis));
-            let error = serde_json::to_vec(&JsonRow::new(&instant, &columns(&fields), &[]))
+            let instant_error = serde_json::to_vec(&JsonRow::new(&instant, &columns(&fields), &[]))
                 .expect_err("A timestamp chrono cannot hold should fail");
-            assert!(error.to_string().contains("'seen_at'"), "{millis}: {error}");
+            assert!(
+                instant_error.to_string().contains("'seen_at'"),
+                "{millis}: {instant_error}"
+            );
         }
     }
 

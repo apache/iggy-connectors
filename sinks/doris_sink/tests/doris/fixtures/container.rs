@@ -173,10 +173,6 @@ pub const COLUMNS_MAPPING_HEADER: &str =
 /// values into the right CSV fields. Matches `TEST_TABLE_DDL_TEMPLATE`'s order.
 const CSV_COLUMNS_HEADER: &str = "id, name, count, amount, active, timestamp";
 
-/// Linux-only host precheck. macOS / Windows have no `/proc/sys/vm/max_map_count`
-/// (and the all-in-one image is already unusable on macOS for the BE-redirect
-/// routing reason — see the file header). Treat the check as a no-op there; the
-/// container start will surface any real issue.
 #[cfg(target_os = "linux")]
 fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
     let v: u64 = std::fs::read_to_string("/proc/sys/vm/max_map_count")
@@ -193,11 +189,6 @@ fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
             ),
         });
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn check_vm_max_map_count() -> Result<(), TestBinaryError> {
     Ok(())
 }
 
@@ -302,6 +293,7 @@ pub struct DorisContainer {
 
 impl DorisContainer {
     pub async fn start() -> Result<Self, TestBinaryError> {
+        #[cfg(target_os = "linux")]
         check_vm_max_map_count()?;
 
         // Custom entrypoint patches FE heap + BE mem_limit before handing off

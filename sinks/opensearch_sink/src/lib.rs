@@ -937,15 +937,9 @@ impl OpenSearchSink {
                         match response.json::<BulkResponseBody>().await {
                             Ok(payload) => match parse_bulk_response(&payload, pending.len()) {
                                 Ok(attempt) => {
-                                    // `parse_bulk_response` rejects a response whose item count differs
-                                    // from `pending`, so every position is in range.
-                                    let retry_set: Vec<&PreparedDocument> = attempt
-                                        .retryable
-                                        .iter()
-                                        .map(|&position| pending[position])
-                                        .collect();
-
-                                    if retry_set.is_empty() || retries >= self.config.max_retries {
+                                    if attempt.retryable.is_empty()
+                                        || retries >= self.config.max_retries
+                                    {
                                         outcome.merge(attempt.into_outcome(&pending));
                                         return Ok(outcome);
                                     }
@@ -963,10 +957,19 @@ impl OpenSearchSink {
                                         first_failure: attempt.first_permanent_failure,
                                     });
 
-                                    let rejected = retry_set.len();
-                                    let unchanged = rejected == pending.len();
-                                    pending = retry_set;
-                                    if !unchanged {
+                                    let rejected = attempt.retryable.len();
+                                    // `retryable` lists positions once each in request order,
+                                    // so when every pending document is retryable the
+                                    // previous body is resent as is.
+                                    if rejected < pending.len() {
+                                        // `parse_bulk_response` rejects a response whose item
+                                        // count differs from `pending`, so every position is
+                                        // in range.
+                                        pending = attempt
+                                            .retryable
+                                            .iter()
+                                            .map(|&position| pending[position])
+                                            .collect();
                                         body = build_bulk_body(&pending);
                                     }
                                     format!(

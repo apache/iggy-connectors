@@ -31,8 +31,9 @@ pub use source::{
     MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
     MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullTrackingFixture, MySqlSourceRawFixture,
-    MySqlSourceReusedKeyDeleteFixture, MySqlSourceReusedKeyFixture,
-    MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
-    MySqlSourceTimestampDeleteFixture, MySqlSourceTimestampTrackingFixture,
-    MySqlSourceTinyintTrackingFixture,
+    MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
+    MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
+    MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
+    MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
+    MySqlSourceWritingQueryFixture,
 };

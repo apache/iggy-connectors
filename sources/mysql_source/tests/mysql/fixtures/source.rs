@@ -1355,6 +1355,91 @@ impl TestFixture for MySqlSourceDescendingQueryFixture {
     }
 }
 
+/// MySQL source fixture whose `custom_query` opens with `WITH` but deletes rows.
+///
+/// The startup check reads only the first token, so the query passes it. No cleanup
+/// option is set, so any row that disappears was deleted by the poll itself.
+pub struct MySqlSourceWritingQueryFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceWritingQueryFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceWritingQueryFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceWritingQueryFixture {
+    const TABLE: &'static str = "test_writing_query";
+
+    pub async fn create_table(&self, pool: &Pool<MySql>) {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS `{}` (id INT AUTO_INCREMENT PRIMARY KEY)",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+    }
+
+    /// One statement, so a poll sees every row or none of them.
+    pub async fn insert_rows(&self, pool: &Pool<MySql>, count: usize) {
+        let values = vec!["()"; count].join(", ");
+        let query = format!("INSERT INTO `{}` () VALUES {values}", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert rows: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceWritingQueryFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(
+            ENV_SOURCE_CUSTOM_QUERY.to_string(),
+            "WITH batch AS (SELECT id FROM $table WHERE id > $offset ORDER BY id) \
+             DELETE FROM $table WHERE id IN (SELECT id FROM batch)"
+                .to_string(),
+        );
+        envs
+    }
+}
+
+/// MySQL source fixture that lists one table twice, once qualified with the default
+/// database, so only a check that knows that database can notice.
+pub struct MySqlSourceRepeatedTableFixture {
+    container: MySqlContainer,
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceRepeatedTableFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, "test_repeated,test.test_repeated", "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs
+    }
+}
+
 /// MySQL source fixture whose `custom_query` aliases the tracking column away.
 ///
 /// `SELECT id AS row_id` returns a result set with no `id` in it, so no row can yield

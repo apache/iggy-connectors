@@ -28,10 +28,11 @@ use crate::fixtures::{
     MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
     MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullTrackingFixture, MySqlSourceOps,
-    MySqlSourceRawFixture, MySqlSourceReusedKeyDeleteFixture, MySqlSourceReusedKeyFixture,
-    MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
-    MySqlSourceTimestampDeleteFixture, MySqlSourceTimestampTrackingFixture,
-    MySqlSourceTinyintTrackingFixture,
+    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
+    MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
+    MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
+    MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
+    MySqlSourceWritingQueryFixture,
 };
 use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
@@ -1095,6 +1096,44 @@ async fn descending_custom_query_publishes_nothing_and_leaves_rows_in_place(
     server(connectors_runtime(config_path = "tests/mysql/source.toml")),
     seed = seeds::connector_stream
 )]
+async fn custom_query_that_writes_is_rejected_and_leaves_rows_in_place(
+    harness: &TestHarness,
+    fixture: MySqlSourceWritingQueryFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_rows(&pool, TEST_MESSAGE_COUNT).await;
+
+    // The rows also survive when the query never runs, so wait for MySQL to refuse it.
+    let mut refused = false;
+    for _ in 0..POLL_ATTEMPTS {
+        let (stdout, stderr) = harness
+            .connectors_runtime()
+            .expect("connectors runtime should be running")
+            .collect_logs();
+        if format!("{stdout}{stderr}")
+            .contains("Cannot execute statement in a READ ONLY transaction")
+        {
+            refused = true;
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+
+    let remaining = fixture.count_rows(&pool).await;
+    pool.close().await;
+
+    assert_eq!(
+        remaining, TEST_MESSAGE_COUNT as i64,
+        "Expected all {TEST_MESSAGE_COUNT} rows to survive the poll, found {remaining}"
+    );
+    assert!(refused, "Expected MySQL to refuse the writing custom_query");
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
 async fn descending_computed_tracking_column_publishes_nothing_and_leaves_rows_in_place(
     harness: &TestHarness,
     fixture: MySqlSourceComputedTrackingFixture,
@@ -1758,6 +1797,35 @@ async fn timestamp_primary_key_deletes_the_rows_it_published(
     server(connectors_runtime(config_path = "tests/mysql/source.toml")),
     seed = seeds::connector_stream
 )]
+async fn table_listed_again_under_its_qualified_name_fails_startup(
+    harness: &TestHarness,
+    _fixture: MySqlSourceRepeatedTableFixture,
+) {
+    let mut refused = false;
+    for _ in 0..POLL_ATTEMPTS {
+        let (stdout, stderr) = harness
+            .connectors_runtime()
+            .expect("connectors runtime should be running")
+            .collect_logs();
+        if format!("{stdout}{stderr}")
+            .contains("the same table twice, as 'test_repeated' and 'test.test_repeated'")
+        {
+            refused = true;
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+
+    assert!(
+        refused,
+        "Expected open() to refuse the repeated table and name both entries"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
 async fn json_tracking_column_fails_startup_even_with_a_custom_query(
     harness: &TestHarness,
     fixture: MySqlSourceJsonTrackingFixture,
@@ -2043,14 +2111,14 @@ async fn non_unique_primary_key_column_publishes_and_deletes_nothing(
     server(connectors_runtime(config_path = "tests/mysql/source.toml")),
     seed = seeds::connector_stream
 )]
-async fn dropped_unique_index_on_primary_key_column_disables_the_table(
+async fn dropped_unique_index_on_primary_key_column_rolls_back_the_mark(
     harness: &TestHarness,
     fixture: MySqlSourceDroppedUniqueKeyFixture,
 ) {
     // The first poll verifies `sku` as unique and the repeat arrives well inside the
     // re-check interval, so only the rows-affected guard can notice. Marking the
-    // repeated `sku` matches more rows than keys it was given, which has to stop the
-    // table before a later row is published.
+    // repeated `sku` matches more rows than keys it was given, so it has to be rolled
+    // back and block reads before a later row is published.
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
     fixture.insert_row(&pool, "sku-a").await;
@@ -2067,17 +2135,21 @@ async fn dropped_unique_index_on_primary_key_column_disables_the_table(
 
     fixture.drop_unique_key(&pool).await;
     fixture.insert_row(&pool, "sku-a").await;
-    let mut processed = 0;
+    let mut rolled_back = false;
     for _ in 0..POLL_ATTEMPTS {
-        processed = fixture.count_processed(&pool).await;
-        if processed >= 2 {
+        let (stdout, stderr) = harness
+            .connectors_runtime()
+            .expect("connectors runtime should be running")
+            .collect_logs();
+        if format!("{stdout}{stderr}").contains("hit 2 row(s) for 1 key(s) and was rolled back") {
+            rolled_back = true;
             break;
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
-    assert_eq!(
-        processed, 2,
-        "Expected the repeated sku to be read and its mark to match both rows"
+    assert!(
+        rolled_back,
+        "Expected the mark that matched both rows to be rolled back"
     );
 
     fixture.insert_row(&pool, "sku-c").await;
@@ -2111,16 +2183,16 @@ async fn dropped_unique_index_on_primary_key_column_disables_the_table(
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
-    let later_row_marked = fixture.is_processed(&pool, "sku-c").await;
+    let processed = fixture.count_processed(&pool).await;
     pool.close().await;
 
     assert!(
         !published_after_drop,
-        "Expected the table to be disabled before the row inserted after the drop was published"
+        "Expected the pending cleanup to block the row inserted after the drop"
     );
-    assert!(
-        !later_row_marked,
-        "Expected the row inserted after the drop to stay unmarked"
+    assert_eq!(
+        processed, 1,
+        "Expected only the row marked before the drop to be marked"
     );
 }
 

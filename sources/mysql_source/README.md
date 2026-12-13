@@ -47,7 +47,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`) |
-| `tables` | array | required | List of tables to monitor |
+| `tables` | array | required | List of tables to monitor. Listing a table twice fails startup, also as `users` and `shop.users` when `shop` is the default database |
 | `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`) |
 | `batch_size` | u32 | `1000` | Max rows per poll; must be greater than 0, greater than 1 when `custom_query` filters on `$offset`, and at most 65535 when `delete_after_read` or `processed_column` is set (see [Ordering is checked on the rows](#ordering-is-checked-on-the-rows)) |
 | `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing (see [Tracking Column Requirements](#tracking-column-requirements)) |
@@ -279,7 +279,7 @@ When using `custom_query`, these placeholders are available:
 
 The query runs once per entry in `tables`, so with more than one table configured it must contain `$table`. A static query would otherwise execute unchanged for every table and publish the same rows repeatedly, each copy carrying a different table's metadata, message ID, and tracking offset. The connector rejects that combination at startup.
 
-A query that hardcodes its table still needs that table listed in `tables`. The list is what the connector polls — an empty list means it polls nothing — and the name is also the offset key, the input to the deterministic message ID, and the `table_name` metadata field.
+A query that hardcodes its table still needs that table listed in `tables`. The list is what the connector polls — an empty list fails startup — and the name is also the offset key, the input to the deterministic message ID, and the `table_name` metadata field.
 
 The query must also project `tracking_column` under exactly that name, with a non-null scalar value in every row. See [Tracking Column Requirements](#tracking-column-requirements) for what happens when it does not.
 
@@ -287,7 +287,7 @@ The query must also project `tracking_column` under exactly that name, with a no
 
 Three things are checked at startup, before the connector opens. All three are `InitError`s: the query is substituted as text and re-executed once per configured table on every poll for the life of the process, so a wrong shape does not fail, it repeats.
 
-- **It has to be a read.** The first token, past any leading `--`, `#` or `/* */` comment, must be `SELECT`, `WITH`, `TABLE`, or the `(` of a parenthesized query. A `DELETE` or `UPDATE` typed into this field would re-run on every poll forever.
+- **It has to be a read.** The first token, past any leading `--`, `#` or `/* */` comment, must be `SELECT`, `WITH`, `TABLE`, or the `(` of a parenthesized query. A `DELETE` or `UPDATE` typed into this field would re-run on every poll forever. Writes that pass this check, such as `WITH ... DELETE` or a `SELECT` calling a function that writes, are refused by MySQL because polls run read-only. The error is logged on every poll and no row changes. `SELECT ... FOR UPDATE` is refused too.
 - **With `$offset`, it needs an `ORDER BY`.** The next offset is the tracking value of the last row returned, which is only the batch's maximum when the rows arrive ascending. Without one, rows below that value are skipped permanently.
 - **Without `$offset`, it needs `delete_after_read` or `processed_column`.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. The stored offset is written but never read back in this shape, so it cannot catch it either. What makes the query terminate is the rows leaving its result set.
 
@@ -419,11 +419,20 @@ not unique.
 
 The check is repeated at most once a minute while rows keep arriving, so a
 unique index dropped while the connector runs is noticed within about a minute.
-Independently, a mark or delete that hits more rows than the keys it was given
-disables the table at once. The batch that trips it may already have marked or
-deleted a row it never read, limited to rows at or below that batch's highest
-tracking value. Restore the index before restarting, since `open()` refuses the
-table without it.
+Until then, a mark or delete that hits more rows than the keys it was given is
+rolled back and counts as a failed cleanup, so the connector stops after 3 in a
+row.
+
+To recover, remove the duplicates, restore the index and restart. The saved
+cleanup then runs, so keep the row that was already delivered: an unread row left
+under the same key is deleted or marked in its place.
+
+Two cases are not caught before that check:
+
+- A duplicate is hit while another row of the batch is already gone, so the
+  counts still match.
+- The table uses a non-transactional engine such as MyISAM, which ignores the
+  rollback.
 
 Mark/delete only touches rows up to the batch's highest tracking value, so a row
 that reuses a delivered key (for example via `REPLACE INTO`) is never deleted or
@@ -451,6 +460,10 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   meantime.
 - **The connector crashes after the send but before the state is saved.** The
   batch is read and sent again on restart.
+- **The server or database changes.** The state records `@@server_uuid` and the
+  default database, and the connector refuses to start on a mismatch. Failover
+  and backup restores count as a change. Remove the state to re-read from
+  `initial_offset`.
 
 Delivery is therefore at-least-once for selected rows with every option,
 including plain offset tracking. A row that commits below the cursor is never
@@ -540,9 +553,11 @@ The per-cycle error log identifies the table, the resume offset, the offending c
 
 ### Message IDs and Idempotent Replay
 
-Each message id is deterministic: a UUID v5 derived from the table name, the row's primary key and its tracking value. When `primary_key_column` is the tracking column, the value is used once. The same source row therefore always produces the same message id.
+Each message id is deterministic: a UUID v5 derived from the server's `@@server_uuid`, the default database, the table name, the row's primary key and its tracking value. When `primary_key_column` is the tracking column, the value is used once. The same source row therefore always produces the same message id.
 
 The tracking value is part of the id so that a row reusing a delivered key gets a new one. After `delete_after_read`, or with `REPLACE INTO`, a new row can carry the key of a row already published. Its tracking value is new, so its id is new too, and an id-deduplicating sink does not drop its payload as a replay.
+
+The server and database are part of the id so that two sources sharing a table name and key do not drop each other's rows. After a failover or a restore from backup the `@@server_uuid` is new, so rows re-read after removing the state get new ids and are not recognized as replays.
 
 This matters because offset tracking narrows but does not fully close the duplicate window: if the connector crashes after a batch reaches Iggy but before its offset is persisted, those rows are re-polled and re-emitted on restart. Because the replayed messages carry the *same* ids as the originals, a downstream consumer or an idempotent sink can recognize and drop them. A random id per message would make those replays indistinguishable from new data.
 

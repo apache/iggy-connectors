@@ -263,6 +263,7 @@ A source produces messages to an Iggy stream and topic. Configure one `[[streams
 | [Oracle](sources/oracle_xstream_source/README.md)       | Oracle Database row changes, through XStream Out (Oracle GoldenGate licence required)        |
 | [PostgreSQL](sources/postgres_source/README.md)         | indexed table polling or Change Data Capture (CDC) with pgoutput and test_decoding           |
 | [Random](sources/random_source/README.md)               | random test messages, for testing and development                                            |
+| [Redis](sources/redis_source/README.md)                 | entries of a Redis stream, by blocking `XREAD` from the last acknowledged entry ID           |
 
 ## Write a connector
 

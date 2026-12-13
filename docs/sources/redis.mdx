@@ -1,0 +1,114 @@
+---
+title: Redis Streams Source
+description: "Read entries from a Redis stream into an Iggy topic, resuming after the last entry Iggy accepted."
+---
+
+The Redis source reads entries from one Redis stream with `XREAD` and sends each entry to an Iggy stream and topic as a JSON message. It saves the ID of the last entry that Iggy accepted and resumes from it after a restart. It reads a single stream without a consumer group.
+
+## Configuration
+
+Build `iggy_connector_redis_source` from the same release source as the runtime:
+
+```bash
+cargo build --release -p iggy_connector_redis_source
+```
+
+The runtime creates the destination stream and topic when they do not exist. An existing topic must use `durability = "persisted"`. Add this file to the [local provider](/docs/connectors/runtime#local-file-provider):
+
+```toml
+type = "source"
+key = "redis"
+enabled = true
+version = 0
+name = "Redis source"
+path = "target/release/libiggy_connector_redis_source"
+plugin_config_format = "json"
+
+[[streams]]
+stream = "orders_stream"
+topic = "orders"
+schema = "json"
+batch_length = 100
+linger_time = "5ms"
+
+[plugin_config]
+connection_string = "redis://127.0.0.1:6379"
+stream_name = "orders"
+block_time = "1s"
+batch_size = 100
+```
+
+The payload is always JSON, so keep `schema = "json"` in the `[[streams]]` section.
+
+For a quick local test, start Redis and add an entry:
+
+```bash
+docker run -d --name iggy-redis-source -p 127.0.0.1:6379:6379 redis:7.4-alpine
+docker exec iggy-redis-source redis-cli XADD orders '*' item book qty 1
+```
+
+### Plugin config options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `connection_string` | string | required | Redis URL, for example `redis://127.0.0.1:6379` or `redis://user:password@host:6379/0` |
+| `stream_name` | string | required | Redis stream to read. 1 to 255 bytes, because it becomes a message header value |
+| `block_time` | string | `"1s"` | How long one `XREAD` waits when nothing is new, in humantime format such as `"500ms"`. At least 1 ms |
+| `batch_size` | integer | `100` | The most entries one `XREAD` returns (its `COUNT`). Must be greater than zero |
+
+`connection_string` can hold a password. Supply it through an environment override rather than committing it, for example `IGGY_CONNECTORS_SOURCE_REDIS_PLUGIN_CONFIG_CONNECTION_STRING`. The connector never logs it.
+
+Use `rediss://` for TLS. The server certificate is checked against the system's trusted authorities. For a private authority, set `SSL_CERT_FILE` to a PEM file containing its certificate in the runtime's environment. The variable replaces the system list for the whole runtime process, so it affects every connector.
+
+An invalid `block_time` or `batch_size`, an empty or oversized `stream_name`, or a malformed URL fails `open()` with the field name before any connection is made. A `block_time` below 1 ms is rejected because `XREAD BLOCK 0` waits forever.
+
+## Startup checks
+
+When it opens, the connector connects and runs `TYPE` on `stream_name`:
+
+- A stream: the connector starts.
+- No such key: the connector starts and logs a warning. The stream is created by its first `XADD`, so the source may start before the producer.
+- Any other type: the connector fails to start, because every `XREAD` would fail with `WRONGTYPE`.
+
+An unreachable Redis or a wrong password also fails startup. The client retries the first connection like a reconnect, so this takes about 9.5 seconds.
+
+## How polling works
+
+Each poll runs `XREAD COUNT batch_size BLOCK block_time STREAMS stream_name last_id`. Redis returns the entries after `last_id` at once, or waits up to `block_time` and returns nothing. An empty poll returns an empty batch, and the SDK polls again.
+
+On a first run, or when no usable state is saved, `last_id` is `0`, so the connector reads the whole stream from its oldest entry. A backlog is read in pages of `batch_size`.
+
+The connection response timeout is `block_time` plus one second, so a Redis that stops answering is reported as a poll error instead of hanging. A read that fails waits `block_time` before the error is returned, so an error Redis returns at once, such as `WRONGTYPE`, is logged about once per `block_time` instead of in a tight loop. After a Redis restart, the connection reconnects in the background.
+
+## Messages
+
+Each stream entry becomes one Iggy message:
+
+- **Payload**: a JSON object of the entry's fields. Every value is a JSON string, so `qty 1` arrives as `"qty":"1"`. Redis stores untyped bytes, and the connector does not guess types. Field order is not preserved. Redis allows the same field name twice in one entry. The message keeps only one value for that name.
+- **Headers**: `redis.stream` holds the stream name and `redis.entry_id` the entry ID, exactly as Redis wrote it, for example `1795271896222-0`. `redis.entry_id` is the readable form of the message ID below. It can be looked up in Redis directly, and it reaches sinks that store headers but not the message ID.
+- **Message ID**: built from the entry ID, with the milliseconds in the upper 64 bits and the sequence in the lower 64 bits. The same entry always gets the same ID, and later entries get larger IDs. Entry IDs are unique only within one Redis stream, so two sources writing into one topic can produce the same ID.
+
+For the entry above, the payload is `{"item":"book","qty":"1"}`.
+
+An entry with a field value that is not valid UTF-8 cannot become JSON. The connector skips it, logs a warning naming the entry ID, stream and field, and continues with the next entry. The entry stays in Redis. A field **name** that is not valid UTF-8 is different: the client cannot parse the reply, so the whole `XREAD` fails, including the valid entries in it. The log shows `Failed to read from Redis stream: the reply could not be parsed`, without the reply, because it holds field values. Every poll fails the same way and the connector does not move past that entry. Remove or fix the entry in Redis to continue.
+
+## Delivery and state
+
+The source is at-least-once. Each batch with entries carries a MessagePack checkpoint with the Redis server and database, the stream name and the ID of its last entry. The runtime saves it only after the batch reaches Iggy, then reports `Ack`, and the connector moves past the batch. On `Nack`, the connector keeps its position and sends the same batch again from memory, so entries that Redis trimmed in the meantime are not lost. A skipped entry still moves the position. Empty polls save nothing.
+
+With the default file state backend, the checkpoint is `source_redis.state` under the runtime's `[state]` path. On restart, the connector resumes after the saved ID. Without a state file, or with an empty one, it starts from `0`. It also starts from `0`, with a warning, when the state is not valid MessagePack, belongs to another server, database or `stream_name`, or holds an ID that `XREAD` would reject. The server and database are the host, port and database number from `connection_string`, without the user name or password. A stream with the same name in another database is a different stream, so its saved ID would skip entries there. Changing the host, port or database in `connection_string` therefore reads the stream again from the start, even when the new address reaches the same data. To reread the stream from the start, stop the runtime and delete the state file.
+
+On restart with a saved ID other than `0`, the connector checks the stream. If the stream no longer exists, or the saved ID is higher than `last-generated-id` from `XINFO STREAM`, it fails to start instead of polling. `XREAD` returns only entries above the saved ID and reports no error, so a stream that was deleted and recreated with lower IDs, or restored from an older copy, would have every new entry skipped. Stop the runtime and delete the state file to read the stream from the start. The check runs only at startup, so a stream replaced while the connector runs is not detected.
+
+A state file that exists but cannot be read, for example because of its permissions, does not start the connector from `0`. The runtime fails to load it before the connector starts, so the connector does not run and the runtime reports it as failed. A missing `[state]` directory fails the same way. The other connectors keep running. Fix the file or directory and restart the runtime.
+
+Duplicates are possible. If Iggy accepts a batch but saving its checkpoint fails, the batch is read and sent again. A re-read entry keeps its message ID and its `redis.entry_id` header, so consumers can drop the duplicate. Iggy itself does not remove it. A sink that stores the message ID as a primary key, such as the PostgreSQL sink, sees the duplicate as a key conflict.
+
+Entries trimmed from the stream (`MAXLEN`, `XTRIM`) while the connector is stopped are not read, and nothing reports the gap. After five consecutive `Nack` results, the SDK stops the connector and the batch held in memory is lost. A restart reads the entries from Redis again, so any that were trimmed in the meantime are not delivered.
+
+## Limitations
+
+- One stream per connector instance. Configure one source per stream.
+- No consumer groups (`XREADGROUP`). The position is kept by the connector, not by Redis.
+- TLS has no `ca_file` option and no client certificates.
+- A first run always starts from the oldest entry. There is no option to start from new entries only.

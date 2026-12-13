@@ -3855,6 +3855,23 @@ mod tests {
         assert_eq!(attempt.retryable, vec![1, 3]);
     }
 
+    // `index_chunk` resends the previous body when every document is
+    // retryable, which holds only if this lists each position once, in order.
+    #[test]
+    fn given_every_item_rejected_transiently_should_report_every_position_in_order() {
+        let rejected = json!({ "index": { "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } });
+        let response = json!({
+            "errors": true,
+            "items": [rejected, rejected, rejected]
+        });
+
+        let attempt = parsed(&response, 3).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 0);
+        assert!(attempt.permanent.is_empty());
+        assert_eq!(attempt.retryable, vec![0, 1, 2]);
+    }
+
     #[test]
     fn given_only_permanent_item_failures_should_have_nothing_to_retry() {
         let response = json!({
@@ -4522,6 +4539,95 @@ mod tests {
             "{:?}",
             outcome.first_failure
         );
+    }
+
+    #[tokio::test]
+    async fn given_every_item_rejected_transiently_should_resend_the_same_body() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = [prepared("a"), prepared("b"), prepared("c")];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1], &documents[2]]);
+        let rejected = json!({ "index": { "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } });
+        let created = json!({ "index": { "status": 201, "result": "created" } });
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [rejected, rejected, rejected]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [created, created, created]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("the resent body should be indexed");
+
+        assert_eq!(outcome.indexed, 3);
+        assert!(outcome.failed_offsets.is_empty());
+    }
+
+    // After the batch shrinks, item positions point into the smaller batch,
+    // so position 1 of the retry is `c`, not `b`.
+    #[tokio::test]
+    async fn given_permanent_failure_after_partial_retry_should_report_its_offset_from_the_retried_batch()
+     {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 2);
+        let client = mock_client(&sink);
+        let documents = [at_offset("a", 40), at_offset("b", 41), at_offset("c", 42)];
+        let full_body = build_bulk_body(&[&documents[0], &documents[1], &documents[2]]);
+        let retry_body = build_bulk_body(&[&documents[1], &documents[2]]);
+        let rejected = json!({ "index": { "status": 429, "error": { "type": "es_rejected_execution_exception", "reason": "queue full" } } });
+        let created = json!({ "index": { "status": 201, "result": "created" } });
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(full_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [created, rejected, rejected]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(retry_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": true,
+                "items": [
+                    created,
+                    { "index": { "status": 400, "error": { "type": "mapper_parsing_exception", "reason": "bad field" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = sink
+            .index_chunk(&client, &documents)
+            .await
+            .expect("the retry should settle every document");
+
+        assert_eq!(outcome.indexed, 2);
+        assert_eq!(outcome.failed_offsets, [42]);
+        assert!(!outcome.transient);
     }
 
     #[tokio::test]

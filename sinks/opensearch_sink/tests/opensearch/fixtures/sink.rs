@@ -19,13 +19,12 @@ use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2, OpenSearchContainer,
     OpenSearchOps, create_http_client, fixture_index_name,
 };
-use super::{POLL_ATTEMPTS, POLL_INTERVAL};
+use super::{poll_until, probe_reason};
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use std::collections::HashMap;
 use std::ops::Deref;
-use tokio::time::sleep;
 use tracing::info;
 
 const ENV_SINK_URL: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_URL";
@@ -91,40 +90,34 @@ impl OpenSearchSinkFixture {
         &self,
         expected_count: u64,
     ) -> Result<u64, TestBinaryError> {
-        for _ in 0..POLL_ATTEMPTS {
-            if let Ok(count) = self.count_documents(&self.index).await
-                && count >= expected_count
-            {
-                info!("Found {count} documents in OpenSearch (expected {expected_count})");
-                return Ok(count);
+        let count = poll_until(|| async move {
+            match self.count_documents(&self.index).await {
+                Ok(count) if count >= expected_count => Ok(count),
+                Ok(count) => Err(format!("the document count is {count}")),
+                Err(error) => Err(probe_reason(error)),
             }
-            sleep(POLL_INTERVAL).await;
-        }
-
-        let final_count = self.count_documents(&self.index).await.unwrap_or(0);
-        Err(TestBinaryError::InvalidState {
-            message: format!(
-                "Expected at least {expected_count} documents, found {final_count} after {POLL_ATTEMPTS} attempts"
-            ),
         })
+        .await
+        .map_err(|reason| TestBinaryError::InvalidState {
+            message: format!("expected at least {expected_count} documents {reason}"),
+        })?;
+        info!("Found {count} documents in OpenSearch (expected {expected_count})");
+        Ok(count)
     }
 
     /// Waits until the sink has created its index on `open()`.
     pub async fn wait_for_index(&self) -> Result<(), TestBinaryError> {
-        let url = format!("{}/{}", self.container().base_url, self.index);
-        for _ in 0..POLL_ATTEMPTS {
-            if let Ok(response) = self.http_client.head(&url).send().await
-                && response.status().is_success()
-            {
-                return Ok(());
+        let url = &format!("{}/{}", self.container().base_url, self.index);
+        poll_until(|| async move {
+            match self.http_client.head(url).send().await {
+                Ok(response) if response.status().is_success() => Ok(()),
+                Ok(response) => Err(format!("its status is {}", response.status())),
+                Err(error) => Err(format!("failed to query the index: {error}")),
             }
-            sleep(POLL_INTERVAL).await;
-        }
-        Err(TestBinaryError::InvalidState {
-            message: format!(
-                "Index {} was not created after {POLL_ATTEMPTS} attempts",
-                self.index
-            ),
+        })
+        .await
+        .map_err(|reason| TestBinaryError::InvalidState {
+            message: format!("index {} was not created {reason}", self.index),
         })
     }
 

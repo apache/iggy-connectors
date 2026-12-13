@@ -17,7 +17,7 @@
 
 use crate::fixtures::{
     OpenSearchAliasSinkFixture, OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture,
-    POLL_ATTEMPTS, POLL_INTERVAL,
+    poll_until, probe_reason,
 };
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
@@ -307,20 +307,23 @@ async fn wait_for_updated_name(
     fixture: &OpenSearchSinkFixture,
     expected_name: &str,
 ) -> serde_json::Value {
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(documents) = fixture.search_all(fixture.index()).await
-            && let Some(hits) = documents["hits"]["hits"].as_array()
-            && let Some(hit) = hits.iter().find(|hit| hit["_source"]["order_id"] == "A-1")
-            && hit["_source"]["name"] == expected_name
-        {
-            return hit.clone();
+    poll_until(|| async move {
+        let documents = fixture
+            .search_all(fixture.index())
+            .await
+            .map_err(probe_reason)?;
+        let hit = documents["hits"]["hits"]
+            .as_array()
+            .and_then(|hits| hits.iter().find(|hit| hit["_source"]["order_id"] == "A-1"))
+            .ok_or_else(|| "it is not indexed".to_string())?;
+        if hit["_source"]["name"] == expected_name {
+            Ok(hit.clone())
+        } else {
+            Err(format!("its name is {}", hit["_source"]["name"]))
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-    panic!(
-        "order A-1 did not show name={expected_name:?} within {} attempts",
-        POLL_ATTEMPTS
-    );
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("order A-1 did not show name={expected_name:?} {reason}"))
 }
 
 // Dynamic date detection would map the first date-like header value as `date`

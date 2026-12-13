@@ -21,8 +21,7 @@
 //! `_id` that the sink dropped in favor of a later one.
 
 use crate::fixtures::{
-    OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, POLL_ATTEMPTS, POLL_INTERVAL,
-    SINK_CONSUMER_GROUP,
+    OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, SINK_CONSUMER_GROUP, poll_until,
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
@@ -31,7 +30,6 @@ use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
 use serde_json::{Value, json};
-use tokio::time::{sleep, timeout};
 
 const SINK_KEY: &str = "opensearch";
 
@@ -52,7 +50,7 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
         .root_client()
         .await
         .expect("root client should connect");
-    wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Running).await;
+    wait_for_sink(harness, ConnectorStatus::Running).await;
 
     // Maps `v` as `long`, so the last copy of K below is rejected.
     send_all(&client, &[(1, json!({ "order_id": "D-1", "v": 1 }))]).await;
@@ -60,11 +58,7 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
         .wait_for_document_count(1)
         .await
         .expect("the message before the batch should be indexed");
-    assert_eq!(
-        wait_for_stored_offset(&client, Some(0)).await,
-        Some(0),
-        "the message before the batch should be committed"
-    );
+    wait_for_stored_offset(&client, 0).await;
 
     // One send, so both copies reach the sink in one `consume` call.
     send_all(
@@ -75,7 +69,7 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
         ],
     )
     .await;
-    let stopped = wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Error).await;
+    let stopped = wait_for_sink(harness, ConnectorStatus::Error).await;
 
     let documents = fixture
         .search_all(fixture.index())
@@ -107,7 +101,9 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
     );
 
     assert_eq!(
-        stored_offset(&client).await,
+        stored_offset(&client)
+            .await
+            .unwrap_or_else(|error| panic!("{error}")),
         Some(0),
         "the stored offset must not cover the dropped copy at offset 1"
     );
@@ -125,14 +121,14 @@ async fn given_at_least_once_when_a_stopped_sink_restarts_should_index_the_rejec
         .root_client()
         .await
         .expect("root client should connect");
-    wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Running).await;
+    wait_for_sink(harness, ConnectorStatus::Running).await;
     fixture
         .set_write_block(fixture.index(), true)
         .await
         .expect("write block should be set");
 
     send(&client, "D-1", 1).await;
-    let stopped = wait_for_sink(harness, |sink| sink.status == ConnectorStatus::Error).await;
+    let stopped = wait_for_sink(harness, ConnectorStatus::Error).await;
     let error = stopped
         .last_error
         .expect("a stopped sink reports its error")
@@ -208,56 +204,53 @@ async fn send_all(client: &IggyClient, messages: &[(u128, Value)]) {
         .expect("send message");
 }
 
-async fn stored_offset(client: &IggyClient) -> Option<u64> {
+async fn stored_offset(client: &IggyClient) -> Result<Option<u64>, String> {
     let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
     let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
     let group = Consumer::group(Identifier::named(SINK_CONSUMER_GROUP).expect("valid group name"));
     client
         .get_consumer_offset(&group, &stream_id, &topic_id, Some(0))
         .await
-        .expect("consumer offset request should complete")
-        .map(|info| info.stored_offset)
+        .map(|info| info.map(|info| info.stored_offset))
+        .map_err(|error| format!("failed to read the consumer offset: {error}"))
 }
 
-async fn wait_for_stored_offset(client: &IggyClient, expected: Option<u64>) -> Option<u64> {
-    for _ in 0..POLL_ATTEMPTS {
-        let offset = stored_offset(client).await;
-        if offset == expected {
-            return offset;
+/// Waits until the stored offset is exactly `expected`.
+async fn wait_for_stored_offset(client: &IggyClient, expected: u64) {
+    poll_until(|| async move {
+        match stored_offset(client).await? {
+            Some(offset) if offset == expected => Ok(()),
+            Some(offset) => Err(format!("it is {offset}")),
+            None => Err("no offset is stored".to_string()),
         }
-        sleep(POLL_INTERVAL).await;
-    }
-    stored_offset(client).await
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("the stored offset did not settle at {expected} {reason}"))
 }
 
-async fn sink_info(harness: &TestHarness) -> SinkInfoResponse {
+async fn sink_info(harness: &TestHarness) -> Result<SinkInfoResponse, String> {
     reqwest::Client::new()
         .get(format!("{}/sinks/{SINK_KEY}", runtime_url(harness)))
         .send()
         .await
-        .expect("sink request should complete")
-        .error_for_status()
-        .expect("sink endpoint should succeed")
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("failed to query the sink: {error}"))?
         .json()
         .await
-        .expect("sink response should decode")
+        .map_err(|error| format!("failed to parse the sink: {error}"))
 }
 
-async fn wait_for_sink(
-    harness: &TestHarness,
-    condition: impl Fn(&SinkInfoResponse) -> bool,
-) -> SinkInfoResponse {
-    timeout(POLL_INTERVAL * POLL_ATTEMPTS as u32, async {
-        loop {
-            let sink = sink_info(harness).await;
-            if condition(&sink) {
-                return sink;
-            }
-            sleep(POLL_INTERVAL).await;
+async fn wait_for_sink(harness: &TestHarness, status: ConnectorStatus) -> SinkInfoResponse {
+    poll_until(|| async move {
+        let sink = sink_info(harness).await?;
+        if sink.status == status {
+            Ok(sink)
+        } else {
+            Err(format!("its status is {:?}", sink.status))
         }
     })
     .await
-    .expect("the sink should reach the expected state")
+    .unwrap_or_else(|reason| panic!("the sink did not reach status {status:?} {reason}"))
 }
 
 async fn restart_sink(harness: &TestHarness) {

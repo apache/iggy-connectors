@@ -29,7 +29,7 @@
 //! - `opensearch_healthy` reads `test_topic` and keeps indexing throughout,
 //!   showing that one failing connector does not affect its siblings.
 
-use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps, POLL_ATTEMPTS, POLL_INTERVAL};
+use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps, poll_until, probe_reason};
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
 use iggy_common::{Identifier, MessageClient};
@@ -39,7 +39,6 @@ use iggy_connector_sdk::api::{
 use integration::harness::seeds;
 use integration::iggy_harness;
 use reqwest::Client;
-use tokio::time::sleep;
 
 async fn assert_runtime_healthy(http_client: &Client, api_address: &str) {
     let response = http_client
@@ -55,39 +54,48 @@ async fn assert_runtime_healthy(http_client: &Client, api_address: &str) {
     assert_eq!(health.status, "healthy");
 }
 
-async fn fetch_sinks(http_client: &Client, api_address: &str) -> Vec<SinkInfoResponse> {
+async fn fetch_sinks(
+    http_client: &Client,
+    api_address: &str,
+) -> Result<Vec<SinkInfoResponse>, String> {
     let response = http_client
         .get(format!("{api_address}/sinks"))
         .send()
         .await
-        .expect("Failed to query /sinks");
-    assert_eq!(response.status(), 200);
-    response.json().await.expect("Failed to parse sinks")
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("failed to query /sinks: {error}"))?;
+    response
+        .json()
+        .await
+        .map_err(|error| format!("failed to parse /sinks: {error}"))
 }
 
 /// Polls `/stats` until the sink reports at least one error, then returns its count.
 async fn wait_for_sink_errors(http_client: &Client, api_address: &str, key: &str) -> u64 {
-    for _ in 0..POLL_ATTEMPTS {
+    poll_until(|| async move {
         let stats: ConnectorRuntimeStats = http_client
             .get(format!("{api_address}/stats"))
             .send()
             .await
-            .expect("Failed to query /stats")
+            .and_then(|response| response.error_for_status())
+            .map_err(|error| format!("failed to query /stats: {error}"))?
             .json()
             .await
-            .expect("Failed to parse stats");
+            .map_err(|error| format!("failed to parse /stats: {error}"))?;
         let errors = stats
             .connectors
             .iter()
             .find(|connector| connector.key == key)
-            .expect("sink should be reported in stats")
+            .ok_or_else(|| "the sink is not reported in /stats".to_string())?
             .errors;
         if errors > 0 {
-            return errors;
+            Ok(errors)
+        } else {
+            Err("its error count is 0".to_string())
         }
-        sleep(POLL_INTERVAL).await;
-    }
-    panic!("sink '{key}' never reported an error in /stats");
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("sink '{key}' reported no error in /stats {reason}"))
 }
 
 /// Returns the matching sink's `last_error`, if any, once it reaches `status`.
@@ -99,16 +107,16 @@ async fn wait_for_status(
     key: &str,
     status: ConnectorStatus,
 ) -> Option<ConnectorError> {
-    for _ in 0..POLL_ATTEMPTS {
-        let sinks = fetch_sinks(http_client, api_address).await;
-        if let Some(sink) = sinks.into_iter().find(|sink| sink.key == key)
-            && sink.status == status
-        {
-            return sink.last_error;
+    poll_until(|| async move {
+        let sinks = fetch_sinks(http_client, api_address).await?;
+        match sinks.into_iter().find(|sink| sink.key == key) {
+            Some(sink) if sink.status == status => Ok(sink.last_error),
+            Some(sink) => Err(format!("its status is {:?}", sink.status)),
+            None => Err("it is not listed in /sinks".to_string()),
         }
-        sleep(POLL_INTERVAL).await;
-    }
-    panic!("Sink '{key}' did not reach status {status:?} within {POLL_ATTEMPTS} attempts");
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("sink '{key}' did not reach status {status:?} {reason}"))
 }
 
 #[iggy_harness(
@@ -262,7 +270,9 @@ async fn given_missing_index_and_mapping_conflict_should_isolate_failures_from_h
         wait_for_sink_errors(&http_client, &api_address, "opensearch_mapping_conflict").await;
     assert_eq!(errors, 1, "one failed consume() run should count one error");
 
-    let sinks = fetch_sinks(&http_client, &api_address).await;
+    let sinks = fetch_sinks(&http_client, &api_address)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     let mapping_conflict_sink = sinks
         .iter()
         .find(|sink| sink.key == "opensearch_mapping_conflict")
@@ -361,7 +371,9 @@ async fn given_missing_index_and_mapping_conflict_should_isolate_failures_from_h
     // two more sends have happened since then, so a stale snapshot would
     // pass even if the runtime had since flipped its status.
     wait_for_document_count(&fixture, fixture.healthy_index(), 1).await;
-    let sinks = fetch_sinks(&http_client, &api_address).await;
+    let sinks = fetch_sinks(&http_client, &api_address)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
     let healthy_sink = sinks
         .iter()
         .find(|sink| sink.key == "opensearch_healthy")
@@ -381,13 +393,13 @@ async fn wait_for_document_count(
     index: &str,
     expected: u64,
 ) -> u64 {
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(count) = fixture.count_documents(index).await
-            && count >= expected
-        {
-            return count;
+    poll_until(|| async move {
+        match fixture.count_documents(index).await {
+            Ok(count) if count >= expected => Ok(count),
+            Ok(count) => Err(format!("the document count is {count}")),
+            Err(error) => Err(probe_reason(error)),
         }
-        sleep(POLL_INTERVAL).await;
-    }
-    panic!("index '{index}' did not reach {expected} documents within {POLL_ATTEMPTS} attempts");
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("index '{index}' did not reach {expected} documents {reason}"))
 }

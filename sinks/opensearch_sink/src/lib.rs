@@ -1494,13 +1494,12 @@ fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
 /// newest copy leaves the older copies unwritten too.
 fn retain_last_per_id(documents: &mut Vec<PreparedDocument>) {
     let mut seen = HashSet::with_capacity(documents.len());
-    let mut keep: Vec<bool> = documents
+    let keep: Vec<bool> = documents
         .iter()
         .rev()
         .map(|document| seen.insert(document.id.as_str()))
         .collect();
-    keep.reverse();
-    let mut keep = keep.into_iter();
+    let mut keep = keep.into_iter().rev();
     documents.retain(|_| keep.next().unwrap_or(true));
 }
 

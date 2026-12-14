@@ -19,7 +19,7 @@ use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2, OpenSearchContainer,
     OpenSearchOps, create_http_client, fixture_index_name,
 };
-use super::{poll_until, probe_reason};
+use super::poll_until;
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
@@ -91,17 +91,12 @@ impl OpenSearchSinkFixture {
         &self,
         expected_count: u64,
     ) -> Result<u64, TestBinaryError> {
-        let count = poll_until(|| async move {
-            match self.count_documents(&self.index).await {
-                Ok(count) if count >= expected_count => Ok(count),
-                Ok(count) => Err(format!("the document count is {count}")),
-                Err(error) => Err(probe_reason(error)),
-            }
-        })
-        .await
-        .map_err(|reason| TestBinaryError::InvalidState {
-            message: format!("expected at least {expected_count} documents {reason}"),
-        })?;
+        let count = self
+            .poll_document_count(&self.index, expected_count)
+            .await
+            .map_err(|reason| TestBinaryError::InvalidState {
+                message: format!("expected at least {expected_count} documents {reason}"),
+            })?;
         info!("Found {count} documents in OpenSearch (expected {expected_count})");
         Ok(count)
     }

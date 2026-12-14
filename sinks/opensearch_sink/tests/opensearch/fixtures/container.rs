@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::{poll_until, probe_reason};
 use integration::harness::TestBinaryError;
 use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use reqwest_retry::RetryTransientMiddleware;
@@ -324,6 +325,22 @@ pub trait OpenSearchOps: Sync {
                     message: format!("Failed to parse OpenSearch count response: {error}"),
                 })
         }
+    }
+
+    /// Polls until `index_name` holds at least `expected_count` documents,
+    /// returning `poll_until`'s reason on timeout for the caller's message.
+    fn poll_document_count(
+        &self,
+        index_name: &str,
+        expected_count: u64,
+    ) -> impl std::future::Future<Output = Result<u64, String>> + Send {
+        poll_until(move || async move {
+            match self.count_documents(index_name).await {
+                Ok(count) if count >= expected_count => Ok(count),
+                Ok(count) => Err(format!("the document count is {count}")),
+                Err(error) => Err(probe_reason(error)),
+            }
+        })
     }
 
     fn search_all(

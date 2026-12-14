@@ -29,7 +29,7 @@
 //! - `opensearch_healthy` reads `test_topic` and keeps indexing throughout,
 //!   showing that one failing connector does not affect its siblings.
 
-use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps, poll_until, probe_reason};
+use crate::fixtures::{OpenSearchFailureFixture, OpenSearchOps, poll_until};
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
 use iggy_common::{Identifier, MessageClient};
@@ -393,13 +393,10 @@ async fn wait_for_document_count(
     index: &str,
     expected: u64,
 ) -> u64 {
-    poll_until(|| async move {
-        match fixture.count_documents(index).await {
-            Ok(count) if count >= expected => Ok(count),
-            Ok(count) => Err(format!("the document count is {count}")),
-            Err(error) => Err(probe_reason(error)),
-        }
-    })
-    .await
-    .unwrap_or_else(|reason| panic!("index '{index}' did not reach {expected} documents {reason}"))
+    fixture
+        .poll_document_count(index, expected)
+        .await
+        .unwrap_or_else(|reason| {
+            panic!("index '{index}' did not reach {expected} documents {reason}")
+        })
 }

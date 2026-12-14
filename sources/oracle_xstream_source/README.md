@@ -11,7 +11,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
 - **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`.
-  All 19 tests passed on the head of that pull request, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The run log is attached to the pull request that added the suite (#138, for issue #130).
+  All 20 tests passed on the head of that pull request, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The run log is attached to the pull request that added the suite (#138, for issue #130).
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
@@ -157,7 +157,7 @@ These are planned for later PRs.
 
 This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message depends on Oracle's capture process. The connector returns the batch right after it reads the commit.
+- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch only between transactions, so a batch can hold several transactions and a large transaction is read to its commit.
 - A poll with no changes lasts as long as the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
 - Oracle's capture speed, not the connector, is the usual limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
@@ -166,14 +166,14 @@ This project publishes no performance figures. The notes below describe how the 
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-The tests in `tests/oracle/` run against a real database and are ignored by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. Each creation is recorded in the table `IGGYT_OWNED` of the XStream administrator, which the first test creates.
-A test removes only what it created itself, and a run removes only recorded objects that are older than 6 hours, so it never drops a schema or a server that the tests did not make and never touches a run that is still active. The XStream administrator needs the `CREATE TABLE` privilege and a quota in its default tablespace, which the setup script gives.
-Objects left by an earlier version of the tests are not recorded, so drop them by hand.
+The live tests in `tests/oracle/` run against a real database and are ignored by default. Two tests of the `sqlplus` output parser need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. The name holds the start time of the run, so the first test of a later run also removes the objects of a run that died more than 6 hours ago.
+A test removes only what it created itself. A run also removes objects with a test name that are older than 6 hours, so it never drops a schema or a server that the tests did not make and never touches a run that is still active.
+Objects left by an earlier version of the tests have another name form, so drop them by hand.
 
 ```bash
 ORACLE_XSTREAM_CONNECT=localhost:15211/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin ORACLE_XSTREAM_PASSWORD=... \
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
-ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" ORACLE_XSTREAM_SQLPLUS_CONNECT=localhost:1521/ORCLCDB \
+ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" ORACLE_XSTREAM_SQLPLUS_CONNECT=localhost:1521/ORCLCDB \
 ORACLE_XSTREAM_PDB2=ORCLPDB2 ORACLE_XSTREAM_REQUIRE_ALL=1 LD_LIBRARY_PATH=/opt/oracle/instantclient \
 cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
 ```
@@ -209,7 +209,7 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects, and the administrator when `xstream_setup_19c.sql` created it. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`.
-It removes only the objects recorded in `IGGYT_OWNED`. It stops when a recorded object is younger than 6 hours, because a suite may still be running, or when a recorded schema is in a PDB that you did not name, and at the first error. It drops the administrator only when the table `IGGYT_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
+It removes every object whose name has the form `IGGYT_<8 hex digits>_<4 hex digits>_<number>`, whatever its age, so do not run it while a suite runs. It stops at the first error. It drops the administrator only when the table `IGGYT_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
@@ -220,12 +220,12 @@ Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](s
 ```bash
 docker build -t iggy-oracle-test-runner sources/oracle_xstream_source/scripts/oracle/runner
 mkdir -p /path/to/tns && echo "DIAG_SIGHANDLER_ENABLED=FALSE" > /path/to/tns/sqlnet.ora
-docker run --rm --network container:iggy-oracle-19c --security-opt seccomp=unconfined \
+docker run --rm --network container:iggy-test-oracle-19c --security-opt seccomp=unconfined \
   -v "$PWD":/work -w /work -v /var/run/docker.sock:/var/run/docker.sock \
   -v /path/to/instantclient_19_33:/ic:ro -v /path/to/tns:/tns:ro -e TNS_ADMIN=/tns -e LD_LIBRARY_PATH=/ic -e ORACLE_XSTREAM_LIBRARY=/ic/libclntsh.so \
   -e ORACLE_XSTREAM_CONNECT=localhost:1521/ORCLCDB -e ORACLE_XSTREAM_USER=c##xstrmadmin -e ORACLE_XSTREAM_PASSWORD=... \
   -e ORACLE_XSTREAM_PDB=ORCLPDB1 -e ORACLE_XSTREAM_PDB2=ORCLPDB2 \
-  -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-oracle-19c sqlplus" \
+  -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" \
   iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
 ```
 

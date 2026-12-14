@@ -9,7 +9,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 **Licence.** Oracle documents that the XStream APIs require a license for the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 
-**Verification.** The test suite (19 tests) ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform. A restart of the connectors runtime and a saved state of another database with a real second PDB are not tested either. This project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
+**Verification.** The test suite (20 tests) ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform. A restart of the connectors runtime and a saved state of another database with a real second PDB are not tested either. This project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
 
 This page is a curated subset of the documentation. The canonical reference, including the database setup, is the [oracle_xstream_source README](https://github.com/apache/iggy-connectors/tree/master/sources/oracle_xstream_source) in the `apache/iggy-connectors` repository.
 
@@ -122,7 +122,7 @@ Stopping on DDL is not offered, because Oracle replays the DDL record after a re
 
 This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message depends on Oracle's capture process. The connector returns the batch right after it reads the commit.
+- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch only between transactions, so a batch can hold several transactions and a large transaction is read to its commit.
 - A poll with no changes lasts as long as the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
 - Oracle's capture speed, not the connector, is the usual limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.

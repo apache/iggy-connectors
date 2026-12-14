@@ -523,6 +523,71 @@ impl TestFixture for MySqlSourceNonUniqueKeyDeleteFixture {
     }
 }
 
+/// MySQL source fixture that deletes by a nullable `UNIQUE` key, which passes the
+/// unique-index check but can hold rows no cleanup can address.
+pub struct MySqlSourceNullKeyDeleteFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceNullKeyDeleteFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceNullKeyDeleteFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceNullKeyDeleteFixture {
+    const TABLE: &'static str = "test_null_key_delete";
+
+    pub async fn create_table(&self, pool: &Pool<MySql>) {
+        self.execute(
+            pool,
+            "CREATE TABLE `{table}` (id INT AUTO_INCREMENT PRIMARY KEY, sku VARCHAR(32) NULL UNIQUE)",
+        )
+        .await;
+    }
+
+    /// One statement, so no poll can read the valid row alone.
+    pub async fn insert_valid_and_null_key(&self, pool: &Pool<MySql>) {
+        self.execute(pool, "INSERT INTO `{table}` (sku) VALUES ('sku-a'), (NULL)")
+            .await;
+    }
+
+    pub async fn repair_null_key(&self, pool: &Pool<MySql>) {
+        self.execute(pool, "UPDATE `{table}` SET sku = 'sku-b' WHERE sku IS NULL")
+            .await;
+    }
+
+    async fn execute(&self, pool: &Pool<MySql>, query: &str) {
+        let query = query.replace("{table}", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to run fixture query: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceNullKeyDeleteFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_PRIMARY_KEY_COLUMN.to_string(), "sku".to_string());
+        envs.insert(ENV_SOURCE_DELETE_AFTER_READ.to_string(), "true".to_string());
+        envs
+    }
+}
+
 /// MySQL source fixture that deletes by a natural key while tracking an auto-increment.
 ///
 /// `sku` is the primary key and `seq` the tracking column, so a `REPLACE` keeps the

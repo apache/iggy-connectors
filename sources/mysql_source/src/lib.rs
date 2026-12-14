@@ -30,7 +30,7 @@ use iggy_connector_sdk::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::mysql::types::MySqlTime;
-use sqlx::mysql::{MySqlColumn, MySqlDatabaseError, MySqlQueryResult, MySqlRow};
+use sqlx::mysql::{MySqlColumn, MySqlConnection, MySqlDatabaseError, MySqlQueryResult, MySqlRow};
 use sqlx::types::BigDecimal;
 use sqlx::{
     AssertSqlSafe, Column, Connection, Decode, Executor, MySql, Pool, Row, SqlSafeStr, Statement,
@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -51,6 +52,7 @@ use uuid::Uuid;
 source_connector!(MySqlSource);
 
 const DEFAULT_BATCH_SIZE: u32 = 1000;
+const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
 
@@ -110,11 +112,10 @@ pub struct MySqlSource {
 }
 
 /// Runtime configuration of the polling source.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MySqlSourceConfig {
     /// `MySQL` connection URL, including authentication details.
-    #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
     /// Tables to poll, each optionally qualified as `database.table`.
     pub tables: Vec<String>,
@@ -185,6 +186,8 @@ enum FetchError {
     /// refused. A property of the query rather than of a row, so it cannot clear.
     UnusableTrackingType(String),
     UnusableTrackingValue(String),
+    /// The row could be published but never deleted or marked.
+    UnusableCleanupKey(String),
     StaleOffsetKind(String),
     Other(Error),
 }
@@ -243,7 +246,7 @@ impl From<ProbeError> for Error {
 /// How MySQL ordered a tracking column, which offsets alone cannot reveal: they are
 /// carried as strings, so an `INT` 10 and a `VARCHAR` "10" are indistinguishable by
 /// content while the server orders them differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum OffsetKind {
     Numeric,
     Lexical,
@@ -586,6 +589,14 @@ fn ensure_output_names_unique(projected: &[&str], published: &[String]) -> Resul
     Ok(())
 }
 
+fn unusable_cleanup_key(pk_column: &str, tracking_value: &str) -> FetchError {
+    FetchError::UnusableCleanupKey(format!(
+        "row (tracking value {tracking_value}) has no usable value for primary_key_column \
+         '{pk_column}', so it could not be deleted or marked after delivery: it is NULL, not \
+         projected or not a scalar"
+    ))
+}
+
 fn unusable_tracking_value(tracking_column: &str, pk: &str) -> FetchError {
     FetchError::UnusableTrackingValue(format!(
         "row (pk {pk}) has no usable value for tracking_column '{tracking_column}': it is NULL \
@@ -718,10 +729,25 @@ struct RowProcessingConfig<'a> {
     payload_col: &'a str,
     snake_case_columns: bool,
     include_metadata: bool,
+    /// Delivered rows are deleted or marked, so every row needs its key.
+    cleanup: bool,
+}
+
+impl RowProcessingConfig<'_> {
+    const fn pk_is_tracking(&self) -> bool {
+        self.pk_column.eq_ignore_ascii_case(self.tracking_column)
+    }
+
+    /// The message id needs the key only when it is not the tracking value.
+    const fn needs_pk(&self) -> bool {
+        self.cleanup || !self.pk_is_tracking()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
+    /// The column `tracking_offsets` were read from. They mean nothing for another one.
+    tracking_column: String,
     tracking_offsets: HashMap<String, String>,
     processed_rows: u64,
     /// Mark/delete work for a batch the runtime has already sent. It is persisted with
@@ -763,6 +789,20 @@ struct PendingOperation {
 struct TrackingBound {
     column: String,
     offset: String,
+    /// Saved with the bound because text `'2'` is above `'100'` but number 2 is below 100.
+    kind: OffsetKind,
+}
+
+impl TrackingBound {
+    /// Rendered like the polling query's `>` filter, so `<=` is its exact complement
+    /// under the same type coercion and collation.
+    fn filter(&self) -> Result<String, Error> {
+        Ok(format!(
+            "{} <= {}",
+            quote_identifier(&self.column)?,
+            format_offset_value(&self.offset, self.kind)
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,14 +852,16 @@ impl Source for MySqlSource {
         );
 
         self.validate_config().await?;
+        self.validate_saved_tracking_column()?;
         self.validate_pending_cleanup()?;
-        self.connect().await?;
-        let identity = fetch_source_identity(self.get_pool()?)
+        let identity = self.connect().await?;
+        let ignore_case = table_names_ignore_case(self.get_pool()?)
             .await
-            .map_err(|e| Error::InitError(format!("Failed to identify the MySQL server: {e}")))?;
-        ensure_tables_unique(&self.config.tables, &identity.database)?;
+            .map_err(|e| Error::InitError(format!("Failed to read lower_case_table_names: {e}")))?;
+        ensure_tables_unique(&self.config.tables, &identity.database, ignore_case)?;
         self.bind_source_identity(identity)?;
         let (columns, deferred) = self.resolve_tracking_columns().await?;
+        self.validate_pending_bounds(&columns)?;
         *self.tracking_columns.get_mut() = columns;
         *self.deferred_tracking_checks.get_mut() = deferred;
         self.validate_cleanup_keys().await?;
@@ -927,7 +969,8 @@ impl Source for MySqlSource {
             return Ok(());
         }
 
-        let Some(PendingBatch { mut state, .. }) = self.pending_batch.lock().await.clone() else {
+        // An error below stops the source. The saved state still has the operations.
+        let Some(PendingBatch { mut state, .. }) = self.pending_batch.lock().await.take() else {
             return Ok(());
         };
 
@@ -937,17 +980,14 @@ impl Source for MySqlSource {
         let failed_operations = self.apply_pending_operations(operations, deadline).await?;
 
         if failed_operations.is_empty() {
-            *self.state.lock().await = state.clone();
-            let mut pending = self.pending_batch.lock().await;
             if had_operations {
-                *pending = Some(PendingBatch {
-                    state,
+                *self.pending_batch.lock().await = Some(PendingBatch {
+                    state: state.clone(),
                     acknowledged: false,
                     retiring: true,
                 });
-            } else {
-                let _: Option<PendingBatch> = pending.take();
             }
+            *self.state.lock().await = state;
         } else {
             state.pending_operations = failed_operations;
             *self.pending_batch.lock().await = Some(PendingBatch {
@@ -1001,6 +1041,7 @@ impl MySqlSource {
         let poll_interval = HumanDuration::from_str(interval_str)
             .map_or_else(|_| Duration::from_secs(10), Into::into);
         let state = restored_state.unwrap_or_else(|| State {
+            tracking_column: config.tracking_column.clone().unwrap_or_default(),
             tracking_offsets: HashMap::new(),
             processed_rows: 0,
             pending_operations: Vec::new(),
@@ -1046,6 +1087,14 @@ impl MySqlSource {
             return Err(Error::InitError(format!(
                 "batch_size must be greater than 0; omit it to use the default of \
                  {DEFAULT_BATCH_SIZE}"
+            )));
+        }
+
+        // sqlx panics on an empty pool, and a panic in `open()` aborts the whole runtime.
+        if self.config.max_connections == Some(0) {
+            return Err(Error::InitError(format!(
+                "max_connections must be greater than 0; omit it to use the default of \
+                 {DEFAULT_MAX_CONNECTIONS}"
             )));
         }
 
@@ -1131,17 +1180,23 @@ impl MySqlSource {
         Ok(())
     }
 
-    async fn connect(&mut self) -> Result<(), Error> {
-        let max_connections = self.config.max_connections.unwrap_or(10);
+    async fn connect(&mut self) -> Result<SourceIdentity, Error> {
+        let max_connections = self
+            .config
+            .max_connections
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS);
         let redacted = redact_connection_string(self.config.connection_string.expose_secret());
 
         info!("Connecting to MySQL with max {max_connections} connections: {redacted}");
 
+        let pool_identity = Arc::new(OnceLock::new());
+        let expected_identity = Arc::clone(&pool_identity);
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections)
             // `format_offset_value` escapes backslashes, which under NO_BACKSLASH_ESCAPES
             // would reach MySQL as literal characters and filter on the wrong cursor.
-            .after_connect(|connection, _| {
+            .after_connect(move |connection, _| {
+                let expected_identity = Arc::clone(&expected_identity);
                 Box::pin(async move {
                     let _: MySqlQueryResult = sqlx::query(
                         "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
@@ -1154,7 +1209,11 @@ impl MySqlSource {
                     let _: MySqlQueryResult = sqlx::query("SET SESSION TRANSACTION READ ONLY")
                         .execute(&mut *connection)
                         .await?;
-                    Ok(())
+                    // Logged here because the pool hides this error from its caller and
+                    // retries until the acquire times out.
+                    verify_connection_identity(connection, &expected_identity)
+                        .await
+                        .inspect_err(|e| error!("Rejected a MySQL connection: {e}"))
                 })
             })
             .connect(self.config.connection_string.expose_secret())
@@ -1166,9 +1225,14 @@ impl MySqlSource {
             .await
             .map_err(|e| Error::InitError(format!("Database connectivity test failed: {e}")))?;
 
+        let identity = pool_identity
+            .get()
+            .cloned()
+            .ok_or_else(|| Error::InitError("MySQL server not identified".to_string()))?;
+
         self.pool = Some(pool);
         info!("Connected to MySQL database with {max_connections} max connections");
-        Ok(())
+        Ok(identity)
     }
 
     fn tracking_column(&self) -> &str {
@@ -1453,6 +1517,19 @@ impl MySqlSource {
         })
     }
 
+    fn validate_saved_tracking_column(&mut self) -> Result<(), Error> {
+        let configured = self.tracking_column().to_string();
+        let saved = &self.state.get_mut().tracking_column;
+        // MySQL column names are case-insensitive.
+        if saved.eq_ignore_ascii_case(&configured) {
+            return Ok(());
+        }
+        Err(Error::InitError(format!(
+            "saved offsets belong to tracking_column '{saved}' but it is now '{configured}'; \
+             restore it, or remove this connector's state to re-read from initial_offset"
+        )))
+    }
+
     /// Restored operations were staged under the config of the run that wrote them.
     /// Running them under a different key or action would touch rows nobody read.
     fn validate_pending_cleanup(&mut self) -> Result<(), Error> {
@@ -1466,6 +1543,38 @@ impl MySqlSource {
                     operation.table,
                     operation.target.key_column,
                     operation.target.action
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A bound saved for one type can cover unread rows once the column has another.
+    fn validate_pending_bounds(
+        &mut self,
+        columns: &HashMap<String, TrackingColumn>,
+    ) -> Result<(), Error> {
+        // A custom_query can cast the column, so its kind need not match the schema's.
+        if self.config.custom_query.is_some() {
+            return Ok(());
+        }
+        for operation in &self.state.get_mut().pending_operations {
+            let (Some(bound), Some(current)) =
+                (&operation.tracking_bound, columns.get(&operation.table))
+            else {
+                continue;
+            };
+            // `Unknown` means the table is missing, so there is nothing to clean up yet.
+            if current.kind != OffsetKind::Unknown && current.kind != bound.kind {
+                return Err(Error::InitError(format!(
+                    "tracking_column '{}' on table '{}' changed from {:?} to {:?} order while \
+                     cleanup of {} delivered row(s) is pending; restore its type, or remove \
+                     this connector's state to re-read from initial_offset",
+                    bound.column,
+                    operation.table,
+                    bound.kind,
+                    current.kind,
+                    operation.ids.len()
                 )));
             }
         }
@@ -1960,14 +2069,8 @@ impl MySqlSource {
         let quoted_table = quote_qualified_identifier(table)?;
         let quoted_pk = quote_identifier(&target.key_column)?;
         let placeholders = vec!["?"; ids.len()].join(", ");
-        // Rendered like the polling query's `>` filter, so `<=` is its exact complement
-        // under the same type coercion and collation.
         let bound_clause = match tracking_bound {
-            Some(bound) => format!(
-                " AND {} <= {}",
-                quote_identifier(&bound.column)?,
-                format_offset_value(&bound.offset, self.known_tracking_column(table).await.kind)
-            ),
+            Some(bound) => format!(" AND {}", bound.filter()?),
             None => String::new(),
         };
 
@@ -2050,6 +2153,7 @@ impl MySqlSource {
             payload_col: self.config.payload_column.as_deref().unwrap_or(""),
             snake_case_columns: self.config.snake_case_columns.unwrap_or(false),
             include_metadata: self.config.include_metadata.unwrap_or(true),
+            cleanup: self.cleanup_target().is_some(),
         };
 
         // Phase 1: fetch and process every table into its own buffer without any
@@ -2179,7 +2283,7 @@ impl MySqlSource {
             FetchError::StaleOffsetKind(reason) => {
                 warn!("Table '{table}' at offset {offset}: {reason}. Retrying on the next poll.");
             }
-            FetchError::UnusableTrackingValue(reason) => {
+            FetchError::UnusableTrackingValue(reason) | FetchError::UnusableCleanupKey(reason) => {
                 error!(
                     "Table '{table}' at offset {offset}: {reason}. Retrying each poll until the row \
                      is fixed."
@@ -2245,7 +2349,6 @@ impl MySqlSource {
         batches: Vec<TableBatch>,
     ) -> Result<PolledBatch, Error> {
         let batch_size = self.batch_size() as usize;
-        let pk_column = self.primary_key_column();
         let cleanup_target = self.cleanup_target();
         let tracking_column = self.tracking_column();
         let mut candidate_state = self.state.lock().await.clone();
@@ -2258,17 +2361,6 @@ impl MySqlSource {
             if let Some(target) = &cleanup_target
                 && !batch.messages.is_empty()
             {
-                if batch.processed_ids.is_empty() {
-                    error!(
-                        "Table '{}': mark/delete is configured but no primary keys were extracted \
-                         from {} row(s), skipping this cycle so rows are not published without \
-                         being marked or deleted (check that '{pk_column}' is projected and scalar)",
-                        batch.table,
-                        batch.messages.len()
-                    );
-                    continue;
-                }
-
                 let unusable = match self
                     .unusable_cleanup_reason(pool, &batch.table, &target.key_column)
                     .await
@@ -2285,6 +2377,7 @@ impl MySqlSource {
                     continue;
                 }
 
+                let kind = self.known_tracking_column(&batch.table).await.kind;
                 operations.push(PendingOperation {
                     table: batch.table.clone(),
                     ids: std::mem::take(&mut batch.processed_ids),
@@ -2292,6 +2385,7 @@ impl MySqlSource {
                     tracking_bound: batch.max_offset.clone().map(|offset| TrackingBound {
                         column: tracking_column.to_string(),
                         offset,
+                        kind,
                     }),
                 });
             }
@@ -2417,12 +2511,11 @@ impl MySqlSource {
         let mut ordering = OrderingGuard::new(tracking_column, kind, check_order, resume_from);
         for row in rows {
             let processed = Self::process_row(&row, &table_config, &result_columns.published_names)
-                .map_err(|e| {
+                .inspect_err(|e| {
                     error!(
                         "Failed to decode row in table '{table}' (pk {}): {e}",
                         pk_for_log(&row, table_config.pk_column)
                     );
-                    e
                 })?;
 
             let Some(value) = processed.tracking_value else {
@@ -2431,16 +2524,18 @@ impl MySqlSource {
                     &pk_for_log(&row, table_config.pk_column),
                 ));
             };
+            if table_config.cleanup {
+                let pk = processed
+                    .row_pk
+                    .ok_or_else(|| unusable_cleanup_key(table_config.pk_column, &value))?;
+                batch.processed_ids.push(pk);
+            }
             ordering
                 .accept(value)
                 .map_err(|violation| match violation {
                     OrderingViolation::WithinBatch(reason) => FetchError::Ordering(reason),
                     OrderingViolation::BelowCursor(reason) => FetchError::CursorRegression(reason),
                 })?;
-
-            if let Some(pk) = processed.row_pk {
-                batch.processed_ids.push(pk);
-            }
 
             batch.messages.push(processed.message);
         }
@@ -2454,6 +2549,7 @@ impl MySqlSource {
         config: &RowProcessingConfig,
         column_names: &[String],
     ) -> Result<ProcessedRow, Error> {
+        let needs_pk = config.needs_pk();
         let mut row_pk: Option<PkValue> = None;
         let mut tracking_value: Option<String> = None;
 
@@ -2469,7 +2565,7 @@ impl MySqlSource {
                         Some(Self::extract_payload_column(row, i, config.payload_format)?);
                 }
                 let is_tracking = name.eq_ignore_ascii_case(config.tracking_column);
-                let is_pk = name.eq_ignore_ascii_case(config.pk_column);
+                let is_pk = needs_pk && name.eq_ignore_ascii_case(config.pk_column);
                 if is_tracking {
                     let value = extract_column_value(row, i)?;
                     tracking_value = column_value_as_string(row, i, &value)?;
@@ -2501,7 +2597,7 @@ impl MySqlSource {
             if name.eq_ignore_ascii_case(config.tracking_column) {
                 tracking_value = column_value_as_string(row, i, &value)?;
             }
-            if name.eq_ignore_ascii_case(config.pk_column) {
+            if needs_pk && name.eq_ignore_ascii_case(config.pk_column) {
                 row_pk = pk_value_from_decoded(row, i, &value)?;
             }
             let _: Option<serde_json::Value> = data.insert(column_name.clone(), value);
@@ -2746,12 +2842,18 @@ fn build_processed_row(
     let now = Utc::now().timestamp_micros().cast_unsigned();
     // Changing how `column_value_as_string` renders a type re-keys its rows and breaks
     // dedup for rows replayed across the upgrade.
-    let pk_key = row_pk.as_ref().map(PkValue::as_key);
-    let pk_is_tracking = config
-        .pk_column
-        .eq_ignore_ascii_case(config.tracking_column);
-    let key = message_key(pk_key.as_deref(), tracking_value.as_deref(), pk_is_tracking);
-    let id = message_id(config.source, config.table, &key);
+    // Keyed by the pk alone, a row reusing a delivered key (`REPLACE INTO`) would get
+    // its predecessor's id and an id-deduplicating sink would drop it. The tracking
+    // value differs for the new row but not on a replay.
+    let pk_key = row_pk
+        .as_ref()
+        .filter(|_| !config.pk_is_tracking())
+        .map(PkValue::as_key);
+    let id = match (pk_key.as_deref(), tracking_value.as_deref()) {
+        (Some(pk), Some(tracking)) => message_id(config.source, config.table, &[pk, tracking]),
+        (Some(key), None) | (None, Some(key)) => message_id(config.source, config.table, &[key]),
+        (None, None) => message_id(config.source, config.table, &[]),
+    };
     ProcessedRow {
         message: ProducedMessage {
             id: Some(id),
@@ -2763,20 +2865,6 @@ fn build_processed_row(
         },
         tracking_value,
         row_pk,
-    }
-}
-
-/// Keyed by the pk alone, a row reusing a delivered key (`REPLACE INTO`) would get
-/// its predecessor's id and an id-deduplicating sink would drop it. The tracking
-/// value differs for the new row but not on a replay.
-fn message_key<'a>(
-    pk_key: Option<&'a str>,
-    tracking_value: Option<&'a str>,
-    pk_is_tracking: bool,
-) -> Vec<&'a str> {
-    match (pk_key, tracking_value) {
-        (Some(pk), Some(tracking)) if !pk_is_tracking => vec![pk, tracking],
-        (pk, tracking) => pk.or(tracking).into_iter().collect(),
     }
 }
 
@@ -2826,24 +2914,64 @@ fn to_snake_case(input: &str) -> String {
     result
 }
 
-async fn fetch_source_identity(pool: &Pool<MySql>) -> Result<SourceIdentity, sqlx::Error> {
+/// After a failover the same address can reach another server, where the offsets and
+/// pending cleanup would skip or delete unread rows.
+async fn verify_connection_identity(
+    connection: &mut MySqlConnection,
+    expected: &OnceLock<SourceIdentity>,
+) -> Result<(), sqlx::Error> {
     let (server_uuid, database): (String, Option<String>) =
         sqlx::query_as("SELECT @@server_uuid, DATABASE()")
-            .fetch_one(pool)
+            .fetch_one(connection)
             .await?;
-    Ok(SourceIdentity {
-        server_uuid,
-        database: database.unwrap_or_default(),
-    })
+    ensure_same_source(
+        expected,
+        &SourceIdentity {
+            server_uuid,
+            database: database.unwrap_or_default(),
+        },
+    )
+}
+
+/// The first connection sets the identity that every later one has to match.
+fn ensure_same_source(
+    expected: &OnceLock<SourceIdentity>,
+    current: &SourceIdentity,
+) -> Result<(), sqlx::Error> {
+    let expected = expected.get_or_init(|| current.clone());
+    if expected == current {
+        return Ok(());
+    }
+    Err(sqlx::Error::Configuration(
+        format!("the connector reads from {expected} but connection_string now reaches {current}")
+            .into(),
+    ))
+}
+
+/// With `lower_case_table_names` 1 or 2, `Users` and `users` are one table.
+async fn table_names_ignore_case(pool: &Pool<MySql>) -> Result<bool, sqlx::Error> {
+    let ignore_case: i64 = sqlx::query_scalar("SELECT @@lower_case_table_names <> 0")
+        .fetch_one(pool)
+        .await?;
+    Ok(ignore_case != 0)
 }
 
 /// Two entries for one table read the same rows, so each would be published twice.
-fn ensure_tables_unique(tables: &[String], default_database: &str) -> Result<(), Error> {
+fn ensure_tables_unique(
+    tables: &[String],
+    default_database: &str,
+    ignore_case: bool,
+) -> Result<(), Error> {
     let mut seen = HashMap::with_capacity(tables.len());
     for table in tables {
-        let target = table
+        let (database, name) = table
             .split_once('.')
             .unwrap_or((default_database, table.as_str()));
+        let target = if ignore_case {
+            (database.to_lowercase(), name.to_lowercase())
+        } else {
+            (database.to_string(), name.to_string())
+        };
         if let Some(first) = seen.insert(target, table) {
             return Err(Error::InitError(format!(
                 "tables lists the same table twice, as '{first}' and '{table}'; every row would \
@@ -3083,10 +3211,9 @@ fn compare_offsets_numeric(left: &str, right: &str) -> Option<CmpOrdering> {
     if let (Ok(left), Ok(right)) = (left.parse::<u64>(), right.parse::<u64>()) {
         return Some(left.cmp(&right));
     }
-    match (left.parse::<f64>(), right.parse::<f64>()) {
-        (Ok(left), Ok(right)) if left.is_finite() && right.is_finite() => {
-            Some(left.total_cmp(&right))
-        }
+    // Not f64: it rounds a DECIMAL beyond 2^53, so a decrease could read as equal.
+    match (BigDecimal::from_str(left), BigDecimal::from_str(right)) {
+        (Ok(left), Ok(right)) => Some(left.cmp(&right)),
         _ => None,
     }
 }
@@ -3175,7 +3302,7 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
-    let max_attempts = max_retries + 1;
+    let max_attempts = max_retries.saturating_add(1);
     let mut attempts = 0;
     loop {
         match operation().await {
@@ -3239,6 +3366,7 @@ mod tests {
         // A connector restarted with prior state must resume from the saved
         // per-table offsets and processed-row count, not re-poll from scratch.
         let state = State {
+            tracking_column: "id".to_string(),
             tracking_offsets: HashMap::from([
                 ("users".to_string(), "100".to_string()),
                 ("orders".to_string(), "2024-01-15T10:30:00Z".to_string()),
@@ -3301,6 +3429,7 @@ mod tests {
         // The full State (offsets + count) must survive a MessagePack
         // round-trip unchanged, since that is what gets persisted.
         let original = State {
+            tracking_column: "id".to_string(),
             tracking_offsets: HashMap::from([("table1".to_string(), "42".to_string())]),
             processed_rows: 1000,
             pending_operations: Vec::new(),
@@ -3331,6 +3460,7 @@ mod tests {
 
     fn candidate_state(offset: &str, operations: Vec<PendingOperation>) -> State {
         State {
+            tracking_column: "id".to_string(),
             tracking_offsets: HashMap::from([("users".to_string(), offset.to_string())]),
             processed_rows: 10,
             pending_operations: operations,
@@ -3463,6 +3593,7 @@ mod tests {
         operation.tracking_bound = Some(TrackingBound {
             column: "seq".to_string(),
             offset: "42".to_string(),
+            kind: OffsetKind::Numeric,
         });
         let state = candidate_state("42", vec![operation]);
         let connector_state =
@@ -3473,6 +3604,109 @@ mod tests {
         let pending = source.pending_batch.try_lock().unwrap().clone();
         let pending = pending.expect("restored operations should be pending");
         assert_eq!(pending.state.pending_operations, state.pending_operations);
+    }
+
+    #[test]
+    fn given_text_bound_when_building_cleanup_should_compare_as_text() {
+        let mut bound = TrackingBound {
+            column: "code".to_string(),
+            offset: "100".to_string(),
+            kind: OffsetKind::Lexical,
+        };
+        assert_eq!(bound.filter().unwrap(), "`code` <= '100'");
+
+        bound.kind = OffsetKind::Numeric;
+        assert_eq!(bound.filter().unwrap(), "`code` <= 100");
+    }
+
+    #[test]
+    fn given_tracking_column_changed_when_opening_should_fail() {
+        let mut source = source_with_saved_state(&candidate_state("100", Vec::new()));
+        source.config.tracking_column = Some("seq".to_string());
+
+        let error = source
+            .validate_saved_tracking_column()
+            .expect_err("an offset of one column must not filter another");
+
+        assert!(
+            matches!(error, Error::InitError(message) if message.contains("'id'") && message.contains("'seq'"))
+        );
+    }
+
+    #[test]
+    fn given_tracking_column_in_another_case_when_opening_should_accept() {
+        let mut source = source_with_saved_state(&candidate_state("100", Vec::new()));
+        source.config.tracking_column = Some("ID".to_string());
+
+        assert!(source.validate_saved_tracking_column().is_ok());
+    }
+
+    #[test]
+    fn given_fresh_source_when_opening_should_accept_its_tracking_column() {
+        let mut config = test_config();
+        config.tracking_column = Some("seq".to_string());
+
+        let mut source = MySqlSource::new(1, config, None);
+
+        assert!(source.validate_saved_tracking_column().is_ok());
+    }
+
+    fn source_with_pending_text_bound() -> MySqlSource {
+        let mut operation = delete_operation("users", vec![PkValue::Text("7".to_string())]);
+        operation.tracking_bound = Some(TrackingBound {
+            column: "code".to_string(),
+            offset: "100".to_string(),
+            kind: OffsetKind::Lexical,
+        });
+        source_with_saved_state(&candidate_state("100", vec![operation]))
+    }
+
+    fn tracking_columns(kind: OffsetKind) -> HashMap<String, TrackingColumn> {
+        HashMap::from([(
+            "users".to_string(),
+            TrackingColumn {
+                kind,
+                verifiable_collation: false,
+            },
+        )])
+    }
+
+    #[test]
+    fn given_tracking_type_changed_while_cleanup_pending_should_fail_open() {
+        let mut source = source_with_pending_text_bound();
+
+        let error = source
+            .validate_pending_bounds(&tracking_columns(OffsetKind::Numeric))
+            .expect_err("a text bound must not be applied to a numeric column");
+
+        assert!(
+            matches!(error, Error::InitError(message) if message.contains("'code'") && message.contains("'users'"))
+        );
+    }
+
+    #[test]
+    fn given_tracking_type_unchanged_or_table_missing_should_accept_pending_cleanup() {
+        let mut source = source_with_pending_text_bound();
+
+        for kind in [OffsetKind::Lexical, OffsetKind::Unknown] {
+            assert!(
+                source
+                    .validate_pending_bounds(&tracking_columns(kind))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn given_custom_query_casting_the_column_should_accept_pending_cleanup() {
+        let mut source = source_with_pending_text_bound();
+        source.config.custom_query = Some("SELECT * FROM $table".to_string());
+
+        assert!(
+            source
+                .validate_pending_bounds(&tracking_columns(OffsetKind::Numeric))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3602,6 +3836,29 @@ mod tests {
             source.state.get_mut().source_identity,
             Some(identity("server-a", "db"))
         );
+    }
+
+    #[test]
+    fn given_new_connection_to_same_source_when_verifying_should_accept() {
+        let expected = OnceLock::new();
+
+        assert!(ensure_same_source(&expected, &identity("server-a", "db")).is_ok());
+        assert!(ensure_same_source(&expected, &identity("server-a", "db")).is_ok());
+    }
+
+    #[test]
+    fn given_new_connection_to_another_source_when_verifying_should_reject() {
+        for other in [identity("server-b", "db"), identity("server-a", "other")] {
+            let expected = OnceLock::from(identity("server-a", "db"));
+
+            let error = ensure_same_source(&expected, &other)
+                .expect_err("a connection to another source must not join the pool")
+                .to_string();
+
+            assert!(error.contains("server_uuid server-a database 'db'"));
+            assert!(error.contains(&other.to_string()));
+            assert_eq!(expected.get(), Some(&identity("server-a", "db")));
+        }
     }
 
     #[test]
@@ -4187,6 +4444,20 @@ mod tests {
     }
 
     #[test]
+    fn given_zero_max_connections_should_fail_open() {
+        let mut config = test_config();
+        config.max_connections = Some(0);
+        let mut source = MySqlSource::new(1, config, None);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(source.open());
+        assert!(
+            matches!(result, Err(Error::InitError(ref message)) if message.contains("max_connections")),
+            "expected an InitError naming max_connections, got {result:?}"
+        );
+    }
+
+    #[test]
     fn given_zero_batch_size_should_fail_open() {
         // Zero would make every fetch count as a full batch, so poll would never
         // sleep again and would spin on empty `LIMIT 0` queries.
@@ -4260,7 +4531,7 @@ mod tests {
         for repeated in ["users", "shop.users"] {
             let tables = ["users", "orders", repeated].map(str::to_string);
 
-            let result = ensure_tables_unique(&tables, "shop");
+            let result = ensure_tables_unique(&tables, "shop", false);
 
             assert!(
                 matches!(result, Err(Error::InitError(ref message)) if message.contains(&format!("as 'users' and '{repeated}'"))),
@@ -4270,10 +4541,33 @@ mod tests {
     }
 
     #[test]
+    fn given_tables_differing_only_in_case_should_follow_the_server_setting() {
+        for repeated in ["Users", "SHOP.users"] {
+            let tables = ["users", repeated].map(str::to_string);
+
+            assert!(ensure_tables_unique(&tables, "shop", false).is_ok());
+            assert!(matches!(
+                ensure_tables_unique(&tables, "shop", true),
+                Err(Error::InitError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn given_null_cleanup_key_should_name_the_row_and_column() {
+        let FetchError::UnusableCleanupKey(reason) = unusable_cleanup_key("sku", "42") else {
+            panic!("expected an UnusableCleanupKey");
+        };
+
+        assert!(reason.contains("tracking value 42"));
+        assert!(reason.contains("'sku'"));
+    }
+
+    #[test]
     fn given_same_table_name_in_different_databases_should_pass() {
         let tables = ["users", "orders", "archive.users"].map(str::to_string);
 
-        assert!(ensure_tables_unique(&tables, "shop").is_ok());
+        assert!(ensure_tables_unique(&tables, "shop", false).is_ok());
     }
 
     #[test]
@@ -4337,6 +4631,27 @@ mod tests {
         assert_eq!(source.retry_delay, Duration::from_secs(1));
     }
 
+    #[tokio::test]
+    async fn given_maximum_retries_should_still_retry() {
+        let calls = AtomicU32::new(0);
+
+        let result = with_retry(
+            || async {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(sqlx::Error::PoolTimedOut)
+                } else {
+                    Ok(())
+                }
+            },
+            u32::MAX,
+            Duration::ZERO,
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn given_pool_errors_should_classify_transience() {
         // A pool timeout is worth retrying (likely transient contention); a
@@ -4388,12 +4703,10 @@ mod tests {
     #[test]
     fn given_nul_inside_a_key_or_tracking_value_should_not_collide() {
         let source = identity("server-a", "db");
-        let nul_in_key = message_key(Some("a\0b"), Some("c"), false);
-        let nul_in_tracking = message_key(Some("a"), Some("b\0c"), false);
 
         assert_ne!(
-            message_id(&source, "users", &nul_in_key),
-            message_id(&source, "users", &nul_in_tracking)
+            message_id(&source, "users", &["a\0b", "c"]),
+            message_id(&source, "users", &["a", "b\0c"])
         );
     }
 
@@ -4417,6 +4730,7 @@ mod tests {
             payload_col: "",
             snake_case_columns: false,
             include_metadata: true,
+            cleanup: false,
         };
         let row = build_processed_row(&config, b"{}".to_vec(), Some("1".to_owned()), None);
         let after = Utc::now().timestamp_micros().cast_unsigned();
@@ -4487,7 +4801,16 @@ mod tests {
     }
 
     #[test]
-    fn given_non_integer_numeric_offsets_should_compare_as_floats() {
+    fn given_decimals_beyond_f64_precision_should_report_decrease() {
+        assert!(offset_decreased(
+            "9007199254740993.00",
+            "9007199254740992.00",
+            OffsetKind::Numeric
+        ));
+    }
+
+    #[test]
+    fn given_non_integer_numeric_offsets_should_compare_by_value() {
         // A DECIMAL or FLOAT tracking column still orders numerically.
         assert_eq!(
             compare_offsets_numeric("1.5", "10.25"),

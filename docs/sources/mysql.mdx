@@ -109,13 +109,17 @@ A `custom_query` can use the placeholders `$table`, `$offset`, `$limit`, `$now` 
 
 The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once, and each message ID is a UUID v5 derived from the server's `@@server_uuid`, the default database, the table name, the row's key and its tracking value, so a replay carries the same IDs as the original. A new row that reuses a delivered key, for example through `REPLACE INTO`, has a new tracking value and so a new ID.
 
-`delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A cleanup that hits more rows than the batch's keys, for example after the unique index on `primary_key_column` was dropped, is rolled back and counts as failed. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart.
+`delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A cleanup that hits more rows than the batch's keys, for example after the unique index on `primary_key_column` was dropped, is rolled back and counts as failed. A row whose `primary_key_column` is `NULL` stops its table until the row is fixed. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart.
 
-The state records the server's `@@server_uuid` and the default database. The connector refuses to start when either changes:
+The state records the server's `@@server_uuid` and the default database. When either changes, the connector refuses to start, and a running one stops reading and cleaning up:
 
 - Saved cleanup would otherwise delete unread rows, and saved offsets would skip them.
 - A failover to a replica or a restore from backup changes `@@server_uuid` too.
 - To recover, remove the connector's state. It re-reads from `initial_offset` and sends delivered rows again, with new message IDs.
+
+The connector also refuses to start when `tracking_column` changes. Restore it, or remove the state.
+
+Do not set `exactly_once = true` on this source. A retry reads the table again and can return different rows, so Iggy can drop rows it never stored and the cleanup then deletes or marks them. Use the message ID for deduplication instead.
 
 The file state backend stores `source_mysql.state` under the runtime's state path. A row that cannot be decoded fails that table's poll without advancing its offset, so the table stalls instead of losing the row. The error names the table, the column and the key, so the row can be fixed.
 

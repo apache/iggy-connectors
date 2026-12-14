@@ -27,8 +27,9 @@ use crate::fixtures::{
     MySqlSourceJsonTrackingFixture, MySqlSourceLateBinaryTrackingFixture,
     MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
-    MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullTrackingFixture, MySqlSourceOps,
-    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
+    MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullKeyDeleteFixture,
+    MySqlSourceNullTrackingFixture, MySqlSourceOps, MySqlSourceRawFixture,
+    MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
     MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
     MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
     MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
@@ -678,8 +679,10 @@ async fn count_published_messages(harness: &TestHarness, consumer: &str) -> usiz
     let consumer = Consumer::new(consumer.try_into().unwrap());
     let client = harness.root_client().await.unwrap();
     let mut received = 0usize;
+    let mut observed = false;
+    let mut last_error = None;
     for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
+        match client
             .poll_messages(
                 &stream_id,
                 &topic_id,
@@ -694,10 +697,18 @@ async fn count_published_messages(harness: &TestHarness, consumer: &str) -> usiz
             )
             .await
         {
-            received += polled.messages.len();
+            Ok(polled) => {
+                observed = true;
+                received += polled.messages.len();
+            }
+            Err(error) => last_error = Some(error),
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
+    assert!(
+        observed,
+        "Every Iggy poll failed, last error: {last_error:?}"
+    );
     received
 }
 
@@ -1061,7 +1072,6 @@ async fn descending_custom_query_publishes_nothing_and_leaves_rows_in_place(
     // and skip every row above it, so the connector must abandon the cycle: nothing
     // is published, and the rows stay in MySQL to be picked up once the query is
     // corrected.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -1071,31 +1081,7 @@ async fn descending_custom_query_publishes_nothing_and_leaves_rows_in_place(
         .collect();
     fixture.insert_rows(&pool, &names).await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "descending_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "descending_consumer").await;
 
     assert_eq!(
         received, 0,
@@ -1182,38 +1168,13 @@ async fn descending_computed_tracking_column_publishes_nothing_and_leaves_rows_i
     // decreases under both.
     const IDS: [i32; 2] = [99, 100];
 
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
     // One transaction, so no poll can read a lone row, which is trivially in order.
     fixture.insert_rows(&pool, &IDS).await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "computed_tracking_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "computed_tracking_consumer").await;
 
     assert_eq!(
         received, 0,
@@ -1869,38 +1830,13 @@ async fn json_tracking_column_fails_startup_even_with_a_custom_query(
     // does not excuse it: the connector must refuse to start rather than poll a table
     // whose offset can never advance. The fixture creates the table before the runtime
     // starts, since a table that does not exist yet defers validation instead.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture.insert_row(&pool, &format!("row_{i}")).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "json_tracking_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "json_tracking_consumer").await;
 
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
@@ -2023,38 +1959,13 @@ async fn tinyint_tracking_value_under_a_custom_query_publishes_nothing(
     // published: a cursor of "true" would advance nothing and re-read the same rows
     // forever. The type belongs to the query rather than to a row, so no row can fix
     // it and the table is disabled.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
 
     for i in 0..TEST_MESSAGE_COUNT {
         fixture.insert_row(&pool, &format!("row_{i}")).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "tinyint_tracking_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "tinyint_tracking_consumer").await;
 
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
@@ -2097,7 +2008,6 @@ async fn non_unique_primary_key_column_publishes_and_deletes_nothing(
 ) {
     // Deleting by a key every row shares would remove rows that were never read, so
     // the table has to be disabled before anything is published or deleted.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -2105,31 +2015,7 @@ async fn non_unique_primary_key_column_publishes_and_deletes_nothing(
         fixture.insert_row(&pool, &format!("row_{i}")).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "non_unique_key_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "non_unique_key_consumer").await;
 
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
@@ -2142,6 +2028,47 @@ async fn non_unique_primary_key_column_publishes_and_deletes_nothing(
         remaining,
         i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
         "Expected every row to survive, {remaining} of {TEST_MESSAGE_COUNT} remain"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn null_cleanup_key_publishes_nothing_until_the_row_is_repaired(
+    harness: &TestHarness,
+    fixture: MySqlSourceNullKeyDeleteFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_valid_and_null_key(&pool).await;
+
+    let received = count_published_messages(harness, "null_key_consumer").await;
+    let remaining = fixture.count_rows(&pool).await;
+
+    assert_eq!(received, 0, "Expected no messages, got {received}");
+    assert_eq!(
+        remaining, 2,
+        "Expected both rows to stay, found {remaining}"
+    );
+    assert!(
+        wait_for_log(harness, "no usable value for primary_key_column 'sku'").await,
+        "Expected the error to name the key column"
+    );
+
+    fixture.repair_null_key(&pool).await;
+
+    let repaired = count_published_messages(harness, "null_key_consumer").await;
+    let undeleted = fixture.count_rows(&pool).await;
+    pool.close().await;
+
+    assert_eq!(
+        repaired, 2,
+        "Expected both rows once repaired, got {repaired}"
+    );
+    assert_eq!(
+        undeleted, 0,
+        "Expected both rows to be deleted, found {undeleted}"
     );
 }
 

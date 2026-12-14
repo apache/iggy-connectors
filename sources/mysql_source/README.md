@@ -363,15 +363,18 @@ For a text column, a decrease is reported only when the connector can be sure of
   (`utf8mb4_0900_ai_ci` sorts `_` before the digits), so `ORD-0002` then `ORD-0001` is reported,
   while `a_b` then `a1` is not.
 
-Example:
+Example, with `processed_column = "is_processed"`:
 
 ```sql
 SELECT * FROM $table
-WHERE id > $offset
+WHERE is_processed = FALSE
   AND (scheduled_at IS NULL OR scheduled_at <= '$now')
 ORDER BY id
 LIMIT $limit
 ```
+
+Do not combine `$offset` with a filter that a row can pass later, such as a schedule time. The
+offset moves past the row and it is never read.
 
 A `TIMESTAMP` cursor and primary-key binding are written as `YYYY-MM-DD HH:MM:SS.ffffff`, without the
 `UTC` suffix the payload carries. MySQL reads that suffix with a warning in a `SELECT`, but under the
@@ -413,7 +416,8 @@ were never read. The connector checks for a single-column `PRIMARY KEY` or
 `UNIQUE` index on it. A table that exists when the connector starts fails
 `open()` without one. A table created later is checked the first time rows are
 read from it, and is disabled until restart if the check fails, with nothing
-published or deleted. A composite index does not count. `primary_key_column`
+published or deleted. A composite index does not count. A row whose key is `NULL`
+stops its table until the row is fixed. `primary_key_column`
 defaults to `tracking_column`, so set it explicitly when the tracking column is
 not unique.
 
@@ -464,10 +468,12 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   meantime.
 - **The connector crashes after the send but before the state is saved.** The
   batch is read and sent again on restart.
+- **`tracking_column` changes.** The connector refuses to start. Restore it, or
+  remove the state to re-read from `initial_offset`.
 - **The server or database changes.** The state records `@@server_uuid` and the
-  default database, and the connector refuses to start on a mismatch. Failover
-  and backup restores count as a change. Remove the state to re-read from
-  `initial_offset`.
+  default database. On a mismatch the connector refuses to start, and a running
+  one stops reading and cleaning up. Failover and backup restores count as a
+  change. Remove the state to re-read from `initial_offset`.
 
 Delivery is therefore at-least-once for selected rows with every option,
 including plain offset tracking. A row that commits below the cursor is never
@@ -476,6 +482,10 @@ selected (see
 Replays carry the same message ids (see
 [Message IDs and Idempotent Replay](#message-ids-and-idempotent-replay)), so
 downstream can drop them.
+
+Do not set `exactly_once = true` on this source. A retry reads the table again and can
+return different rows, so Iggy can drop rows it never stored and the cleanup then
+deletes or marks them. Use the message id for deduplication instead.
 
 Only one mutation runs per row: with `delete_after_read = true` the row is
 deleted, otherwise (`processed_column` set) it is marked processed.

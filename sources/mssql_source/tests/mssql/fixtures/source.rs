@@ -322,8 +322,10 @@ impl MssqlSourceFixture {
         let rows = execute(&mut client, &sql).await.expect("read change LSN");
         rows.first()
             .and_then(|row| row.get::<&str, _>(0))
-            .map(str::to_string)
-            .unwrap_or_else(|| panic!("no change row {position} in {capture_instance}"))
+            .map_or_else(
+                || panic!("no change row {position} in {capture_instance}"),
+                str::to_string,
+            )
     }
 
     /// Deletes every change row of the instance below `low_water_mark`, as the cleanup job would.
@@ -382,7 +384,8 @@ impl MssqlSourceFixture {
             seen = rows
                 .first()
                 .and_then(|row| row.get::<i32, _>(0))
-                .unwrap_or_default() as usize;
+                .and_then(|rows| usize::try_from(rows).ok())
+                .unwrap_or_default();
             if seen >= count {
                 return;
             }
@@ -744,9 +747,9 @@ async fn drop_stale_databases(master: &mut SqlClient) -> Result<(), TestBinaryEr
         .collect();
     for name in names {
         // A failed drop only leaves a stale database behind, so it does not fail the test.
-        let _ = drop_database(master, &name).await;
+        let _dropped = drop_database(master, &name).await;
     }
-    let rows = execute(
+    let login_rows = execute(
         master,
         &format!(
             "SELECT name FROM sys.server_principals WHERE type = 'S' AND name LIKE N'{DATABASE_PREFIX}%' \
@@ -755,12 +758,12 @@ async fn drop_stale_databases(master: &mut SqlClient) -> Result<(), TestBinaryEr
     )
     .await
     .map_err(|error| setup_error(format!("Failed to list stale logins: {error}")))?;
-    let logins: Vec<String> = rows
+    let logins: Vec<String> = login_rows
         .iter()
         .filter_map(|row| row.get::<&str, _>(0).map(str::to_string))
         .collect();
     for login in logins {
-        let _ = drop_login(master, &login).await;
+        let _dropped = drop_login(master, &login).await;
     }
     Ok(())
 }

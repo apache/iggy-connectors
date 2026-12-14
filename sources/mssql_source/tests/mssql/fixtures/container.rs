@@ -64,8 +64,8 @@ pub(super) const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_MSSQL_PATH";
 pub(super) type SqlClient = Client<Compat<TcpStream>>;
 
 pub(super) struct MssqlContainer {
-    // Held so testcontainers' Drop runs on test exit. ReuseDirective::Always leaves the container running.
-    #[allow(dead_code)]
+    // ReuseDirective::Always leaves the container running.
+    #[expect(dead_code, reason = "Held so testcontainers' Drop runs on test exit")]
     container: ContainerAsync<GenericImage>,
     pub(super) port: u16,
 }
@@ -138,7 +138,8 @@ async fn login(port: u16, database: &str) -> Result<SqlClient, TestBinaryError> 
         .map_err(|error| setup_error(format!("Failed to reach SQL Server: {error}")))?;
     tcp.set_nodelay(true)
         .map_err(|error| setup_error(format!("Failed to set TCP_NODELAY: {error}")))?;
-    Client::connect(config, tcp.compat_write())
+    // The tiberius handshake future is about 17 KB, and every caller's future would embed it.
+    Box::pin(Client::connect(config, tcp.compat_write()))
         .await
         .map_err(|error| setup_error(format!("Failed to log in to SQL Server: {error}")))
 }

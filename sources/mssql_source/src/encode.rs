@@ -31,10 +31,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use tiberius::{ColumnData, FromSql};
 
-pub(crate) const OPERATION_DELETE: u8 = 1;
-pub(crate) const OPERATION_INSERT: u8 = 2;
-pub(crate) const OPERATION_UPDATE_BEFORE: u8 = 3;
-pub(crate) const OPERATION_UPDATE_AFTER: u8 = 4;
+pub const OPERATION_DELETE: u8 = 1;
+pub const OPERATION_INSERT: u8 = 2;
+pub const OPERATION_UPDATE_BEFORE: u8 = 3;
+pub const OPERATION_UPDATE_AFTER: u8 = 4;
 /// `YYYY-MM-DDTHH:MM:SS.fffffff+HH:MM`, the longest datetime text.
 const DATETIME_TEXT_CAPACITY: usize = 33;
 /// `HH:MM:SS.fffffff`.
@@ -42,8 +42,8 @@ const TIME_TEXT_CAPACITY: usize = 16;
 /// A sign, 39 digits and the decimal point.
 const NUMERIC_TEXT_CAPACITY: usize = 41;
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ChangeRow {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
     pub(crate) position: Position,
     pub(crate) operation: u8,
     pub(crate) update_mask: Vec<u8>,
@@ -53,14 +53,14 @@ pub(crate) struct ChangeRow {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct SourceInfo<'a> {
+pub struct SourceInfo<'a> {
     database: &'a str,
     schema: &'a str,
     table: &'a str,
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ChangeEvent<'a> {
+pub struct ChangeEvent<'a> {
     source: SourceInfo<'a>,
     op: &'static str,
     // As hex text. The derived Serialize of `Lsn` writes bytes, for the saved state.
@@ -77,7 +77,7 @@ pub(crate) struct ChangeEvent<'a> {
 
 /// One event ready to send, with its deterministic message id.
 #[derive(Debug)]
-pub(crate) struct EncodedEvent<'a> {
+pub struct EncodedEvent<'a> {
     pub(crate) id: u128,
     pub(crate) table: &'a TableName,
     pub(crate) position: Position,
@@ -86,7 +86,7 @@ pub(crate) struct EncodedEvent<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Cut {
+pub struct Cut {
     /// The rows of each instance inside the batch, for every instance that has any.
     pub(crate) instances: BTreeMap<usize, InstanceRows>,
     /// Last position inside the batch. Every row query is bounded by it.
@@ -96,7 +96,7 @@ pub(crate) struct Cut {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InstanceRows {
+pub struct InstanceRows {
     pub(crate) count: usize,
     /// The row query starts at the range that holds it.
     pub(crate) first: Position,
@@ -104,7 +104,7 @@ pub(crate) struct InstanceRows {
 
 /// Sorts keys by position, takes `limit`, then extends to the end of the last position group.
 /// Whole groups are kept, so the order inside a group cannot change the cut.
-pub(crate) fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
+pub fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
     keys.sort_unstable_by_key(|key| key.position);
     let mut end = limit.min(keys.len());
     if end > 0 {
@@ -135,7 +135,7 @@ fn serialize_display<S: Serializer>(value: &Lsn, serializer: S) -> Result<S::Ok,
 }
 
 /// Merges rows in commit order and pairs update rows. Deletes and inserts pass through.
-pub(crate) fn to_events<'a>(
+pub fn to_events<'a>(
     mut rows: Vec<ChangeRow>,
     instances: &'a [CaptureInstance],
     database: &'a str,
@@ -177,7 +177,7 @@ pub(crate) fn to_events<'a>(
 }
 
 /// Ordinal 1 is the lowest bit of the last byte.
-pub(crate) fn is_column_changed(mask: &[u8], ordinal: u16) -> bool {
+pub fn is_column_changed(mask: &[u8], ordinal: u16) -> bool {
     let Some(bit) = ordinal.checked_sub(1) else {
         return false;
     };
@@ -189,7 +189,7 @@ pub(crate) fn is_column_changed(mask: &[u8], ordinal: u16) -> bool {
 }
 
 /// Takes the value by move, so a decoded string becomes the JSON string without a copy.
-pub(crate) fn column_value(data: ColumnData<'static>) -> Result<Value, ConversionError> {
+pub fn column_value(data: ColumnData<'static>) -> Result<Value, ConversionError> {
     let value = match data {
         ColumnData::U8(value) => value.map(Value::from),
         ColumnData::I16(value) => value.map(Value::from),
@@ -218,14 +218,14 @@ pub(crate) fn column_value(data: ColumnData<'static>) -> Result<Value, Conversio
             .map(|value| Value::String(value.format("%Y-%m-%d").to_string())),
         data @ ColumnData::Time(_) => from_sql::<NaiveTime>(&data, "time")?.map(|value| {
             let mut text = String::with_capacity(TIME_TEXT_CAPACITY);
-            let _ = write!(text, "{}", value.format("%H:%M:%S"));
+            let _written = write!(text, "{}", value.format("%H:%M:%S"));
             push_fraction(&mut text, value.nanosecond());
             Value::String(text)
         }),
         data @ ColumnData::DateTimeOffset(_) => {
             from_sql::<DateTime<FixedOffset>>(&data, "datetimeoffset")?.map(|value| {
                 let mut text = format_datetime(value.naive_local());
-                let _ = write!(text, "{}", value.format("%:z"));
+                let _written = write!(text, "{}", value.format("%:z"));
                 Value::String(text)
             })
         }
@@ -234,23 +234,19 @@ pub(crate) fn column_value(data: ColumnData<'static>) -> Result<Value, Conversio
 }
 
 /// The first 16 bytes of a BLAKE3 hash, never 0, because 0 tells the server to assign an id.
-pub(crate) fn message_id(
-    database: &str,
-    table: &TableName,
-    position: Position,
-    operation: u8,
-) -> u128 {
+pub fn message_id(database: &str, table: &TableName, position: Position, operation: u8) -> u128 {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(database.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(table.schema.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(table.table.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(position.start_lsn.as_bytes());
-    hasher.update(&position.command_id.to_be_bytes());
-    hasher.update(position.seqval.as_bytes());
-    hasher.update(&[operation]);
+    let _: &mut blake3::Hasher = hasher
+        .update(database.as_bytes())
+        .update(&[0])
+        .update(table.schema.as_bytes())
+        .update(&[0])
+        .update(table.table.as_bytes())
+        .update(&[0])
+        .update(position.start_lsn.as_bytes())
+        .update(&position.command_id.to_be_bytes())
+        .update(position.seqval.as_bytes())
+        .update(&[operation]);
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     u128::from_be_bytes(bytes).max(1)
@@ -297,7 +293,7 @@ fn build_event<'a>(
                 unavailable_columns.push(column.name.as_str());
                 continue;
             }
-            image.insert(column.name.as_str(), value);
+            let _: Option<Value> = image.insert(column.name.as_str(), value);
         }
         image
     });
@@ -365,7 +361,7 @@ fn real(value: f32) -> Result<Value, ConversionError> {
 fn format_datetime(value: NaiveDateTime) -> String {
     let mut text = String::with_capacity(DATETIME_TEXT_CAPACITY);
     // Writing to a String cannot fail.
-    let _ = write!(text, "{}", value.format("%Y-%m-%dT%H:%M:%S"));
+    let _written = write!(text, "{}", value.format("%Y-%m-%dT%H:%M:%S"));
     push_fraction(&mut text, value.nanosecond());
     text
 }
@@ -381,7 +377,7 @@ fn push_fraction(text: &mut String, nanos: u32) {
         ticks /= 10;
         digits -= 1;
     }
-    let _ = write!(text, ".{ticks:0digits$}");
+    let _written = write!(text, ".{ticks:0digits$}");
 }
 
 fn float(value: f64) -> Result<Value, ConversionError> {
@@ -401,17 +397,18 @@ fn from_sql<'a, T: FromSql<'a>>(
 fn format_numeric(value: i128, scale: u8) -> String {
     let magnitude = value.unsigned_abs();
     // Past 10^38 the divisor overflows, and every u128 is below it, so all digits are fraction.
-    let (integer, fraction) = match 10u128.checked_pow(u32::from(scale)) {
-        Some(divisor) => (magnitude / divisor, magnitude % divisor),
-        None => (0, magnitude),
-    };
+    let (integer, fraction) = 10u128
+        .checked_pow(u32::from(scale))
+        .map_or((0, magnitude), |divisor| {
+            (magnitude / divisor, magnitude % divisor)
+        });
     let mut text = String::with_capacity(NUMERIC_TEXT_CAPACITY);
     if value < 0 {
         text.push('-');
     }
-    let _ = write!(text, "{integer}");
+    let _written = write!(text, "{integer}");
     if scale > 0 {
-        let _ = write!(text, ".{fraction:0width$}", width = usize::from(scale));
+        let _fraction_written = write!(text, ".{fraction:0width$}", width = usize::from(scale));
     }
     text
 }

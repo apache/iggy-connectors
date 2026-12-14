@@ -20,13 +20,13 @@ use std::str::FromStr;
 
 /// An unquoted `schema.table` name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TableName {
+pub struct TableName {
     pub(crate) schema: String,
     pub(crate) table: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TableNameError {
+pub enum TableNameError {
     NotSchemaTable,
     EmptyPart,
     Bracketed,
@@ -90,7 +90,7 @@ impl fmt::Display for TableName {
     }
 }
 
-pub(crate) fn quote_identifier(name: &str) -> String {
+pub fn quote_identifier(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 

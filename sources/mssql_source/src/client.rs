@@ -45,7 +45,7 @@ const COMMIT_TIME_BY_ZONE: &str = "times.tran_end_time AT TIME ZONE CURRENT_TIME
 const COMMIT_TIME_BY_CURRENT_OFFSET: &str =
     "TODATETIMEOFFSET(times.tran_end_time, DATEPART(TZOFFSET, SYSDATETIMEOFFSET()))";
 
-pub(crate) struct CdcClient {
+pub struct CdcClient {
     client: Client<Compat<TcpStream>>,
     query_timeout: Duration,
     commit_time: &'static str,
@@ -53,7 +53,7 @@ pub(crate) struct CdcClient {
 
 /// A capture instance as listed by `cdc.change_tables`, before its column types are checked.
 #[derive(Debug)]
-pub(crate) struct DiscoveredInstance {
+pub struct DiscoveredInstance {
     pub(crate) name: String,
     /// The captured table. It survives a rename.
     pub(crate) source_object_id: i32,
@@ -62,7 +62,7 @@ pub(crate) struct DiscoveredInstance {
 
 /// A capture instance the connector reads from.
 #[derive(Debug)]
-pub(crate) struct CaptureInstance {
+pub struct CaptureInstance {
     pub(crate) name: String,
     /// Canonical names from SQL Server, not the configured string.
     pub(crate) table: TableName,
@@ -74,7 +74,7 @@ pub(crate) struct CaptureInstance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedColumn {
+pub struct CapturedColumn {
     pub(crate) name: String,
     pub(crate) ordinal: u16,
     pub(crate) sql_type: String,
@@ -85,7 +85,7 @@ pub(crate) struct CapturedColumn {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ChangeKey {
+pub struct ChangeKey {
     pub(crate) position: Position,
     pub(crate) instance: usize,
 }
@@ -175,7 +175,8 @@ impl CdcClient {
                 .map_err(|error| MssqlError::Connect(error.to_string()))?;
             tcp.set_nodelay(true)
                 .map_err(|error| MssqlError::Connect(error.to_string()))?;
-            Client::connect(config.clone(), tcp.compat_write())
+            // The tiberius handshake future is about 17 KB, and every caller's future would embed it.
+            Box::pin(Client::connect(config.clone(), tcp.compat_write()))
                 .await
                 .map_err(MssqlError::from)
         };
@@ -466,7 +467,7 @@ impl CdcClient {
         // NOLOCK as in fn_cdc_get_all_changes. Every bound is at or below the committed max LSN, so rows up to it are complete.
         let mut batch = String::from("DECLARE @left bigint = @P5;");
         for range in ranges {
-            let _ = write!(
+            let _written = write!(
                 batch,
                 " IF @left > 0 BEGIN {}; SET @left -= @@ROWCOUNT; END;",
                 sql(range.predicate())
@@ -621,7 +622,7 @@ impl AfterRange {
         }
     }
 
-    fn predicate(self) -> &'static str {
+    const fn predicate(self) -> &'static str {
         match self {
             Self::NullCommand => {
                 "changes.__$start_lsn = @P1 AND changes.__$command_id IS NULL AND changes.__$seqval > @P4"
@@ -653,15 +654,14 @@ fn read_position(
 ) -> Result<Position, MssqlError> {
     let start_lsn = read_lsn(row, 0)?;
     let seqval = read_lsn(row, 1)?;
-    match row.try_get::<i32, _>(command_id_column)? {
-        Some(command_id) => Ok(Position::new(start_lsn, command_id, seqval)),
-        None => Err(MssqlError::Conversion {
+    row.try_get::<i32, _>(command_id_column)?
+        .map(|command_id| Position::new(start_lsn, command_id, seqval))
+        .ok_or_else(|| MssqlError::Conversion {
             table: instance.table.to_string(),
             column: "__$command_id".to_string(),
             position: Position::new(start_lsn, 0, seqval),
             reason: ConversionError::MissingCommandId,
-        }),
-    }
+        })
 }
 
 fn read_lsn(row: &Row, index: usize) -> Result<Lsn, MssqlError> {
@@ -690,9 +690,7 @@ fn read_change_row(
     let operation = read_operation(&row)?;
     // Only an update's before image reads the mask.
     let update_mask = if operation == OPERATION_UPDATE_BEFORE {
-        row.try_get::<&[u8], _>(3)?
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default()
+        row.try_get::<&[u8], _>(3)?.map_or_default(<[u8]>::to_vec)
     } else {
         Vec::new()
     };

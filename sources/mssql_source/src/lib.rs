@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Streams row changes from SQL Server change data capture tables into Iggy.
+
 mod client;
 mod encode;
 mod error;
@@ -23,7 +25,7 @@ mod table;
 
 use async_trait::async_trait;
 use client::{CaptureInstance, CdcClient, ChangeKey};
-use encode::{EncodedEvent, cut, to_events};
+use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
 use iggy_common::MAX_PAYLOAD_SIZE;
@@ -54,6 +56,7 @@ const DEFAULT_QUERY_TIMEOUT: &str = "30s";
 const DEFAULT_BATCH_SIZE: usize = 1000;
 const STUCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Runtime configuration for the SQL Server CDC source.
 #[derive(Debug, Deserialize)]
 pub struct MssqlSourceConfig {
     /// ADO.NET connection string, including `Database=`. Never logged.
@@ -73,6 +76,7 @@ pub struct MssqlSourceConfig {
     pub verbose_logging: Option<bool>,
 }
 
+/// Where reading starts when there is no saved checkpoint.
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StartPosition {
@@ -84,6 +88,7 @@ pub enum StartPosition {
     Latest,
 }
 
+/// Polls SQL Server CDC change tables and advances the checkpoint after acknowledgement.
 pub struct MssqlSource {
     id: u32,
     config: MssqlSourceConfig,
@@ -98,7 +103,7 @@ pub struct MssqlSource {
     open_changes_pending: AtomicBool,
     candidate: Mutex<Option<Candidate>>,
     rows_emitted: AtomicU64,
-    /// The last ACKed batch left changes behind, so the next poll starts without waiting.
+    /// The last `ACKed` batch left changes behind, so the next poll starts without waiting.
     skip_next_sleep: AtomicBool,
     stuck: Mutex<Stuck>,
 }
@@ -167,6 +172,24 @@ enum Candidate {
     Stop(MssqlError),
 }
 
+/// Keys read so far. `query_error` is the query that found its change table gone.
+#[derive(Debug, Default)]
+struct KeyScan {
+    keys: Vec<ChangeKey>,
+    /// One instance filled a batch, so the source is not caught up.
+    any_full: bool,
+    query_error: Option<MssqlError>,
+}
+
+/// Rows read so far. `query_error` is the query that found its change table gone.
+#[derive(Debug, Default)]
+struct RowScan {
+    rows: Vec<ChangeRow>,
+    /// An instance returned fewer rows than its keys promised.
+    missing_rows: Option<MssqlError>,
+    query_error: Option<MssqlError>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Use(usize),
@@ -175,14 +198,10 @@ enum Choice {
 }
 
 impl MssqlSource {
+    /// Construct a source and restore any saved checkpoint.
     pub fn new(id: u32, config: MssqlSourceConfig, state: Option<ConnectorState>) -> Self {
-        let (state, state_unreadable) = match state {
-            None => (State::default(), false),
-            Some(saved) => match saved.deserialize::<State>(CONNECTOR_NAME, id) {
-                Some(state) => (state, false),
-                None => (State::default(), true),
-            },
-        };
+        let restored = state.map(|saved| saved.deserialize::<State>(CONNECTOR_NAME, id));
+        let state_unreadable = matches!(restored, Some(None));
         Self {
             id,
             config,
@@ -190,7 +209,7 @@ impl MssqlSource {
             state_unreadable,
             client: Mutex::new(None),
             instances: Vec::new(),
-            state: Mutex::new(state),
+            state: Mutex::new(restored.flatten().unwrap_or_default()),
             open_changes_pending: AtomicBool::new(false),
             candidate: Mutex::new(None),
             rows_emitted: AtomicU64::new(0),
@@ -215,23 +234,9 @@ impl MssqlSource {
         let database = identity.name.clone();
         state.database = Some(identity);
 
-        let mut resolved_tables = Vec::with_capacity(validated.tables.len());
-        let mut canonical: BTreeMap<TableName, Vec<String>> = BTreeMap::new();
-        for table in &validated.tables {
-            let resolved = client.resolve_table(table).await?;
-            canonical
-                .entry(resolved.clone())
-                .or_default()
-                .push(table.to_string());
-            resolved_tables.push(resolved);
-        }
-        if let Some((table, configured)) = canonical.iter().find(|(_, names)| names.len() > 1) {
-            return Err(MssqlError::DuplicateTable {
-                table: table.to_string(),
-                configured: configured.clone(),
-            });
-        }
-        let configured: HashSet<String> = canonical.keys().map(TableName::to_string).collect();
+        let resolved_tables = resolve_tables(&mut client, &validated.tables).await?;
+        let configured: HashSet<String> =
+            resolved_tables.iter().map(TableName::to_string).collect();
         // A table that is no longer configured may have been renamed. Its state moves to the new
         // name below, when that table reads the same capture instance.
         let (kept, mut unconfigured): (BTreeMap<_, _>, BTreeMap<_, _>) =
@@ -246,108 +251,10 @@ impl MssqlSource {
 
         let mut instances = Vec::with_capacity(resolved_tables.len());
         for resolved in resolved_tables {
-            let key = resolved.to_string();
-            let mut discovered = client.capture_instances(&resolved).await?;
-            if discovered.is_empty() {
-                return Err(MssqlError::TableNotCaptured { table: key });
-            }
-            let source_object_id = discovered[0].source_object_id;
-            let names: Vec<&str> = discovered
-                .iter()
-                .map(|instance| instance.name.as_str())
-                .collect();
-            let minimums: Vec<(String, Lsn)> = client
-                .min_lsns(&names)
-                .await?
-                .into_iter()
-                .zip(&names)
-                .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
-                .collect();
-            if let Some(entry) = state.tables.get(&key)
-                && let Some(saved_id) = entry.source_object_id
-                && saved_id != source_object_id
-            {
-                warn!(
-                    "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, so it was re-created or swapped names and starts as a new table",
-                    self.id
-                );
-                state.tables.remove(&key);
-            }
-            if !state.tables.contains_key(&key)
-                && let Some((old_key, entry)) =
-                    take_renamed(&mut unconfigured, source_object_id, &names)
-            {
-                info!(
-                    "{CONNECTOR_NAME} connector with ID {}: {key} is {old_key} renamed (object_id {source_object_id}), so it keeps its state",
-                    self.id
-                );
-                state.tables.insert(key.clone(), entry);
-            }
-            let recorded = state.tables.get(&key);
-            let first_read = recorded.is_none();
-            let needed = match recorded {
-                Some(entry) => Some(next_needed(state.checkpoint, entry.floor)),
-                None => state.checkpoint,
-            };
-            let choice = choose_instance(
-                &minimums,
-                needed.map(|position| position.start_lsn),
-                recorded.map(|entry| entry.capture_instance.as_str()),
-            );
-            let index = match choice {
-                Choice::Use(index) => index,
-                Choice::Gap { min_lsn } => {
-                    return Err(MssqlError::LsnGap {
-                        table: key,
-                        next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
-                        min_lsn,
-                    });
-                }
-                Choice::NoUsable => {
-                    return Err(MssqlError::NoUsableInstance {
-                        table: key,
-                        instances: minimums,
-                        next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
-                    });
-                }
-            };
-            let (name, min_lsn) = minimums[index].clone();
-            if let Some(needed) = needed
-                && first_read
-                && !needed.start_lsn.is_zero()
-                && min_lsn > needed.start_lsn
-            {
-                warn!(
-                    "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it starts at {name} with minimum {min_lsn}",
-                    self.id, needed.start_lsn
-                );
-            }
-            match state.tables.get_mut(&key) {
-                // The floor stays. A switch needs the new minimum at or below the next needed LSN.
-                Some(entry) => {
-                    if entry.capture_instance != name {
-                        info!(
-                            "{CONNECTOR_NAME} connector with ID {} switches {key} from capture instance {} to {name}",
-                            self.id, entry.capture_instance
-                        );
-                        entry.capture_instance = name.clone();
-                    }
-                    entry.source_object_id = Some(source_object_id);
-                }
-                None => {
-                    state.tables.insert(
-                        key.clone(),
-                        TableState {
-                            capture_instance: name.clone(),
-                            floor: min_lsn,
-                            source_object_id: Some(source_object_id),
-                        },
-                    );
-                }
-            }
-            // `index` comes from `minimums`, built one entry per discovered instance.
-            let chosen = discovered.swap_remove(index);
-            instances.push(CaptureInstance::new(chosen, resolved)?);
+            let instance = self
+                .select_instance(&mut client, &mut state, &mut unconfigured, resolved)
+                .await?;
+            instances.push(instance);
         }
 
         if state != original {
@@ -368,6 +275,141 @@ impl MssqlSource {
         *self.state.lock().await = state;
         *self.client.lock().await = Some(client);
         Ok(())
+    }
+
+    /// Picks the capture instance one table reads from and records it in `state`.
+    async fn select_instance(
+        &self,
+        client: &mut CdcClient,
+        state: &mut State,
+        unconfigured: &mut BTreeMap<String, TableState>,
+        resolved: TableName,
+    ) -> Result<CaptureInstance, MssqlError> {
+        let key = resolved.to_string();
+        let mut discovered = client.capture_instances(&resolved).await?;
+        if discovered.is_empty() {
+            return Err(MssqlError::TableNotCaptured { table: key });
+        }
+        let source_object_id = discovered[0].source_object_id;
+        let names: Vec<&str> = discovered
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
+        let minimums: Vec<(String, Lsn)> = client
+            .min_lsns(&names)
+            .await?
+            .into_iter()
+            .zip(&names)
+            .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
+            .collect();
+        self.reconcile_table_state(state, unconfigured, &key, source_object_id, &names);
+        let recorded = state.tables.get(&key);
+        let first_read = recorded.is_none();
+        let needed = match recorded {
+            Some(entry) => Some(next_needed(state.checkpoint, entry.floor)),
+            None => state.checkpoint,
+        };
+        let choice = choose_instance(
+            &minimums,
+            needed.map(|position| position.start_lsn),
+            recorded.map(|entry| entry.capture_instance.as_str()),
+        );
+        let index = match choice {
+            Choice::Use(index) => index,
+            Choice::Gap { min_lsn } => {
+                return Err(MssqlError::LsnGap {
+                    table: key,
+                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+                    min_lsn,
+                });
+            }
+            Choice::NoUsable => {
+                return Err(MssqlError::NoUsableInstance {
+                    table: key,
+                    instances: minimums,
+                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+                });
+            }
+        };
+        let (name, min_lsn) = minimums[index].clone();
+        if let Some(needed) = needed
+            && first_read
+            && !needed.start_lsn.is_zero()
+            && min_lsn > needed.start_lsn
+        {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it starts at {name} with minimum {min_lsn}",
+                self.id, needed.start_lsn
+            );
+        }
+        self.record_instance(state, &key, name, min_lsn, source_object_id);
+        // `index` comes from `minimums`, built one entry per discovered instance.
+        let chosen = discovered.swap_remove(index);
+        CaptureInstance::new(chosen, resolved)
+    }
+
+    /// Drops the state of a re-created table and moves the state of a renamed one to its new name.
+    fn reconcile_table_state(
+        &self,
+        state: &mut State,
+        unconfigured: &mut BTreeMap<String, TableState>,
+        key: &str,
+        source_object_id: i32,
+        names: &[&str],
+    ) {
+        if let Some(entry) = state.tables.get(key)
+            && let Some(saved_id) = entry.source_object_id
+            && saved_id != source_object_id
+        {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, so it was re-created or swapped names and starts as a new table",
+                self.id
+            );
+            let _: Option<TableState> = state.tables.remove(key);
+        }
+        if !state.tables.contains_key(key)
+            && let Some((old_key, entry)) = take_renamed(unconfigured, source_object_id, names)
+        {
+            info!(
+                "{CONNECTOR_NAME} connector with ID {}: {key} is {old_key} renamed (object_id {source_object_id}), so it keeps its state",
+                self.id
+            );
+            let _: Option<TableState> = state.tables.insert(key.to_string(), entry);
+        }
+    }
+
+    /// Points the table's state at the chosen instance. A table without state starts at the instance minimum.
+    fn record_instance(
+        &self,
+        state: &mut State,
+        key: &str,
+        name: String,
+        min_lsn: Lsn,
+        source_object_id: i32,
+    ) {
+        match state.tables.get_mut(key) {
+            // The floor stays. A switch needs the new minimum at or below the next needed LSN.
+            Some(entry) => {
+                if entry.capture_instance != name {
+                    info!(
+                        "{CONNECTOR_NAME} connector with ID {} switches {key} from capture instance {} to {name}",
+                        self.id, entry.capture_instance
+                    );
+                    entry.capture_instance = name;
+                }
+                entry.source_object_id = Some(source_object_id);
+            }
+            None => {
+                let _: Option<TableState> = state.tables.insert(
+                    key.to_string(),
+                    TableState {
+                        capture_instance: name,
+                        floor: min_lsn,
+                        source_object_id: Some(source_object_id),
+                    },
+                );
+            }
+        }
     }
 
     async fn read_batch(
@@ -418,82 +460,16 @@ impl MssqlSource {
             })
             .collect();
 
-        let mut keys: Vec<ChangeKey> = Vec::new();
-        let mut any_full = false;
-        let mut query_error = None;
-        // Once one instance fills a batch, keys above its last start LSN cannot make the cut.
-        let mut upper = to;
-        for (index, instance) in readable.iter().enumerate() {
-            match client
-                .change_keys(instance, index, needed[index], upper, validated.batch_size)
-                .await
-            {
-                Ok(instance_keys) => {
-                    if instance_keys.len() >= validated.batch_size {
-                        any_full = true;
-                        upper = instance_keys
-                            .last()
-                            .map_or(upper, |last| upper.min(last.position.start_lsn));
-                    }
-                    keys.extend(instance_keys);
-                }
-                Err(error) if error.is_missing_object() => {
-                    query_error = Some(error);
-                    break;
-                }
-                Err(error @ MssqlError::Conversion { .. }) => {
-                    return Err(self.log_stuck(client, error).await);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        let batch = cut(keys, validated.batch_size);
-        let mut rows = Vec::with_capacity(batch.instances.values().map(|rows| rows.count).sum());
-        let mut missing_rows = None;
-        if query_error.is_none()
-            && let Some(last) = batch.last
-        {
-            for (&index, &instance_rows) in &batch.instances {
-                match client
-                    .change_rows(
-                        &self.instances[index],
-                        index,
-                        needed[index],
-                        last,
-                        instance_rows,
-                    )
-                    .await
-                {
-                    Ok(changes) => {
-                        if changes.len() < instance_rows.count && missing_rows.is_none() {
-                            missing_rows = Some(MssqlError::MissingRows {
-                                table: self.instances[index].table.to_string(),
-                                expected: instance_rows.count,
-                                found: changes.len(),
-                            });
-                        }
-                        rows.extend(changes);
-                    }
-                    Err(error) if error.is_missing_object() => {
-                        query_error = Some(error);
-                        break;
-                    }
-                    Err(error @ MssqlError::Conversion { .. }) => {
-                        return Err(self.log_stuck(client, error).await);
-                    }
-                    // The row stream stopped mid-read, so poll() drops this client and logs without it.
-                    Err(MssqlError::Decode(message)) => {
-                        return Err(MssqlError::Undecodable {
-                            table: self.instances[index].table.to_string(),
-                            after: needed[index],
-                            message,
-                        });
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
+        let key_scan = self
+            .read_keys(client, readable, &needed, to, validated.batch_size)
+            .await?;
+        let batch = cut(key_scan.keys, validated.batch_size);
+        let row_scan = if key_scan.query_error.is_none() {
+            self.read_rows(client, &batch, &needed).await?
+        } else {
+            RowScan::default()
+        };
+        let query_error = key_scan.query_error.or(row_scan.query_error);
 
         // Read after the change queries so a cleanup during the scan is caught too.
         let names: Vec<&str> = self
@@ -512,10 +488,130 @@ impl MssqlSource {
         }
         // After the minimum check, so rows removed by cleanup report as a gap. Any other shortfall
         // would move the checkpoint past rows never read.
-        if let Some(error) = missing_rows {
+        if let Some(error) = row_scan.missing_rows {
             return Err(error);
         }
 
+        let messages = self.encode_rows(client, row_scan.rows, database).await?;
+
+        let behind = key_scan.any_full || batch.left_behind;
+        let mut candidate = state.clone();
+        candidate.checkpoint = if behind {
+            // `batch.last` is set whenever the source is behind. The fallback keeps the checkpoint
+            // if that ever breaks, as `None` would restart every table from its oldest change.
+            batch.last.or(state.checkpoint)
+        } else {
+            Some(Position::end_of(to))
+        };
+        let count = messages.len() as u64;
+        Ok((
+            messages,
+            self.batch_candidate(&state, candidate, count, behind),
+        ))
+    }
+
+    /// Reads the change keys of each instance, up to a full batch from each.
+    async fn read_keys(
+        &self,
+        client: &mut CdcClient,
+        readable: &[CaptureInstance],
+        needed: &[Position],
+        to: Lsn,
+        batch_size: usize,
+    ) -> Result<KeyScan, MssqlError> {
+        let mut scan = KeyScan::default();
+        // Once one instance fills a batch, keys above its last start LSN cannot make the cut.
+        let mut upper = to;
+        for (index, instance) in readable.iter().enumerate() {
+            match client
+                .change_keys(instance, index, needed[index], upper, batch_size)
+                .await
+            {
+                Ok(instance_keys) => {
+                    if instance_keys.len() >= batch_size {
+                        scan.any_full = true;
+                        upper = instance_keys
+                            .last()
+                            .map_or(upper, |last| upper.min(last.position.start_lsn));
+                    }
+                    scan.keys.extend(instance_keys);
+                }
+                Err(error) if error.is_missing_object() => {
+                    scan.query_error = Some(error);
+                    break;
+                }
+                Err(error @ MssqlError::Conversion { .. }) => {
+                    return Err(self.log_stuck(client, error).await);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Reads the rows of the keys inside the batch.
+    async fn read_rows(
+        &self,
+        client: &mut CdcClient,
+        batch: &Cut,
+        needed: &[Position],
+    ) -> Result<RowScan, MssqlError> {
+        let mut scan = RowScan {
+            rows: Vec::with_capacity(batch.instances.values().map(|rows| rows.count).sum()),
+            ..RowScan::default()
+        };
+        let Some(last) = batch.last else {
+            return Ok(scan);
+        };
+        for (&index, &instance_rows) in &batch.instances {
+            match client
+                .change_rows(
+                    &self.instances[index],
+                    index,
+                    needed[index],
+                    last,
+                    instance_rows,
+                )
+                .await
+            {
+                Ok(changes) => {
+                    if changes.len() < instance_rows.count && scan.missing_rows.is_none() {
+                        scan.missing_rows = Some(MssqlError::MissingRows {
+                            table: self.instances[index].table.to_string(),
+                            expected: instance_rows.count,
+                            found: changes.len(),
+                        });
+                    }
+                    scan.rows.extend(changes);
+                }
+                Err(error) if error.is_missing_object() => {
+                    scan.query_error = Some(error);
+                    break;
+                }
+                Err(error @ MssqlError::Conversion { .. }) => {
+                    return Err(self.log_stuck(client, error).await);
+                }
+                // The row stream stopped mid-read, so poll() drops this client and logs without it.
+                Err(MssqlError::Decode(message)) => {
+                    return Err(MssqlError::Undecodable {
+                        table: self.instances[index].table.to_string(),
+                        after: needed[index],
+                        message,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Serializes the rows in commit order. A change that cannot be sent is logged as stuck.
+    async fn encode_rows(
+        &self,
+        client: &mut CdcClient,
+        rows: Vec<ChangeRow>,
+        database: &str,
+    ) -> Result<Vec<ProducedMessage>, MssqlError> {
         let events = match to_events(rows, &self.instances, database) {
             Ok(events) => events,
             Err(error) => return Err(self.log_stuck(client, error).await),
@@ -532,21 +628,7 @@ impl MssqlSource {
             }
             messages.push(message);
         }
-
-        let behind = any_full || batch.left_behind;
-        let mut candidate = state.clone();
-        candidate.checkpoint = if behind {
-            // `batch.last` is set whenever the source is behind. The fallback keeps the checkpoint
-            // if that ever breaks, as `None` would restart every table from its oldest change.
-            batch.last.or(state.checkpoint)
-        } else {
-            Some(Position::end_of(to))
-        };
-        let count = messages.len() as u64;
-        Ok((
-            messages,
-            self.batch_candidate(&state, candidate, count, behind),
-        ))
+        Ok(messages)
     }
 
     /// Carries the new state only when it differs from the committed one or `open()` changes are pending.
@@ -600,6 +682,7 @@ impl MssqlSource {
                 self.id, position.start_lsn
             );
             stuck.last_log = Some((position, now));
+            drop(stuck);
         } else {
             debug!(
                 "{CONNECTOR_NAME} connector with ID {} is still stuck at start_lsn {}: {error}",
@@ -634,7 +717,7 @@ impl MssqlSource {
         }
     }
 
-    /// An empty batch while a change is stuck. It still carries pending open() changes, such as the `latest` start.
+    /// An empty batch while a change is stuck. It still carries pending `open()` changes, such as the `latest` start.
     async fn stuck_batch(&self) -> Result<ProducedMessages, Error> {
         let committed = self.state.lock().await.clone();
         let candidate = self.batch_candidate(&committed, committed.clone(), 0, false);
@@ -642,7 +725,7 @@ impl MssqlSource {
             Candidate::Batch {
                 state: Some(state), ..
             } => Some(self.serialize_state(state)?),
-            _ => None,
+            Candidate::Batch { .. } | Candidate::Stop(_) => None,
         };
         *self.candidate.lock().await = Some(candidate);
         Ok(ProducedMessages {
@@ -790,7 +873,7 @@ impl Source for MssqlSource {
                     *self.state.lock().await = state;
                     self.open_changes_pending.store(false, Ordering::SeqCst);
                 }
-                self.rows_emitted.fetch_add(messages, Ordering::Relaxed);
+                let _: u64 = self.rows_emitted.fetch_add(messages, Ordering::Relaxed);
                 self.skip_next_sleep.store(behind, Ordering::SeqCst);
                 Ok(())
             }
@@ -806,8 +889,8 @@ impl Source for MssqlSource {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        self.candidate.lock().await.take();
-        self.client.lock().await.take();
+        *self.candidate.lock().await = None;
+        *self.client.lock().await = None;
         info!(
             "Closed {CONNECTOR_NAME} connector with ID {} after emitting {} changes",
             self.id,
@@ -994,6 +1077,30 @@ fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Dur
 }
 
 /// Reads the database identity and maximum LSN, and fails when they no longer match `state`.
+/// Resolves every configured table and rejects two names that reach the same table.
+async fn resolve_tables(
+    client: &mut CdcClient,
+    tables: &[TableName],
+) -> Result<Vec<TableName>, MssqlError> {
+    let mut resolved_tables = Vec::with_capacity(tables.len());
+    let mut canonical: BTreeMap<TableName, Vec<String>> = BTreeMap::new();
+    for table in tables {
+        let resolved = client.resolve_table(table).await?;
+        canonical
+            .entry(resolved.clone())
+            .or_default()
+            .push(table.to_string());
+        resolved_tables.push(resolved);
+    }
+    if let Some((table, configured)) = canonical.iter().find(|(_, names)| names.len() > 1) {
+        return Err(MssqlError::DuplicateTable {
+            table: table.to_string(),
+            configured: configured.clone(),
+        });
+    }
+    Ok(resolved_tables)
+}
+
 async fn read_identity(
     client: &mut CdcClient,
     state: &State,
@@ -1024,10 +1131,9 @@ fn check_identity(
             ),
         });
     }
-    match max_lsn {
-        Some(max_lsn) => check_checkpoint(state.checkpoint, max_lsn),
-        None => Ok(()),
-    }
+    max_lsn.map_or(Ok(()), |max_lsn| {
+        check_checkpoint(state.checkpoint, max_lsn)
+    })
 }
 
 /// A checkpoint above the newest LSN means the database was restored or replaced under the connector.
@@ -1053,9 +1159,11 @@ fn take_renamed(
 ) -> Option<(String, TableState)> {
     let old_key = unconfigured
         .iter()
-        .find(|(_, entry)| match entry.source_object_id {
-            Some(id) => id == source_object_id,
-            None => names.contains(&entry.capture_instance.as_str()),
+        .find(|(_, entry)| {
+            entry.source_object_id.map_or_else(
+                || names.contains(&entry.capture_instance.as_str()),
+                |id| id == source_object_id,
+            )
         })
         .map(|(key, _)| key.clone())?;
     unconfigured.remove_entry(&old_key)
@@ -1146,10 +1254,7 @@ fn check_minimum(
 
 /// No checkpoint yet under `latest`. A NULL maximum means no change exists, so every table reads from its floor.
 fn latest_checkpoint(max_lsn: Option<Lsn>) -> Position {
-    match max_lsn {
-        Some(max_lsn) => Position::end_of(max_lsn),
-        None => Position::start_of(Lsn::ZERO),
-    }
+    max_lsn.map_or_else(|| Position::start_of(Lsn::ZERO), Position::end_of)
 }
 
 /// True when no change is stuck, or the wait before reading a stuck change again is over.
@@ -1162,7 +1267,7 @@ fn should_log_stuck(last: Option<(Position, Instant)>, position: Position, now: 
     !matches!(last, Some((logged, at)) if logged == position && now.duration_since(at) < STUCK_LOG_INTERVAL)
 }
 
-/// Iggy rejects a larger message, and the batch would be NACKed forever.
+/// Iggy rejects a larger message, and the batch would be `NACKed` forever.
 fn check_payload_size(
     table: &TableName,
     position: Position,
@@ -1273,8 +1378,8 @@ mod tests {
             .block_on(future)
     }
 
-    fn rejected(config: MssqlSourceConfig) -> String {
-        match validate_config(&config) {
+    fn rejected(config: &MssqlSourceConfig) -> String {
+        match validate_config(config) {
             Err(Error::InvalidConfigValue(message)) => message,
             other => panic!("expected InvalidConfigValue, got {other:?}"),
         }
@@ -1287,7 +1392,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("tables"));
+        assert!(rejected(&config).contains("tables"));
     }
 
     #[test]
@@ -1297,7 +1402,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("'users'"));
+        assert!(rejected(&config).contains("'users'"));
     }
 
     #[test]
@@ -1307,7 +1412,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("brackets"));
+        assert!(rejected(&config).contains("brackets"));
     }
 
     #[test]
@@ -1317,7 +1422,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("twice"));
+        assert!(rejected(&config).contains("twice"));
     }
 
     #[test]
@@ -1327,7 +1432,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("batch_size"));
+        assert!(rejected(&config).contains("batch_size"));
     }
 
     #[test]
@@ -1337,7 +1442,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("poll_interval"));
+        assert!(rejected(&config).contains("poll_interval"));
     }
 
     #[test]
@@ -1347,7 +1452,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("query_timeout"));
+        assert!(rejected(&config).contains("query_timeout"));
     }
 
     #[test]
@@ -1357,7 +1462,7 @@ mod tests {
             ..test_config()
         };
 
-        let message = rejected(config);
+        let message = rejected(&config);
 
         assert!(message.contains("connection_string"));
         assert!(!message.contains("hunter2"));
@@ -1499,7 +1604,7 @@ mod tests {
             ..test_config()
         };
 
-        assert!(rejected(config).contains("without a port"));
+        assert!(rejected(&config).contains("without a port"));
     }
 
     #[test]
@@ -1536,7 +1641,7 @@ mod tests {
             r"Server=tcp:sql,1433;Server=sql\INSTANCE;Database=shop;User Id=sa;Password=x",
         );
 
-        assert!(rejected(config).contains("without a port"));
+        assert!(rejected(&config).contains("without a port"));
     }
 
     #[test]
@@ -1560,7 +1665,7 @@ mod tests {
         );
 
         assert!(validate_config(&with_port).is_ok());
-        assert!(rejected(without_port).contains("without a port"));
+        assert!(rejected(&without_port).contains("without a port"));
     }
 
     #[test]
@@ -2063,7 +2168,7 @@ mod tests {
     fn given_staged_stop_should_fail_batch_result_on_ack_and_nack() {
         for result in [SourceBatchResult::Ack, SourceBatchResult::Nack] {
             let source = MssqlSource::new(1, test_config(), None);
-            block_on(source.stage_stop(MssqlError::LsnGap {
+            let _: ProducedMessages = block_on(source.stage_stop(MssqlError::LsnGap {
                 table: "dbo.users".to_string(),
                 next_needed: lsn(5),
                 min_lsn: lsn(6),

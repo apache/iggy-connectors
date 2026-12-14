@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! SQL Server change data capture streaming, restart and recovery tests.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod mssql_source;
 

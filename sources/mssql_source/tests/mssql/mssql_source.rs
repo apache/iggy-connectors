@@ -99,11 +99,11 @@ async fn changes_committed_while_capture_job_runs_are_persisted_once(
 
     let orders = async {
         let mut client = fixture.client().await.expect("connect");
-        for id in 0..ORDERS {
+        for id in 0..i32::try_from(ORDERS).expect("order count fits in i32") {
             client
                 .execute(
                     "INSERT INTO dbo.orders (id, amount) VALUES (@P1, 1.50)",
-                    &[&(id as i32)],
+                    &[&id],
                 )
                 .await
                 .expect("insert order");
@@ -313,7 +313,7 @@ async fn every_supported_type_is_persisted_with_its_json_mapping(
         "id": 1,
         "c_tinyint": 255,
         "c_smallint": -32768,
-        "c_bigint": 9223372036854775807_i64,
+        "c_bigint": 9_223_372_036_854_775_807_i64,
         "c_bit": true,
         "c_decimal": "10.50",
         "c_numeric": "1234567890123456789012345678.0123456789",
@@ -627,8 +627,8 @@ async fn iggy_restart_redelivers_changes_once_without_runtime_restart(
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00), (2, 2.00), (3, 3.00)")
         .await;
-    let runtime = harness.connectors_runtime().expect("connectors runtime");
-    wait_for_errors(&http, runtime, errors_before + 2).await;
+    let runtime_after_kill = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_errors(&http, runtime_after_kill, errors_before + 2).await;
 
     // Only the Iggy node restarts. The connectors runtime keeps running and redelivers on its own.
     harness

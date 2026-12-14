@@ -22,13 +22,13 @@ const LSN_LENGTH: usize = 10;
 
 /// A `binary(10)` log sequence number or seqval. Derived `Ord` compares bytes big-endian, as SQL Server does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Lsn([u8; LSN_LENGTH]);
+pub struct Lsn([u8; LSN_LENGTH]);
 
 impl Lsn {
-    pub(crate) const ZERO: Lsn = Lsn([0; LSN_LENGTH]);
-    pub(crate) const MAX: Lsn = Lsn([0xFF; LSN_LENGTH]);
+    pub(crate) const ZERO: Self = Self([0; LSN_LENGTH]);
+    pub(crate) const MAX: Self = Self([0xFF; LSN_LENGTH]);
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(crate) const fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
@@ -39,7 +39,7 @@ impl Lsn {
 
 /// A value read as an LSN did not have 10 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InvalidLsnLength(pub(crate) usize);
+pub struct InvalidLsnLength(pub(crate) usize);
 
 impl fmt::Display for InvalidLsnLength {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,14 +72,14 @@ impl fmt::Display for Lsn {
 /// the `__$command_id` order, which is the order of the change table's clustered index. Sequential
 /// replay needs it: a deferred update logs its deletes and inserts interleaved by `__$seqval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Position {
+pub struct Position {
     pub(crate) start_lsn: Lsn,
     pub(crate) command_id: i32,
     pub(crate) seqval: Lsn,
 }
 
 impl Position {
-    pub(crate) fn new(start_lsn: Lsn, command_id: i32, seqval: Lsn) -> Self {
+    pub(crate) const fn new(start_lsn: Lsn, command_id: i32, seqval: Lsn) -> Self {
         Self {
             start_lsn,
             command_id,
@@ -88,12 +88,12 @@ impl Position {
     }
 
     /// Before every change of the transaction at `start_lsn`. Command ids start at 1.
-    pub(crate) fn start_of(start_lsn: Lsn) -> Self {
+    pub(crate) const fn start_of(start_lsn: Lsn) -> Self {
         Self::new(start_lsn, 0, Lsn::ZERO)
     }
 
     /// After every change of the transaction at `start_lsn`.
-    pub(crate) fn end_of(start_lsn: Lsn) -> Self {
+    pub(crate) const fn end_of(start_lsn: Lsn) -> Self {
         Self::new(start_lsn, i32::MAX, Lsn::MAX)
     }
 }
@@ -109,17 +109,17 @@ impl fmt::Display for Position {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+pub mod test_support {
     use super::{LSN_LENGTH, Lsn, Position};
 
     /// An LSN whose last byte is `value`.
-    pub(crate) fn lsn(value: u8) -> Lsn {
+    pub fn lsn(value: u8) -> Lsn {
         let mut bytes = [0u8; LSN_LENGTH];
         bytes[LSN_LENGTH - 1] = value;
         Lsn(bytes)
     }
 
-    pub(crate) fn position(start_lsn: u8, command_id: i32, seqval: u8) -> Position {
+    pub fn position(start_lsn: u8, command_id: i32, seqval: u8) -> Position {
         Position::new(lsn(start_lsn), command_id, lsn(seqval))
     }
 }

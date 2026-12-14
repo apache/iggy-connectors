@@ -24,7 +24,7 @@ const INVALID_OBJECT_NAME: u32 = 208;
 const CHANGE_DATA_ACCESS: &str = "SELECT on every captured column of the table and membership in the instance's gating role, if one was set";
 
 #[derive(Debug)]
-pub(crate) enum MssqlError {
+pub enum MssqlError {
     Connect(String),
     Timeout(Duration),
     Server {
@@ -100,7 +100,7 @@ pub(crate) enum MssqlError {
 
 impl MssqlError {
     /// The connection is unsafe to reuse after these, a decode error included. Server errors leave it usable.
-    pub(crate) fn breaks_connection(&self) -> bool {
+    pub(crate) const fn breaks_connection(&self) -> bool {
         matches!(
             self,
             Self::Connect(_)
@@ -112,25 +112,41 @@ impl MssqlError {
     }
 
     /// The change that blocks progress, for an error that repeats on every poll until the data changes.
-    pub(crate) fn stuck_position(&self) -> Option<Position> {
+    pub(crate) const fn stuck_position(&self) -> Option<Position> {
         match self {
             Self::Conversion { position, .. } | Self::PayloadTooLarge { position, .. } => {
                 Some(*position)
             }
             Self::Undecodable { after, .. } => Some(*after),
-            _ => None,
+            Self::Connect(_)
+            | Self::Timeout(_)
+            | Self::Server { .. }
+            | Self::Protocol(_)
+            | Self::Encoding(_)
+            | Self::Decode(_)
+            | Self::CdcNotEnabled { .. }
+            | Self::TableNotFound { .. }
+            | Self::TableNotCaptured { .. }
+            | Self::DuplicateTable { .. }
+            | Self::UnsupportedType { .. }
+            | Self::NoUsableInstance { .. }
+            | Self::InstanceMissing { .. }
+            | Self::LsnGap { .. }
+            | Self::DatabaseChanged { .. }
+            | Self::MissingMetadata(_)
+            | Self::MissingRows { .. } => None,
         }
     }
 
     /// The change table no longer exists, so the capture instance is gone.
-    pub(crate) fn is_missing_object(&self) -> bool {
+    pub(crate) const fn is_missing_object(&self) -> bool {
         matches!(self, Self::Server { number, .. } if *number == INVALID_OBJECT_NAME)
     }
 }
 
 /// Why one value could not become JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConversionError {
+pub enum ConversionError {
     UnexpectedVariant {
         expected: &'static str,
     },
@@ -222,36 +238,13 @@ impl fmt::Display for MssqlError {
                 configured.join(", ")
             ),
             Self::UnsupportedType { table, columns } => {
-                write!(formatter, "table {table} has columns of unsupported types:")?;
-                for (column, sql_type) in columns {
-                    write!(formatter, " {column} ({sql_type})")?;
-                }
-                Ok(())
+                write_unsupported_types(formatter, table, columns)
             }
             Self::NoUsableInstance {
                 table,
                 instances,
                 next_needed,
-            } => {
-                write!(
-                    formatter,
-                    "no capture instance of {table} holds every change after {next_needed}. Instances:"
-                )?;
-                if instances.is_empty() {
-                    write!(formatter, " none")?;
-                }
-                for (name, min_lsn) in instances {
-                    write!(formatter, " {name} (min {min_lsn})")?;
-                }
-                if !instances.is_empty() && instances.iter().all(|(_, min_lsn)| min_lsn.is_zero()) {
-                    write!(
-                        formatter,
-                        ". A zero minimum means the instance is gone or the login cannot read its change data, \
-                         which needs {CHANGE_DATA_ACCESS}"
-                    )?;
-                }
-                Ok(())
-            }
+            } => write_no_usable_instance(formatter, table, instances, *next_needed),
             Self::InstanceMissing {
                 table,
                 capture_instance,
@@ -288,6 +281,44 @@ impl fmt::Display for MssqlError {
     }
 }
 
+fn write_unsupported_types(
+    formatter: &mut fmt::Formatter<'_>,
+    table: &str,
+    columns: &[(String, String)],
+) -> fmt::Result {
+    write!(formatter, "table {table} has columns of unsupported types:")?;
+    for (column, sql_type) in columns {
+        write!(formatter, " {column} ({sql_type})")?;
+    }
+    Ok(())
+}
+
+fn write_no_usable_instance(
+    formatter: &mut fmt::Formatter<'_>,
+    table: &str,
+    instances: &[(String, Lsn)],
+    next_needed: Lsn,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "no capture instance of {table} holds every change after {next_needed}. Instances:"
+    )?;
+    if instances.is_empty() {
+        write!(formatter, " none")?;
+    }
+    for (name, min_lsn) in instances {
+        write!(formatter, " {name} (min {min_lsn})")?;
+    }
+    if !instances.is_empty() && instances.iter().all(|(_, min_lsn)| min_lsn.is_zero()) {
+        write!(
+            formatter,
+            ". A zero minimum means the instance is gone or the login cannot read its change data, \
+             which needs {CHANGE_DATA_ACCESS}"
+        )?;
+    }
+    Ok(())
+}
+
 impl From<tiberius::error::Error> for MssqlError {
     fn from(error: tiberius::error::Error) -> Self {
         match error {
@@ -311,7 +342,9 @@ impl From<tiberius::error::Error> for MssqlError {
             {
                 Self::Decode(message.into_owned())
             }
-            other => Self::Protocol(other.to_string()),
+            other @ (tiberius::error::Error::Protocol(_)
+            | tiberius::error::Error::ParseInt(_)
+            | tiberius::error::Error::BulkInput(_)) => Self::Protocol(other.to_string()),
         }
     }
 }
@@ -330,7 +363,21 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::Decode(_)
             | MssqlError::Undecodable { .. }
             | MssqlError::PayloadTooLarge { .. } => Self::Serialization(error.to_string()),
-            _ => Self::Connection(error.to_string()),
+            MssqlError::Connect(_)
+            | MssqlError::Timeout(_)
+            | MssqlError::Server { .. }
+            | MssqlError::Protocol(_)
+            | MssqlError::CdcNotEnabled { .. }
+            | MssqlError::TableNotFound { .. }
+            | MssqlError::TableNotCaptured { .. }
+            | MssqlError::DuplicateTable { .. }
+            | MssqlError::UnsupportedType { .. }
+            | MssqlError::NoUsableInstance { .. }
+            | MssqlError::InstanceMissing { .. }
+            | MssqlError::LsnGap { .. }
+            | MssqlError::DatabaseChanged { .. }
+            | MssqlError::MissingMetadata(_)
+            | MssqlError::MissingRows { .. } => Self::Connection(error.to_string()),
         }
     }
 }

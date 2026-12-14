@@ -671,9 +671,9 @@ Indices](#duplicate-ids-across-backing-indices)).
   call with both a transient and a permanent failure counts as transient, so
   it is retried until the transient cause clears and then stops at the
   permanent one. A malformed `_bulk` response, such as one with the wrong
-  number of items, an item without a valid status, or a top-level `errors`
-  flag that disagrees with the items, also counts as transient, so a proxy
-  that keeps returning one is retried without end unless
+  number of items, an item without a 2xx, 4xx or 5xx status, or a top-level
+  `errors` flag that disagrees with the items, also counts as transient, so
+  a proxy that keeps returning one is retried without end unless
   `retry_max_attempts` is set.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an

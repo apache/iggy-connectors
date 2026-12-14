@@ -1639,11 +1639,15 @@ fn parse_bulk_response(
             return Err(BulkResponseError::MalformedItem { position });
         };
 
-        // Without a valid status the item's outcome is unknown, like a missing
-        // `index` object, so the whole response counts as transient.
+        // Without a status of a class OpenSearch reports per item (2xx, 4xx or
+        // 5xx) the item's outcome is unknown, like a missing `index` object, so
+        // the whole response counts as transient.
         let Some(status) = result
             .status
             .and_then(|code| StatusCode::from_u16(code).ok())
+            .filter(|status| {
+                status.is_success() || status.is_client_error() || status.is_server_error()
+            })
         else {
             return Err(BulkResponseError::MalformedItem { position });
         };
@@ -3891,7 +3895,10 @@ mod tests {
 
     #[test]
     fn given_bulk_response_with_item_invalid_status_should_be_rejected_as_unparsable() {
-        for status in [0, 99, 1000] {
+        // 0, 99 and 1000 are not status codes at all. The rest are, but of a
+        // class OpenSearch never reports per item, and 100 and 999 bound the
+        // codes `StatusCode` accepts.
+        for status in [0, 99, 100, 199, 300, 399, 600, 999, 1000] {
             let response = json!({
                 "errors": true,
                 "items": [{ "index": { "_id": "a", "status": status } }]
@@ -3907,11 +3914,9 @@ mod tests {
         }
     }
 
-    // 100 and 999 bound the codes `StatusCode` accepts, so they are valid
-    // statuses that are neither successful nor transient.
     #[test]
-    fn given_bulk_item_status_100_or_999_should_fail_permanently() {
-        for status in [100, 999] {
+    fn given_bulk_item_status_at_the_client_error_bounds_should_fail_permanently() {
+        for status in [400, 499] {
             let response = json!({
                 "errors": true,
                 "items": [{ "index": { "_id": "a", "status": status } }]
@@ -3921,11 +3926,43 @@ mod tests {
 
             assert_eq!(attempt.permanent, [0], "status: {status}");
             assert!(attempt.retryable.is_empty(), "status: {status}");
-            // The bare code, not `StatusCode`'s `Display`, which reads "100 Continue".
+            // The bare code, not `StatusCode`'s `Display`, which reads "400 Bad Request".
             assert_eq!(
                 attempt.first_permanent_failure.as_deref(),
                 Some(format!("status {status}: unknown error").as_str())
             );
+        }
+    }
+
+    #[test]
+    fn given_bulk_item_status_at_the_success_bounds_should_count_as_indexed() {
+        for status in [200, 299] {
+            let response = json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            let attempt = parsed(&response, 1).expect("well-formed response");
+
+            assert_eq!(attempt.indexed, 1, "status: {status}");
+            assert!(attempt.permanent.is_empty(), "status: {status}");
+            assert!(attempt.retryable.is_empty(), "status: {status}");
+        }
+    }
+
+    #[test]
+    fn given_bulk_item_status_at_the_server_error_bounds_should_be_retryable() {
+        for status in [500, 599] {
+            let response = json!({
+                "errors": true,
+                "items": [{ "index": { "_id": "a", "status": status } }]
+            });
+
+            let attempt = parsed(&response, 1).expect("well-formed response");
+
+            assert_eq!(attempt.retryable, [0], "status: {status}");
+            assert!(attempt.permanent.is_empty(), "status: {status}");
+            assert_eq!(attempt.indexed, 0, "status: {status}");
         }
     }
 

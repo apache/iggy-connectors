@@ -1319,6 +1319,9 @@ impl PreparedDocument {
             Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
         })?;
         lines.push(b'\n');
+        // `Bytes` keeps a `Vec`'s spare capacity, which growth leaves at up to
+        // the length again, for as long as the batch is held.
+        lines.shrink_to_fit();
         Ok(Self {
             id,
             offset,

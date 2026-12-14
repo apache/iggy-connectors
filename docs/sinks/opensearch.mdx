@@ -107,6 +107,7 @@ With `include_metadata = true`, the sink writes `iggy_message_id`, `iggy_offset`
 
 With `document_id_field`, the field's value becomes the `_id`. Otherwise the sink hashes the stream, topic, partition, offset and message ID into a fixed-length `_id` prefixed `iggy_`. Bulk `index` replaces a document with the same `_id`, so a replayed or redelivered message overwrites itself instead of duplicating. Within one batch, the last message for an `_id` wins.
 
+Across batches, a bulk request that times out can still reach OpenSearch after its retry succeeded and a later batch wrote a newer value for the same `document_id_field` value. Bulk `index` is last write wins, so the late request puts the older value back, and the sink reports no error. Generated IDs are not affected, since a late request rewrites the same content.
 An `_id` is unique only within one concrete index. When the write index of an alias changes between two writes of the same `_id`, the alias can return both copies.
 
 ## Aliases and rollover

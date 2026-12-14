@@ -247,6 +247,15 @@ copies count neither as indexed nor as errors. If the newest copy is then
 rejected permanently, the older copies are not written either, and skipping
 its offset at least once skips them too.
 
+Across batches there is no such guarantee. A bulk request that times out can
+still reach OpenSearch later, after its retry succeeded and a later batch
+wrote a newer value for the same `document_id_field` value. Bulk `index` is
+last write wins, so the late request puts the older value back, and the sink
+reports no error. It takes a request that OpenSearch processes after
+`timeout` has passed, for example on an overloaded node. A generated `_id`
+belongs to one message, so there a late request only rewrites the same
+content.
+
 OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
 MongoDB- or CDC-shaped JSON, can set `document_id_field = "_id"`: the value

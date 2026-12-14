@@ -66,6 +66,9 @@ pub struct OracleSource {
     state_unreadable: bool,
     staged: Mutex<Option<Staged>>,
     session: Arc<Mutex<Option<BoxedStream>>>,
+    /// Set by `close` under the lock of `session`. A task that ends after it detaches its session and does not store it,
+    /// because nothing would ever find it there.
+    closed: Arc<AtomicBool>,
     /// Held by a receive task for as long as it runs, even when the poll that started it was cancelled, so that
     /// `close` can wait for it.
     receiving: Arc<Mutex<()>>,
@@ -128,6 +131,7 @@ impl OracleSource {
             config: Arc::new(config),
             staged: Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
             receiving: Arc::new(Mutex::new(())),
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
@@ -218,11 +222,11 @@ impl OracleSource {
                 position.clone(),
                 database.clone(),
             );
-            let slot = Arc::clone(&self.session);
+            let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
             let (guard, outcome) = blocking("attach", move || {
                 let outcome =
                     Session::connect(client, &config, from.as_deref(), database.as_deref())
-                        .map(|session| *slot.blocking_lock() = Some(Box::new(session)));
+                        .map(|session| store_session(&slot, &closed, Box::new(session)));
                 (receiving, outcome)
             })
             .await?;
@@ -278,7 +282,7 @@ impl OracleSource {
         limits: Limits,
     ) -> (Result<Drained, StreamError>, Option<String>) {
         let filter = Arc::clone(&self.filter);
-        let slot = Arc::clone(&self.session);
+        let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
         let bind_pending = !self.database_bound.load(Ordering::Relaxed);
         let task = tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
@@ -294,7 +298,7 @@ impl OracleSource {
             // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped. A failed
             // session ends here, before the task returns, so its teardown cannot overlap the attach of the next poll.
             if outcome.is_ok() {
-                *slot.blocking_lock() = Some(session);
+                store_session(&slot, &closed, session);
             } else {
                 drop(session);
             }
@@ -353,6 +357,7 @@ impl OracleSource {
     async fn try_open(&mut self) -> Result<(), Error> {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
+        self.closed.store(false, Ordering::SeqCst);
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -373,21 +378,20 @@ impl OracleSource {
         let Some(mut session) = self.session.lock().await.take() else {
             return;
         };
+        let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
         let outcome = blocking("low position", move || {
-            let result = session.set_processed_low_position(&position);
-            (session, result)
+            session.set_processed_low_position(&position)?;
+            store_session(&slot, &closed, session);
+            Ok::<(), StreamError>(())
         })
         .await;
         match outcome {
-            Ok((updated, Ok(()))) => *self.session.lock().await = Some(updated),
-            Ok((failed, Err(error))) => {
-                warn!(
-                    "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
-                     Oracle keeps the redo until a later acknowledgement moves it: {error}",
-                    self.id
-                );
-                drop_blocking(failed).await;
-            }
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
+                "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
+                 Oracle keeps the redo until a later acknowledgement moves it: {error}",
+                self.id
+            ),
             Err(error) => warn!("{CONNECTOR_NAME} ID: {} {error}", self.id),
         }
     }
@@ -539,6 +543,10 @@ impl Source for OracleSource {
         reason = "Shutdown serializes detach and the final state report"
     )]
     async fn close(&mut self) -> Result<(), Error> {
+        {
+            let _slot = self.session.lock().await;
+            self.closed.store(true, Ordering::SeqCst);
+        }
         let Ok(_no_receive_in_flight) = timeout(self.close_wait, self.receiving.lock()).await
         else {
             warn!(
@@ -610,6 +618,20 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(task)
         .await
         .map_err(|error| Error::Connection(format!("{task_name} task failed: {error}")))
+}
+
+/// Runs on a blocking thread. A session that ends after `close` is detached here, because `close` has already looked
+/// into the slot. The flag is read under the lock of the slot, the same lock that `close` holds when it sets the flag.
+fn store_session(slot: &Mutex<Option<BoxedStream>>, closed: &AtomicBool, mut session: BoxedStream) {
+    let mut slot = slot.blocking_lock();
+    if !closed.load(Ordering::SeqCst) {
+        *slot = Some(session);
+        return;
+    }
+    drop(slot);
+    if let Err(error) = session.detach() {
+        warn!("Detach of a session that ended after close failed: {error}");
+    }
 }
 
 async fn drop_blocking(session: BoxedStream) {
@@ -1157,7 +1179,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_receive_that_does_not_return_when_closing_should_give_up_after_the_wait_limit() {
+    async fn given_receive_that_does_not_return_when_closing_should_give_up_and_detach_the_late_session()
+     {
         let mut source = OracleSource::new(1, test_config(), None);
         source.close_wait = Duration::from_millis(50);
         let stream = ScriptedStream::new(Vec::new())
@@ -1173,6 +1196,18 @@ mod tests {
         assert!(
             !detached.load(Ordering::SeqCst),
             "the session is held by the blocked receive"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !detached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receive that ended after close must detach its session"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            source.session.lock().await.is_none(),
+            "a session that ended after close must not stay in the slot"
         );
     }
 
@@ -1303,6 +1338,7 @@ mod tests {
     async fn given_receive_error_when_polling_should_finish_dropping_the_session_before_returning()
     {
         let (stream, _) = ScriptedStream::new(vec![Err(StreamError::Protocol("lost".to_owned()))]);
+        let stream = stream.with_drop_delay(Duration::from_millis(300));
         let dropped = stream.dropped();
         let source = OracleSource::new(1, test_config(), None);
         *source.session.lock().await = Some(Box::new(stream));

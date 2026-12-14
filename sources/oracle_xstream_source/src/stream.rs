@@ -352,10 +352,12 @@ pub mod testing {
         detached: Arc<AtomicBool>,
         source_database: Option<String>,
         dropped: Arc<AtomicBool>,
+        drop_delay: Duration,
     }
 
     impl Drop for ScriptedStream {
         fn drop(&mut self) {
+            std::thread::sleep(self.drop_delay);
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
@@ -370,6 +372,7 @@ pub mod testing {
                 detached: Arc::default(),
                 source_database: None,
                 dropped: Arc::default(),
+                drop_delay: Duration::ZERO,
             };
             (stream, processed)
         }
@@ -380,6 +383,12 @@ pub mod testing {
 
         pub fn dropped(&self) -> Arc<AtomicBool> {
             Arc::clone(&self.dropped)
+        }
+
+        /// The teardown of the stream takes this long, so a reply before it ends shows as a flag that is still unset.
+        pub fn with_drop_delay(mut self, delay: Duration) -> Self {
+            self.drop_delay = delay;
+            self
         }
 
         pub fn with_receive_delay(mut self, delay: Duration) -> Self {

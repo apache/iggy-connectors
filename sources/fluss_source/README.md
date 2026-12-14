@@ -99,7 +99,7 @@ Every message carries an `id` derived from its bucket and offset, so a consumer 
 The id is unique within one table only. Another table, or the same table dropped and created again, produces the same ids, so deduplicate on it only in a topic that one table feeds.
 The offset fills the low 64 bits, the bucket the next 32, and the top bit is always set, since a zero id would be replaced with a random one when the message is sent.
 
-The connector also hands the runtime the Fluss record timestamp as `origin_timestamp`, but the runtime does not pass it on, so Apache Iggy stamps each message with its own time. Turn on `include_metadata` to keep the record timestamp in the payload as `_fluss_timestamp`.
+The connector also hands the runtime the Fluss record timestamp as `origin_timestamp`, in microseconds. Transforms can read it, but the runtime does not put it on the Apache Iggy message, so Apache Iggy stamps each message with its own time. Turn on `include_metadata` to keep the record timestamp in the payload as `_fluss_timestamp`.
 
 ## Limitations
 

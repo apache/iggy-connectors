@@ -72,7 +72,9 @@ const METADATA_BUCKET: &str = "_fluss_bucket";
 const METADATA_OFFSET: &str = "_fluss_offset";
 const METADATA_TIMESTAMP: &str = "_fluss_timestamp";
 const METADATA_PREFIX: &str = "_fluss_";
-const NANOS_PER_MILLI: u64 = 1_000_000;
+/// `ProducedMessage::origin_timestamp` is in microseconds, and Fluss record timestamps are in
+/// milliseconds.
+const MICROS_PER_MILLI: u64 = 1_000;
 const INITIAL_PAYLOAD_CAPACITY: usize = 128;
 /// Set on every message id. Sending replaces a zero id with a random one, which bucket 0,
 /// offset 0 would otherwise get on every delivery.
@@ -842,7 +844,7 @@ impl FlussSource {
             headers: None,
             checksum: None,
             timestamp: None,
-            origin_timestamp: origin_timestamp_nanos(timestamp_millis),
+            origin_timestamp: origin_timestamp_micros(timestamp_millis),
             payload,
         })
     }
@@ -1667,10 +1669,10 @@ fn out_of_range(
     outside
 }
 
-fn origin_timestamp_nanos(timestamp_millis: i64) -> Option<u64> {
+fn origin_timestamp_micros(timestamp_millis: i64) -> Option<u64> {
     u64::try_from(timestamp_millis)
         .ok()
-        .and_then(|millis| millis.checked_mul(NANOS_PER_MILLI))
+        .and_then(|millis| millis.checked_mul(MICROS_PER_MILLI))
 }
 
 /// `new()` cannot fail (the FFI macro fixes its signature), so an unparsable duration falls
@@ -2462,13 +2464,13 @@ mod tests {
     }
 
     #[test]
-    fn origin_timestamp_should_convert_milliseconds_to_nanoseconds() {
+    fn origin_timestamp_should_convert_milliseconds_to_microseconds() {
         assert_eq!(
-            origin_timestamp_nanos(1_785_655_133_842),
-            Some(1_785_655_133_842_000_000)
+            origin_timestamp_micros(1_785_655_133_842),
+            Some(1_785_655_133_842_000)
         );
-        assert_eq!(origin_timestamp_nanos(0), Some(0));
-        assert_eq!(origin_timestamp_nanos(-1), None);
+        assert_eq!(origin_timestamp_micros(0), Some(0));
+        assert_eq!(origin_timestamp_micros(-1), None);
     }
 
     #[test]
@@ -3928,7 +3930,7 @@ mod tests {
             })
         );
         assert_eq!(message.id, Some(message_id(2, 41)));
-        assert_eq!(message.origin_timestamp, Some(1_700_000_000_123_000_000));
+        assert_eq!(message.origin_timestamp, Some(1_700_000_000_123_000));
     }
 
     #[test]
@@ -4237,16 +4239,16 @@ mod tests {
     }
 
     #[test]
-    fn given_timestamp_too_large_for_nanoseconds_should_leave_the_origin_timestamp_unset() {
-        let largest = (u64::MAX / NANOS_PER_MILLI) as i64;
+    fn given_timestamp_too_large_for_microseconds_should_leave_the_origin_timestamp_unset() {
+        let largest = (u64::MAX / MICROS_PER_MILLI) as i64;
 
         assert_eq!(
-            origin_timestamp_nanos(largest),
-            Some(largest as u64 * NANOS_PER_MILLI)
+            origin_timestamp_micros(largest),
+            Some(largest as u64 * MICROS_PER_MILLI)
         );
-        assert_eq!(origin_timestamp_nanos(largest + 1), None);
-        assert_eq!(origin_timestamp_nanos(i64::MAX), None);
-        assert_eq!(origin_timestamp_nanos(i64::MIN), None);
+        assert_eq!(origin_timestamp_micros(largest + 1), None);
+        assert_eq!(origin_timestamp_micros(i64::MAX), None);
+        assert_eq!(origin_timestamp_micros(i64::MIN), None);
     }
 
     /// The shipped configurations are what users copy, so each has to pass the same checks as

@@ -1327,12 +1327,14 @@ impl FlussSource {
         }
         let positions = { self.state.lock().await.bucket_offsets.clone() };
         let buckets: Vec<i32> = positions.keys().copied().collect();
+        // Both requests are awaited, so one that fails fast cannot hide the other going
+        // unanswered.
         let ranges = self
             .answered(
                 "a request for the offsets its buckets hold",
                 self.request_timeout,
                 async {
-                    tokio::try_join!(
+                    tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
                         reader.client.list_offsets(&buckets, OffsetSpec::Latest),
                     )
@@ -1340,8 +1342,8 @@ impl FlussSource {
             )
             .await;
         let (earliest, latest) = match ranges {
-            Ok(Ok(ranges)) => ranges,
-            Ok(Err(_)) => return String::new(),
+            Ok((Ok(earliest), Ok(latest))) => (earliest, latest),
+            Ok(_) => return String::new(),
             Err(Error::Connection(no_answer)) => return format!(". {no_answer}"),
             Err(no_answer) => return format!(". {no_answer}"),
         };
@@ -3090,44 +3092,52 @@ mod tests {
     }
 
     /// fluss-rs 1.0 keeps waiting on an offset request the connector gave up on, so a silent
-    /// leader would collect one more with every failed poll.
+    /// leader would collect one more with every failed poll. The request for the end offsets
+    /// goes unanswered here, while the one for the earliest offsets answers or fails at once.
     #[test]
     fn given_ranges_without_an_answer_should_not_ask_again_before_connecting_again() {
-        let table = ScriptedTable::new(
-            5,
-            None,
-            vec![ScriptedPoll::FailsAfter(0), ScriptedPoll::FailsAfter(0)],
-        );
-        let requests = Arc::clone(&table.requests);
-        let mut config = test_config();
-        config.request_timeout = Some("50ms".to_owned());
-        let mut source = source_reading(table, config, 5);
-        if let Some(reader) = source.reader.get_mut().as_mut() {
-            reader.checked_at = Some(Instant::now());
+        for (case, earliest) in [("earliest answered", Some(0)), ("earliest failed", None)] {
+            let mut table = ScriptedTable::new(
+                5,
+                None,
+                vec![ScriptedPoll::FailsAfter(0), ScriptedPoll::FailsAfter(0)],
+            );
+            table.earliest = earliest;
+            let requests = Arc::clone(&table.requests);
+            let mut config = test_config();
+            config.request_timeout = Some("50ms".to_owned());
+            let mut source = source_reading(table, config, 5);
+            if let Some(reader) = source.reader.get_mut().as_mut() {
+                reader.checked_at = Some(Instant::now());
+            }
+            let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+            let Err(first) = runtime.block_on(source.read()) else {
+                panic!("{case}: the scripted poll should fail");
+            };
+            assert!(
+                first
+                    .to_string()
+                    .contains("did not answer a request for the offsets its buckets hold"),
+                "{case}: unexpected error: {first}"
+            );
+            assert_eq!(
+                first.to_string().matches("Connection error:").count(),
+                1,
+                "{case}: the error should carry one prefix: {first}"
+            );
+            assert!(source.reconnect_planned(), "{case}");
+            let asked = requests.offset_lookups.load(Ordering::Acquire);
+
+            let Err(_) = runtime.block_on(source.read()) else {
+                panic!("{case}: the second scripted poll should fail");
+            };
+            assert_eq!(
+                requests.offset_lookups.load(Ordering::Acquire),
+                asked,
+                "{case}"
+            );
         }
-        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
-
-        let Err(first) = runtime.block_on(source.read()) else {
-            panic!("The scripted poll should fail");
-        };
-        assert!(
-            first
-                .to_string()
-                .contains("did not answer a request for the offsets its buckets hold"),
-            "unexpected error: {first}"
-        );
-        assert_eq!(
-            first.to_string().matches("Connection error:").count(),
-            1,
-            "The error should carry one prefix: {first}"
-        );
-        assert!(source.reconnect_planned());
-        let asked = requests.offset_lookups.load(Ordering::Acquire);
-
-        let Err(_) = runtime.block_on(source.read()) else {
-            panic!("The second scripted poll should fail");
-        };
-        assert_eq!(requests.offset_lookups.load(Ordering::Acquire), asked);
     }
 
     /// A source at the cap with a due reconnect, reading `table` with bucket 0 at offset 0. The

@@ -35,10 +35,12 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
+use tokio::net::lookup_host;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, error, info, warn};
@@ -267,16 +269,32 @@ struct Reader {
     /// the poll had collected from other buckets, so a bucket that fails every fetch can keep
     /// the rows of every other bucket from ever arriving.
     set_aside: HashSet<i32>,
+    /// The bootstrap servers the client got, by name and address.
+    bootstrap: Vec<BootstrapServer>,
 }
 
 impl Reader {
-    fn new(client: impl TableClient + 'static) -> Self {
+    fn new(client: impl TableClient + 'static, bootstrap: Vec<BootstrapServer>) -> Self {
         Self {
             client: Box::new(client),
             checked_at: None,
             end_offsets: HashMap::new(),
             set_aside: HashSet::new(),
+            bootstrap,
         }
+    }
+}
+
+/// A configured bootstrap server and the address that the client got for it.
+#[derive(Debug)]
+struct BootstrapServer {
+    name: String,
+    address: SocketAddr,
+}
+
+impl std::fmt::Display for BootstrapServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} ({})", self.name, self.address)
     }
 }
 
@@ -624,9 +642,136 @@ impl FlussSource {
         config
     }
 
+    /// Connects a new client. fluss-rs 1.0 resolves each bootstrap server with the blocking
+    /// `to_socket_addrs`, inside the poll of its future, so no timeout can cut a slow DNS lookup
+    /// short and `open()` or a reconnect would wait past `request_timeout`. The names are
+    /// resolved here instead, where that limit applies, and fluss-rs gets the addresses. They
+    /// come back with the client, since fluss-rs dials them again after it lost every server.
+    async fn connect(&self) -> Result<(FlussConnection, Vec<BootstrapServer>), Error> {
+        let bootstrap = self.resolve_bootstrap_servers().await?;
+        let addresses: Vec<String> = bootstrap
+            .iter()
+            .map(|server| server.address.to_string())
+            .collect();
+        debug!(
+            "{CONNECTOR_NAME} connector with ID: {} connects to the bootstrap servers {}",
+            self.id,
+            bootstrap
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut config = self.client_config();
+        config.bootstrap_servers = addresses.join(",");
+        let connection = FlussConnection::new(config)
+            .await
+            .map_err(connection_error)?;
+        Ok((connection, bootstrap))
+    }
+
+    /// Like fluss-rs, it takes the first IPv4 address of a server, or else its first IPv6 one,
+    /// and skips a server that does not resolve as long as another one does.
+    async fn resolve_bootstrap_servers(&self) -> Result<Vec<BootstrapServer>, Error> {
+        let mut resolved = Vec::new();
+        let mut unresolved = Vec::new();
+        for (name, lookup) in self.look_up_bootstrap_servers().await {
+            match lookup.map(preferred_address) {
+                Ok(Some(address)) => resolved.push(BootstrapServer { name, address }),
+                Ok(None) => unresolved.push(format!("{name}: no address")),
+                Err(error) => unresolved.push(format!("{name}: {error}")),
+            }
+        }
+        if resolved.is_empty() {
+            return Err(Error::Connection(format!(
+                "no Apache Fluss bootstrap server resolves: {}",
+                unresolved.join("; ")
+            )));
+        }
+        if !unresolved.is_empty() {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID: {} tries the bootstrap servers that resolve, \
+                 since these do not: {}",
+                self.id,
+                unresolved.join("; ")
+            );
+        }
+        Ok(resolved)
+    }
+
+    /// Looks up every bootstrap server at once, each for at most half of `request_timeout`, so
+    /// a name without an answer holds up no other name, and the connection keeps half of the
+    /// limit. The servers keep the order they are configured in.
+    async fn look_up_bootstrap_servers(&self) -> Vec<(String, Result<Vec<SocketAddr>, String>)> {
+        let limit = self.request_timeout / 2;
+        let lookups: Vec<_> = self
+            .bootstrap_names()
+            .map(|name| {
+                let lookup = tokio::spawn(timeout(limit, lookup_host(name.to_owned())));
+                (name.to_owned(), lookup)
+            })
+            .collect();
+        let mut looked_up = Vec::with_capacity(lookups.len());
+        for (name, lookup) in lookups {
+            let addresses = match lookup.await {
+                Ok(Ok(Ok(addresses))) => Ok(addresses.collect()),
+                Ok(Ok(Err(error))) => Err(error.to_string()),
+                Ok(Err(_)) => Err(format!("no answer within {limit:?}")),
+                Err(error) => Err(error.to_string()),
+            };
+            looked_up.push((name, addresses));
+        }
+        looked_up
+    }
+
+    /// fluss-rs 1.0 keeps the bootstrap addresses it got and dials them again once every server
+    /// it knew went away. A check that the cluster answered with errors alone looks every
+    /// configured name up again. It plans a reconnect when a name resolves without the address
+    /// the client has for it, or resolves now but did not when the client connected, as when
+    /// the coordinator came back elsewhere. A name without an address now changes nothing, and
+    /// a cluster that is down at the same addresses is left to the client, which finds it again
+    /// by itself.
+    async fn reconnect_if_bootstrap_moved(&self, reader: &Reader) {
+        let looked_up = self.look_up_bootstrap_servers().await;
+        let moved = looked_up.iter().find_map(|(name, addresses)| {
+            let addresses = addresses
+                .as_ref()
+                .ok()
+                .filter(|addresses| !addresses.is_empty())?;
+            match reader.bootstrap.iter().find(|server| server.name == *name) {
+                Some(server) if addresses.contains(&server.address) => None,
+                Some(server) => Some(format!(
+                    "bootstrap server {name} no longer resolves to {}",
+                    server.address
+                )),
+                None => Some(format!("bootstrap server {name} resolves now")),
+            }
+        });
+        if let Some(reason) = moved {
+            let wait = self.plan_reconnect();
+            warn!(
+                "{CONNECTOR_NAME} connector with ID: {} connects again in {wait:?}, since {reason}",
+                self.id
+            );
+        }
+    }
+
+    /// The names in `bootstrap_servers`, without blanks.
+    fn bootstrap_names(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .bootstrap_servers
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
     fn validate_config(&self) -> Result<StartingOffset, Error> {
+        if self.bootstrap_names().next().is_none() {
+            return Err(Error::InitError(format!(
+                "bootstrap_servers for {CONNECTOR_NAME} lists no server"
+            )));
+        }
         for (field, value) in [
-            ("bootstrap_servers", &self.config.bootstrap_servers),
             ("database", &self.config.database),
             ("table", &self.config.table),
         ] {
@@ -1086,7 +1231,8 @@ impl FlussSource {
     /// once per `request_timeout`. The scanner cannot tell an idle table from a connection that
     /// went silent, since both give empty polls, and rows of one bucket can keep arriving while
     /// the leader of another is silent. A request that fails was answered, or failed on a
-    /// connection the client replaces by itself, so only one that gets no answer counts.
+    /// connection the client replaces by itself, so only one that gets no answer counts. When
+    /// both requests fail, the bootstrap servers are looked up again in case they moved.
     ///
     /// It also asks the coordinator which table goes by the name now, so a silent coordinator
     /// counts too. The scanner reads the table by its id and fluss-rs 1.0 ignores the error for
@@ -1119,6 +1265,7 @@ impl FlussSource {
             .await?;
         self.unanswered.store(0, Ordering::Release);
         reader.checked_at = Some(Instant::now());
+        let only_errors = end_offsets.is_err() && current_table.is_err();
         match current_table {
             Ok(current_table) => {
                 let opened_table = self.state.lock().await.table.clone();
@@ -1144,6 +1291,9 @@ impl FlussSource {
                 let set_aside = self.committed_offsets(reader, true).await;
                 self.report_set_aside_unreviewed(&set_aside);
             }
+        }
+        if only_errors {
+            self.reconnect_if_bootstrap_moved(reader).await;
         }
         Ok(())
     }
@@ -1315,9 +1465,7 @@ impl FlussSource {
         reason = "The scanner moves into the reader it returns"
     )]
     async fn connect_at_committed_offsets(&self) -> Result<Reader, Error> {
-        let connection = FlussConnection::new(self.client_config())
-            .await
-            .map_err(connection_error)?;
+        let (connection, bootstrap) = self.connect().await?;
         let (committed, opened_table) = {
             let state = self.state.lock().await;
             (state.bucket_offsets.clone(), state.table.clone())
@@ -1345,11 +1493,14 @@ impl FlussSource {
             .subscribe_buckets(&committed)
             .await
             .map_err(connection_error)?;
-        Ok(Reader::new(ClusterTable {
-            connection,
-            scanner,
-            table_path: self.table_path.clone(),
-        }))
+        Ok(Reader::new(
+            ClusterTable {
+                connection,
+                scanner,
+                table_path: self.table_path.clone(),
+            },
+            bootstrap,
+        ))
     }
 
     async fn open_inner(&mut self) -> Result<(), Error> {
@@ -1364,9 +1515,7 @@ impl FlussSource {
             ));
         }
 
-        let connection = FlussConnection::new(self.client_config())
-            .await
-            .map_err(connection_error)?;
+        let (connection, bootstrap) = self.connect().await?;
 
         // The scanner aligns every row to the schema it was created with, so the columns used to
         // decode rows come from the same table snapshot rather than from a second lookup that a
@@ -1432,11 +1581,14 @@ impl FlussSource {
         }
 
         self.columns = columns;
-        *self.reader.get_mut() = Some(Reader::new(ClusterTable {
-            connection,
-            scanner,
-            table_path: self.table_path.clone(),
-        }));
+        *self.reader.get_mut() = Some(Reader::new(
+            ClusterTable {
+                connection,
+                scanner,
+                table_path: self.table_path.clone(),
+            },
+            bootstrap,
+        ));
 
         info!(
             "Opened {CONNECTOR_NAME} connector with ID: {}, table: {}, buckets: {bucket_count}, \
@@ -1691,6 +1843,11 @@ fn parse_duration(value: Option<&str>, default: Duration, field: &str, id: u32) 
             default
         }
     }
+}
+
+/// The first IPv4 address, or else the first IPv6 one, which is the address fluss-rs takes.
+fn preferred_address(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    addresses.into_iter().min_by_key(SocketAddr::is_ipv6)
 }
 
 #[expect(
@@ -1989,6 +2146,8 @@ mod tests {
         earliest: Option<i64>,
         /// `None` leaves the request for the end offsets without an answer.
         latest: Option<Arc<AtomicI64>>,
+        /// Fails the request for the end offsets at once.
+        latest_fails: bool,
         /// The table that goes by the name, `events` with id 1 unless a test replaces it. `None`
         /// fails the request at once.
         current_table: Option<TableIdentity>,
@@ -2005,6 +2164,7 @@ mod tests {
                 polls: std::sync::Mutex::new(polls.into()),
                 earliest: Some(0),
                 latest: latest.map(|latest| Arc::new(AtomicI64::new(latest))),
+                latest_fails: false,
                 current_table: Some(events_table(1)),
                 requests: Arc::default(),
                 waiting: Arc::default(),
@@ -2063,6 +2223,9 @@ mod tests {
         ) -> fluss::error::Result<HashMap<i32, i64>> {
             self.requests.offset_lookups.fetch_add(1, Ordering::AcqRel);
             match offset_spec {
+                OffsetSpec::Latest if self.latest_fails => {
+                    Err(scripted_failure("no end offsets".to_owned()))
+                }
                 OffsetSpec::Latest => match &self.latest {
                     Some(latest) => Ok(HashMap::from([(0, latest.load(Ordering::Acquire))])),
                     None => std::future::pending().await,
@@ -2101,7 +2264,7 @@ mod tests {
     ) -> FlussSource {
         let mut source = FlussSource::new(1, config, None);
         source.state.get_mut().bucket_offsets = HashMap::from([(0, committed)]);
-        *source.reader.get_mut() = Some(Reader::new(table));
+        *source.reader.get_mut() = Some(Reader::new(table, Vec::new()));
         source
     }
 
@@ -2411,6 +2574,125 @@ mod tests {
         let source = FlussSource::new(1, test_config(), None);
 
         assert!(!source.client_config().is_sasl_enabled());
+    }
+
+    #[test]
+    fn given_ipv4_and_ipv6_addresses_should_prefer_the_first_ipv4_one() {
+        let ipv4: SocketAddr = "127.0.0.1:9123".parse().expect("Failed to parse address");
+        let other_ipv4: SocketAddr = "127.0.0.2:9123".parse().expect("Failed to parse address");
+        let ipv6: SocketAddr = "[::1]:9123".parse().expect("Failed to parse address");
+        let other_ipv6: SocketAddr = "[::2]:9123".parse().expect("Failed to parse address");
+
+        assert_eq!(preferred_address([ipv6, ipv4, other_ipv4]), Some(ipv4));
+        assert_eq!(preferred_address([ipv6, other_ipv6]), Some(ipv6));
+        assert_eq!(preferred_address([]), None);
+    }
+
+    /// A name without a port fails before any DNS lookup, so the test needs no network.
+    #[test]
+    fn given_bootstrap_servers_should_hand_fluss_the_addresses_of_those_that_resolve() {
+        let mut config = test_config();
+        config.bootstrap_servers = "127.0.0.1:9123, no-port, [::1]:9124,".to_owned();
+        let source = FlussSource::new(1, config, None);
+        let runtime = tokio::runtime::Runtime::new().expect("Failed to build runtime");
+
+        let resolved: Vec<String> = runtime
+            .block_on(source.resolve_bootstrap_servers())
+            .expect("The servers that resolve should be kept")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+
+        assert_eq!(
+            resolved,
+            ["127.0.0.1:9123 (127.0.0.1:9123)", "[::1]:9124 ([::1]:9124)"]
+        );
+    }
+
+    /// fluss-rs dials the bootstrap addresses it got, so only a new client finds a coordinator
+    /// that came back elsewhere under the same name. A check that the cluster answers with
+    /// errors alone looks every configured name up again. A name without an address now, or a
+    /// check that got an answer, leaves the client in place.
+    #[test]
+    fn given_check_with_only_errors_should_connect_again_once_a_bootstrap_server_moved() {
+        for (case, servers, in_use, table_answers, moved) in [
+            (
+                "same address",
+                "127.0.0.1:9123",
+                ("127.0.0.1:9123", "127.0.0.1:9123"),
+                false,
+                false,
+            ),
+            (
+                "moved",
+                "127.0.0.1:9123",
+                ("127.0.0.1:9123", "127.0.0.2:9123"),
+                false,
+                true,
+            ),
+            (
+                "left out at connect",
+                "127.0.0.1:9123, 127.0.0.1:9124",
+                ("127.0.0.1:9123", "127.0.0.1:9123"),
+                false,
+                true,
+            ),
+            (
+                "no address now",
+                "no-port",
+                ("no-port", "127.0.0.2:9123"),
+                false,
+                false,
+            ),
+            (
+                "table answered",
+                "127.0.0.1:9123",
+                ("127.0.0.1:9123", "127.0.0.2:9123"),
+                true,
+                false,
+            ),
+        ] {
+            let mut table = ScriptedTable::new(5, Some(5), Vec::new());
+            table.latest_fails = true;
+            if !table_answers {
+                table.current_table = None;
+            }
+            let mut config = test_config();
+            config.bootstrap_servers = servers.to_owned();
+            let mut source = source_reading(table, config, 5);
+            if let Some(reader) = source.reader.get_mut().as_mut() {
+                reader.bootstrap = vec![BootstrapServer {
+                    name: in_use.0.to_owned(),
+                    address: in_use.1.parse().expect("Failed to parse address"),
+                }];
+            }
+            let runtime = tokio::runtime::Runtime::new().expect("Failed to build runtime");
+
+            let Ok(_) = runtime.block_on(source.read()) else {
+                panic!("{case}: the reader in place should be read");
+            };
+
+            assert_eq!(source.reconnect_planned(), moved, "{case}");
+        }
+    }
+
+    #[test]
+    fn given_no_bootstrap_server_that_resolves_should_fail_to_connect() {
+        let mut config = test_config();
+        config.bootstrap_servers = "no-port, other-without-port".to_owned();
+        let source = FlussSource::new(1, config, None);
+        let runtime = tokio::runtime::Runtime::new().expect("Failed to build runtime");
+
+        let error = runtime
+            .block_on(source.connect())
+            .err()
+            .expect("Servers that do not resolve should fail the connection");
+
+        assert!(
+            matches!(&error, Error::Connection(message)
+                if message.contains("no-port: ") && message.contains("other-without-port: ")),
+            "unexpected error: {error}"
+        );
     }
 
     fn events_path() -> TablePath {
@@ -3012,9 +3294,12 @@ mod tests {
         blank_database.database = "  ".to_owned();
         let mut blank_table = test_config();
         blank_table.table.clear();
+        let mut only_commas = test_config();
+        only_commas.bootstrap_servers = " , ,".to_owned();
 
         for (setting, config) in [
             ("bootstrap_servers", blank_servers),
+            ("bootstrap_servers", only_commas),
             ("database", blank_database),
             ("table", blank_table),
         ] {

@@ -207,12 +207,12 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
     assert_eq!(headers["x-raw"]["data_encoding"], "base64");
 
     // Payload::Raw coverage: stream 1 subscribes to TOPIC_2 under the `raw`
-    // schema, proving `document_from_raw`'s two branches against a live
+    // schema, proving `PayloadDocument::from_raw`'s two branches against a live
     // server instead of only the hand-built bytes the unit tests use.
     let topic_2_id: Identifier = seeds::names::TOPIC_2.try_into().unwrap();
 
-    // Raw bytes that happen to parse as JSON: document_from_raw hands the
-    // parsed object to document_from_json exactly like the Payload::Json
+    // Raw bytes that happen to parse as JSON: `PayloadDocument::from_raw`
+    // hands the parsed object to `from_json` exactly like the Payload::Json
     // path, so the natural-key document ID must still resolve from
     // `order_id` even though the message arrived through the raw decoder.
     let mut raw_json_message = vec![

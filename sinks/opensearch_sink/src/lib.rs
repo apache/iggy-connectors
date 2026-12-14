@@ -735,13 +735,19 @@ impl OpenSearchSink {
         let payload =
             std::mem::replace(&mut message.payload, Payload::Raw(Vec::new())).into_json_document();
 
-        let mut document = match payload {
-            Payload::Json(value) => document_from_json(owned_value_into_serde_json(value)),
-            Payload::Raw(bytes) => document_from_raw(&bytes),
-            Payload::Text(text) | Payload::Proto(text) => Map::from_iter([
-                ("text".to_string(), Value::String(text)),
-                ("data_type".to_string(), Value::String("text".to_string())),
-            ]),
+        let PayloadDocument {
+            fields: mut document,
+            is_object,
+        } = match payload {
+            Payload::Json(value) => PayloadDocument::from_json(owned_value_into_serde_json(value)),
+            Payload::Raw(bytes) => PayloadDocument::from_raw(&bytes),
+            Payload::Text(text) | Payload::Proto(text) => PayloadDocument {
+                fields: Map::from_iter([
+                    ("text".to_string(), Value::String(text)),
+                    ("data_type".to_string(), Value::String("text".to_string())),
+                ]),
+                is_object: false,
+            },
             // The payload's own type, since a transform can change it from
             // the stream schema. Not its `Display`, which prints the content.
             other @ (Payload::FlatBuffer(_) | Payload::Avro(_)) => {
@@ -752,7 +758,7 @@ impl OpenSearchSink {
             }
         };
 
-        let id = match self.document_id_from_field(&document)? {
+        let id = match self.document_id_from_field(is_object.then_some(&document))? {
             Some(id) => {
                 // OpenSearch rejects `_id` in the body, and its value lives on
                 // as the document `_id`, so nothing is lost.
@@ -796,20 +802,23 @@ impl OpenSearchSink {
         );
     }
 
+    /// `object` is `None` when the payload was not a JSON object. The sink
+    /// then wrapped it in fields of its own, such as `data_type` or `value`,
+    /// which are not fields of the message and must not supply its `_id`.
     fn document_id_from_field(
         &self,
-        document: &Map<String, Value>,
+        object: Option<&Map<String, Value>>,
     ) -> Result<Option<String>, Error> {
         let Some(field) = self.config.document_id_field.as_deref() else {
             return Ok(None);
         };
-        let Some(value) = document.get(field) else {
+        let Some(value) = object.and_then(|object| object.get(field)) else {
             if !self
                 .missing_document_id_field_warned
                 .swap(true, Ordering::Relaxed)
             {
                 warn!(
-                    "OpenSearch sink connector ID: {}: document_id_field '{field}' missing from a message; falling back to a generated ID. Further occurrences will not be logged individually.",
+                    "OpenSearch sink connector ID: {}: document_id_field '{field}' missing from a message, or its payload is not a JSON object. Falling back to a generated ID. Further occurrences will not be logged individually.",
                     self.id
                 );
             }
@@ -1681,37 +1690,54 @@ fn parse_bulk_response(
     Ok(attempt)
 }
 
-fn document_from_json(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(object) => object,
-        other @ (Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::String(_)
-        | Value::Array(_)) => Map::from_iter([("value".to_string(), other)]),
-    }
+/// A payload as the fields of an `OpenSearch` document. A document must be an
+/// object, so a payload that is not one is wrapped in fields of the sink's own.
+struct PayloadDocument {
+    fields: Map<String, Value>,
+    /// Whether the payload was itself a JSON object rather than wrapped in one.
+    is_object: bool,
 }
 
-// `serde_json::from_slice` parses without mutating `bytes` (unlike
-// `simd_json`, which parses in place), so the base64 fallback can reuse the
-// original buffer instead of cloning the whole payload up front.
-fn document_from_raw(bytes: &[u8]) -> Map<String, Value> {
-    serde_json::from_slice::<Value>(bytes).map_or_else(
-        |_| {
-            Map::from_iter([
-                (
-                    "data".to_string(),
-                    Value::String(general_purpose::STANDARD.encode(bytes)),
-                ),
-                ("data_type".to_string(), Value::String("raw".to_string())),
-                (
-                    "data_encoding".to_string(),
-                    Value::String(ENCODING_BASE64.to_string()),
-                ),
-            ])
-        },
-        document_from_json,
-    )
+impl PayloadDocument {
+    fn from_json(value: Value) -> Self {
+        match value {
+            Value::Object(fields) => Self {
+                fields,
+                is_object: true,
+            },
+            other @ (Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_)) => Self {
+                fields: Map::from_iter([("value".to_string(), other)]),
+                is_object: false,
+            },
+        }
+    }
+
+    // `serde_json::from_slice` parses without mutating `bytes` (unlike
+    // `simd_json`, which parses in place), so the base64 fallback can reuse the
+    // original buffer instead of cloning the whole payload up front.
+    fn from_raw(bytes: &[u8]) -> Self {
+        serde_json::from_slice::<Value>(bytes).map_or_else(
+            |_| Self {
+                fields: Map::from_iter([
+                    (
+                        "data".to_string(),
+                        Value::String(general_purpose::STANDARD.encode(bytes)),
+                    ),
+                    ("data_type".to_string(), Value::String("raw".to_string())),
+                    (
+                        "data_encoding".to_string(),
+                        Value::String(ENCODING_BASE64.to_string()),
+                    ),
+                ]),
+                is_object: false,
+            },
+            Self::from_json,
+        )
+    }
 }
 
 /// Writes the reserved `iggy_*` provenance fields, overwriting any same-named
@@ -3120,6 +3146,97 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
+    }
+
+    #[test]
+    fn given_document_id_field_naming_a_wrapper_key_should_generate_ids_for_wrapped_payloads() {
+        let cases = [
+            ("data_type", Payload::Raw(vec![0xff, 0x00, 0x01])),
+            ("data_encoding", Payload::Raw(vec![0xff, 0x00, 0x01])),
+            // Reading the wrapper would give the payload's base64 as an `_id`
+            // that looks valid.
+            ("data", Payload::Raw(vec![0xff, 0x00, 0x01])),
+            // Its base64 exceeds the 512 byte `_id` limit, so reading the
+            // wrapper would drop the record rather than give a wrong ID.
+            ("data", Payload::Raw(vec![0xfe; 600])),
+            ("data_type", Payload::Text("plain text".to_string())),
+            ("text", Payload::Text("plain text".to_string())),
+            ("text", Payload::Proto("not json".to_string())),
+            // Text is never parsed as JSON, so an object in it is not the payload.
+            (
+                "order_id",
+                Payload::Text(r#"{"order_id": "T-1"}"#.to_string()),
+            ),
+            ("value", Payload::Json(simd_json::json!(42))),
+            // `null` and an array are dropped when read as an ID value.
+            ("value", Payload::Json(simd_json::json!(null))),
+            ("value", Payload::Json(simd_json::json!([1, 2]))),
+            ("value", Payload::Raw(b"[1, 2]".to_vec())),
+        ];
+        for (row, (field, payload)) in cases.into_iter().enumerate() {
+            let mut config = base_config();
+            config.document_id_field = Some(field.to_string());
+            let sink = sink_with_config(config);
+            let message = message(payload);
+            let expected_id = expected_generated_id(&message);
+
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), message)
+                .unwrap_or_else(|error| panic!("row {row}, '{field}': {error}"));
+
+            assert_eq!(prepared.id, expected_id, "row {row}, '{field}'");
+        }
+    }
+
+    #[test]
+    fn given_raw_json_object_payload_should_supply_document_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(br#"{"order_id": "R-7"}"#.to_vec())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "R-7");
+    }
+
+    #[test]
+    fn given_json_object_with_field_named_like_a_wrapper_key_should_supply_document_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("value".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "value": "abc" }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "abc");
+    }
+
+    #[test]
+    fn given_proto_text_holding_json_object_should_supply_document_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Proto(r#"{"order_id": "P-3"}"#.to_string())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "P-3");
     }
 
     #[test]

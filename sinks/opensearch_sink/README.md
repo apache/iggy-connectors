@@ -85,10 +85,15 @@ text option. Set such values in the TOML file as quoted strings instead.
   `_id`. Only a direct top-level key is looked up, so nested paths (for
   example `"order.id"`) are not supported. The value must be a string, number,
   or boolean, not empty or only whitespace, and at most 512 bytes
-  (OpenSearch's `_id` limit). When the field is absent from a message (or
-  unconfigured), the connector falls back to a generated, deterministic `_id`.
-  A field that is present but `null`, an array, an object, empty or too long
-  does not fall back: the record is dropped as described in [Dropped
+  (OpenSearch's `_id` limit). Only a JSON object supplies it: a
+  `Payload::Json` that is an object, or a `Payload::Raw` or `Payload::Proto`
+  that parses to one. The fields the sink wraps other payloads in (`value`,
+  `data`, `data_type`, `data_encoding`, `text`) never do, as
+  [Behavior](#behavior) describes. When the field is absent from a message,
+  the payload is not a JSON object, or the option is unset, the connector
+  falls back to a generated, deterministic `_id`. A field that is present
+  but `null`, an array, an object, empty, only whitespace or too long does
+  not fall back: the record is dropped as described in [Dropped
   records](#dropped-records). `"_id"` itself is allowed and is removed from
   the indexed body (see [Document ID](#document-id)). Other OpenSearch
   metadata fields (`_index`, `_routing`, `_source`, `_seq_no`, `_version`,
@@ -201,8 +206,9 @@ Two kinds of record cannot be indexed at all and are dropped:
 
 - a `Payload::FlatBuffer` or `Payload::Avro` record, which the sink does not
   support
-- a record whose `document_id_field` value is `null`, an array, an object
-  (such as a MongoDB `{"$oid": "..."}`), empty, or over 512 bytes
+- a JSON object payload whose `document_id_field` value is `null`, an array,
+  an object (such as a MongoDB `{"$oid": "..."}`), empty, only whitespace, or
+  over 512 bytes
 
 The rest of the batch is still indexed, and `consume()` then returns
 `InvalidRecordValue`, or the bulk error when the bulk request of the same
@@ -221,15 +227,16 @@ transform is applied.
 
 ### Document ID
 
-When `document_id_field` names a field present in the payload, that value
+When `document_id_field` names a top-level field of a payload that is, or
+for `Payload::Raw` and `Payload::Proto` parses to, a JSON object, that value
 (stringified) becomes the document `_id`. Otherwise the connector generates
 a deterministic `_id` by hashing the exact Iggy stream, topic, partition,
-offset, and message ID (blake3, hex-encoded), prefixed `iggy_`. Hashing keeps
-the ID a fixed length regardless of how long the stream and topic names are,
-where encoding them verbatim could exceed OpenSearch's 512-byte `_id` limit.
-Because bulk `index` upserts on a repeated `_id`, both modes make replaying
-the same message idempotent rather than duplicating it:
-the generated ID is stable for a given stream, topic, partition, offset, and
+offset, and message ID (blake3, hex-encoded), prefixed `iggy_`. Hashing
+keeps the ID a fixed length regardless of how long the stream and topic
+names are, where encoding them verbatim could exceed OpenSearch's 512-byte
+`_id` limit. Because bulk `index` upserts on a repeated `_id`, both modes
+make replaying the same message idempotent rather than duplicating it: the
+generated ID is stable for a given stream, topic, partition, offset, and
 message ID, and the natural-key ID is stable for a given `document_id_field`
 value.
 

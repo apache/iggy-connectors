@@ -44,9 +44,10 @@ const ENV_SINK_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS
 const ENV_SINK_STREAMS_0_CONSUMER_GROUP: &str =
     "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_0_CONSUMER_GROUP";
 // A second stream entry, subscribed to a distinct topic under the `raw`
-// schema, so the same live-server test can prove `document_from_raw`'s two
-// branches (valid-JSON-as-raw-bytes, and the base64 fallback for non-JSON
-// bytes) alongside the `json`-schema coverage on stream 0.
+// schema, so the same live-server test can prove
+// `PayloadDocument::from_raw`'s two branches (valid-JSON-as-raw-bytes, and
+// the base64 fallback for non-JSON bytes) alongside the `json`-schema
+// coverage on stream 0.
 const ENV_SINK_STREAMS_1_STREAM: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_1_STREAM";
 const ENV_SINK_STREAMS_1_TOPICS: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_1_TOPICS";
 const ENV_SINK_STREAMS_1_SCHEMA: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_1_SCHEMA";

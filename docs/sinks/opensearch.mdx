@@ -7,10 +7,10 @@ The OpenSearch sink connector consumes messages from Iggy streams and indexes th
 
 ## Configuration
 
-Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration). From the repository root, build the plugin:
+Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration), but not its Apache Iggy 0.10.0 checkout, which does not contain this plugin. From the root of an [apache/iggy-connectors](https://github.com/apache/iggy-connectors) checkout, build the plugin and the runtime together so that both come from one revision:
 
 ```bash
-cargo build --release -p iggy_connector_opensearch_sink
+cargo build --release -p iggy-connectors -p iggy_connector_opensearch_sink
 ```
 
 For a local OpenSearch without security, for testing only:
@@ -21,7 +21,7 @@ docker run -d --name iggy-opensearch -p 127.0.0.1:9200:9200 \
   -e DISABLE_SECURITY_PLUGIN=true \
   -e DISABLE_INSTALL_DEMO_CONFIG=true \
   opensearchproject/opensearch:3.8.0
-curl --fail http://localhost:9200/_cluster/health
+until curl --silent --fail http://localhost:9200/_cluster/health; do sleep 2; done
 ```
 
 Save this connector file in the runtime's connector directory:

@@ -50,13 +50,12 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashSet,
     future::Future,
-    net::IpAddr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
-use url::Url;
+use url::{Host, Url};
 
 sink_connector!(OpenSearchSink);
 
@@ -2129,10 +2128,10 @@ fn warn_if_credentials_use_insecure_http(id: u32, raw: &str, normalized: &str, h
     if url.scheme() != "http" {
         return;
     }
-    let Some(host) = url.host_str() else {
+    let Some(host) = url.host() else {
         return;
     };
-    if is_loopback_host(host) {
+    if is_loopback_host(&host) {
         return;
     }
 
@@ -2142,11 +2141,14 @@ fn warn_if_credentials_use_insecure_http(id: u32, raw: &str, normalized: &str, h
     );
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+// Takes the parsed host, not its text: the text of an IPv6 host carries
+// brackets, which do not parse as an address.
+const fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    }
 }
 
 #[cfg(test)]
@@ -6003,6 +6005,8 @@ mod tests {
             ("http://search.example.com:9200", true, 1),
             ("https://search.example.com:9200", true, 0),
             ("http://localhost:9200", true, 0),
+            ("http://[::1]:9200", true, 0),
+            ("http://[2001:db8::1]:9200", true, 1),
             ("http://search.example.com:9200", false, 0),
         ];
         for (url, has_password, expected) in cases {
@@ -6543,11 +6547,22 @@ mod tests {
     }
 
     #[test]
-    fn given_loopback_hosts_should_be_detected() {
-        assert!(is_loopback_host("localhost"));
-        assert!(is_loopback_host("127.0.0.1"));
-        assert!(is_loopback_host("::1"));
-        assert!(!is_loopback_host("opensearch.prod"));
+    fn given_url_hosts_should_detect_only_loopback_ones() {
+        let cases = [
+            ("http://localhost:9200", true),
+            ("http://LOCALHOST:9200", true),
+            ("http://127.0.0.1:9200", true),
+            ("http://[::1]:9200", true),
+            ("http://opensearch.prod:9200", false),
+            ("http://10.0.0.5:9200", false),
+            ("http://[2001:db8::1]:9200", false),
+        ];
+        for (url, loopback) in cases {
+            let url = Url::parse(url).expect("a valid URL");
+            let host = url.host().expect("a URL with a host");
+
+            assert_eq!(is_loopback_host(&host), loopback, "url: {url}");
+        }
     }
 
     // An uppercase scheme is still explicit, matching

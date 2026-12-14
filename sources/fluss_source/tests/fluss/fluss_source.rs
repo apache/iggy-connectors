@@ -438,8 +438,8 @@ async fn given_every_supported_column_type_should_map_each_to_json(
             "Column `{column}` did not map as expected"
         );
         assert_eq!(
-            empty[column],
-            Value::Null,
+            empty.get(column),
+            Some(&Value::Null),
             "Column `{column}` should be null in the empty row"
         );
     }
@@ -1691,9 +1691,7 @@ fn assert_password_not_logged(harness: &TestHarness, password: &str) {
 }
 
 fn test_payloads() -> Vec<String> {
-    (0..TEST_ROW_COUNT)
-        .map(|index| format!("fluss-payload-{index}"))
-        .collect()
+    numbered_payloads("fluss-payload", TEST_ROW_COUNT)
 }
 
 fn numbered_payloads(name: &str, count: usize) -> Vec<String> {

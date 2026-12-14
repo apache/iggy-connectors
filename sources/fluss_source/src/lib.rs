@@ -906,7 +906,6 @@ impl FlussSource {
     ) -> Result<(Vec<ProducedMessage>, Option<ConnectorState>), Error> {
         let buckets = records.records_by_buckets();
         let mut messages = Vec::with_capacity(records.count());
-        let polled_offsets: HashMap<i32, i64> = next_offsets(&records).collect();
         let mut skipped = 0;
         // Rows of one table come out at about the same size, so each payload starts at the size
         // of the one before it instead of growing from serde_json's 128 bytes.
@@ -939,7 +938,7 @@ impl FlussSource {
         }
 
         match self
-            .stage_batch_state(polled_offsets, messages.len(), skipped)
+            .stage_batch_state(next_offsets(&records), messages.len(), skipped)
             .await
         {
             Ok(Some((state, persisted))) => {
@@ -1000,11 +999,12 @@ impl FlussSource {
     /// all skipped still moves the offsets past them.
     async fn stage_batch_state(
         &self,
-        polled_offsets: HashMap<i32, i64>,
+        polled_offsets: impl IntoIterator<Item = (i32, i64)>,
         produced: usize,
         skipped: usize,
     ) -> Result<Option<(State, ConnectorState)>, Error> {
-        if polled_offsets.is_empty() && !self.start_offsets_unsaved.load(Ordering::Acquire) {
+        let mut polled_offsets = polled_offsets.into_iter().peekable();
+        if polled_offsets.peek().is_none() && !self.start_offsets_unsaved.load(Ordering::Acquire) {
             return Ok(None);
         }
 

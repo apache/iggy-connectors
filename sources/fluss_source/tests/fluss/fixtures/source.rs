@@ -101,10 +101,6 @@ pub struct FlussSourceFixture {
 
 impl FlussSourceFixture {
     /// Appends one row per payload and flushes, so the rows are readable once this returns.
-    ///
-    /// Bucket leadership is assigned shortly after the tablet server registers, so the first
-    /// writes can still be rejected with `NotLeaderOrFollower`. The client retries internally
-    /// but gives up before leadership settles, hence the retry here.
     pub async fn append_rows(&self, payloads: &[String]) -> Result<(), TestBinaryError> {
         let rows: Vec<GenericRow> = payloads
             .iter()
@@ -190,12 +186,8 @@ impl FlussSourceFixture {
 
     async fn try_next_offset(&self, bucket: i32) -> Result<i64, TestBinaryError> {
         let connection = self.connect().await?;
-        let admin = connection.get_admin().map_err(|error| self.error(error))?;
-        let offsets = admin
-            .list_offsets(&Self::table_path(), &[bucket], OffsetSpec::Latest)
-            .await
-            .map_err(|error| self.error(error))?;
-        offsets
+        self.try_end_offsets(&connection, &[bucket])
+            .await?
             .get(&bucket)
             .copied()
             .ok_or_else(|| TestBinaryError::FixtureSetup {
@@ -272,9 +264,15 @@ impl FlussSourceFixture {
         Ok(fixture)
     }
 
+    /// Appends once. A write without an answer within the limit can still land, so a second
+    /// try could write the rows twice. Only the check that every bucket has a leader is
+    /// repeated. The client itself retries a write that a bucket without a leader refuses, and
+    /// its idempotent writes keep that retry from writing the rows twice.
     async fn append(&self, rows: &[GenericRow<'_>]) -> Result<(), TestBinaryError> {
-        self.when_ready("Appending rows", || self.try_append(rows))
-            .await
+        self.when_ready("Finding the bucket leaders", || self.try_find_leaders())
+            .await?;
+        self.within_limit("Appending rows", self.try_append(rows))
+            .await?
     }
 
     /// Repeats a client call until it works. Bucket leadership settles a moment after the
@@ -387,11 +385,42 @@ impl FlussSourceFixture {
             .create_writer()
             .map_err(|error| self.error(error))?;
 
-        for row in rows {
-            writer.append(row).map_err(|error| self.error(error))?;
-        }
+        let acknowledgments = rows
+            .iter()
+            .map(|row| writer.append(row))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| self.error(error))?;
         writer.flush().await.map_err(|error| self.error(error))?;
+        // `flush()` waits for the batches without looking at how they ended, so a write that
+        // the cluster refused shows only in its own result.
+        for acknowledgment in acknowledgments {
+            acknowledgment.await.map_err(|error| self.error(error))?;
+        }
         Ok(())
+    }
+
+    async fn try_find_leaders(&self) -> Result<(), TestBinaryError> {
+        let connection = self.connect().await?;
+        let table = connection
+            .get_table(&Self::table_path())
+            .await
+            .map_err(|error| self.error(error))?;
+        let buckets: Vec<i32> = (0..table.get_table_info().get_num_buckets()).collect();
+        let _: HashMap<i32, i64> = self.try_end_offsets(&connection, &buckets).await?;
+        Ok(())
+    }
+
+    /// Asks each bucket for its end offset, which only the bucket's leader answers.
+    async fn try_end_offsets(
+        &self,
+        connection: &FlussConnection,
+        buckets: &[i32],
+    ) -> Result<HashMap<i32, i64>, TestBinaryError> {
+        let admin = connection.get_admin().map_err(|error| self.error(error))?;
+        admin
+            .list_offsets(&Self::table_path(), buckets, OffsetSpec::Latest)
+            .await
+            .map_err(|error| self.error(error))
     }
 
     async fn connect(&self) -> Result<FlussConnection, TestBinaryError> {

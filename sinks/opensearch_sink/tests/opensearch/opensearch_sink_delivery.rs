@@ -225,7 +225,7 @@ async fn wait_for_stored_offset(client: &IggyClient, expected: u64) {
         }
     })
     .await
-    .unwrap_or_else(|reason| panic!("the stored offset did not settle at {expected} {reason}"))
+    .unwrap_or_else(|reason| panic!("the stored offset did not settle at {expected} {reason}"));
 }
 
 async fn sink_info(harness: &TestHarness) -> Result<SinkInfoResponse, String> {
@@ -233,7 +233,7 @@ async fn sink_info(harness: &TestHarness) -> Result<SinkInfoResponse, String> {
         .get(format!("{}/sinks/{SINK_KEY}", runtime_url(harness)))
         .send()
         .await
-        .and_then(|response| response.error_for_status())
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("failed to query the sink: {error}"))?
         .json()
         .await

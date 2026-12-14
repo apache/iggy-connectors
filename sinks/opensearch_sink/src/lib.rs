@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Indexes Iggy messages into an `OpenSearch` index or alias with the `_bulk` API.
+
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -68,7 +70,7 @@ const HEADER_DATA_TEMPLATES: [(&str, &str); 4] = [
     ("iggy_header_data_double", "double"),
 ];
 /// Name and field of each template that maps a string field the sink writes
-/// with OpenSearch's default string mapping, whatever date or numeric
+/// with `OpenSearch`'s default string mapping, whatever date or numeric
 /// detection makes of its first value.
 const STRING_METADATA_TEMPLATES: [(&str, &str); 4] = [
     ("iggy_stream_string", "iggy_stream"),
@@ -90,7 +92,7 @@ const ENCODING_BASE64: &str = "base64";
 const GENERATED_ID_PREFIX: &str = "iggy_";
 const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
 
-/// OpenSearch rejects `_id` values longer than 512 bytes. Payload-supplied IDs
+/// `OpenSearch` rejects `_id` values longer than 512 bytes. Payload-supplied IDs
 /// are checked before the batch is built because that rejection fails the whole
 /// `_bulk` call with an `action_request_validation_exception` rather than the
 /// one item: a single oversized ID would cost every document in its chunk.
@@ -120,9 +122,13 @@ const METADATA_FIELDS_INVALID_AS_DOCUMENT_ID: [&str; 8] = [
 // of an internal detail of the opensearch crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RefreshPolicyRepr")]
+/// The `_bulk` `refresh` parameter.
 pub enum RefreshPolicy {
+    /// Refresh the affected shards before responding.
     True,
+    /// Do not refresh, `OpenSearch`'s default.
     False,
+    /// Respond once a scheduled refresh has made the documents searchable.
     WaitFor,
 }
 
@@ -140,12 +146,12 @@ impl TryFrom<RefreshPolicyRepr> for RefreshPolicy {
 
     fn try_from(repr: RefreshPolicyRepr) -> Result<Self, Self::Error> {
         match repr {
-            RefreshPolicyRepr::Flag(true) => Ok(RefreshPolicy::True),
-            RefreshPolicyRepr::Flag(false) => Ok(RefreshPolicy::False),
+            RefreshPolicyRepr::Flag(true) => Ok(Self::True),
+            RefreshPolicyRepr::Flag(false) => Ok(Self::False),
             RefreshPolicyRepr::Name(name) => match name.as_str() {
-                "true" => Ok(RefreshPolicy::True),
-                "false" => Ok(RefreshPolicy::False),
-                "wait_for" => Ok(RefreshPolicy::WaitFor),
+                "true" => Ok(Self::True),
+                "false" => Ok(Self::False),
+                "wait_for" => Ok(Self::WaitFor),
                 other => Err(format!(
                     "unknown refresh policy '{other}', expected true, false or wait_for"
                 )),
@@ -157,9 +163,9 @@ impl TryFrom<RefreshPolicyRepr> for RefreshPolicy {
 impl From<RefreshPolicy> for Refresh {
     fn from(policy: RefreshPolicy) -> Self {
         match policy {
-            RefreshPolicy::True => Refresh::True,
-            RefreshPolicy::False => Refresh::False,
-            RefreshPolicy::WaitFor => Refresh::WaitFor,
+            RefreshPolicy::True => Self::True,
+            RefreshPolicy::False => Self::False,
+            RefreshPolicy::WaitFor => Self::WaitFor,
         }
     }
 }
@@ -178,9 +184,9 @@ enum PasswordRepr {
 impl From<PasswordRepr> for SecretString {
     fn from(repr: PasswordRepr) -> Self {
         match repr {
-            PasswordRepr::Text(text) => SecretString::from(text),
-            PasswordRepr::Number(number) => SecretString::from(number.to_string()),
-            PasswordRepr::Flag(flag) => SecretString::from(flag.to_string()),
+            PasswordRepr::Text(text) => Self::from(text),
+            PasswordRepr::Number(number) => Self::from(number.to_string()),
+            PasswordRepr::Flag(flag) => Self::from(flag.to_string()),
         }
     }
 }
@@ -192,29 +198,49 @@ where
     Ok(Option::<PasswordRepr>::deserialize(deserializer)?.map(SecretString::from))
 }
 
+/// The `plugin_config` table of an `OpenSearch` sink connector.
 // No `Serialize`: nothing serializes this type, and `serde_secret::serialize_secret`
 // writes a `SecretString` credential in plaintext.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenSearchSinkConfig {
+    /// Base URL of the cluster. A path is kept as the base for every request.
     pub url: String,
+    /// Target index or alias.
     pub index: String,
+    /// HTTP Basic user. Set together with `password`.
     pub username: Option<String>,
+    /// HTTP Basic password. Set together with `username`.
     #[serde(default, deserialize_with = "deserialize_password")]
     pub password: Option<SecretString>,
+    /// Top-level payload field whose value becomes the document `_id`.
+    /// Without it, the `_id` is generated.
     pub document_id_field: Option<String>,
+    /// Create a missing index at startup. Defaults to `true`.
     pub create_index_if_not_exists: Option<bool>,
+    /// Body of the create-index request, applied only to an index the sink creates.
     pub index_mapping: Option<Value>,
+    /// Add the `iggy_*` provenance fields to each document. Defaults to `true`.
     pub include_metadata: Option<bool>,
+    /// Maximum documents per `_bulk` request. Defaults to 1000.
     pub batch_size: Option<usize>,
+    /// Maximum bytes per `_bulk` request. Defaults to 5 MiB.
     pub max_bulk_bytes: Option<usize>,
+    /// Timeout per request, such as `"30s"`. Values under 1s become 1s.
     pub timeout: Option<String>,
+    /// `refresh` parameter of each `_bulk` request. Unset leaves `OpenSearch`'s default.
     pub refresh: Option<RefreshPolicy>,
+    /// Transient retries for a bulk request after the first attempt. Defaults to 3.
     pub max_retries: Option<u32>,
+    /// First backoff delay for bulk and startup retries. Defaults to `"500ms"`.
     pub retry_delay: Option<String>,
+    /// Longest backoff delay for bulk and startup retries. Defaults to `"5s"`.
     pub max_retry_delay: Option<String>,
+    /// Transient retries for each startup request after the first attempt. Defaults to 5.
     pub max_open_retries: Option<u32>,
+    /// Log per-batch counts at info instead of debug.
     pub verbose_logging: Option<bool>,
+    /// PEM file of extra CA certificates to trust for an `https://` URL.
     pub tls_ca_cert_path: Option<String>,
 }
 
@@ -248,6 +274,7 @@ impl std::fmt::Debug for OpenSearchSinkConfig {
     }
 }
 
+/// Indexes consumed messages into `OpenSearch` with the `_bulk` API.
 pub struct OpenSearchSink {
     id: u32,
     config: ResolvedOpenSearchSinkConfig,
@@ -387,6 +414,8 @@ impl ResolvedOpenSearchSinkConfig {
 }
 
 impl OpenSearchSink {
+    /// Creates the sink. It connects in `open()`.
+    #[must_use]
     pub fn new(id: u32, config: OpenSearchSinkConfig) -> Self {
         Self {
             id,
@@ -416,7 +445,7 @@ impl OpenSearchSink {
                 "OpenSearch document_id_field '{field}' is a metadata field that OpenSearch rejects in a document"
             )));
         }
-        self.index_creation_body()?;
+        let _: Option<Value> = self.index_creation_body()?;
 
         match (&self.config.username, &self.config.password) {
             (Some(_), None) => Err(Error::InvalidConfigValue(
@@ -510,19 +539,22 @@ impl OpenSearchSink {
         // A CA certificate's body is only parsed here, after load checked its
         // PEM markers, so a damaged one surfaces as a build error and is
         // reported as config.
-        let transport =
-            builder
-                .build()
-                .map_err(|error| match self.config.tls_ca_cert_path.as_deref() {
-                    Some(path) => Error::InvalidConfigValue(format!(
-                        "OpenSearch TLS setup with tls_ca_cert_path '{path}' failed: {}",
-                        ErrorChain(&error)
-                    )),
-                    None => Error::Connection(format!(
+        let transport = builder.build().map_err(|error| {
+            self.config.tls_ca_cert_path.as_deref().map_or_else(
+                || {
+                    Error::Connection(format!(
                         "Failed to build OpenSearch transport: {}",
                         ErrorChain(&error)
-                    )),
-                })?;
+                    ))
+                },
+                |path| {
+                    Error::InvalidConfigValue(format!(
+                        "OpenSearch TLS setup with tls_ca_cert_path '{path}' failed: {}",
+                        ErrorChain(&error)
+                    ))
+                },
+            )
+        })?;
         Ok(OpenSearch::new(transport))
     }
 
@@ -574,7 +606,7 @@ impl OpenSearchSink {
                 self.config.timeout
             ))
         })?
-        .map_err(|error| map_client_error("health check", error))?;
+        .map_err(|error| map_client_error("health check", &error))?;
 
         let status = response.status_code();
         if status.is_success() {
@@ -623,7 +655,7 @@ impl OpenSearchSink {
             .exists(IndicesExistsParts::Index(&[&self.config.index]))
             .send()
             .await
-            .map_err(|error| map_client_error("index existence check", error))?;
+            .map_err(|error| map_client_error("index existence check", &error))?;
 
         let status = response.status_code();
         if status.is_success() {
@@ -644,7 +676,7 @@ impl OpenSearchSink {
     /// front. Dynamic date detection would otherwise map the first date-like
     /// header value, stream name or topic name as `date`, after which any
     /// ordinary string in that field is rejected. The templates come first
-    /// because OpenSearch applies the first matching one.
+    /// because `OpenSearch` applies the first matching one.
     fn index_creation_body(&self) -> Result<Option<Value>, Error> {
         let mut body = match &self.config.index_mapping {
             Some(mapping) => mapping.clone(),
@@ -670,7 +702,7 @@ impl OpenSearchSink {
         } else {
             request.send().await
         }
-        .map_err(|error| map_client_error("index creation", error))?;
+        .map_err(|error| map_client_error("index creation", &error))?;
 
         let status = response.status_code();
         if status.is_success() {
@@ -705,14 +737,14 @@ impl OpenSearchSink {
 
         let mut document = match payload {
             Payload::Json(value) => document_from_json(owned_value_into_serde_json(value)),
-            Payload::Raw(bytes) => document_from_raw(bytes),
+            Payload::Raw(bytes) => document_from_raw(&bytes),
             Payload::Text(text) | Payload::Proto(text) => Map::from_iter([
                 ("text".to_string(), Value::String(text)),
                 ("data_type".to_string(), Value::String("text".to_string())),
             ]),
             // The payload's own type, since a transform can change it from
             // the stream schema. Not its `Display`, which prints the content.
-            other => {
+            other @ (Payload::FlatBuffer(_) | Payload::Avro(_)) => {
                 return Err(Error::InvalidRecordValue(format!(
                     "Unsupported payload format for OpenSearch sink: {}",
                     other.schema()
@@ -725,7 +757,7 @@ impl OpenSearchSink {
                 // OpenSearch rejects `_id` in the body, and its value lives on
                 // as the document `_id`, so nothing is lost.
                 if self.config.document_id_field.as_deref() == Some(ID_METADATA_FIELD) {
-                    document.remove(ID_METADATA_FIELD);
+                    let _: Option<Value> = document.remove(ID_METADATA_FIELD);
                 }
                 id
             }
@@ -858,19 +890,22 @@ impl OpenSearchSink {
             }
         }
 
-        match first_error {
-            Some(error) => Err(PartialIndexError {
+        first_error.map_or(Ok(indexed), |error| {
+            Err(PartialIndexError {
                 indexed,
                 not_attempted: documents.len() - indexed - failed_offsets.len(),
                 failed_offsets,
                 error,
-            }),
-            None => Ok(indexed),
-        }
+            })
+        })
     }
 
     /// Every failure goes into the returned outcome, so documents an earlier
     /// attempt indexed still count.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One retry loop that settles each response shape in place, so the accounting stays in one function"
+    )]
     async fn index_chunk(
         &self,
         client: &OpenSearch,
@@ -896,37 +931,7 @@ impl OpenSearchSink {
             {
                 Ok(Ok(response)) => {
                     let status = response.status_code();
-                    if !status.is_success() {
-                        // Read before the body is consumed below: `text()`/`json()`
-                        // take `response` by value, so the header is gone once
-                        // either is called.
-                        if status == StatusCode::TOO_MANY_REQUESTS {
-                            retry_after = response
-                                .headers()
-                                .get(RETRY_AFTER)
-                                .and_then(|value| value.to_str().ok())
-                                .and_then(parse_retry_after);
-                        }
-                        let response_body = response.text().await.unwrap_or_default();
-                        let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                            payload_too_large(pending.len(), body.len())
-                        } else {
-                            map_status_error("bulk request", status, &response_body)
-                        };
-                        if !is_transient_status(status) {
-                            // Documents an earlier attempt in this same retry loop
-                            // already indexed must still count; only `pending` (not
-                            // yet accepted) is failed by this non-transient status.
-                            outcome.merge(BulkOutcome {
-                                indexed: 0,
-                                failed_offsets: offsets_of(&pending),
-                                transient: false,
-                                first_failure: Some(error.to_string()),
-                            });
-                            return outcome;
-                        }
-                        error.to_string()
-                    } else {
+                    if status.is_success() {
                         // A bulk call answers 200 even when individual documents
                         // fail, so the per-item results decide the outcome.
                         match response.json::<BulkResponseBody>().await {
@@ -997,6 +1002,36 @@ impl OpenSearchSink {
                                 )
                             }
                         }
+                    } else {
+                        // Read before the body is consumed below: `text()`/`json()`
+                        // take `response` by value, so the header is gone once
+                        // either is called.
+                        if status == StatusCode::TOO_MANY_REQUESTS {
+                            retry_after = response
+                                .headers()
+                                .get(RETRY_AFTER)
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(parse_retry_after);
+                        }
+                        let response_body = response.text().await.unwrap_or_default();
+                        let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                            payload_too_large(pending.len(), body.len())
+                        } else {
+                            map_status_error("bulk request", status, &response_body)
+                        };
+                        if !is_transient_status(status) {
+                            // Documents an earlier attempt in this same retry loop
+                            // already indexed must still count; only `pending` (not
+                            // yet accepted) is failed by this non-transient status.
+                            outcome.merge(BulkOutcome {
+                                indexed: 0,
+                                failed_offsets: offsets_of(&pending),
+                                transient: false,
+                                first_failure: Some(error.to_string()),
+                            });
+                            return outcome;
+                        }
+                        error.to_string()
                     }
                 }
                 // A send error never carries an HTTP status: the transport
@@ -1076,15 +1111,16 @@ impl OpenSearchSink {
         failure: &str,
         retry_after: Option<Duration>,
     ) {
-        let delay = retry_after
-            .map(|wait| wait.min(self.config.max_retry_delay))
-            .unwrap_or_else(|| {
+        let delay = retry_after.map_or_else(
+            || {
                 retry_backoff(
                     self.config.retry_delay,
                     retries,
                     self.config.max_retry_delay,
                 )
-            });
+            },
+            |wait| wait.min(self.config.max_retry_delay),
+        );
         warn!(
             "OpenSearch sink connector ID: {}: {} failed (retry {}/{}): {}. Retrying in {:?}...",
             self.id, operation, retries, max_retries, failure, delay
@@ -1157,13 +1193,14 @@ impl Sink for OpenSearchSink {
                 Err(error) => {
                     lost_offsets.push(offset);
                     self.log_invalid_record(&error);
-                    first_invalid.get_or_insert(error);
+                    let _: &mut Error = first_invalid.get_or_insert(error);
                 }
             }
         }
         let invalid_records = lost_offsets.len();
         if invalid_records > 0 {
-            self.errors_count
+            let _: u64 = self
+                .errors_count
                 .fetch_add(invalid_records as u64, Ordering::Relaxed);
         }
         // Kept for the log line, since a bulk error replaces it as the result.
@@ -1189,13 +1226,15 @@ impl Sink for OpenSearchSink {
                 Err(partial) => {
                     indexed = partial.indexed;
                     not_attempted = partial.not_attempted;
-                    self.errors_count
+                    let _: u64 = self
+                        .errors_count
                         .fetch_add(partial.failed_offsets.len() as u64, Ordering::Relaxed);
                     lost_offsets.extend(partial.failed_offsets);
                     result = Err(partial.error);
                 }
             }
-            self.documents_indexed
+            let _: u64 = self
+                .documents_indexed
                 .fetch_add(indexed as u64, Ordering::Relaxed);
         }
 
@@ -1280,7 +1319,7 @@ impl PreparedDocument {
     }
 
     /// Bytes this document adds to a bulk body.
-    fn bulk_bytes(&self) -> usize {
+    const fn bulk_bytes(&self) -> usize {
         self.lines.len()
     }
 }
@@ -1343,12 +1382,12 @@ struct BulkOutcome {
 impl BulkOutcome {
     /// Folds one attempt's totals in. The first failure is reported, except
     /// that a transient reason replaces a permanent one.
-    fn merge(&mut self, other: BulkOutcome) {
+    fn merge(&mut self, other: Self) {
         self.indexed += other.indexed;
         self.failed_offsets.extend(other.failed_offsets);
         // A transient outcome is retried, so its reason must be transient too.
         self.first_failure = if other.transient && !self.transient {
-            other.first_failure.or(self.first_failure.take())
+            other.first_failure.or_else(|| self.first_failure.take())
         } else {
             self.first_failure.take().or(other.first_failure)
         };
@@ -1370,7 +1409,7 @@ impl BulkOutcome {
     }
 }
 
-/// Per-item breakdown of a single `_bulk` call. OpenSearch answers 200 with a
+/// Per-item breakdown of a single `_bulk` call. `OpenSearch` answers 200 with a
 /// per-item list in request order, so `permanent` and `retryable` hold
 /// positions into the slice that was sent.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1513,7 +1552,7 @@ struct BulkResponseBody {
 
 /// One `_bulk` response item, e.g. `{"index": {"status": 201}}`. `index` is
 /// hardcoded rather than kept dynamic: this sink only ever sends `index`
-/// actions (`build_bulk_body`), and OpenSearch always echoes back the same
+/// actions (`build_bulk_body`), and `OpenSearch` always echoes back the same
 /// action verb it was sent, so the response key is guaranteed. Unknown keys
 /// (never expected, but not fatal) are ignored regardless of position.
 #[derive(Debug, Default, Deserialize)]
@@ -1532,7 +1571,7 @@ struct BulkItemErrorDetail {
     reason: Option<String>,
 }
 
-/// Why a `_bulk` response could not be trusted to reflect what OpenSearch did
+/// Why a `_bulk` response could not be trusted to reflect what `OpenSearch` did
 /// with every pending document. A missing `items` field fails earlier, at
 /// `BulkResponseBody` deserialization.
 #[derive(Debug)]
@@ -1544,7 +1583,7 @@ enum BulkResponseError {
     MalformedItem {
         position: usize,
     },
-    /// `errors: true` with every item successful. OpenSearch sets the flag
+    /// `errors: true` with every item successful. `OpenSearch` sets the flag
     /// only when an item failed, so the items may have lost that failure.
     ContradictoryErrorsFlag,
 }
@@ -1625,12 +1664,12 @@ fn parse_bulk_response(
         // already, and a resend is safe (idempotent by `_id`).
         if status.is_success() || is_transient_status(status) {
             attempt.retryable.push(position);
-            attempt.first_retryable_failure.get_or_insert_with(failure);
+            let _: &mut String = attempt.first_retryable_failure.get_or_insert_with(failure);
             continue;
         }
 
         attempt.permanent.push(position);
-        attempt.first_permanent_failure.get_or_insert_with(failure);
+        let _: &mut String = attempt.first_permanent_failure.get_or_insert_with(failure);
     }
 
     // Only an explicit `true`: a missing flag claims nothing, so the items decide.
@@ -1645,28 +1684,34 @@ fn parse_bulk_response(
 fn document_from_json(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(object) => object,
-        other => Map::from_iter([("value".to_string(), other)]),
+        other @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Array(_)) => Map::from_iter([("value".to_string(), other)]),
     }
 }
 
 // `serde_json::from_slice` parses without mutating `bytes` (unlike
 // `simd_json`, which parses in place), so the base64 fallback can reuse the
 // original buffer instead of cloning the whole payload up front.
-fn document_from_raw(bytes: Vec<u8>) -> Map<String, Value> {
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) => document_from_json(value),
-        Err(_) => Map::from_iter([
-            (
-                "data".to_string(),
-                Value::String(general_purpose::STANDARD.encode(&bytes)),
-            ),
-            ("data_type".to_string(), Value::String("raw".to_string())),
-            (
-                "data_encoding".to_string(),
-                Value::String(ENCODING_BASE64.to_string()),
-            ),
-        ]),
-    }
+fn document_from_raw(bytes: &[u8]) -> Map<String, Value> {
+    serde_json::from_slice::<Value>(bytes).map_or_else(
+        |_| {
+            Map::from_iter([
+                (
+                    "data".to_string(),
+                    Value::String(general_purpose::STANDARD.encode(bytes)),
+                ),
+                ("data_type".to_string(), Value::String("raw".to_string())),
+                (
+                    "data_encoding".to_string(),
+                    Value::String(ENCODING_BASE64.to_string()),
+                ),
+            ])
+        },
+        document_from_json,
+    )
 }
 
 /// Writes the reserved `iggy_*` provenance fields, overwriting any same-named
@@ -1696,7 +1741,7 @@ fn inject_metadata(
         ),
         (
             "iggy_ingested_at",
-            Value::from(IggyTimestamp::now().as_millis() as i64),
+            Value::from(IggyTimestamp::now().as_millis()),
         ),
     ];
 
@@ -1712,7 +1757,7 @@ fn inject_metadata(
         Some(headers) => match serde_json::to_value(JsonHeaders(headers)) {
             Ok(value) => upsert_metadata_field(id, document, "iggy_headers", value),
             Err(error) => {
-                document.remove("iggy_headers");
+                let _: Option<Value> = document.remove("iggy_headers");
                 warn!(
                     "OpenSearch sink connector ID: {id}: indexing the message at offset {} without user headers: {error}",
                     message.offset
@@ -1722,7 +1767,7 @@ fn inject_metadata(
         // A leftover payload value would pin `iggy_headers` to its own type on
         // first write, so later documents with real headers fail to index.
         None => {
-            document.remove("iggy_headers");
+            let _: Option<Value> = document.remove("iggy_headers");
         }
     }
 }
@@ -1732,7 +1777,7 @@ fn inject_metadata(
 ///
 /// Each header template names its `match_mapping_type`. Without one, a header
 /// key such as `x.data` expands to an object at `iggy_headers.x.data`, the
-/// template maps that object as keyword, and OpenSearch rejects the document.
+/// template maps that object as keyword, and `OpenSearch` rejects the document.
 /// Date detection reports a date-like string as `date`, and numeric detection,
 /// when enabled, reports a number-like one as `long` or `double`, so a
 /// `string` template alone misses those values.
@@ -1765,7 +1810,7 @@ fn prepend_metadata_templates(body: &mut Value) -> Result<(), Error> {
         })
         .map(|(_, template)| template)
         .collect();
-    templates.splice(0..0, missing);
+    drop(templates.splice(0..0, missing));
     Ok(())
 }
 
@@ -1822,14 +1867,16 @@ fn generated_document_id(
         offset,
         message_id.to_string(),
     );
-    // Infallible: serde_json only errors on a float used as a map key or a
-    // failing custom `Serialize` impl - none of these components are floats.
+    #[expect(
+        clippy::expect_used,
+        reason = "serde_json fails only on a float map key or a failing custom Serialize, and these components are neither"
+    )]
     let bytes =
         serde_json::to_vec(&components).expect("generated document ID components always serialize");
     format!("{GENERATED_ID_PREFIX}{}", calculate_256(&bytes))
 }
 
-fn is_transient_error(error: &Error) -> bool {
+const fn is_transient_error(error: &Error) -> bool {
     matches!(error, Error::HttpRequestFailed(_))
 }
 
@@ -1837,15 +1884,12 @@ fn is_transient_client_error(error: &opensearch::Error) -> bool {
     if error.is_timeout() {
         return true;
     }
-    match error.status_code() {
-        Some(status) => is_transient_status(status),
-        None => true,
-    }
+    error.status_code().is_none_or(is_transient_status)
 }
 
-fn map_client_error(operation: &str, error: opensearch::Error) -> Error {
-    let message = format!("OpenSearch {operation} failed: {}", ErrorChain(&error));
-    if is_transient_client_error(&error) {
+fn map_client_error(operation: &str, error: &opensearch::Error) -> Error {
+    let message = format!("OpenSearch {operation} failed: {}", ErrorChain(error));
+    if is_transient_client_error(error) {
         Error::HttpRequestFailed(message)
     } else {
         Error::PermanentHttpError(message)
@@ -1925,7 +1969,7 @@ fn is_index_already_exists_error(body: &str) -> bool {
         == Some(INDEX_ALREADY_EXISTS_ERROR)
 }
 
-/// Mirrors OpenSearch's own index name rules. The existence check is a HEAD
+/// Mirrors `OpenSearch`'s own index name rules. The existence check is a HEAD
 /// that resolves wildcards and comma lists, so `logs-*` or `a,b` passes it
 /// whenever matching indices exist, `open()` succeeds, and only every `_bulk`
 /// item is then rejected with `invalid_index_name_exception`.
@@ -2072,8 +2116,7 @@ fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or(false)
+            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
@@ -2107,7 +2150,7 @@ mod tests {
     impl<S: Subscriber> Layer<S> for Warnings {
         fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
             if *event.metadata().level() == Level::WARN {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                let _: usize = self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -2155,8 +2198,8 @@ mod tests {
     }
 
     /// A document prepared for `TEST_INDEX`, the index of `base_config`.
-    fn prepared_document(id: &str, offset: u64, document: Value) -> PreparedDocument {
-        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, &document)
+    fn prepared_document(id: &str, offset: u64, document: &Value) -> PreparedDocument {
+        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, document)
             .expect("prepare test document")
     }
 
@@ -2364,7 +2407,7 @@ mod tests {
 
     impl Drop for TempFile {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            drop(std::fs::remove_file(&self.0));
         }
     }
 
@@ -2421,7 +2464,8 @@ mod tests {
             Registry::default().with(Warnings(Arc::clone(&warnings))),
         );
 
-        sink.create_client(&normalized, certificate)
+        let _: OpenSearch = sink
+            .create_client(&normalized, certificate)
             .expect("a client trusting the CA should build");
 
         assert_eq!(warnings.load(Ordering::Relaxed), 0);
@@ -2441,7 +2485,8 @@ mod tests {
         );
         let normalized = normalize_url(sink.id, &sink.config.url).expect("normalize");
 
-        sink.create_client(&normalized, certificate)
+        let _: OpenSearch = sink
+            .create_client(&normalized, certificate)
             .expect("the client should still build");
 
         assert_eq!(warnings.load(Ordering::Relaxed), 1);
@@ -2466,7 +2511,9 @@ mod tests {
             )
             .route("/{index}", head(|| async { StatusCode::OK }));
         let server = axum_server::from_tcp_rustls(listener, tls).expect("start the TLS server");
-        tokio::spawn(async move { server.serve(app.into_make_service()).await });
+        drop(tokio::spawn(async move {
+            server.serve(app.into_make_service()).await
+        }));
         port
     }
 
@@ -3206,12 +3253,13 @@ mod tests {
         );
 
         for name in ["Alice", "Bob", "Carol"] {
-            sink.prepare_document(
-                &topic_metadata(),
-                &messages_metadata(),
-                message(Payload::Json(simd_json::json!({ "name": name }))),
-            )
-            .expect("prepare document");
+            let _: PreparedDocument = sink
+                .prepare_document(
+                    &topic_metadata(),
+                    &messages_metadata(),
+                    message(Payload::Json(simd_json::json!({ "name": name }))),
+                )
+                .expect("prepare document");
         }
 
         assert_eq!(warnings.load(Ordering::Relaxed), 1);
@@ -3263,9 +3311,7 @@ mod tests {
             .prepare_document(
                 &topic_metadata(),
                 &messages_metadata(),
-                message(Payload::Json(
-                    simd_json::json!({ "order_id": longest.clone() }),
-                )),
+                message(Payload::Json(simd_json::json!({ "order_id": longest }))),
             )
             .expect("a 512-byte document ID is within OpenSearch's limit");
 
@@ -3396,7 +3442,7 @@ mod tests {
         fn into_outcome_at_offsets(self) -> BulkOutcome {
             let count = self.indexed + self.permanent.len() + self.retryable.len();
             let documents: Vec<PreparedDocument> = (0..count as u64)
-                .map(|offset| prepared_document(&offset.to_string(), offset, json!({})))
+                .map(|offset| prepared_document(&offset.to_string(), offset, &json!({})))
                 .collect();
             let sent: Vec<&PreparedDocument> = documents.iter().collect();
             self.into_outcome(&sent)
@@ -3519,7 +3565,7 @@ mod tests {
 
         assert_eq!(attempt.indexed, 1);
         assert_eq!(attempt.permanent.len(), 1);
-        assert!(attempt.retryable.is_empty());
+        assert_eq!(attempt.retryable, [] as [usize; 0]);
         assert!(
             attempt
                 .first_permanent_failure
@@ -3860,7 +3906,7 @@ mod tests {
         let attempt = parsed(&response, 3).expect("well-formed response");
 
         assert_eq!(attempt.indexed, 0);
-        assert!(attempt.permanent.is_empty());
+        assert_eq!(attempt.permanent, [] as [usize; 0]);
         assert_eq!(attempt.retryable, vec![0, 1, 2]);
     }
 
@@ -3873,20 +3919,20 @@ mod tests {
             ]
         });
 
-        assert!(
+        assert_eq!(
             parsed(&response, 1)
                 .expect("well-formed response")
-                .retryable
-                .is_empty()
+                .retryable,
+            [] as [usize; 0]
         );
     }
 
     fn prepared(id: &str) -> PreparedDocument {
-        prepared_document(id, 0, json!({ "id": id }))
+        prepared_document(id, 0, &json!({ "id": id }))
     }
 
     fn versioned(id: &str, version: u32) -> PreparedDocument {
-        prepared_document(id, 0, json!({ "id": id, "version": version }))
+        prepared_document(id, 0, &json!({ "id": id, "version": version }))
     }
 
     #[test]
@@ -4005,7 +4051,7 @@ mod tests {
 
     #[test]
     fn given_single_document_should_share_its_lines_instead_of_copying() {
-        let document = prepared_document("a", 0, json!({ "value": 1 }));
+        let document = prepared_document("a", 0, &json!({ "value": 1 }));
 
         let body = build_bulk_body(&[&document]);
 
@@ -4015,8 +4061,8 @@ mod tests {
 
     #[test]
     fn given_several_documents_should_concatenate_their_lines_in_order() {
-        let first = prepared_document("a", 0, json!({ "value": 1 }));
-        let second = prepared_document("b", 1, json!({ "value": 2 }));
+        let first = prepared_document("a", 0, &json!({ "value": 1 }));
+        let second = prepared_document("b", 1, &json!({ "value": 2 }));
 
         let body = build_bulk_body(&[&first, &second]);
 
@@ -4056,7 +4102,7 @@ mod tests {
 
         let error = sink
             .retry_on_open("index creation", || async {
-                attempts.fetch_add(1, Ordering::Relaxed);
+                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
                 Err::<(), Error>(Error::PermanentHttpError("invalid mapping".to_string()))
             })
             .await
@@ -4073,7 +4119,7 @@ mod tests {
 
         let error = sink
             .retry_on_open("health check", || async {
-                attempts.fetch_add(1, Ordering::Relaxed);
+                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
                 Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
             })
             .await
@@ -4097,7 +4143,7 @@ mod tests {
 
         let error = sink
             .retry_on_open("health check", || async {
-                attempts.fetch_add(1, Ordering::Relaxed);
+                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
                 Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
             })
             .await
@@ -4120,12 +4166,13 @@ mod tests {
         let attempts = AtomicU32::new(0);
 
         let start = tokio::time::Instant::now();
-        sink.retry_on_open("health check", || async {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
-        })
-        .await
-        .expect_err("exhausted retries should fail");
+        let _: Error = sink
+            .retry_on_open("health check", || async {
+                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
+                Err::<(), Error>(Error::HttpRequestFailed("connection refused".to_string()))
+            })
+            .await
+            .expect_err("exhausted retries should fail");
         let waited = start.elapsed();
 
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
@@ -4230,10 +4277,12 @@ mod tests {
         assert!(matches!(error, Error::PermanentHttpError(_)));
         assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 0);
         assert_eq!(sink.errors_count.load(Ordering::Relaxed), 2);
-        let errors = errors.lock().expect("error log lock");
         let line = errors
+            .lock()
+            .expect("error log lock")
             .iter()
             .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .cloned()
             .expect("the failed batch should be logged");
         assert!(line.contains("failed: 2 at offsets [5, 7]"), "{line}");
         assert!(line.contains("bad field"), "{line}");
@@ -4281,10 +4330,12 @@ mod tests {
 
         assert!(matches!(error, Error::PermanentHttpError(_)));
         assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
-        let errors = errors.lock().expect("error log lock");
         let line = errors
+            .lock()
+            .expect("error log lock")
             .iter()
             .find(|line| line.starts_with("Failed to index OpenSearch sink batch"))
+            .cloned()
             .expect("the failed batch should be logged");
         assert!(line.contains("failed: 1 at offsets [10]"), "{line}");
         assert!(line.contains("not attempted: 1"), "{line}");
@@ -4318,7 +4369,8 @@ mod tests {
                 ..message(Payload::Text("hello".to_string()))
             })
             .collect();
-        sink.consume(&topic_metadata(), messages_metadata(), messages)
+        let _: Error = sink
+            .consume(&topic_metadata(), messages_metadata(), messages)
             .await
             .expect_err("the rejected document should fail the call");
 
@@ -4562,7 +4614,7 @@ mod tests {
         let outcome = sink.index_chunk(&client, &documents).await;
 
         assert_eq!(outcome.indexed, 3);
-        assert!(outcome.failed_offsets.is_empty());
+        assert_eq!(outcome.failed_offsets, [] as [u64; 0]);
     }
 
     // After the batch shrinks, item positions point into the smaller batch,
@@ -5403,7 +5455,7 @@ mod tests {
 
     #[test]
     fn given_both_limits_should_close_each_chunk_at_whichever_comes_first() {
-        let big = prepared_document("big", 0, json!({ "pad": "x".repeat(100) }));
+        let big = prepared_document("big", 0, &json!({ "pad": "x".repeat(100) }));
         let documents = vec![
             prepared("a"),
             prepared("b"),
@@ -5433,7 +5485,7 @@ mod tests {
 
     #[test]
     fn given_no_documents_should_yield_no_chunks() {
-        assert!(chunk_sizes(&[], 10, usize::MAX).is_empty());
+        assert_eq!(chunk_sizes(&[], 10, usize::MAX), [] as [usize; 0]);
     }
 
     // Counting the raw `_id` would put both escaped documents in one request,
@@ -5441,12 +5493,12 @@ mod tests {
     #[test]
     fn given_ids_that_grow_when_escaped_should_split_where_plain_ids_fit() {
         let plain = [
-            prepared_document(&"a".repeat(100), 0, json!({})),
-            prepared_document(&"b".repeat(100), 1, json!({})),
+            prepared_document(&"a".repeat(100), 0, &json!({})),
+            prepared_document(&"b".repeat(100), 1, &json!({})),
         ];
         let escaped = [
-            prepared_document(&"\u{1}".repeat(100), 0, json!({})),
-            prepared_document(&"\u{2}".repeat(100), 1, json!({})),
+            prepared_document(&"\u{1}".repeat(100), 0, &json!({})),
+            prepared_document(&"\u{2}".repeat(100), 1, &json!({})),
         ];
         let max_bytes = plain[0].bulk_bytes() + plain[1].bulk_bytes();
 
@@ -5587,7 +5639,7 @@ mod tests {
         let client = mock_client(&sink);
         let documents = vec![
             at_offset("a", 20),
-            prepared_document("big", 21, json!({ "blob": "x".repeat(500) })),
+            prepared_document("big", 21, &json!({ "blob": "x".repeat(500) })),
             at_offset("c", 22),
         ];
         assert!(documents[1].bulk_bytes() > max_bytes);
@@ -5616,7 +5668,7 @@ mod tests {
             .and(path("/_bulk"))
             .and(body_bytes(build_bulk_body(&[&documents[2]])))
             .respond_with(created("c"))
-            .expect(if at_least_once { 0 } else { 1 })
+            .expect(u64::from(!at_least_once))
             .mount(&server)
             .await;
 
@@ -5665,7 +5717,7 @@ mod tests {
     #[derive(Debug)]
     struct TestError {
         text: &'static str,
-        cause: Option<Box<TestError>>,
+        cause: Option<Box<Self>>,
     }
 
     impl std::fmt::Display for TestError {
@@ -5724,7 +5776,7 @@ mod tests {
     // type error would quote the password in the SDK's parse-failure log.
     #[test]
     fn given_numeric_or_boolean_password_should_parse_as_text() {
-        for (raw, expected) in [(json!(123456), "123456"), (json!(true), "true")] {
+        for (raw, expected) in [(json!(123_456), "123456"), (json!(true), "true")] {
             let config = parsed_config(json!({
                 "url": "http://localhost:9200",
                 "index": "iggy",
@@ -5775,11 +5827,12 @@ mod tests {
             Registry::default().with(ErrorMessages(Arc::clone(&errors))),
         );
 
-        sink.open()
+        let _: Error = sink
+            .open()
             .await
             .expect_err("an invalid index should fail open()");
 
-        let errors = errors.lock().expect("error log lock");
+        let errors = errors.lock().expect("error log lock").clone();
         assert!(
             errors.iter().any(
                 |line| line.starts_with("Failed to open OpenSearch sink connector")
@@ -5831,7 +5884,7 @@ mod tests {
         let first = start.elapsed();
         sink.sleep_before_retry("bulk request", 2, 3, "queue full", None)
             .await;
-        let second = start.elapsed() - first;
+        let second = start.elapsed().checked_sub(first).unwrap();
 
         // 100ms within the 20% jitter, then 200ms capped at 150ms.
         assert!(
@@ -5860,7 +5913,7 @@ mod tests {
             Some(Duration::from_secs(3600)),
         )
         .await;
-        let capped = start.elapsed() - honored;
+        let capped = start.elapsed().checked_sub(honored).unwrap();
 
         assert_eq!(honored, Duration::from_secs(1));
         assert_eq!(capped, Duration::from_secs(5));
@@ -6072,7 +6125,7 @@ mod tests {
             "settings": { "number_of_shards": 1 },
             "mappings": {
                 "properties": { "count": { "type": "integer" } },
-                "dynamic_templates": [existing_template.clone()]
+                "dynamic_templates": [existing_template]
             }
         }));
 
@@ -6101,7 +6154,7 @@ mod tests {
         } });
         let mut config = base_config();
         config.index_mapping = Some(json!({
-            "mappings": { "dynamic_templates": [own_topic_template.clone()] }
+            "mappings": { "dynamic_templates": [own_topic_template] }
         }));
 
         let body = sink_with_config(config)

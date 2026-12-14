@@ -71,9 +71,10 @@ where
 /// A fixture error as a probe's reason. `InvalidState` would otherwise print
 /// its "Invalid state:" prefix inside the caller's own `InvalidState`.
 pub fn probe_reason(error: TestBinaryError) -> String {
-    match error {
-        TestBinaryError::InvalidState { message } => message,
-        other => other.to_string(),
+    if let TestBinaryError::InvalidState { message } = error {
+        message
+    } else {
+        error.to_string()
     }
 }
 
@@ -178,10 +179,10 @@ mod tests {
         let started = Instant::now();
 
         let result = poll_until(|| async move {
-            if started.elapsed() < POLL_TIMEOUT - Duration::from_secs(1) {
+            if started.elapsed() < POLL_TIMEOUT.checked_sub(Duration::from_secs(1)).unwrap() {
                 return Err::<(), String>("not yet".to_string());
             }
-            sleep(PROBE_TIMEOUT - Duration::from_secs(1)).await;
+            sleep(PROBE_TIMEOUT.checked_sub(Duration::from_secs(1)).unwrap()).await;
             Ok(())
         })
         .await;

@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `OpenSearch` sink tests against a live cluster and connectors runtime.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    reason = "Test helpers stop on setup errors and check delivery at the backend"
+)]
+
 mod fixtures;
 mod numeric_detection;
 mod opensearch_sink;

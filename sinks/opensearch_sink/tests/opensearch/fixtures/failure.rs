@@ -41,7 +41,7 @@ const ENV_HEALTHY_URL: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_HEALTHY_PLUGIN_CO
 const ENV_HEALTHY_INDEX: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_HEALTHY_PLUGIN_CONFIG_INDEX";
 const ENV_HEALTHY_PATH: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_HEALTHY_PATH";
 
-/// Three OpenSearch sink connectors sharing one container, wired to prove the
+/// Three `OpenSearch` sink connectors sharing one container, wired to prove the
 /// failure-state assertions in `opensearch_sink_failures.rs`:
 ///   * `opensearch_missing_index` targets an index that will never exist, with
 ///     `create_index_if_not_exists = false` (static in its own TOML), so it

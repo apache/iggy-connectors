@@ -372,7 +372,7 @@ async fn given_date_like_header_value_when_later_value_is_text_should_index_both
         // Sent one at a time so the first value has already pinned the mapping
         // by the time the second arrives.
         fixture
-            .wait_for_document_count(message_id as u64)
+            .wait_for_document_count(u64::try_from(message_id).expect("a small message ID"))
             .await
             .expect("both header values should be indexed");
     }

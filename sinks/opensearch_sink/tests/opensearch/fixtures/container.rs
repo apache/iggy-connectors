@@ -50,7 +50,7 @@ const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch-sink";
 // live test's index is at most about 5 minutes old (terminate-after), so
 // the sweep cannot race it. Under plain `cargo test`, or with a test paused
 // in a debugger past this age, another run can delete a live index.
-const STALE_INDEX_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+const STALE_INDEX_MAX_AGE: Duration = Duration::from_mins(30);
 // Every index a fixture creates starts with this, and nothing else should.
 const FIXTURE_INDEX_NAMESPACE: &str = "iggy_test_";
 // Narrows the listing. `is_fixture_index` decides what is deleted.
@@ -88,9 +88,10 @@ struct RolloverResponse {
 }
 
 pub struct OpenSearchContainer {
-    // Held so testcontainers' Drop runs on test exit; ReuseDirective::Always
-    // makes that Drop leave the container running for the next test to attach.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Held so testcontainers' Drop runs on test exit, which ReuseDirective::Always makes leave the container running for the next test"
+    )]
     container: ContainerAsync<GenericImage>,
     pub base_url: String,
 }

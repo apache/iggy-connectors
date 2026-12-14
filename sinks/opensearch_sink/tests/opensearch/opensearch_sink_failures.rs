@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Failure states of the OpenSearch sink against a live server, at most once,
+//! Failure states of the `OpenSearch` sink against a live server, at most once,
 //! with the connectors configured in `failure_states/`:
 //!
 //! - `opensearch_missing_index` targets a missing index with
@@ -62,7 +62,7 @@ async fn fetch_sinks(
         .get(format!("{api_address}/sinks"))
         .send()
         .await
-        .and_then(|response| response.error_for_status())
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("failed to query /sinks: {error}"))?;
     response
         .json()
@@ -77,7 +77,7 @@ async fn wait_for_sink_errors(http_client: &Client, api_address: &str, key: &str
             .get(format!("{api_address}/stats"))
             .send()
             .await
-            .and_then(|response| response.error_for_status())
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|error| format!("failed to query /stats: {error}"))?
             .json()
             .await

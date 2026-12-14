@@ -371,9 +371,10 @@ pub struct FlussSource {
     max_poll_records: usize,
     include_metadata: bool,
     verbose_logging: bool,
-    /// Set when a saved state was handed over but could not be decoded. `open()` refuses to
-    /// resolve start offsets without it, since starting over from `latest` would skip whatever
-    /// arrived after the last acknowledged batch.
+    /// Set when a saved state was handed over but could not be decoded, or names no table.
+    /// `open()` refuses to resolve start offsets without it, since starting over from `latest`
+    /// would skip whatever arrived after the last acknowledged batch. Every state the connector
+    /// saves names its table, and offsets without one could have been read from another table.
     unreadable_state: bool,
     reader: Mutex<Option<Reader>>,
     columns: Vec<mapping::Column>,
@@ -480,6 +481,16 @@ impl FlussSource {
         let state_handed_over = state.is_some();
         let restored_state = state
             .and_then(|state| state.deserialize::<State>(CONNECTOR_NAME, id))
+            .filter(|state| {
+                let names_its_table = state.table.is_some();
+                if !names_its_table {
+                    warn!(
+                        "{CONNECTOR_NAME} connector with ID: {id} got a saved state that names no \
+                         table"
+                    );
+                }
+                names_its_table
+            })
             .inspect(|state| {
                 info!(
                     "Restored state for {CONNECTOR_NAME} connector with ID: {id}. \
@@ -1343,8 +1354,10 @@ impl FlussSource {
         let start = self.validate_config()?;
         if self.unreadable_state {
             return Err(Error::InitError(
-                "the saved state cannot be decoded. Starting over could skip rows that were never \
-                 delivered, so remove the saved state to start again from starting_offset"
+                "the saved state cannot be decoded or does not name its table. Starting over \
+                 could skip rows that were never delivered, and offsets read from another table \
+                 could skip rows of this one, so remove the saved state to start again from \
+                 starting_offset"
                     .to_owned(),
             ));
         }
@@ -1707,7 +1720,8 @@ fn projection_indices(
 
 /// Offsets saved for another table, or for a table dropped and created again under the same
 /// name, would start this one past rows it never delivered, so they are refused before any
-/// bucket is subscribed. A state without a table has not been saved yet.
+/// bucket is subscribed. A state without a table has not been saved yet, since `open()` refuses
+/// a saved one that names no table.
 fn ensure_same_table(saved: Option<&TableIdentity>, current: &TableIdentity) -> Result<(), Error> {
     match saved {
         Some(saved) if saved != current => Err(Error::InitError(format!(
@@ -4187,6 +4201,29 @@ mod tests {
                 "{case}: {error}"
             );
         }
+    }
+
+    /// Its offsets could have been read from another table, and `ensure_same_table` has nothing
+    /// to compare.
+    #[test]
+    fn given_saved_offsets_without_a_table_should_refuse_to_open() {
+        let without_a_table = rmp_serde::to_vec(&(
+            HashMap::from([(0i32, 42i64)]),
+            500u64,
+            None::<TableIdentity>,
+        ))
+        .expect("Failed to serialize state");
+        let mut source = FlussSource::new(1, test_config(), Some(ConnectorState(without_a_table)));
+        let runtime = tokio::runtime::Runtime::new().expect("Failed to build runtime");
+
+        let error = runtime
+            .block_on(source.open())
+            .expect_err("Offsets without a table should keep the source from opening");
+
+        assert!(
+            matches!(&error, Error::InitError(message) if message.contains("does not name its table")),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

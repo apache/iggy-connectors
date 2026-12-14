@@ -44,6 +44,7 @@ use super::{
 pub struct RedshiftHandlerFactory {
     pub pg_dsn: String,
     pub s3_client: Arc<S3Client>,
+    pub case_sensitive: bool,
 }
 
 impl PgWireServerHandlers for RedshiftHandlerFactory {
@@ -51,6 +52,7 @@ impl PgWireServerHandlers for RedshiftHandlerFactory {
         Arc::new(RedshiftHandler::new(
             self.pg_dsn.clone(),
             self.s3_client.clone(),
+            self.case_sensitive,
         ))
     }
 
@@ -58,6 +60,7 @@ impl PgWireServerHandlers for RedshiftHandlerFactory {
         Arc::new(RedshiftHandler::new(
             self.pg_dsn.clone(),
             self.s3_client.clone(),
+            self.case_sensitive,
         ))
     }
 }
@@ -70,12 +73,12 @@ struct RedshiftHandler {
 }
 
 impl RedshiftHandler {
-    pub fn new(pg_dsn: String, s3_client: Arc<S3Client>) -> Self {
+    pub fn new(pg_dsn: String, s3_client: Arc<S3Client>, case_sensitive: bool) -> Self {
         Self {
             pg_dsn,
             pg: tokio::sync::OnceCell::new(),
             s3_client,
-            query_parser: Arc::new(RedshiftQueryParser),
+            query_parser: Arc::new(RedshiftQueryParser { case_sensitive }),
         }
     }
 
@@ -201,9 +204,9 @@ impl SimpleQueryHandler for RedshiftHandler {
     }
 }
 
-async fn execute_statement<'a>(
+async fn execute_statement(
     stmt: ParsedStatement,
-    ctx: ExecCtx<'a>,
+    ctx: ExecCtx<'_>,
     pg: &PgClient,
     s3_client: &S3Client,
 ) -> PgWireResult<Response> {
@@ -212,14 +215,18 @@ async fn execute_statement<'a>(
             let affected = ddl::execute_create(pg, &stmt.raw_sql).await?;
 
             Ok(Response::Execution(
-                pgwire::api::results::Tag::new("CREATE").with_rows(affected as usize),
+                pgwire::api::results::Tag::new("CREATE").with_rows(
+                    usize::try_from(affected).expect("fixture row count fits in memory"),
+                ),
             ))
         }
         QueryClass::DdlTruncate => {
             let affected = ddl::execute_truncate(pg, &stmt).await?;
 
             Ok(Response::Execution(
-                pgwire::api::results::Tag::new("TRUNCATE").with_rows(affected as usize),
+                pgwire::api::results::Tag::new("TRUNCATE").with_rows(
+                    usize::try_from(affected).expect("fixture row count fits in memory"),
+                ),
             ))
         }
         QueryClass::Dql => {
@@ -231,7 +238,9 @@ async fn execute_statement<'a>(
             let affected = dml::execute_copy(pg, s3_client, ctx).await?;
 
             Ok(Response::Execution(
-                pgwire::api::results::Tag::new("COPY").with_rows(affected as usize),
+                pgwire::api::results::Tag::new("COPY").with_rows(
+                    usize::try_from(affected).expect("fixture row count fits in memory"),
+                ),
             ))
         }
         QueryClass::DmlInsert => {
@@ -249,7 +258,7 @@ pub enum ExecCtx<'a> {
 }
 
 impl<'a> ExecCtx<'a> {
-    pub fn portal(&self) -> Option<&'a Portal<ParsedStatement>> {
+    pub const fn portal(&self) -> Option<&'a Portal<ParsedStatement>> {
         match self {
             ExecCtx::Bound(p) => Some(p),
             ExecCtx::Unbound => None,

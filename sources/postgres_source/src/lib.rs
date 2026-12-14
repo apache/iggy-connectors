@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls PostgreSQL tables or streams logical replication changes into Iggy.
+
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use humantime::Duration as HumanDuration;
 use iggy_common::{DateTime, Utc};
@@ -28,15 +32,23 @@ use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::SourceBatchResult, source_connector,
 };
+use pgvector::{HalfVector, SparseVector, Vector};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::types::{Oid, PgInterval, PgTimeTz};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgValueFormat, PgValueRef};
-use sqlx::types::BigDecimal;
-use sqlx::{Column, Pool, Postgres, Row, Transaction, TypeInfo, ValueRef};
+use sqlx::postgres::{
+    PgConnectOptions, PgPoolOptions, PgQueryResult, PgRow, PgValueFormat, PgValueRef,
+};
+use sqlx::types::{BigDecimal, JsonRawValue};
+use sqlx::{
+    Column, Decode, Executor, PgConnection, Pool, Postgres, Row, SqlSafeStr, Statement,
+    Transaction, Type, TypeInfo, ValueRef,
+};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+mod pgoutput;
 
 source_connector!(PostgresSource);
 
@@ -51,13 +63,20 @@ const MIN_CDC_POSTGRES_VERSION_NUM: i32 = 110_000;
 const NUMERIC_NAN_SIGN: u16 = 0xC000;
 const NUMERIC_POSITIVE_INFINITY_SIGN: u16 = 0xD000;
 const NUMERIC_NEGATIVE_INFINITY_SIGN: u16 = 0xF000;
+const LSN_WITHIN_WAL: &str = "SELECT $1::text::pg_lsn <= CASE WHEN pg_is_in_recovery()
+    THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END";
 const ROW_VERSION_COLUMN: &str = "__iggy_row_version";
 
+/// Stages PostgreSQL rows and advances the cursor after acknowledgement.
 #[derive(Debug)]
 pub struct PostgresSource {
-    pub id: u32,
+    id: u32,
     pool: Option<Pool<Postgres>>,
+    cdc_identity: Option<Uuid>,
+    cdc_binding: Option<CdcBinding>,
+    vector_types: HashMap<Oid, String>,
     config: PostgresSourceConfig,
+    unreadable_cdc_checkpoint: bool,
     state: Mutex<State>,
     pending_batch: Mutex<Option<PendingBatch>>,
     consecutive_process_failures: AtomicU32,
@@ -65,51 +84,87 @@ pub struct PostgresSource {
     verbose: bool,
     retry_delay: Duration,
     poll_interval: Duration,
+    backlog_interval: Duration,
+    backlog: AtomicBool,
 }
 
+/// Runtime configuration for polling or logical replication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresSourceConfig {
+    /// PostgreSQL connection URL, including authentication details.
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
+    /// Selects `polling` queries or `cdc` logical replication.
     pub mode: String,
+    /// Table names to poll or filter from the change stream.
     pub tables: Vec<String>,
+    /// Delay between polls when caught up.
     pub poll_interval: Option<String>,
+    /// Delay between polls while full batches indicate a backlog.
+    pub backlog_poll_interval: Option<String>,
+    /// Row limit for polling or change count requested from the replication slot.
     pub batch_size: Option<u32>,
+    /// Column used to order rows and resume polling.
     pub tracking_column: Option<String>,
+    /// Starting cursor for tables without a saved offset.
     pub initial_offset: Option<String>,
+    /// Upper bound on open connections in the database pool.
     pub max_connections: Option<u32>,
+    /// Optional SQL projection for polling.
     pub custom_query: Option<String>,
+    /// Convert column names to snake case when building the payload.
     pub snake_case_columns: Option<bool>,
+    /// Include table and operation details in the emitted record.
     pub include_metadata: Option<bool>,
+    /// Logical replication slot that tracks acknowledged changes.
     pub replication_slot: Option<String>,
+    /// Operation names to forward from the change stream.
     pub capture_operations: Option<Vec<String>>,
-    pub cdc_backend: Option<String>,
+    /// Decoder to use with the replication slot.
+    pub cdc_backend: Option<CdcBackend>,
+    /// Existing publication required by `pgoutput`.
+    pub publication: Option<String>,
+    /// Permit creating a missing slot for a new checkpoint.
+    pub create_replication_slot: Option<bool>,
+    /// Delete acknowledged rows instead of leaving them in the source table.
     pub delete_after_read: Option<bool>,
+    /// Flag column set after successful delivery.
     pub processed_column: Option<String>,
+    /// Row identifier used for cleanup after acknowledgement.
     pub primary_key_column: Option<String>,
+    /// Read message bytes from this column instead of serializing the record.
     pub payload_column: Option<String>,
+    /// Controls how a row or payload column is encoded.
     pub payload_format: Option<String>,
+    /// Preserve raw JSON numbers without a floating-point conversion.
+    #[serde(default)]
+    pub json_as_raw: bool,
+    /// Enable per-batch progress logs.
     pub verbose_logging: Option<bool>,
+    /// Attempt limit for transient database failures.
     pub max_retries: Option<u32>,
+    /// Base delay multiplied by the number of failed attempts.
     pub retry_delay: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PayloadFormat {
+enum PayloadFormat {
     #[default]
     Json,
     Bytea,
     Text,
     JsonDirect,
+    Row,
 }
 
 impl PayloadFormat {
     fn from_config(s: Option<&str>) -> Self {
-        match s.map(|s| s.to_lowercase()).as_deref() {
-            Some("bytea") | Some("raw") => PayloadFormat::Bytea,
-            Some("text") => PayloadFormat::Text,
-            Some("json_direct") | Some("jsonb") | Some("jsonb_direct") => PayloadFormat::JsonDirect,
-            _ => PayloadFormat::Json,
+        match s.map(str::to_lowercase).as_deref() {
+            Some("bytea" | "raw") => Self::Bytea,
+            Some("row") => Self::Row,
+            Some("text") => Self::Text,
+            Some("json_direct" | "jsonb" | "jsonb_direct") => Self::JsonDirect,
+            _ => Self::Json,
         }
     }
 }
@@ -121,10 +176,92 @@ struct State {
     processed_rows: u64,
     #[serde(default)]
     pending_operations: Vec<PendingOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cdc_identity: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cdc_binding: Option<CdcBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CdcBinding {
+    host: String,
+    port: u16,
+    socket: Option<std::path::PathBuf>,
+    database: String,
+    slot: String,
+    plugin: String,
+    publication: Option<String>,
+    #[serde(default)]
+    history: Option<WalHistory>,
+}
+
+impl CdcBinding {
+    fn changed_fields(&self, current: &Self) -> Vec<&'static str> {
+        [
+            ("host", self.host != current.host),
+            ("port", self.port != current.port),
+            ("socket", self.socket != current.socket),
+            ("database", self.database != current.database),
+            ("slot", self.slot != current.slot),
+            ("plugin", self.plugin != current.plugin),
+            ("publication", self.publication != current.publication),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WalHistory {
+    system_identifier: i64,
+    timeline: i64,
+}
+
+impl WalHistory {
+    async fn read(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let (system_identifier, timeline): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT system_identifier, CASE WHEN NOT pg_is_in_recovery() THEN
+                 ('x' || left(pg_walfile_name(pg_current_wal_insert_lsn()), 8))::bit(32)::bigint
+             ELSE (SELECT checkpoint.timeline_id::bigint
+                   FROM pg_catalog.pg_control_checkpoint() checkpoint, pg_catalog.pg_stat_wal_receiver receiver
+                   WHERE receiver.status = 'streaming'
+                     AND checkpoint.timeline_id = receiver.receive_start_tli
+                     AND checkpoint.timeline_id = receiver.received_tli
+                     AND pg_last_wal_replay_lsn() BETWEEN greatest(checkpoint.redo_lsn, receiver.receive_start_lsn)
+                                                      AND pg_last_wal_receive_lsn())
+             END FROM pg_catalog.pg_control_system()",
+        )
+        .fetch_one(connection)
+        .await?;
+        let timeline = timeline.ok_or_else(|| sqlx::Error::Protocol(
+            "Cannot verify the standby WAL timeline. Connect to the writer, or use a streaming standby with visible WAL receiver statistics after replay reaches its checkpoint and streaming start.".into()
+        ))?;
+        Ok(Self {
+            system_identifier,
+            timeline,
+        })
+    }
+
+    fn message_namespace(self, endpoint: Uuid) -> Uuid {
+        let cluster = Uuid::new_v5(&endpoint, &self.system_identifier.to_be_bytes());
+        Uuid::new_v5(&cluster, &self.timeline.to_be_bytes())
+    }
+
+    fn verify(self, current: Self) -> Result<(), sqlx::Error> {
+        if self != current {
+            return Err(sqlx::Error::Protocol(format!(
+                "PostgreSQL WAL history changed from system {} timeline {} to system {} timeline {}. Restore the original history or reseed the destination and start with fresh checkpoints.",
+                self.system_identifier, self.timeline, current.system_identifier, current.timeline
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
 struct PolledBatch {
+    backlog: bool,
     messages: Vec<ProducedMessage>,
     pending: Option<PendingBatch>,
 }
@@ -167,19 +304,17 @@ enum CleanupAction {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct DatabaseRecord {
-    pub table_name: String,
-    pub operation_type: String,
-    pub timestamp: DateTime<Utc>,
-    pub data: serde_json::Value,
-    pub old_data: Option<serde_json::Value>,
+struct DatabaseRecord {
+    table_name: String,
+    operation_type: String,
+    timestamp: DateTime<Utc>,
+    data: serde_json::Value,
+    old_data: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
 struct RowProcessingConfig<'a> {
     table: &'a str,
-    tracking_column: &'a str,
-    pk_column: &'a str,
     payload_format: PayloadFormat,
     payload_col: &'a str,
     snake_case_columns: bool,
@@ -196,9 +331,16 @@ struct ProcessedRow {
 const CONNECTOR_NAME: &str = "PostgreSQL source";
 
 impl PostgresSource {
-    pub fn new(id: u32, config: PostgresSourceConfig, state: Option<ConnectorState>) -> Self {
+    /// Construct a source and restore any saved polling or replication checkpoint.
+    pub fn new(
+        id: u32,
+        mut config: PostgresSourceConfig,
+        checkpoint: Option<ConnectorState>,
+    ) -> Self {
+        config.payload_column = config.payload_column.filter(|column| !column.is_empty());
         let verbose = config.verbose_logging.unwrap_or(false);
-        let restored_state = state
+        let has_cdc_checkpoint = config.mode == "cdc" && checkpoint.is_some();
+        let restored_state = checkpoint
             .and_then(|s| s.deserialize::<State>(CONNECTOR_NAME, id))
             .inspect(|s| {
                 info!(
@@ -207,10 +349,13 @@ impl PostgresSource {
                     s.tracking_offsets, s.processed_rows
                 );
             });
-        let state = restored_state.unwrap_or(State {
+        let unreadable_cdc_checkpoint = has_cdc_checkpoint && restored_state.is_none();
+        let state = restored_state.unwrap_or_else(|| State {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 0,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: Vec::new(),
         });
         let pending_batch = (!state.pending_operations.is_empty()).then(|| PendingBatch {
@@ -222,16 +367,25 @@ impl PostgresSource {
 
         let delay_str = config.retry_delay.as_deref().unwrap_or(DEFAULT_RETRY_DELAY);
         let retry_delay = HumanDuration::from_str(delay_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(1));
+            .map_or_else(|_| Duration::from_secs(1), std::convert::Into::into);
         let interval_str = config.poll_interval.as_deref().unwrap_or("10s");
         let poll_interval = HumanDuration::from_str(interval_str)
-            .map(|duration| duration.into())
-            .unwrap_or_else(|_| Duration::from_secs(10));
-        PostgresSource {
+            .map_or_else(|_| Duration::from_secs(10), std::convert::Into::into);
+        let backlog_interval = config
+            .backlog_poll_interval
+            .as_deref()
+            .and_then(|value| HumanDuration::from_str(value).ok())
+            .map_or(poll_interval, Duration::from);
+        Self {
+            backlog_interval,
+            backlog: AtomicBool::new(false),
             id,
             pool: None,
+            cdc_identity: None,
+            cdc_binding: None,
+            vector_types: HashMap::new(),
             config,
+            unreadable_cdc_checkpoint,
             state: Mutex::new(state),
             pending_batch: Mutex::new(pending_batch),
             consecutive_process_failures: AtomicU32::new(0),
@@ -250,6 +404,9 @@ impl PostgresSource {
 #[async_trait]
 impl Source for PostgresSource {
     async fn open(&mut self) -> Result<(), Error> {
+        if self.unreadable_cdc_checkpoint {
+            return Err(Error::InitError("Cannot decode the PostgreSQL CDC checkpoint. Restore a readable checkpoint before opening the slot".into()));
+        }
         info!(
             "Opening PostgreSQL source connector with ID: {}. Mode: {}, Tables: {:?}",
             self.id, self.config.mode, self.config.tables
@@ -264,21 +421,53 @@ impl Source for PostgresSource {
             );
         }
         self.connect().await?;
+        self.vector_types = sqlx::query_as::<_, (Oid,String)>(
+            "SELECT t.oid, t.typname::text FROM pg_catalog.pg_type t
+             JOIN pg_catalog.pg_depend d ON d.objid=t.oid AND d.classid='pg_catalog.pg_type'::regclass
+             JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid AND d.refclassid='pg_catalog.pg_extension'::regclass
+             WHERE d.deptype='e' AND e.extname='vector' AND t.typname IN ('vector','halfvec','sparsevec')"
+        )
+        .fetch_all(self.get_pool()?)
+        .await
+        .map_err(|error| Error::InitError(format!("Failed to inspect pgvector types: {error}")))?.into_iter().collect();
 
         validate_payload_format(self.config.payload_format.as_deref())?;
+        if self.config.json_as_raw
+            && matches!(
+                self.payload_format(),
+                PayloadFormat::Bytea | PayloadFormat::Text
+            )
+        {
+            return Err(Error::InvalidConfigValue(
+                "json_as_raw requires JSON output".into(),
+            ));
+        }
+        if self.payload_format() == PayloadFormat::Row && self.config.payload_column.is_some() {
+            return Err(Error::InvalidConfigValue(
+                "payload_format = 'row' requires a whole-row polling query".into(),
+            ));
+        }
 
         match self.config.mode.as_str() {
             "cdc" => {
-                self.validate_cdc_server_version().await?;
-                let backend = validate_cdc_backend(self.config.cdc_backend.as_deref())?;
-                validate_capture_operations(self.config.capture_operations.as_deref())?;
-                self.setup_cdc().await?;
-                info!(
-                    "PostgreSQL CDC mode enabled (backend: {backend}) for connector ID: {}",
-                    self.id
-                );
+                self.open_cdc().await?;
             }
             "polling" => {
+                if self.config.json_as_raw && self.config.payload_column.is_none() {
+                    return Err(Error::InvalidConfigValue("json_as_raw in polling mode requires a JSON payload_column to preserve exact decimals".into()));
+                }
+                if self
+                    .state
+                    .get_mut()
+                    .pending_operations
+                    .iter()
+                    .any(|op| matches!(op, PendingOperation::AdvanceReplicationSlot { .. }))
+                {
+                    return Err(Error::InitError(
+                        "Restore CDC mode to finish the checkpointed replication slot advance"
+                            .into(),
+                    ));
+                }
                 self.validate_pending_cleanup()?;
                 self.validate_polling_keys().await?;
                 info!(
@@ -306,9 +495,11 @@ impl Source for PostgresSource {
         let schema = match self.payload_format() {
             PayloadFormat::Bytea => Schema::Raw,
             PayloadFormat::Text => Schema::Text,
-            PayloadFormat::JsonDirect | PayloadFormat::Json => Schema::Json,
+            _ if self.config.json_as_raw => Schema::Raw,
+            PayloadFormat::JsonDirect | PayloadFormat::Json | PayloadFormat::Row => Schema::Json,
         };
 
+        self.advance_acknowledged_slot().await?;
         {
             let pending = self.pending_batch.lock().await;
             if let Some(pending) = pending
@@ -326,30 +517,29 @@ impl Source for PostgresSource {
             }
         }
 
-        tokio::time::sleep(self.poll_interval).await;
+        let interval = if self.backlog.swap(false, Ordering::Relaxed) {
+            self.backlog_interval
+        } else {
+            self.poll_interval
+        };
+        if !interval.is_zero() {
+            tokio::time::sleep(interval).await;
+        }
 
         {
             let pending = self.pending_batch.lock().await;
             if let Some(pending) = pending.as_ref() {
-                let state = if pending.retiring_operations {
-                    Some(self.serialize_state(&pending.state).ok_or_else(|| {
-                        Error::Serialization(
-                            "failed to serialize PostgreSQL source state".to_string(),
-                        )
-                    })?)
-                } else if pending.acknowledged {
-                    None
-                } else {
+                if !pending.acknowledged {
                     error!(
                         "PostgreSQL source connector ID: {} was polled while a batch was still in flight",
                         self.id
                     );
                     return Err(Error::InvalidState);
-                };
+                }
                 return Ok(ProducedMessages {
                     schema,
                     messages: Vec::new(),
-                    state,
+                    state: None,
                 });
             }
         }
@@ -390,6 +580,7 @@ impl Source for PostgresSource {
                 })
             })
             .transpose()?;
+        self.backlog.store(polled.backlog, Ordering::Relaxed);
         *self.pending_batch.lock().await = polled.pending;
 
         Ok(ProducedMessages {
@@ -399,18 +590,42 @@ impl Source for PostgresSource {
         })
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the pending batch locked through the acknowledgement decision"
+    )]
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
+        let failures = self.consecutive_advance_failures.load(Ordering::Relaxed);
+        if failures >= MAX_CONSECUTIVE_ADVANCE_FAILURES {
+            return Err(Error::Connection(format!(
+                "stopping PostgreSQL source connector ID {} after {failures} consecutive replication slot advance failures",
+                self.id
+            )));
+        }
         if result == SourceBatchResult::Nack {
+            self.backlog.store(false, Ordering::Relaxed);
             let mut pending = self.pending_batch.lock().await;
             if pending
                 .as_ref()
                 .is_some_and(|pending| !pending.acknowledged && !pending.retiring_operations)
             {
-                pending.take();
+                let _: Option<_> = pending.take();
             }
             return Ok(());
         }
 
+        {
+            let mut pending = self.pending_batch.lock().await;
+            if let Some(batch) = pending.as_mut()
+                && matches!(
+                    batch.state.pending_operations.as_slice(),
+                    [PendingOperation::AdvanceReplicationSlot { .. }]
+                )
+            {
+                batch.acknowledged = true;
+                return Ok(());
+            }
+        }
         let Some(pending) = self.pending_batch.lock().await.as_ref().cloned() else {
             return Ok(());
         };
@@ -427,18 +642,19 @@ impl Source for PostgresSource {
 
         if failed_operations.is_empty() {
             *self.state.lock().await = state.clone();
-            let mut pending = self.pending_batch.lock().await;
+            let mut slot = self.pending_batch.lock().await;
             if had_operations && operations_checkpointed {
-                *pending = Some(PendingBatch {
+                *slot = Some(PendingBatch {
                     state,
                     acknowledged: false,
                     retiring_operations: true,
                     operations_checkpointed: false,
                 });
             } else {
-                pending.take();
+                let _: Option<_> = slot.take();
             }
         } else {
+            self.backlog.store(false, Ordering::Relaxed);
             state.pending_operations = failed_operations;
             *self.pending_batch.lock().await = Some(PendingBatch {
                 state,
@@ -451,6 +667,10 @@ impl Source for PostgresSource {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Report final counters while holding the state guard"
+    )]
     async fn close(&mut self) -> Result<(), Error> {
         if let Some(pool) = self.pool.take() {
             pool.close().await;
@@ -486,7 +706,7 @@ impl PostgresSource {
             .await
             .map_err(|e| Error::InitError(format!("Failed to connect to PostgreSQL: {e}")))?;
 
-        sqlx::query("SELECT 1")
+        let _: PgQueryResult = sqlx::query("SELECT 1")
             .execute(&pool)
             .await
             .map_err(|e| Error::InitError(format!("Database connectivity test failed: {e}")))?;
@@ -497,19 +717,64 @@ impl PostgresSource {
     }
 
     async fn validate_polling_keys(&self) -> Result<(), Error> {
-        let tracking_column = self.tracking_column();
-        if self.uses_tracking_cursor() {
-            self.validate_unique_key("Tracking column", tracking_column)
-                .await?;
+        let tracking = self.tracking_column();
+        let cleanup = self.cleanup_key_column();
+        if let Some(query) = &self.config.custom_query {
+            self.validate_custom_query(query)?;
         }
+        for table in &self.config.tables {
+            if self.uses_tracking_cursor() {
+                self.validate_unique_key(table, "Tracking column", tracking)
+                    .await?;
+            }
+            if self.separate_cleanup_key() {
+                self.validate_unique_key(table, "Cleanup key", cleanup)
+                    .await?;
+            }
+            self.validate_polling_projection(table).await?;
+        }
+        Ok(())
+    }
 
-        if self.should_process_rows() {
-            let cleanup_key = self.cleanup_key_column();
-            if cleanup_key != tracking_column || !self.uses_tracking_cursor() {
-                self.validate_unique_key("Cleanup key", cleanup_key).await?;
+    async fn validate_polling_projection(&self, table: &str) -> Result<(), Error> {
+        let offset = self.state.lock().await.tracking_offsets.get(table).cloned();
+        let query = self.polling_query(
+            table,
+            offset.as_deref().or(self.config.initial_offset.as_deref()),
+        )?;
+        let statement = self
+            .get_pool()?
+            .prepare(sqlx::AssertSqlSafe(query).into_sql_str())
+            .await
+            .map_err(|error| {
+                Error::InitError(format!("Invalid polling query for '{table}': {error}"))
+            })?;
+        if let Some(column) = &self.config.payload_column {
+            let sql_type = statement
+                .columns()
+                .iter()
+                .find(|field| field.name() == column)
+                .ok_or_else(|| {
+                    Error::InitError(format!(
+                        "Polling query for {table} is missing payload column {column}"
+                    ))
+                })?
+                .type_info();
+            let compatible = match self.payload_format() {
+                PayloadFormat::Json | PayloadFormat::Bytea => {
+                    <Vec<u8> as Type<Postgres>>::compatible(sql_type)
+                }
+                PayloadFormat::Row => false,
+                PayloadFormat::Text => <String as Type<Postgres>>::compatible(sql_type),
+                PayloadFormat::JsonDirect => <JsonRawValue as Type<Postgres>>::compatible(sql_type),
+            };
+            if !compatible {
+                return Err(Error::InitError(format!(
+                    "Column '{table}.{column}' has PostgreSQL type {sql_type}, incompatible with payload_format {:?}",
+                    self.payload_format()
+                )));
             }
         }
-
         Ok(())
     }
 
@@ -553,46 +818,237 @@ impl PostgresSource {
         Ok(())
     }
 
-    async fn validate_unique_key(&self, key_kind: &str, column: &str) -> Result<(), Error> {
-        let pool = self.get_pool()?;
-        for table in &self.config.tables {
-            let relation = quote_qualified_identifier(table)?;
-            let is_unique: bool = sqlx::query_scalar(
-                "SELECT EXISTS (\
-                    SELECT 1 FROM pg_catalog.pg_index AS idx \
-                    JOIN pg_catalog.pg_attribute AS attr \
-                      ON attr.attrelid = idx.indrelid AND attr.attnum = idx.indkey[0] \
-                    WHERE idx.indrelid = pg_catalog.to_regclass($1) \
-                      AND idx.indisunique AND idx.indisvalid \
-                      AND idx.indpred IS NULL AND idx.indexprs IS NULL \
-                      AND idx.indnkeyatts = 1 \
-                      AND attr.attname = $2 AND attr.attnotnull\
-                )",
-            )
-            .bind(&relation)
-            .bind(column)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| {
-                Error::InitError(format!(
-                    "Failed to validate {key_kind} '{column}' for table '{table}': {e}"
-                ))
-            })?;
-
-            if !is_unique {
-                return Err(Error::InitError(format!(
-                    "{key_kind} '{column}' for table '{table}' must be a non-null column \
-                     backed by a valid single-column unique index"
-                )));
-            }
+    async fn validate_unique_key(
+        &self,
+        table: &str,
+        key_kind: &str,
+        column: &str,
+    ) -> Result<(), Error> {
+        let relation = quote_qualified_identifier(table)?;
+        let unique: bool = sqlx::query_scalar(
+            "WITH RECURSIVE types(oid) AS (
+                 SELECT atttypid FROM pg_catalog.pg_attribute
+                 WHERE attrelid = pg_catalog.to_regclass($1) AND attname = $2
+                 UNION ALL
+                 SELECT t.typbasetype FROM types JOIN pg_catalog.pg_type t ON t.oid = types.oid
+                 WHERE t.typtype = 'd'
+             ), candidates AS (
+                 SELECT c.oid, c.opcfamily, c.opcintype,
+                        CASE WHEN t.oid = c.opcintype THEN 0
+                             WHEN t.typcategory = arg.typcategory AND arg.typispreferred THEN 1 ELSE 2 END AS priority
+                 FROM types JOIN pg_catalog.pg_type t ON t.oid = types.oid
+                 JOIN pg_catalog.pg_opclass c ON c.opcdefault
+                 JOIN pg_catalog.pg_am am ON am.oid = c.opcmethod AND am.amname = 'btree'
+                 JOIN pg_catalog.pg_type arg ON arg.oid = c.opcintype
+                 WHERE t.typtype <> 'd' AND (arg.oid = t.oid OR EXISTS (
+                     SELECT FROM pg_catalog.pg_cast WHERE castsource = t.oid AND casttarget = arg.oid
+                         AND castmethod = 'b' AND castcontext = 'i'
+                 ) OR arg.oid = CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'anyarray'::regtype
+                                     WHEN t.typtype = 'e' THEN 'anyenum'::regtype
+                                     WHEN t.typtype = 'r' THEN 'anyrange'::regtype
+                                     WHEN t.typtype = 'm' THEN pg_catalog.to_regtype('pg_catalog.anymultirange')
+                                     WHEN t.typtype = 'c' THEN 'record'::regtype END)
+             ), default_equality AS (
+                 SELECT eq.amopopr FROM candidates c JOIN pg_catalog.pg_amop eq
+                     ON eq.amopfamily = c.opcfamily AND eq.amoplefttype = c.opcintype
+                     AND eq.amoprighttype = c.opcintype AND eq.amopstrategy = 3
+                 WHERE c.priority = (SELECT min(priority) FROM candidates)
+             )
+             SELECT EXISTS (SELECT FROM pg_catalog.pg_index idx
+                 JOIN pg_catalog.pg_attribute attr ON attr.attrelid = idx.indrelid AND attr.attnum = idx.indkey[0]
+                 JOIN pg_catalog.pg_opclass cl ON cl.oid = idx.indclass[0]
+                 JOIN pg_catalog.pg_am am ON am.oid = cl.opcmethod AND am.amname = 'btree'
+                 JOIN pg_catalog.pg_amop eq ON eq.amopfamily = cl.opcfamily AND eq.amopstrategy = 3
+                     AND eq.amoplefttype = cl.opcintype AND eq.amoprighttype = cl.opcintype
+                 WHERE idx.indrelid = pg_catalog.to_regclass($1) AND attr.attname = $2 AND attr.attnotnull
+                     AND idx.indisunique AND idx.indisvalid AND idx.indpred IS NULL AND idx.indexprs IS NULL
+                     AND idx.indnkeyatts = 1 AND idx.indcollation[0] = attr.attcollation
+                     AND eq.amopopr = (SELECT min(amopopr) FROM default_equality HAVING count(*) = 1))",
+        )
+        .bind(relation)
+        .bind(column)
+        .fetch_one(self.get_pool()?)
+        .await
+        .map_err(|error| {
+            Error::InitError(format!(
+                "Failed to validate {key_kind} '{column}' for table '{table}': {error}"
+            ))
+        })?;
+        if !unique {
+            return Err(Error::InitError(format!(
+                "{key_kind} '{column}' for table '{table}' must be a non-null column \
+             backed by a valid single-column unique index with matching collation and equality"
+            )));
         }
-
         Ok(())
     }
 
-    async fn setup_cdc(&self) -> Result<(), Error> {
+    async fn open_cdc(&mut self) -> Result<(), Error> {
+        self.validate_cdc_server_version().await?;
+        let backend = self.config.cdc_backend.unwrap_or_default();
+        if self
+            .config
+            .batch_size
+            .is_some_and(|size| size == 0 || size > i32::MAX as u32)
+        {
+            return Err(Error::InvalidConfigValue(
+                "CDC batch_size must be between 1 and 2147483647".into(),
+            ));
+        }
+        if self.config.payload_column.is_some()
+            || !matches!(self.payload_format(), PayloadFormat::Json)
+        {
+            return Err(Error::InvalidConfigValue(
+                "CDC emits JSON records. Use payload extraction in polling mode".into(),
+            ));
+        }
+        validate_capture_operations(self.config.capture_operations.as_deref())?;
+        if backend == CdcBackend::Builtin
+            && self
+                .config
+                .capture_operations
+                .as_ref()
+                .is_some_and(|ops| ops.iter().any(|op| op == "TRUNCATE"))
+        {
+            return Err(Error::InvalidConfigValue(
+                "TRUNCATE capture requires pgoutput".into(),
+            ));
+        }
+        self.setup_cdc(backend).await?;
+        info!(
+            "PostgreSQL CDC mode enabled (backend: {backend:?}) for connector ID: {}",
+            self.id
+        );
+        Ok(())
+    }
+
+    async fn setup_cdc(&mut self, backend: CdcBackend) -> Result<(), Error> {
         let pool = self.get_pool()?;
 
+        self.validate_cdc_tables(pool, backend).await?;
+        let slot_name = self.replication_slot();
+        let plugin = backend.plugin();
+        let mut transaction = pool
+            .begin()
+            .await
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        let history = WalHistory::read(&mut transaction).await.map_err(|error| {
+            Error::InitError(format!(
+                "Failed to identify PostgreSQL WAL history: {error}"
+            ))
+        })?;
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| {
+                Error::InitError(format!("Failed to identify CDC database: {error}"))
+            })?;
+        let (endpoint_identity, binding) = self.cdc_endpoint(pool, &database, plugin, history)?;
+        let state = self.state.lock().await;
+        if state
+            .pending_operations
+            .iter()
+            .any(|op| matches!(op, PendingOperation::ProcessRows { .. }))
+        {
+            return Err(Error::InitError(
+                "Restore polling mode to finish pending row cleanup".into(),
+            ));
+        }
+        let saved_history = state.cdc_binding.as_ref().and_then(|saved| saved.history);
+        if let Some(saved_history) = saved_history {
+            saved_history
+                .verify(history)
+                .map_err(|error| Error::InitError(error.to_string()))?;
+        }
+        if let Some(saved) = &state.cdc_binding {
+            let changed = saved.changed_fields(&binding);
+            if !changed.is_empty() {
+                return Err(Error::InitError(format!(
+                    "CDC checkpoint differs in {}. Restore the saved connection and publication settings",
+                    changed.join(", ")
+                )));
+            }
+        }
+        let has_pending = !state.pending_operations.is_empty();
+        let resume_slot = has_pending || state.cdc_identity.is_some();
+        let identity = match state.cdc_identity {
+            Some(saved) if saved == endpoint_identity => saved,
+            _ => history.message_namespace(endpoint_identity),
+        };
+        if state.cdc_identity.is_some_and(|saved| saved != identity)
+            || (has_pending && state.cdc_identity.is_none() && backend != CdcBackend::Builtin)
+        {
+            return Err(Error::InitError("Restore the original PostgreSQL database endpoint, slot, backend and publication for this checkpoint".into()));
+        }
+        let pending_lsn = state.pending_operations.iter().find_map(|op| match op {
+            PendingOperation::AdvanceReplicationSlot { lsn } => Some(lsn.clone()),
+            PendingOperation::ProcessRows { .. } => None,
+        });
+        drop(state);
+        self.ensure_slot(
+            &mut transaction,
+            plugin,
+            &database,
+            resume_slot,
+            pending_lsn,
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        info!("PostgreSQL CDC setup completed. Slot: {slot_name}");
+        if has_pending && saved_history.is_none() {
+            warn!(
+                connector_id = self.id,
+                "The legacy CDC checkpoint has no WAL history. Replaying from the existing replication slot."
+            );
+            self.state.get_mut().pending_operations.clear();
+            let _: Option<_> = self.pending_batch.get_mut().take();
+        }
+        self.cdc_identity = Some(identity);
+        self.cdc_binding = Some(binding);
+        Ok(())
+    }
+
+    fn cdc_endpoint(
+        &self,
+        pool: &Pool<Postgres>,
+        database: &str,
+        plugin: &str,
+        history: WalHistory,
+    ) -> Result<(Uuid, CdcBinding), Error> {
+        let slot_name = self.replication_slot();
+        let options = pool.connect_options();
+        let identity_bytes = serde_json::to_vec(&(
+            options.get_host(),
+            options.get_port(),
+            options.get_socket(),
+            &database,
+            slot_name,
+            plugin,
+            self.config.publication.as_deref(),
+        ))
+        .map_err(|error| Error::Serialization(error.to_string()))?;
+        let endpoint_identity = Uuid::new_v5(&Uuid::NAMESPACE_URL, &identity_bytes);
+        let binding = CdcBinding {
+            host: options.get_host().to_owned(),
+            port: options.get_port(),
+            socket: options.get_socket().cloned(),
+            database: database.to_owned(),
+            slot: slot_name.to_owned(),
+            plugin: plugin.to_owned(),
+            publication: self.config.publication.clone(),
+            history: Some(history),
+        };
+        Ok((endpoint_identity, binding))
+    }
+
+    async fn validate_cdc_tables(
+        &self,
+        pool: &Pool<Postgres>,
+        backend: CdcBackend,
+    ) -> Result<(), Error> {
         let wal_level: String = sqlx::query_scalar("SHOW wal_level")
             .fetch_one(pool)
             .await
@@ -634,41 +1090,101 @@ impl PostgresSource {
             }
         }
 
-        let slot_name = self.replication_slot();
-
-        let existing_plugin: Option<String> =
-            sqlx::query_scalar("SELECT plugin FROM pg_replication_slots WHERE slot_name = $1")
-                .bind(slot_name)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| Error::InitError(format!("Failed to check replication slot: {e}")))?;
-
-        match existing_plugin.as_deref() {
-            Some("test_decoding") => {}
-            Some(other) => {
+        if backend == CdcBackend::Pgoutput {
+            let publication = self.publication()?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_publication WHERE pubname::text = $1)",
+            )
+            .bind(publication)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| Error::InitError(format!("Failed to inspect publication: {error}")))?;
+            if !exists {
                 return Err(Error::InitError(format!(
-                    "Replication slot '{slot_name}' already exists with plugin '{other}', \
-                     expected 'test_decoding' (likely created by an older version). Drop it \
-                     with SELECT pg_drop_replication_slot('{slot_name}') or set \
-                     replication_slot to a new name."
+                    "Publication '{publication}' does not exist in this database"
+                )));
+            }
+            let published: Vec<(String, String)> = sqlx::query_as(
+                "SELECT schemaname::text, tablename::text FROM pg_catalog.pg_publication_tables WHERE pubname=$1",
+            )
+            .bind(publication)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| Error::InitError(error.to_string()))?;
+            for table in &self.config.tables {
+                if !published
+                    .iter()
+                    .any(|(schema, name)| table == name || table == &format!("{schema}.{name}"))
+                {
+                    warn!(
+                        "Configured table '{table}' is absent from publication '{publication}'. Check the published leaf partitions or publish_via_partition_root"
+                    );
+                }
+            }
+        } else if self.config.publication.is_some() {
+            return Err(Error::InvalidConfigValue(
+                "publication requires cdc_backend = pgoutput".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_slot(
+        &self,
+        transaction: &mut PgConnection,
+        plugin: &str,
+        database: &str,
+        resume_slot: bool,
+        pending_lsn: Option<String>,
+    ) -> Result<(), Error> {
+        let slot_name = self.replication_slot();
+        if let Some(lsn) = pending_lsn {
+            let within_wal: bool = sqlx::query_scalar(LSN_WITHIN_WAL)
+                .bind(&lsn)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    Error::InitError(format!("Failed to check saved LSN {lsn}: {error}"))
+                })?;
+            if !within_wal {
+                return Err(Error::InitError(format!(
+                    "Saved LSN {lsn} exceeds current server WAL position"
+                )));
+            }
+        }
+        let existing: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT plugin::text, database::text FROM pg_replication_slots WHERE slot_name::text = $1",
+        )
+        .bind(slot_name)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| Error::InitError(format!("Failed to check replication slot: {error}")))?;
+        match existing {
+            Some((Some(actual_plugin), Some(actual_db)))
+                if actual_plugin == plugin && actual_db == database => {}
+            Some((actual_plugin, actual_db)) => {
+                return Err(Error::InitError(format!(
+                    "Replication slot '{slot_name}' uses {actual_plugin:?} in {actual_db:?}, expected '{plugin}' in database '{database}'"
+                )));
+            }
+            None if resume_slot || !self.config.create_replication_slot.unwrap_or(true) => {
+                return Err(Error::InitError(format!(
+                    "Required replication slot '{slot_name}' does not exist (saved checkpoint: {resume_slot}, create_replication_slot: {})",
+                    self.config.create_replication_slot.unwrap_or(true)
                 )));
             }
             None => {
-                // test_decoding ignores publications entirely, so none is created
-                // here. A future pgoutput-based backend would need one, since
-                // that's the only way to get server-side table filtering under
-                // that plugin.
-                sqlx::query("SELECT pg_create_logical_replication_slot($1, 'test_decoding')")
-                    .bind(slot_name)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| {
-                        Error::InitError(format!("Failed to create replication slot: {e}"))
-                    })?;
+                let _: PgQueryResult =
+                    sqlx::query("SELECT pg_create_logical_replication_slot($1, $2)")
+                        .bind(slot_name)
+                        .bind(plugin)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|error| {
+                            Error::InitError(format!("Failed to create replication slot: {error}"))
+                        })?;
             }
         }
-
-        info!("PostgreSQL CDC setup completed. Slot: {slot_name}");
         Ok(())
     }
 
@@ -684,96 +1200,183 @@ impl PostgresSource {
         validate_cdc_server_version_num(server_version_num)
     }
 
-    async fn poll_cdc(&self) -> Result<PolledBatch, Error> {
-        match self.config.cdc_backend.as_deref().unwrap_or("builtin") {
-            "builtin" => self.poll_cdc_builtin().await,
-            "pg_replicate" => Err(Error::InitError(
-                "pg_replicate backend not yet implemented".to_string(),
-            )),
-            other => unreachable!("validate_cdc_backend already rejected '{other}'"),
+    async fn advance_acknowledged_slot(&self) -> Result<(), Error> {
+        let advance = {
+            let pending = self.pending_batch.lock().await;
+            pending
+                .as_ref()
+                .filter(|batch| batch.acknowledged)
+                .and_then(|batch| match batch.state.pending_operations.as_slice() {
+                    [PendingOperation::AdvanceReplicationSlot { lsn }] => Some(lsn.clone()),
+                    _ => None,
+                })
+        };
+        if let Some(lsn) = advance {
+            if let Err(error) = self.advance_replication_slot(&lsn).await {
+                let failures = self
+                    .consecutive_advance_failures
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.backlog.store(false, Ordering::Relaxed);
+                error!(connector_id = self.id, failures, %lsn, %error, "Failed to advance PostgreSQL replication slot");
+            } else {
+                self.consecutive_advance_failures
+                    .store(0, Ordering::Relaxed);
+                let state = {
+                    let mut pending = self.pending_batch.lock().await;
+                    let batch = pending.as_mut().ok_or(Error::InvalidState)?;
+                    batch.state.pending_operations.clear();
+                    let state = batch.state.clone();
+                    if batch.operations_checkpointed {
+                        batch.retiring_operations = true;
+                        batch.acknowledged = false;
+                        batch.operations_checkpointed = false;
+                    } else {
+                        let _: Option<_> = pending.take();
+                    }
+                    state
+                };
+                *self.state.lock().await = state;
+            }
         }
+        Ok(())
     }
 
-    async fn poll_cdc_builtin(&self) -> Result<PolledBatch, Error> {
+    async fn poll_cdc(&self) -> Result<PolledBatch, Error> {
         let pool = self.get_pool()?;
+        let batch_size = i32::try_from(self.config.batch_size.unwrap_or(1000)).map_err(|_| {
+            Error::InvalidConfigValue("CDC batch_size must be between 1 and 2147483647".into())
+        })?;
+        let identity = self.cdc_identity.ok_or(Error::InvalidState)?;
+        let history = self.wal_history()?;
+        let (messages, lsn, backlog) = with_retry(
+            || async {
+                let mut transaction = pool.begin().await?;
+                history.verify(WalHistory::read(&mut transaction).await?)?;
+                let watermark: Option<String> = sqlx::query_scalar(
+                    "SELECT CASE WHEN confirmed_flush_lsn < watermark THEN watermark::text END
+                     FROM pg_catalog.pg_replication_slots CROSS JOIN (SELECT CASE WHEN pg_is_in_recovery()
+                       THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END AS watermark) AS wal
+                     WHERE slot_name = $1 AND plugin = $2 AND database = current_database() AND restart_lsn IS NOT NULL",
+                )
+                .bind(self.replication_slot())
+                .bind(self.config.cdc_backend.unwrap_or_default().plugin())
+                .fetch_optional(&mut *transaction)
+                .await?
+                .ok_or_else(|| sqlx::Error::Protocol(format!("Replication slot '{}' is gone, invalidated or has a different plugin", self.replication_slot())))?;
+                let result = if let Some(watermark) = watermark {
+                    let (messages, last_lsn, backlog) = match self.config.cdc_backend.unwrap_or_default() {
+                        CdcBackend::Pgoutput => self.peek_pgoutput(&mut transaction, batch_size, identity, &watermark).await?,
+                        CdcBackend::Builtin => self.peek_builtin(&mut transaction, batch_size, &watermark).await?,
+                    };
+                    history.verify(WalHistory::read(&mut transaction).await?)?;
+                    (messages, last_lsn.or(Some(watermark)), backlog)
+                } else {
+                    (Vec::new(), None, false)
+                };
+                transaction.commit().await?;
+                Ok(result)
+            },
+            self.get_max_retries(),
+            self.retry_delay.as_millis(),
+        )
+        .await
+        .map_err(|error| Error::Connection(format!("Failed to peek PostgreSQL replication slot: {error}")))?;
+        let binding_changed = self.state.lock().await.cdc_binding != self.cdc_binding;
+        if lsn.is_none() && !binding_changed {
+            return Ok(PolledBatch {
+                messages: Vec::new(),
+                pending: None,
+                backlog: false,
+            });
+        }
+        if self.verbose {
+            info!("CDC: Fetched {} change records", messages.len());
+        } else {
+            debug!("CDC: Fetched {} change records", messages.len());
+        }
+        let mut state = self.state.lock().await.clone();
+        if !messages.is_empty() {
+            state.processed_rows += messages.len() as u64;
+            state.last_poll_time = Utc::now();
+        }
+        state.cdc_identity = Some(identity);
+        state.cdc_binding.clone_from(&self.cdc_binding);
+        state.pending_operations = lsn
+            .into_iter()
+            .map(|lsn| PendingOperation::AdvanceReplicationSlot { lsn })
+            .collect();
+        let pending = Some(PendingBatch {
+            state,
+            acknowledged: false,
+            retiring_operations: false,
+            operations_checkpointed: binding_changed || !messages.is_empty(),
+        });
 
-        let slot_name = self.replication_slot();
-        let capture_ops = self
-            .config
-            .capture_operations
+        Ok(PolledBatch {
+            backlog,
+            messages,
+            pending,
+        })
+    }
+
+    fn wal_history(&self) -> Result<WalHistory, Error> {
+        self.cdc_binding
             .as_ref()
-            .map(|ops| ops.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec!["INSERT", "UPDATE", "DELETE"]);
+            .and_then(|saved| saved.history)
+            .ok_or(Error::InvalidState)
+    }
+
+    fn publication(&self) -> Result<&str, Error> {
+        self.config
+            .publication
+            .as_deref()
+            .filter(|name| !name.is_empty() && !name.contains('\0'))
+            .ok_or_else(|| {
+                Error::InvalidConfigValue("pgoutput requires an existing publication name".into())
+            })
+    }
+
+    async fn peek_builtin(
+        &self,
+        connection: &mut PgConnection,
+        batch_size: i32,
+        watermark: &str,
+    ) -> Result<(Vec<ProducedMessage>, Option<String>, bool), sqlx::Error> {
+        let slot_name = self.replication_slot();
+        let capture_ops = self.config.capture_operations.as_ref().map_or_else(
+            || vec!["INSERT", "UPDATE", "DELETE"],
+            |operations| operations.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
         let captured_tables =
             (!self.config.tables.is_empty()).then_some(self.config.tables.as_slice());
-        let batch_size = self.config.batch_size.unwrap_or(1000) as i32;
-
-        let pre_peek_lsn = with_retry(
-            || {
-                sqlx::query_scalar(
-                    "SELECT CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() \
-                     ELSE pg_current_wal_flush_lsn() END::text",
-                )
-                .fetch_one(pool)
-            },
-            self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
+        let rows = sqlx::query(
+            "SELECT lsn::text AS lsn, data FROM pg_logical_slot_peek_changes($1, $3::text::pg_lsn, $2)",
         )
-        .await
-        .map_err(|e| Error::Connection(format!("failed to read current WAL position: {e}")))?;
-
-        // Database I/O without holding the lock. upto_nchanges is only
-        // checked at transaction-commit boundaries (a single huge transaction
-        // can still exceed it), so this isn't a hard per-call cap - but it
-        // stops the backlog from growing unbounded across many transactions
-        // the way NULL (no limit at all) did.
-        let rows = with_retry(
-            || {
-                sqlx::query(
-                    "SELECT lsn::text AS lsn, data FROM pg_logical_slot_peek_changes($1, NULL, $2)",
-                )
-                .bind(slot_name)
-                .bind(batch_size)
-                .fetch_all(pool)
-            },
-            self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
-        )
-        .await
-        .map_err(|e| Error::Connection(format!("failed to fetch CDC changes: {e}")))?;
-
-        let last_lsn: Option<String> = rows
-            .last()
-            .map(|row| {
-                row.try_get("lsn").map_err(|e| {
-                    error!("Failed to read CDC row LSN: {e}");
-                    Error::InvalidRecord
-                })
-            })
-            .transpose()?;
-        let mut messages = Vec::new();
+        .bind(slot_name)
+        .bind(batch_size)
+        .bind(watermark)
+        .fetch_all(connection)
+        .await?;
+        let last_lsn = rows.last().map(|row| row.try_get("lsn")).transpose()?;
+        let backlog = rows.len() >= batch_size.cast_unsigned() as usize;
+        let mut messages = Vec::with_capacity(rows.len());
 
         for row in rows {
-            let data: String = row.try_get("data").map_err(|e| {
-                error!("Failed to read CDC row data: {e}");
-                Error::InvalidRecord
-            })?;
+            let data: String = row.try_get("data")?;
 
             if let Some(change_record) =
-                self.parse_logical_replication_message(&data, &capture_ops, captured_tables)
+                Self::parse_logical_replication_message(&data, &capture_ops, captured_tables)
             {
-                let payload = serde_json::to_vec(&change_record).map_err(|e| {
-                    error!("Failed to serialize CDC row: {e}");
-                    Error::InvalidRecord
-                })?;
+                let payload = serde_json::to_vec(&change_record)
+                    .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
 
                 let message = ProducedMessage {
                     id: Some(Uuid::new_v4().as_u128()),
                     headers: None,
                     checksum: None,
-                    timestamp: Some(Utc::now().timestamp_millis() as u64),
-                    origin_timestamp: Some(Utc::now().timestamp_millis() as u64),
+                    timestamp: Some(Utc::now().timestamp_micros().cast_unsigned()),
+                    origin_timestamp: Some(Utc::now().timestamp_micros().cast_unsigned()),
                     payload,
                 };
 
@@ -781,26 +1384,7 @@ impl PostgresSource {
             }
         }
 
-        if self.verbose {
-            info!("CDC: Fetched {} change records", messages.len());
-        } else {
-            debug!("CDC: Fetched {} change records", messages.len());
-        }
-        let lsn = last_lsn.unwrap_or(pre_peek_lsn);
-        let mut state = self.state.lock().await.clone();
-        if !messages.is_empty() {
-            state.processed_rows += messages.len() as u64;
-            state.last_poll_time = Utc::now();
-        }
-        state.pending_operations = vec![PendingOperation::AdvanceReplicationSlot { lsn }];
-        let pending = Some(PendingBatch {
-            state,
-            acknowledged: false,
-            retiring_operations: false,
-            operations_checkpointed: !messages.is_empty(),
-        });
-
-        Ok(PolledBatch { messages, pending })
+        Ok((messages, last_lsn, backlog))
     }
 
     async fn poll_tables(&self) -> Result<PolledBatch, Error> {
@@ -810,20 +1394,16 @@ impl PostgresSource {
         let mut candidate_state = self.state.lock().await.clone();
 
         let batch_size = self.config.batch_size.unwrap_or(1000);
-        let tracking_column = self.tracking_column();
-        let pk_column = self.cleanup_key_column();
 
         let row_config = RowProcessingConfig {
             table: "",
-            tracking_column,
-            pk_column,
             payload_format: self.payload_format(),
             payload_col: self.config.payload_column.as_deref().unwrap_or(""),
             snake_case_columns: self.config.snake_case_columns.unwrap_or(false),
             include_metadata: self.config.include_metadata.unwrap_or(true),
         };
 
-        let mut total_processed: u64 = 0;
+        let mut backlog = false;
 
         for table in &self.config.tables {
             let table_config = RowProcessingConfig {
@@ -831,39 +1411,35 @@ impl PostgresSource {
                 ..row_config
             };
 
-            let last_offset = candidate_state.tracking_offsets.get(table).cloned();
-
-            let query = if let Some(custom_query) = &self.config.custom_query {
-                self.validate_custom_query(custom_query)?;
-                self.substitute_query_params(custom_query, table, &last_offset, batch_size)
-            } else {
-                self.build_polling_query(table, tracking_column, &last_offset, batch_size)?
-            };
-            let query = if self.should_process_rows() {
-                self.attach_row_versions(&query, table, pk_column, tracking_column)?
-            } else {
-                query
-            };
-
-            // Database I/O without holding the lock
+            let last_offset = candidate_state.tracking_offsets.get(table);
+            let offset = last_offset
+                .or(self.config.initial_offset.as_ref())
+                .map(String::as_str);
+            let query = self.polling_query(table, offset)?;
+            let persistent = offset.is_none() && self.config.custom_query.is_none();
+            let statement =
+                || sqlx::query(sqlx::AssertSqlSafe(query.as_str())).persistent(persistent);
             let rows = with_retry(
-                || {
-                    sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
-                        .persistent(false)
-                        .fetch_all(pool)
-                },
+                || statement().fetch_all(pool),
                 self.get_max_retries(),
-                self.retry_delay.as_millis() as u64,
+                self.retry_delay.as_millis(),
             )
             .await
             .map_err(|e| {
                 Error::Connection(format!("failed to poll PostgreSQL table '{table}': {e}"))
             })?;
+            let table_processed = rows.len();
+            backlog |= batch_size > 0 && table_processed >= batch_size as usize;
+            messages.reserve(table_processed);
 
             let mut max_offset: Option<String> = None;
-            let mut processed_ids = Vec::with_capacity(rows.len());
-            let mut row_versions = Vec::with_capacity(rows.len());
-            let mut table_processed = 0;
+            let cleanup_rows = if self.should_process_rows() {
+                table_processed
+            } else {
+                0
+            };
+            let mut processed_ids = Vec::with_capacity(cleanup_rows);
+            let mut row_versions = Vec::with_capacity(cleanup_rows);
 
             for row in rows {
                 let processed = self.process_row(&row, &table_config)?;
@@ -872,32 +1448,29 @@ impl PostgresSource {
                     processed_ids.push(pk);
                     row_versions.push(row_version);
                 }
-                if let Some(offset) = processed.max_offset {
-                    max_offset = Some(offset);
+                if let Some(row_offset) = processed.max_offset {
+                    max_offset = Some(row_offset);
                 }
 
                 messages.push(processed.message);
-                total_processed += 1;
-                table_processed += 1;
             }
 
-            let cleanup_boundary = self.cleanup_boundary(max_offset.clone());
             let tracking_cursor = self.tracking_cursor(max_offset);
 
             if self.should_process_rows() && !processed_ids.is_empty() {
                 operations.push(PendingOperation::ProcessRows {
                     table: table.clone(),
                     ids: processed_ids,
-                    tracking_boundary: cleanup_boundary,
+                    tracking_boundary: None,
                     target: self.cleanup_target(),
                     row_versions,
                 });
             }
 
-            if let Some(offset) = tracking_cursor {
-                candidate_state
+            if let Some(cursor) = tracking_cursor {
+                let _: Option<_> = candidate_state
                     .tracking_offsets
-                    .insert(table.clone(), offset);
+                    .insert(table.clone(), cursor);
             }
 
             if self.verbose {
@@ -907,8 +1480,10 @@ impl PostgresSource {
             }
         }
 
-        let pending = if total_processed > 0 {
-            candidate_state.processed_rows += total_processed;
+        let pending = if messages.is_empty() {
+            None
+        } else {
+            candidate_state.processed_rows += messages.len() as u64;
             candidate_state.last_poll_time = Utc::now();
             candidate_state.pending_operations = operations;
             Some(PendingBatch {
@@ -917,52 +1492,50 @@ impl PostgresSource {
                 retiring_operations: false,
                 operations_checkpointed: true,
             })
-        } else {
-            None
         };
 
-        Ok(PolledBatch { messages, pending })
+        Ok(PolledBatch {
+            messages,
+            pending,
+            backlog: backlog && (self.uses_tracking_cursor() || self.should_process_rows()),
+        })
     }
 
     async fn advance_replication_slot(&self, lsn: &str) -> Result<(), Error> {
         let slot_name = self.replication_slot();
         let pool = self.get_pool()?;
+        let history = self.wal_history()?;
         with_retry(
             || async {
-                let mut transaction = begin_ack_transaction(pool).await?;
-                let result = sqlx::query("SELECT pg_replication_slot_advance($1, $2::pg_lsn)")
-                    .bind(slot_name)
-                    .bind(lsn)
-                    .execute(&mut *transaction)
-                    .await
-                    .map(|_| ());
-                let result = finish_ack_transaction(transaction, result).await;
-
-                if let Err(error) = result {
-                    match replication_slot_reached_target(pool, slot_name, lsn).await {
-                        Ok(true) => {
-                            warn!(
-                                "PostgreSQL source connector ID: {} confirmed replication slot \
-                                 '{slot_name}' is already at or beyond {lsn} after advance failed: \
-                                 {error}",
-                                self.id
-                            );
-                            return Ok(());
-                        }
-                        Ok(false) => {}
-                        Err(read_error) => warn!(
-                            "PostgreSQL source connector ID: {} failed to read replication slot \
-                             '{slot_name}' after advance failed: {read_error}",
-                            self.id
-                        ),
-                    }
-                    return Err(error);
+                let mut transaction = pool.begin().await?;
+                history.verify(WalHistory::read(&mut transaction).await?)?;
+                let (within_wal, reached): (bool, bool) = sqlx::query_as(
+                    "SELECT $2::text::pg_lsn <= CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END,
+                            confirmed_flush_lsn >= $2::text::pg_lsn FROM pg_catalog.pg_replication_slots
+                     WHERE slot_name = $1 AND plugin = $3 AND database = current_database() AND restart_lsn IS NOT NULL",
+                )
+                .bind(slot_name)
+                .bind(lsn)
+                .bind(self.config.cdc_backend.unwrap_or_default().plugin())
+                .fetch_one(&mut *transaction)
+                .await?;
+                if !within_wal {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "Saved LSN {lsn} exceeds current server WAL position"
+                    )));
                 }
-
+                if !reached {
+                    let _: PgQueryResult = sqlx::query("SELECT pg_replication_slot_advance($1, $2::text::pg_lsn)")
+                        .bind(slot_name)
+                        .bind(lsn)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+                transaction.commit().await?;
                 Ok(())
             },
             self.get_max_retries(),
-            self.retry_delay.as_millis() as u64,
+            self.retry_delay.as_millis(),
         )
         .await
         .map_err(|e| {
@@ -998,108 +1571,58 @@ impl PostgresSource {
         operation: &PendingOperation,
         deadline: tokio::time::Instant,
     ) -> Result<bool, Error> {
+        let PendingOperation::ProcessRows {
+            table,
+            ids,
+            target,
+            row_versions,
+            ..
+        } = operation
+        else {
+            return Err(Error::InvalidState);
+        };
         let result = tokio::time::timeout_at(deadline, async {
-            match operation {
-                PendingOperation::ProcessRows {
-                    table,
-                    ids,
-                    tracking_boundary,
-                    target,
-                    row_versions,
-                } => {
-                    if ids.is_empty() {
-                        return Ok(());
-                    }
-                    let target = target.as_ref().ok_or(Error::InvalidState)?;
-                    let pool = self.get_pool()?;
-                    self.mark_or_delete_processed_rows(
-                        pool,
-                        table,
-                        ids,
-                        row_versions,
-                        target,
-                        tracking_boundary.as_deref(),
-                    )
-                    .await
-                }
-                PendingOperation::AdvanceReplicationSlot { lsn } => {
-                    self.advance_replication_slot(lsn).await
-                }
+            if ids.is_empty() {
+                return Ok(());
             }
+            let target = target.as_ref().ok_or(Error::InvalidState)?;
+            self.mark_or_delete_processed_rows(self.get_pool()?, table, ids, row_versions, target)
+                .await
         })
         .await;
-
         match result {
             Ok(Ok(())) => {
-                match operation {
-                    PendingOperation::ProcessRows { .. } => {
-                        self.consecutive_process_failures
-                            .store(0, Ordering::Relaxed);
-                    }
-                    PendingOperation::AdvanceReplicationSlot { .. } => {
-                        self.consecutive_advance_failures
-                            .store(0, Ordering::Relaxed);
-                    }
-                }
+                self.consecutive_process_failures
+                    .store(0, Ordering::Relaxed);
                 Ok(true)
             }
             Ok(Err(error)) => {
-                self.record_pending_operation_failure(operation, &error)?;
+                self.record_cleanup_failure(&error)?;
                 Ok(false)
             }
             Err(_) => {
-                self.record_pending_operation_failure(
-                    operation,
-                    "operation exceeded the shared 10s ACK batch budget",
-                )?;
+                self.record_cleanup_failure("operation exceeded the shared 10s ACK batch budget")?;
                 Ok(false)
             }
         }
     }
 
-    fn record_pending_operation_failure(
-        &self,
-        operation: &PendingOperation,
-        error: impl std::fmt::Display,
-    ) -> Result<(), Error> {
-        match operation {
-            PendingOperation::ProcessRows { .. } => {
-                let consecutive_failures = self
-                    .consecutive_process_failures
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                error!(
-                    "Failed to process rows for PostgreSQL source connector ID: {}. \
+    fn record_cleanup_failure(&self, error: impl std::fmt::Display) -> Result<(), Error> {
+        let consecutive_failures = self
+            .consecutive_process_failures
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        error!(
+            "Failed to process rows for PostgreSQL source connector ID: {}. \
                      Consecutive row processing failures: {consecutive_failures}. {error}",
-                    self.id,
-                );
-                if consecutive_failures >= MAX_CONSECUTIVE_PROCESS_FAILURES {
-                    return Err(Error::Connection(format!(
-                        "stopping PostgreSQL source connector ID {} after {consecutive_failures} \
+            self.id,
+        );
+        if consecutive_failures >= MAX_CONSECUTIVE_PROCESS_FAILURES {
+            return Err(Error::Connection(format!(
+                "stopping PostgreSQL source connector ID {} after {consecutive_failures} \
                          consecutive row processing failures",
-                        self.id
-                    )));
-                }
-            }
-            PendingOperation::AdvanceReplicationSlot { .. } => {
-                let consecutive_failures = self
-                    .consecutive_advance_failures
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                error!(
-                    "Failed to advance replication slot for PostgreSQL source connector ID: {}. \
-                     Consecutive replication slot advance failures: {consecutive_failures}. \
-                     {error}",
-                    self.id
-                );
-                if consecutive_failures >= MAX_CONSECUTIVE_ADVANCE_FAILURES {
-                    return Err(Error::Connection(format!(
-                        "stopping PostgreSQL source connector ID {} after {consecutive_failures} \
-                         consecutive replication slot advance failures",
-                        self.id
-                    )));
-                }
-            }
+                self.id
+            )));
         }
         Ok(())
     }
@@ -1111,56 +1634,63 @@ impl PostgresSource {
         ids: &[String],
         row_versions: &[String],
         target: &CleanupTarget,
-        tracking_boundary: Option<&str>,
     ) -> Result<(), Error> {
         if ids.is_empty() {
             return Ok(());
         }
 
-        let quoted_table = quote_qualified_identifier(table)?;
-        let row_condition = build_row_version_condition(&target.key_column, ids, row_versions)?;
-        let tracking_condition =
-            build_tracking_condition(&target.tracking_column, tracking_boundary)?;
-
-        if target.action == CleanupAction::Delete {
-            let delete_query =
-                format!("DELETE FROM {quoted_table} WHERE ({row_condition}){tracking_condition}");
-
-            if self.verbose {
-                info!("Deleting {} processed rows from '{table}'", ids.len());
-            } else {
-                debug!("Deleting {} processed rows from '{table}'", ids.len());
-            }
-
-            with_retry(
-                || execute_ack_statement(pool, delete_query.as_str()),
-                self.get_max_retries(),
-                self.retry_delay.as_millis() as u64,
-            )
-            .await
-            .map_err(|e| Error::Connection(format!("failed to delete processed rows: {e}")))?;
-        } else if let CleanupAction::MarkProcessed { column } = &target.action {
-            let quoted_processed = quote_identifier(column)?;
-            let update_query = format!(
-                "UPDATE {quoted_table} SET {quoted_processed} = TRUE \
-                 WHERE ({row_condition}){tracking_condition}"
-            );
-
-            if self.verbose {
-                info!("Marking {} rows as processed in '{table}'", ids.len());
-            } else {
-                debug!("Marking {} rows as processed in '{table}'", ids.len());
-            }
-
-            with_retry(
-                || execute_ack_statement(pool, update_query.as_str()),
-                self.get_max_retries(),
-                self.retry_delay.as_millis() as u64,
-            )
-            .await
-            .map_err(|e| Error::Connection(format!("failed to mark rows as processed: {e}")))?;
+        if ids.len() != row_versions.len() {
+            return Err(Error::InvalidState);
         }
-
+        let table_name = quote_qualified_identifier(table)?;
+        let key = quote_identifier(&target.key_column)?;
+        let inspect_type = format!(
+            "SELECT pg_catalog.format_type(pg_catalog.pg_typeof((SELECT {key} FROM {table_name} LIMIT 0)), -1)"
+        );
+        let command = match &target.action {
+            CleanupAction::Delete => format!("DELETE FROM {table_name} AS target USING"),
+            CleanupAction::MarkProcessed { column } => {
+                let processed = quote_identifier(column)?;
+                format!("UPDATE {table_name} AS target SET {processed} = TRUE FROM")
+            }
+        };
+        with_retry(
+            || async {
+                let mut transaction = begin_ack_transaction(pool).await?;
+                // This statement takes a relation lock until commit, so the cast and the
+                // indexed comparison below use the same live column type across DDL.
+                let key_type: String =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(inspect_type.as_str()))
+                        .fetch_one(&mut *transaction)
+                        .await?;
+                let sql = format!(
+                    "{command} unnest($1::text[], $2::text[]) AS receipt(key_value, row_version) \
+                     WHERE target.{key} = receipt.key_value::{key_type} \
+                     AND target.xmin = receipt.row_version::xid"
+                );
+                let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(ids)
+                    .bind(row_versions)
+                    .execute(&mut *transaction)
+                    .await
+                    .map(|_| ());
+                finish_ack_transaction(transaction, result).await
+            },
+            self.get_max_retries(),
+            self.retry_delay.as_millis(),
+        )
+        .await
+        .map_err(|error| {
+            Error::Connection(format!(
+                "failed to process acknowledged rows for '{table}': {error}"
+            ))
+        })?;
+        if self.verbose {
+            info!(
+                "Processed {} acknowledged row keys for table '{table}'",
+                ids.len()
+            );
+        }
         Ok(())
     }
 
@@ -1171,12 +1701,12 @@ impl PostgresSource {
     }
 
     fn payload_format(&self) -> PayloadFormat {
-        if let Some(ref payload_col) = self.config.payload_column
-            && !payload_col.is_empty()
-        {
-            return PayloadFormat::from_config(self.config.payload_format.as_deref());
+        let format = PayloadFormat::from_config(self.config.payload_format.as_deref());
+        if self.config.payload_column.is_some() || format == PayloadFormat::Row {
+            format
+        } else {
+            PayloadFormat::Json
         }
-        PayloadFormat::Json
     }
 
     fn get_max_retries(&self) -> u32 {
@@ -1200,14 +1730,6 @@ impl PostgresSource {
             tracking_column: self.tracking_column().to_string(),
             action,
         })
-    }
-
-    fn cleanup_boundary(&self, max_offset: Option<String>) -> Option<String> {
-        if self.config.custom_query.is_some() {
-            None
-        } else {
-            max_offset
-        }
     }
 
     fn tracking_cursor(&self, max_offset: Option<String>) -> Option<String> {
@@ -1243,74 +1765,99 @@ impl PostgresSource {
             .unwrap_or("iggy_slot")
     }
 
-    fn build_polling_query(
-        &self,
-        table: &str,
-        tracking_column: &str,
-        last_offset: &Option<String>,
-        batch_size: u32,
-    ) -> Result<String, Error> {
-        let quoted_table = quote_qualified_identifier(table)?;
-        let quoted_tracking = quote_identifier(tracking_column)?;
-
-        let base_query = format!("SELECT * FROM {quoted_table}");
-
-        let mut conditions = Vec::new();
-
-        if let Some(offset) = last_offset {
-            conditions.push(format!(
-                "{quoted_tracking} > {}",
-                format_offset_value(offset)
-            ));
-        } else if let Some(initial) = &self.config.initial_offset {
-            conditions.push(format!(
-                "{quoted_tracking} > {}",
-                format_offset_value(initial)
-            ));
-        }
-
-        if let Some(processed_col) = &self.config.processed_column {
-            let quoted_processed = quote_identifier(processed_col)?;
-            conditions.push(format!("{quoted_processed} = FALSE"));
-        }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conditions.join(" AND "))
-        };
-
-        let order_clause = format!(" ORDER BY {quoted_tracking} ASC");
-        let limit_clause = format!(" LIMIT {batch_size}");
-
-        Ok(format!(
-            "{base_query}{where_clause}{order_clause}{limit_clause}"
-        ))
+    fn separate_cleanup_key(&self) -> bool {
+        self.should_process_rows()
+            && (!self.uses_tracking_cursor() || self.cleanup_key_column() != self.tracking_column())
     }
 
-    fn attach_row_versions(
-        &self,
-        query: &str,
-        table: &str,
-        key_column: &str,
-        tracking_column: &str,
-    ) -> Result<String, Error> {
-        let quoted_table = quote_qualified_identifier(table)?;
-        let quoted_key = quote_identifier(key_column)?;
-        let quoted_tracking = quote_identifier(tracking_column)?;
-        let query = query.trim().trim_end_matches(';');
-        let order_clause = if self.uses_tracking_cursor() {
-            format!(" ORDER BY __iggy_rows.{quoted_tracking} ASC")
+    fn polling_query(&self, table: &str, offset: Option<&str>) -> Result<String, Error> {
+        let batch_size = self.config.batch_size.unwrap_or(1000);
+        Ok(if let Some(custom) = &self.config.custom_query {
+            let sql = self.substitute_query_params(custom, table, offset, batch_size);
+            if self.should_process_rows() || self.uses_tracking_cursor() {
+                self.attach_polling_metadata(&sql, table)?
+            } else {
+                sql
+            }
         } else {
-            String::new()
-        };
+            self.build_polling_query(table, offset)?
+        })
+    }
 
-        Ok(format!(
-            "SELECT __iggy_rows.*, __iggy_source.xmin::text AS \"{ROW_VERSION_COLUMN}\" \
-             FROM ({query}) AS __iggy_rows \
-             JOIN {quoted_table} AS __iggy_source \
-               ON __iggy_source.{quoted_key} = __iggy_rows.{quoted_key}{order_clause}"
-        ))
+    fn build_polling_query(&self, table: &str, offset: Option<&str>) -> Result<String, Error> {
+        let table = quote_qualified_identifier(table)?;
+        let tracking = quote_identifier(self.tracking_column())?;
+        let mut projection = match self.config.payload_column.as_deref() {
+            Some(payload) => quote_identifier(payload)?,
+            None => "*".to_owned(),
+        };
+        self.append_polling_metadata(&mut projection, "", "")?;
+        let mut conditions = Vec::new();
+        if let Some(offset) = offset {
+            conditions.push(format!("{tracking} > {}", format_offset_value(offset)));
+        }
+        if let Some(column) = &self.config.processed_column {
+            conditions.push(format!("{} = FALSE", quote_identifier(column)?));
+        }
+        let mut sql = format!("SELECT {projection} FROM {table}");
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        let limit = self.config.batch_size.unwrap_or(1000);
+        let _written = write!(sql, " ORDER BY {table}.{tracking} ASC LIMIT {limit}");
+        Ok(sql)
+    }
+
+    fn append_polling_metadata(
+        &self,
+        projection: &mut String,
+        rows: &str,
+        source: &str,
+    ) -> Result<(), Error> {
+        // The text output of the database type round-trips through its input function.
+        let tracking = self.uses_tracking_cursor();
+        if tracking {
+            let _written = write!(
+                projection,
+                ", {rows}{}::text",
+                quote_identifier(self.tracking_column())?
+            );
+        }
+        if self.should_process_rows() {
+            if self.separate_cleanup_key() {
+                let _written = write!(
+                    projection,
+                    ", {rows}{}::text",
+                    quote_identifier(self.cleanup_key_column())?
+                );
+            }
+            let _written = write!(
+                projection,
+                ", {source}xmin::text AS \"{ROW_VERSION_COLUMN}\""
+            );
+        }
+        Ok(())
+    }
+
+    fn attach_polling_metadata(&self, query: &str, table: &str) -> Result<String, Error> {
+        let query = query.trim().trim_end_matches(';');
+        let mut sql = "SELECT __iggy_rows.*".to_owned();
+        self.append_polling_metadata(&mut sql, "__iggy_rows.", "__iggy_source.")?;
+        let _from = write!(sql, " FROM ({query}\n) AS __iggy_rows");
+        if self.should_process_rows() {
+            let quoted_table = quote_qualified_identifier(table)?;
+            let quoted_key = quote_identifier(self.cleanup_key_column())?;
+            let _written = write!(
+                sql,
+                " JOIN {quoted_table} AS __iggy_source ON __iggy_source.{quoted_key} = __iggy_rows.{quoted_key}"
+            );
+        }
+        if self.uses_tracking_cursor() {
+            let tracking = quote_identifier(self.tracking_column())?;
+            let _order = write!(sql, " ORDER BY __iggy_rows.{tracking} ASC");
+        }
+        Ok(sql)
     }
 
     fn validate_custom_query(&self, query: &str) -> Result<(), Error> {
@@ -1328,11 +1875,10 @@ impl PostgresSource {
         &self,
         query: &str,
         table: &str,
-        last_offset: &Option<String>,
+        last_offset: Option<&str>,
         batch_size: u32,
     ) -> String {
         let offset_value = last_offset
-            .as_deref()
             .or(self.config.initial_offset.as_deref())
             .unwrap_or_default();
         let formatted_offset = format_offset_value(offset_value);
@@ -1354,7 +1900,6 @@ impl PostgresSource {
     }
 
     fn parse_logical_replication_message(
-        &self,
         data: &str,
         capture_ops: &[&str],
         captured_tables: Option<&[String]>,
@@ -1418,90 +1963,87 @@ impl PostgresSource {
 
     fn process_row(
         &self,
-        row: &sqlx::postgres::PgRow,
+        row: &PgRow,
         config: &RowProcessingConfig,
     ) -> Result<ProcessedRow, Error> {
-        let mut row_pk: Option<String> = None;
-        let mut row_version: Option<String> = None;
-        let mut max_offset: Option<String> = None;
-        let mut extracted_payload: Option<Vec<u8>> = None;
+        let columns = row.columns();
+        let tracking = self.uses_tracking_cursor();
+        let cleanup = self.should_process_rows();
+        let separate_key = self.separate_cleanup_key();
+        let data_len = columns.len()
+            - usize::from(tracking)
+            - usize::from(separate_key)
+            - usize::from(cleanup);
+        let text_at = |index: usize| {
+            row.try_get::<String, _>(index).map_err(|error| {
+                Error::InvalidRecordValue(format!(
+                    "failed to read polling cursor or cleanup key for '{}': {error}",
+                    config.table
+                ))
+            })
+        };
+        let max_offset = tracking.then(|| text_at(data_len)).transpose()?;
+        let row_pk = if separate_key {
+            Some(text_at(data_len + usize::from(tracking))?)
+        } else if cleanup {
+            max_offset.clone()
+        } else {
+            None
+        };
+        let row_version = cleanup.then(|| text_at(columns.len() - 1)).transpose()?;
+        let mut extracted_payload = None;
         let mut data = serde_json::Map::new();
-
-        for (i, column) in row.columns().iter().enumerate() {
-            if column.name() == ROW_VERSION_COLUMN {
-                row_version = Some(row.try_get(i).map_err(|error| {
-                    Error::InvalidRecordValue(format!(
-                        "failed to decode PostgreSQL row version: {error}"
-                    ))
-                })?);
-                continue;
-            }
-
-            let column_name = if config.snake_case_columns {
-                to_snake_case(column.name())
-            } else {
-                column.name().to_string()
-            };
-
-            if !config.payload_col.is_empty() && column.name() == config.payload_col {
+        for (index, column) in columns[..data_len].iter().enumerate() {
+            let name = column.name();
+            if config.payload_col.is_empty() {
+                let name = if config.snake_case_columns {
+                    to_snake_case(name)
+                } else {
+                    name.to_owned()
+                };
+                let _: Option<_> = data.insert(
+                    name,
+                    extract_column_value(row, index, config.payload_format, &self.vector_types)?,
+                );
+            } else if name == config.payload_col {
                 extracted_payload =
-                    Some(self.extract_payload_column(row, i, config.payload_format)?);
-                if column.name() != config.tracking_column && column.name() != config.pk_column {
-                    continue;
-                }
+                    Some(self.extract_payload_column(row, index, config.payload_format)?);
+                break;
             }
-
-            let value = extract_column_value(row, i)?;
-            if column.name() == config.tracking_column {
-                max_offset = extract_tracking_value(&value);
-            }
-
-            if column.name() == config.pk_column {
-                row_pk = extract_tracking_value(&value);
-            }
-
-            data.insert(column_name, value);
         }
-
-        if self.should_process_rows() && (row_pk.is_none() || row_version.is_none()) {
+        if !config.payload_col.is_empty() && extracted_payload.is_none() {
             return Err(Error::InvalidRecordValue(format!(
-                "polling cleanup requires query results to include key column '{}' and the \
-                 source row version",
-                config.pk_column
+                "polling result is missing payload column '{}'",
+                config.payload_col
             )));
         }
-
+        let now = Utc::now();
         let payload = if let Some(bytes) = extracted_payload {
             bytes
+        } else if config.payload_format == PayloadFormat::Row {
+            serde_json::to_vec(&data).map_err(|_| Error::InvalidRecord)?
         } else {
-            let record = if config.include_metadata {
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(data),
-                    old_data: None,
-                }
+            let data = if config.include_metadata {
+                serde_json::Value::Object(data)
             } else {
-                let mut simple_record = serde_json::Map::new();
-                simple_record.insert("data".to_string(), serde_json::Value::Object(data));
-                DatabaseRecord {
-                    table_name: config.table.to_string(),
-                    operation_type: "SELECT".to_string(),
-                    timestamp: Utc::now(),
-                    data: serde_json::Value::Object(simple_record),
-                    old_data: None,
-                }
+                serde_json::json!({ "data": data })
+            };
+            let record = DatabaseRecord {
+                table_name: config.table.to_string(),
+                operation_type: "SELECT".to_string(),
+                timestamp: now,
+                data,
+                old_data: None,
             };
             serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?
         };
-
+        let timestamp = now.timestamp_micros().cast_unsigned();
         let message = ProducedMessage {
             id: Some(Uuid::new_v4().as_u128()),
             headers: None,
             checksum: None,
-            timestamp: Some(Utc::now().timestamp_millis() as u64),
-            origin_timestamp: Some(Utc::now().timestamp_millis() as u64),
+            timestamp: Some(timestamp),
+            origin_timestamp: Some(timestamp),
             payload,
         };
 
@@ -1515,11 +2057,12 @@ impl PostgresSource {
 
     fn extract_payload_column(
         &self,
-        row: &sqlx::postgres::PgRow,
+        row: &PgRow,
         column_index: usize,
         format: PayloadFormat,
     ) -> Result<Vec<u8>, Error> {
         match format {
+            PayloadFormat::Row => Err(Error::InvalidConfig),
             PayloadFormat::Bytea => {
                 let bytes: Option<Vec<u8>> = row
                     .try_get(column_index)
@@ -1533,470 +2076,287 @@ impl PostgresSource {
                 Ok(text.unwrap_or_default().into_bytes())
             }
             PayloadFormat::JsonDirect => {
-                let json_value: Option<serde_json::Value> = row
+                let json: Option<&JsonRawValue> = row
                     .try_get(column_index)
                     .map_err(|_| Error::InvalidRecord)?;
-                serde_json::to_vec(&json_value.unwrap_or(serde_json::Value::Null))
-                    .map_err(|_| Error::InvalidRecord)
+                Ok(json.map_or("null", JsonRawValue::get).as_bytes().to_vec())
             }
             PayloadFormat::Json => {
                 let bytes: Option<Vec<u8>> = row
                     .try_get(column_index)
                     .map_err(|_| Error::InvalidRecord)?;
-                Ok(bytes.unwrap_or_default())
+                let bytes = bytes.unwrap_or_default();
+                if self.config.json_as_raw {
+                    let _: &JsonRawValue = serde_json::from_slice::<&JsonRawValue>(&bytes)
+                        .map_err(|error| {
+                            Error::InvalidRecordValue(format!(
+                                "invalid JSON in payload column: {error}"
+                            ))
+                        })?;
+                }
+                Ok(bytes)
             }
         }
     }
 }
 
+fn float_json(value: f64) -> serde_json::Value {
+    if value.is_finite() {
+        return value.into();
+    }
+    let text = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    };
+    serde_json::Value::String(text.into())
+}
+
+fn float32_json(value: f32) -> serde_json::Value {
+    if value.is_finite() {
+        return float_json(
+            value
+                .to_string()
+                .parse()
+                .unwrap_or_else(|_| f64::from(value)),
+        );
+    }
+    float_json(f64::from(value))
+}
+
 fn extract_column_value(
-    row: &sqlx::postgres::PgRow,
+    row: &PgRow,
     column_index: usize,
+    format: PayloadFormat,
+    vectors: &HashMap<Oid, String>,
 ) -> Result<serde_json::Value, Error> {
     let column = &row.columns()[column_index];
+    let vector_type = column
+        .type_info()
+        .oid()
+        .and_then(|oid| vectors.get(&oid))
+        .map(String::as_str);
     let type_name = column.type_info().name();
 
     match type_name {
-        "BOOL" => {
-            let value: Option<bool> = row
-                .try_get(column_index)
+        _ if vector_type == Some("vector") => {
+            let vector: Option<Vector> = row
+                .try_get_unchecked(column_index)
                 .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(serde_json::Value::Bool)
-                .unwrap_or(serde_json::Value::Null))
+            Ok(vector.map_or_default(|v| {
+                serde_json::Value::Array(v.as_slice().iter().map(|n| float32_json(*n)).collect())
+            }))
         }
-        "INT2" => {
-            let value: Option<i16> = row
-                .try_get(column_index)
+        _ if vector_type == Some("halfvec") => {
+            let vector: Option<HalfVector> = row
+                .try_get_unchecked(column_index)
                 .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as i64))
-                .unwrap_or(serde_json::Value::Null))
+            Ok(vector.map_or_default(|v| {
+                serde_json::Value::Array(
+                    v.as_slice()
+                        .iter()
+                        .map(|n| float32_json(n.to_f32()))
+                        .collect(),
+                )
+            }))
         }
-        "INT4" => {
-            let value: Option<i32> = row
-                .try_get(column_index)
+        _ if vector_type == Some("sparsevec") => {
+            let vector: Option<SparseVector> = row
+                .try_get_unchecked(column_index)
                 .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as i64))
-                .unwrap_or(serde_json::Value::Null))
+            let Some(vector) = vector else {
+                return Ok(serde_json::Value::Null);
+            };
+            let mut literal = String::from("{");
+            for (index, value) in vector.indices().iter().zip(vector.values()) {
+                if literal.len() > 1 {
+                    literal.push(',');
+                }
+                write!(literal, "{}:{value}", index + 1).map_err(|_| Error::InvalidRecord)?;
+            }
+            write!(literal, "}}/{}", vector.dimensions()).map_err(|_| Error::InvalidRecord)?;
+            Ok(serde_json::Value::String(literal))
         }
-        "OID" => {
-            let value: Option<Oid> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v.0 as u64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INT8" => {
-            let value: Option<i64> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "FLOAT4" => {
-            let value: Option<f32> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|v| serde_json::Value::from(v as f64))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "FLOAT8" => {
-            let value: Option<f64> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(serde_json::Value::from)
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "NUMERIC" => extract_numeric_value(row, column_index),
+        _ => extract_standard_value(row, column_index, format, type_name),
+    }
+}
+
+fn extract_standard_value(
+    row: &PgRow,
+    column_index: usize,
+    format: PayloadFormat,
+    type_name: &str,
+) -> Result<serde_json::Value, Error> {
+    match type_name {
+        "BOOL" => decode_scalar::<bool>(row, column_index, serde_json::Value::Bool),
+        "INT2" => decode_scalar::<i16>(row, column_index, serde_json::Value::from),
+        "INT4" => decode_scalar::<i32>(row, column_index, serde_json::Value::from),
+        "OID" => decode_scalar::<Oid>(row, column_index, |oid| serde_json::Value::from(oid.0)),
+        "INT8" => decode_scalar::<i64>(row, column_index, serde_json::Value::from),
+        "FLOAT4" => decode_scalar::<f32>(row, column_index, float32_json),
+        "FLOAT8" => decode_scalar::<f64>(row, column_index, float_json),
         "VARCHAR" | "TEXT" | "CHAR" | "NAME" | "BPCHAR" => {
-            let value: Option<String> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null))
+            decode_scalar::<String>(row, column_index, serde_json::Value::String)
         }
-        "DATE" => {
-            let value: Option<NaiveDate> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|d| serde_json::Value::String(d.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIME" => {
-            let value: Option<NaiveTime> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|t| serde_json::Value::String(t.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMETZ" => {
-            let value: Option<PgTimeTz> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|tz| serde_json::Value::String(format!("{}{}", tz.time, tz.offset)))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMESTAMP" => {
-            let value: Option<NaiveDateTime> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|dt| serde_json::Value::String(dt.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMESTAMPTZ" => {
-            let value: Option<DateTime<Utc>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|dt| serde_json::Value::String(dt.to_rfc3339()))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INTERVAL" => {
-            let value: Option<PgInterval> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|iv| serde_json::Value::String(format_pg_interval(&iv)))
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "UUID" => {
-            let value: Option<Uuid> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|u| serde_json::Value::String(u.to_string()))
-                .unwrap_or(serde_json::Value::Null))
-        }
+        "DATE" => decode_scalar::<NaiveDate>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIME" => decode_scalar::<NaiveTime>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIMETZ" => decode_scalar::<PgTimeTz>(row, column_index, |tz| {
+            serde_json::Value::String(format!("{}{}", tz.time, tz.offset))
+        }),
+        "TIMESTAMP" => decode_scalar::<NaiveDateTime>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIMESTAMPTZ" => decode_scalar::<DateTime<Utc>>(row, column_index, |dt| {
+            serde_json::Value::String(dt.to_rfc3339())
+        }),
+        "INTERVAL" => decode_scalar::<PgInterval>(row, column_index, |iv| {
+            serde_json::Value::String(format_pg_interval(&iv))
+        }),
+        "UUID" => decode_scalar::<Uuid>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
         "JSON" | "JSONB" => {
-            let value: Option<serde_json::Value> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value.unwrap_or(serde_json::Value::Null))
+            decode_scalar::<serde_json::Value>(row, column_index, std::convert::identity)
         }
         "BYTEA" => {
             let value: Option<Vec<u8>> = row
                 .try_get(column_index)
                 .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|bytes| {
-                    use base64::Engine;
-                    serde_json::Value::String(
-                        base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "BOOL[]" => {
-            let value: Option<Vec<Option<bool>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(serde_json::Value::Bool)
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INT2[]" => {
-            let value: Option<Vec<Option<i16>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|n| serde_json::Value::from(n as i64))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INT4[]" => {
-            let value: Option<Vec<Option<i32>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|n| serde_json::Value::from(n as i64))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "OID[]" => {
-            let value: Option<Vec<Option<Oid>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|n| serde_json::Value::from(n.0 as u64))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INT8[]" => {
-            let value: Option<Vec<Option<i64>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(serde_json::Value::from)
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "FLOAT4[]" => {
-            let value: Option<Vec<Option<f32>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|n| serde_json::Value::from(n as f64))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "FLOAT8[]" => {
-            let value: Option<Vec<Option<f64>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(serde_json::Value::from)
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TEXT[]" | "VARCHAR[]" | "CHAR[]" => {
-            let value: Option<Vec<Option<String>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(serde_json::Value::String)
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "UUID[]" => {
-            let value: Option<Vec<Option<Uuid>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|u| serde_json::Value::String(u.to_string()))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "JSON[]" | "JSONB[]" => {
-            let value: Option<Vec<Option<serde_json::Value>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| v.unwrap_or(serde_json::Value::Null))
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "DATE[]" => {
-            let value: Option<Vec<Option<NaiveDate>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|d| serde_json::Value::String(d.to_string()))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIME[]" => {
-            let value: Option<Vec<Option<NaiveTime>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|t| serde_json::Value::String(t.to_string()))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMESTAMP[]" => {
-            let value: Option<Vec<Option<NaiveDateTime>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|dt| serde_json::Value::String(dt.to_string()))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "TIMESTAMPTZ[]" => {
-            let value: Option<Vec<Option<DateTime<Utc>>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|dt| serde_json::Value::String(dt.to_rfc3339()))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        "INTERVAL[]" => {
-            let value: Option<Vec<Option<PgInterval>>> = row
-                .try_get(column_index)
-                .map_err(|_| Error::InvalidRecord)?;
-            Ok(value
-                .map(|arr| {
-                    serde_json::Value::Array(
-                        arr.into_iter()
-                            .map(|v| {
-                                v.map(|iv| serde_json::Value::String(format_pg_interval(&iv)))
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect(),
-                    )
-                })
-                .unwrap_or(serde_json::Value::Null))
-        }
-        _ => {
-            let column_name = column.name();
-            warn!(
-                "Column '{column_name}' has unrecognized Postgres type '{type_name}', \
-                 attempting raw text extraction"
-            );
-            let raw = row.try_get_raw(column_index).map_err(|e| {
-                error!("Failed to read column '{column_name}' (type '{type_name}'): {e}");
-                Error::InvalidRecordValue(format!(
-                    "column '{column_name}' has unsupported Postgres type '{type_name}'"
-                ))
-            })?;
-            if raw.is_null() {
-                return Ok(serde_json::Value::Null);
-            }
-            match raw.as_str() {
-                Ok(text) => Ok(serde_json::Value::String(text.to_owned())),
-                Err(_) => {
-                    use base64::Engine;
-                    let bytes = raw.as_bytes().map_err(|e| {
-                        error!(
-                            "Failed to read column '{column_name}' \
-                             (type '{type_name}') as bytes: {e}"
-                        );
-                        Error::InvalidRecordValue(format!(
-                            "column '{column_name}' has unsupported Postgres type '{type_name}'"
-                        ))
-                    })?;
-                    Ok(serde_json::Value::String(
-                        base64::engine::general_purpose::STANDARD.encode(bytes),
-                    ))
+            Ok(value.map_or(serde_json::Value::Null, |bytes| {
+                if format == PayloadFormat::Row {
+                    return serde_json::Value::String(format!("\\x{}", hex::encode(bytes)));
                 }
-            }
+                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes))
+            }))
         }
+
+        "NUMERIC" => extract_numeric_value(row, column_index),
+        _ => extract_array_or_raw(row, column_index, type_name),
     }
 }
 
-fn extract_numeric_value(
-    row: &sqlx::postgres::PgRow,
+fn extract_array_or_raw(
+    row: &PgRow,
     column_index: usize,
+    type_name: &str,
 ) -> Result<serde_json::Value, Error> {
+    match type_name {
+        "BOOL[]" => decode_array::<bool>(row, column_index, serde_json::Value::Bool),
+        "INT2[]" => decode_array::<i16>(row, column_index, serde_json::Value::from),
+        "INT4[]" => decode_array::<i32>(row, column_index, serde_json::Value::from),
+        "OID[]" => decode_array::<Oid>(row, column_index, |oid| serde_json::Value::from(oid.0)),
+        "INT8[]" => decode_array::<i64>(row, column_index, serde_json::Value::from),
+        "FLOAT4[]" => decode_array::<f32>(row, column_index, float32_json),
+        "FLOAT8[]" => decode_array::<f64>(row, column_index, float_json),
+        "TEXT[]" | "VARCHAR[]" | "CHAR[]" => {
+            decode_array::<String>(row, column_index, serde_json::Value::String)
+        }
+        "UUID[]" => decode_array::<Uuid>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "JSON[]" | "JSONB[]" => {
+            decode_array::<serde_json::Value>(row, column_index, std::convert::identity)
+        }
+        "DATE[]" => decode_array::<NaiveDate>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIME[]" => decode_array::<NaiveTime>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIMESTAMP[]" => decode_array::<NaiveDateTime>(row, column_index, |value| {
+            serde_json::Value::String(value.to_string())
+        }),
+        "TIMESTAMPTZ[]" => decode_array::<DateTime<Utc>>(row, column_index, |dt| {
+            serde_json::Value::String(dt.to_rfc3339())
+        }),
+        "INTERVAL[]" => decode_array::<PgInterval>(row, column_index, |iv| {
+            serde_json::Value::String(format_pg_interval(&iv))
+        }),
+        _ => extract_raw_value(row, column_index, type_name),
+    }
+}
+
+fn decode_scalar<'r, T>(
+    row: &'r PgRow,
+    index: usize,
+    convert: impl FnOnce(T) -> serde_json::Value,
+) -> Result<serde_json::Value, Error>
+where
+    Option<T>: Decode<'r, Postgres> + Type<Postgres>,
+{
+    let value: Option<T> = row.try_get(index).map_err(|_| Error::InvalidRecord)?;
+    Ok(value.map_or(serde_json::Value::Null, convert))
+}
+
+fn decode_array<'r, T>(
+    row: &'r PgRow,
+    index: usize,
+    convert: impl Fn(T) -> serde_json::Value,
+) -> Result<serde_json::Value, Error>
+where
+    Option<Vec<Option<T>>>: Decode<'r, Postgres> + Type<Postgres>,
+{
+    decode_scalar::<Vec<Option<T>>>(row, index, |values| {
+        serde_json::Value::Array(
+            values
+                .into_iter()
+                .map(|value| value.map_or(serde_json::Value::Null, &convert))
+                .collect(),
+        )
+    })
+}
+
+fn extract_raw_value(
+    row: &PgRow,
+    column_index: usize,
+    type_name: &str,
+) -> Result<serde_json::Value, Error> {
+    let column_name = row.columns()[column_index].name();
+    warn!(
+        "Column '{column_name}' has unrecognized Postgres type '{type_name}', \
+                 attempting raw text extraction"
+    );
+    let raw = row.try_get_raw(column_index).map_err(|e| {
+        error!("Failed to read column '{column_name}' (type '{type_name}'): {e}");
+        Error::InvalidRecordValue(format!(
+            "column '{column_name}' has unsupported Postgres type '{type_name}'"
+        ))
+    })?;
+    if raw.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(text) = raw.as_str() {
+        Ok(serde_json::Value::String(text.to_owned()))
+    } else {
+        let bytes = raw.as_bytes().map_err(|e| {
+            error!(
+                "Failed to read column '{column_name}' \
+                         (type '{type_name}') as bytes: {e}"
+            );
+            Error::InvalidRecordValue(format!(
+                "column '{column_name}' has unsupported Postgres type '{type_name}'"
+            ))
+        })?;
+        Ok(serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        ))
+    }
+}
+
+fn extract_numeric_value(row: &PgRow, column_index: usize) -> Result<serde_json::Value, Error> {
     let raw = row
         .try_get_raw(column_index)
         .map_err(|_| Error::InvalidRecord)?;
     if raw.is_null() {
         return Ok(serde_json::Value::Null);
     }
-    if let Some(value) = extract_special_numeric_value(raw)? {
+    if let Some(value) = extract_special_numeric_value(&raw)? {
         return Ok(serde_json::Value::String(value.to_string()));
     }
 
@@ -2006,7 +2366,7 @@ fn extract_numeric_value(
     Ok(serde_json::Value::String(value.normalized().to_string()))
 }
 
-fn extract_special_numeric_value(raw: PgValueRef<'_>) -> Result<Option<&'static str>, Error> {
+fn extract_special_numeric_value(raw: &PgValueRef<'_>) -> Result<Option<&'static str>, Error> {
     match raw.format() {
         PgValueFormat::Text => match raw.as_str().map_err(|_| Error::InvalidRecord)? {
             "NaN" => Ok(Some("NaN")),
@@ -2038,23 +2398,23 @@ fn format_pg_interval(interval: &PgInterval) -> String {
     if years != 0 {
         parts.push(format!(
             "{years} year{}",
-            if years.unsigned_abs() != 1 { "s" } else { "" }
+            if years.unsigned_abs() == 1 { "" } else { "s" }
         ));
     }
     if months != 0 {
         parts.push(format!(
             "{months} mon{}",
-            if months.unsigned_abs() != 1 { "s" } else { "" }
+            if months.unsigned_abs() == 1 { "" } else { "s" }
         ));
     }
     if interval.days != 0 {
         parts.push(format!(
             "{} day{}",
             interval.days,
-            if interval.days.unsigned_abs() != 1 {
-                "s"
-            } else {
+            if interval.days.unsigned_abs() == 1 {
                 ""
+            } else {
+                "s"
             }
         ));
     }
@@ -2069,8 +2429,7 @@ fn format_pg_interval(interval: &PgInterval) -> String {
         let sign = if negative { "-" } else { "" };
         if remaining_us != 0 {
             parts.push(format!(
-                "{sign}{:02}:{:02}:{:02}.{:06}",
-                hours, mins, secs, remaining_us
+                "{sign}{hours:02}:{mins:02}:{secs:02}.{remaining_us:06}"
             ));
         } else {
             parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}"));
@@ -2107,31 +2466,12 @@ fn quote_qualified_identifier(name: &str) -> Result<String, Error> {
 }
 
 fn format_offset_value(value: &str) -> String {
-    // Let PostgreSQL infer the literal type from the compared column.
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn build_row_version_condition(
-    key_column: &str,
-    ids: &[String],
-    row_versions: &[String],
-) -> Result<String, Error> {
-    if ids.len() != row_versions.len() {
-        return Err(Error::InvalidState);
+    let escaped = value.replace('\'', "''");
+    if escaped.contains('\\') {
+        format!("E'{}'", escaped.replace('\\', "\\\\"))
+    } else {
+        format!("'{escaped}'")
     }
-    let quoted_key = quote_identifier(key_column)?;
-    Ok(ids
-        .iter()
-        .zip(row_versions)
-        .map(|(id, row_version)| {
-            format!(
-                "({quoted_key} = {} AND xmin = {}::xid)",
-                format_offset_value(id),
-                format_offset_value(row_version)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" OR "))
 }
 
 fn substitute_query_tokens(query: &str, replacements: &[(&str, &str)]) -> String {
@@ -2165,43 +2505,11 @@ fn substitute_query_tokens(query: &str, replacements: &[(&str, &str)]) -> String
     }
 }
 
-fn build_tracking_condition(
-    tracking_column: &str,
-    tracking_boundary: Option<&str>,
-) -> Result<String, Error> {
-    let Some(boundary) = tracking_boundary else {
-        return Ok(String::new());
-    };
-    let quoted_tracking = quote_identifier(tracking_column)?;
-    Ok(format!(
-        " AND ({quoted_tracking} <= {} OR {quoted_tracking} IS NULL)",
-        format_offset_value(boundary)
-    ))
-}
-
-async fn replication_slot_reached_target(
-    pool: &Pool<Postgres>,
-    slot_name: &str,
-    target_lsn: &str,
-) -> Result<bool, sqlx::Error> {
-    let mut transaction = begin_ack_transaction(pool).await?;
-    let result = sqlx::query_scalar::<_, bool>(
-        "SELECT COALESCE(confirmed_flush_lsn >= $2::pg_lsn, FALSE) \
-         FROM pg_replication_slots WHERE slot_name = $1",
-    )
-    .bind(slot_name)
-    .bind(target_lsn)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map(|reached| reached.unwrap_or(false));
-    finish_ack_transaction(transaction, result).await
-}
-
 async fn begin_ack_transaction(
     pool: &Pool<Postgres>,
 ) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut transaction = pool.begin().await?;
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+    let _: PgQueryResult = sqlx::query("SELECT set_config('statement_timeout', $1, true)")
         .bind(format!("{}ms", ACK_STATEMENT_TIMEOUT.as_millis()))
         .execute(&mut *transaction)
         .await?;
@@ -2221,24 +2529,6 @@ async fn finish_ack_transaction<T>(
             transaction.rollback().await?;
             Err(error)
         }
-    }
-}
-
-async fn execute_ack_statement(pool: &Pool<Postgres>, statement: &str) -> Result<(), sqlx::Error> {
-    let mut transaction = begin_ack_transaction(pool).await?;
-    let result = sqlx::query(sqlx::AssertSqlSafe(statement))
-        .persistent(false)
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ());
-    finish_ack_transaction(transaction, result).await
-}
-
-fn extract_tracking_value(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(value) => Some(value.clone()),
-        serde_json::Value::Number(value) => Some(value.to_string()),
-        _ => None,
     }
 }
 
@@ -2266,25 +2556,23 @@ fn to_snake_case(input: &str) -> String {
     result
 }
 
-fn validate_cdc_backend(cdc_backend: Option<&str>) -> Result<&str, Error> {
-    let backend = cdc_backend.unwrap_or("builtin");
-    match backend {
-        "builtin" => Ok(backend),
-        "pg_replicate" => {
-            #[cfg(feature = "cdc_pg_replicate")]
-            {
-                Ok(backend)
-            }
-            #[cfg(not(feature = "cdc_pg_replicate"))]
-            {
-                Err(Error::InitError(
-                    "cdc_backend 'pg_replicate' requested but feature 'cdc_pg_replicate' is not enabled at build time".to_string(),
-                ))
-            }
+/// Logical decoding plugin used for change data capture.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CdcBackend {
+    /// Decode the text produced by `test_decoding`.
+    #[default]
+    Builtin,
+    /// Decode binary replication messages for a publication.
+    Pgoutput,
+}
+
+impl CdcBackend {
+    const fn plugin(self) -> &'static str {
+        match self {
+            Self::Builtin => "test_decoding",
+            Self::Pgoutput => "pgoutput",
         }
-        other => Err(Error::InitError(format!(
-            "Unsupported cdc_backend '{other}'. Use 'builtin' or 'pg_replicate'"
-        ))),
     }
 }
 
@@ -2299,14 +2587,14 @@ fn validate_cdc_server_version_num(server_version_num: i32) -> Result<(), Error>
 }
 
 fn validate_capture_operations(capture_operations: Option<&[String]>) -> Result<(), Error> {
-    const VALID: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
+    const VALID: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
     let Some(ops) = capture_operations else {
         return Ok(());
     };
     for op in ops {
         if !VALID.contains(&op.as_str()) {
             return Err(Error::InitError(format!(
-                "Unsupported capture_operations value '{op}'. Use any of 'INSERT', 'UPDATE', 'DELETE'"
+                "Unsupported capture_operations value '{op}'. Use INSERT, UPDATE, DELETE or TRUNCATE"
             )));
         }
     }
@@ -2314,7 +2602,8 @@ fn validate_capture_operations(capture_operations: Option<&[String]>) -> Result<
 }
 
 fn validate_payload_format(payload_format: Option<&str>) -> Result<(), Error> {
-    const VALID: [&str; 7] = [
+    const VALID: [&str; 8] = [
+        "row",
         "json",
         "bytea",
         "raw",
@@ -2328,17 +2617,17 @@ fn validate_payload_format(payload_format: Option<&str>) -> Result<(), Error> {
     };
     if !VALID.contains(&fmt.to_lowercase().as_str()) {
         return Err(Error::InitError(format!(
-            "Unsupported payload_format '{fmt}'. Use 'json', 'bytea'/'raw', 'text', or 'json_direct'/'jsonb'/'jsonb_direct'"
+            "Unsupported payload_format '{fmt}'. Use 'row', 'json', 'bytea'/'raw', 'text', or 'json_direct'/'jsonb'/'jsonb_direct'"
         )));
     }
     Ok(())
 }
 
 fn unquote_pg_identifier(segment: &str) -> String {
-    match segment.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        Some(inner) => inner.replace("\"\"", "\""),
-        None => segment.to_string(),
-    }
+    segment
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map_or_else(|| segment.to_string(), |inner| inner.replace("\"\"", "\""))
 }
 
 fn parse_record_columns(data: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -2382,7 +2671,7 @@ fn parse_record_columns(data: &str) -> serde_json::Map<String, serde_json::Value
         }
 
         let (value, next_pos) = parse_column_value(data, type_end + 2);
-        result.insert(column_name, value);
+        let _: Option<_> = result.insert(column_name, value);
         pos = next_pos;
     }
 
@@ -2425,24 +2714,26 @@ fn parse_bare_scalar(token: &str) -> serde_json::Value {
         "null" | "unchanged-toast-datum" => serde_json::Value::Null,
         "true" => serde_json::Value::Bool(true),
         "false" => serde_json::Value::Bool(false),
-        _ => {
-            if let Ok(i) = token.parse::<i64>() {
-                serde_json::Value::Number(serde_json::Number::from(i))
-            } else if let Ok(f) = token.parse::<f64>()
-                && let Some(num) = serde_json::Number::from_f64(f)
-            {
-                serde_json::Value::Number(num)
-            } else {
-                serde_json::Value::String(token.to_string())
-            }
-        }
+        _ => token.parse::<i64>().map_or_else(
+            |_| {
+                token
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or_else(
+                        || serde_json::Value::String(token.to_string()),
+                        serde_json::Value::Number,
+                    )
+            },
+            serde_json::Value::from,
+        ),
     }
 }
 
 async fn with_retry<T, F, Fut>(
     operation: F,
     max_retries: u32,
-    delay_ms: u64,
+    delay_ms: u128,
 ) -> Result<T, sqlx::Error>
 where
     F: Fn() -> Fut,
@@ -2461,23 +2752,20 @@ where
                 warn!(
                     "Transient database error (attempt {attempts}/{max_retries}): {e}. Retrying in {delay_ms}ms..."
                 );
-                tokio::time::sleep(Duration::from_millis(delay_ms * attempts as u64)).await;
+                tokio::time::sleep(Duration::from_millis(
+                    u64::try_from(delay_ms)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(u64::from(attempts)),
+                ))
+                .await;
             }
         }
     }
 }
 
 fn is_transient_error(e: &sqlx::Error) -> bool {
-    match e {
-        sqlx::Error::Io(_) => true,
-        sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::PoolClosed => false,
-        sqlx::Error::Protocol(_) => false,
-        sqlx::Error::Database(db_err) => db_err
-            .code()
-            .is_some_and(|code| is_transient_sqlstate(code.as_ref())),
-        _ => false,
-    }
+    matches!(e, sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut)
+        || matches!(e,sqlx::Error::Database(db_err) if db_err.code().is_some_and(|code|is_transient_sqlstate(code.as_ref())))
 }
 
 fn is_transient_sqlstate(code: &str) -> bool {
@@ -2503,6 +2791,11 @@ fn redact_connection_string(conn_str: &str) -> String {
 mod cdc_fixtures;
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "Tests verify the state left behind by polling and acknowledgements under the lock"
+)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -2514,6 +2807,7 @@ mod tests {
             mode: "polling".to_string(),
             tables: vec!["users".to_string()],
             poll_interval: Some("5s".to_string()),
+            backlog_poll_interval: None,
             batch_size: Some(500),
             tracking_column: Some("updated_at".to_string()),
             initial_offset: None,
@@ -2524,11 +2818,14 @@ mod tests {
             replication_slot: None,
             capture_operations: None,
             cdc_backend: None,
+            publication: None,
+            create_replication_slot: None,
             delete_after_read: None,
             processed_column: None,
             primary_key_column: None,
             payload_column: None,
             payload_format: None,
+            json_as_raw: false,
             verbose_logging: None,
             max_retries: None,
             retry_delay: None,
@@ -2539,26 +2836,25 @@ mod tests {
     fn given_last_offset_polling_query_should_be_built() {
         let src = PostgresSource::new(1, test_config(), None);
         let query = src
-            .build_polling_query("users", "updated_at", &Some("2024-01-01".to_string()), 500)
+            .build_polling_query("users", Some("2024-01-01"))
             .expect("Failed to build query");
         assert_eq!(
             query,
-            "SELECT * FROM \"users\" WHERE \"updated_at\" > '2024-01-01' ORDER BY \"updated_at\" ASC LIMIT 500"
+            "SELECT *, \"updated_at\"::text FROM \"users\" WHERE \"updated_at\" > '2024-01-01' ORDER BY \"users\".\"updated_at\" ASC LIMIT 500"
         );
     }
 
     #[test]
-    fn given_initial_offset_polling_query_should_be_built() {
+    fn given_first_poll_without_offset_should_use_unfiltered_query() {
         let mut config = test_config();
         config.tracking_column = Some("id".to_string());
-        config.initial_offset = Some("100".to_string());
         let src = PostgresSource::new(1, config, None);
         let query = src
-            .build_polling_query("users", "id", &None, 1000)
+            .build_polling_query("users", None)
             .expect("Failed to build query");
         assert_eq!(
             query,
-            "SELECT * FROM \"users\" WHERE \"id\" > '100' ORDER BY \"id\" ASC LIMIT 1000"
+            "SELECT *, \"id\"::text FROM \"users\" ORDER BY \"users\".\"id\" ASC LIMIT 500"
         );
     }
 
@@ -2568,7 +2864,7 @@ mod tests {
         config.processed_column = Some("is_processed".to_string());
         let src = PostgresSource::new(1, config, None);
         let query = src
-            .build_polling_query("events", "id", &None, 100)
+            .build_polling_query("events", None)
             .expect("Failed to build query");
         assert!(query.contains("\"is_processed\" = FALSE"));
     }
@@ -2581,7 +2877,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = src
-            .build_polling_query("events", "id", &None, 100)
+            .build_polling_query("events", None)
             .expect("Failed to build query");
 
         assert!(query.contains("\"is_processed\" = FALSE"));
@@ -2591,20 +2887,9 @@ mod tests {
     fn given_numeric_offset_should_allow_database_type_inference() {
         let src = PostgresSource::new(1, test_config(), None);
         let query = src
-            .build_polling_query("users", "id", &Some("42".to_string()), 100)
+            .build_polling_query("users", Some("001"))
             .expect("Failed to build query");
-        assert!(query.contains("\"id\" > '42'"));
-    }
-
-    #[test]
-    fn given_exact_numeric_boundary_should_preserve_text_and_include_null_rows() {
-        let condition = build_tracking_condition("offset", Some("9007199254740993.25"))
-            .expect("Failed to build tracking condition");
-
-        assert_eq!(
-            condition,
-            " AND (\"offset\" <= '9007199254740993.25' OR \"offset\" IS NULL)"
-        );
+        assert!(query.contains("\"updated_at\" > '001'"));
     }
 
     #[test]
@@ -2615,19 +2900,6 @@ mod tests {
     }
 
     #[test]
-    fn given_cleanup_receipts_should_match_keys_and_row_versions() {
-        let ids = vec!["100".to_string(), "O'Reilly".to_string()];
-        let row_versions = vec!["42".to_string(), "43".to_string()];
-
-        assert_eq!(
-            build_row_version_condition("id", &ids, &row_versions)
-                .expect("Failed to build row-version condition"),
-            "(\"id\" = '100' AND xmin = '42'::xid) OR \
-             (\"id\" = 'O''Reilly' AND xmin = '43'::xid)"
-        );
-    }
-
-    #[test]
     fn given_cleanup_query_should_capture_row_versions_in_the_same_snapshot() {
         let mut config = test_config();
         config.delete_after_read = Some(true);
@@ -2635,11 +2907,9 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = src
-            .attach_row_versions(
+            .attach_polling_metadata(
                 "SELECT * FROM \"users\" ORDER BY \"updated_at\" ASC LIMIT 500",
                 "users",
-                "id",
-                "updated_at",
             )
             .expect("Failed to attach row versions");
 
@@ -2648,33 +2918,6 @@ mod tests {
             "ON __iggy_source.\"id\" = __iggy_rows.\"id\" ORDER BY \
              __iggy_rows.\"updated_at\" ASC"
         ));
-    }
-
-    #[test]
-    fn given_no_tracking_boundary_should_not_add_tracking_condition() {
-        let condition =
-            build_tracking_condition("offset", None).expect("Failed to build tracking condition");
-
-        assert!(condition.is_empty());
-    }
-
-    #[test]
-    fn given_custom_query_should_not_apply_last_row_as_cleanup_boundary() {
-        let mut config = test_config();
-        config.custom_query = Some("SELECT id FROM users".to_string());
-        let src = PostgresSource::new(1, config, None);
-
-        assert_eq!(src.cleanup_boundary(Some("42".to_string())), None);
-    }
-
-    #[test]
-    fn given_generated_query_should_use_last_row_as_cleanup_boundary() {
-        let src = PostgresSource::new(1, test_config(), None);
-
-        assert_eq!(
-            src.cleanup_boundary(Some("42".to_string())),
-            Some("42".to_string())
-        );
     }
 
     #[test]
@@ -2735,22 +2978,14 @@ mod tests {
         assert!(quote_qualified_identifier(".users").is_err());
     }
 
-    fn cdc_source() -> PostgresSource {
-        let mut config = test_config();
-        config.mode = "cdc".to_string();
-        PostgresSource::new(1, config, None)
-    }
-
     #[test]
     fn given_insert_single_row_all_types_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_SINGLE_ROW_ALL_TYPES,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_SINGLE_ROW_ALL_TYPES,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.table_name, "probe_events");
         assert_eq!(rec.operation_type, "INSERT");
@@ -2766,10 +3001,12 @@ mod tests {
 
     #[test]
     fn given_insert_with_nulls_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::INSERT_WITH_NULLS, &["INSERT"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_WITH_NULLS,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["name"], serde_json::json!("bob"));
         assert_eq!(rec.data["note"], serde_json::Value::Null);
@@ -2779,13 +3016,11 @@ mod tests {
 
     #[test]
     fn given_multi_row_insert_statement_should_parse_each_row() {
-        let src = cdc_source();
         for (fixture, name) in cdc_fixtures::INSERT_MULTI_ROW_SINGLE_STATEMENT
             .iter()
             .zip(["carol", "dave"])
         {
-            let rec = src
-                .parse_logical_replication_message(fixture, &["INSERT"], None)
+            let rec = PostgresSource::parse_logical_replication_message(fixture, &["INSERT"], None)
                 .unwrap();
             assert_eq!(rec.data["name"], serde_json::json!(name));
         }
@@ -2793,13 +3028,11 @@ mod tests {
 
     #[test]
     fn given_multi_statement_transaction_should_parse_each_insert() {
-        let src = cdc_source();
         for (fixture, name) in cdc_fixtures::INSERT_MULTI_STATEMENT_ONE_TRANSACTION
             .iter()
             .zip(["eve", "frank"])
         {
-            let rec = src
-                .parse_logical_replication_message(fixture, &["INSERT"], None)
+            let rec = PostgresSource::parse_logical_replication_message(fixture, &["INSERT"], None)
                 .unwrap();
             assert_eq!(rec.data["name"], serde_json::json!(name));
         }
@@ -2807,14 +3040,12 @@ mod tests {
 
     #[test]
     fn given_update_single_column_should_keep_other_columns() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::UPDATE_SINGLE_COLUMN,
-                &["UPDATE"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_SINGLE_COLUMN,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["note"], serde_json::json!("only note changed"));
         assert_eq!(rec.data["name"], serde_json::json!("bob"));
@@ -2822,10 +3053,8 @@ mod tests {
 
     #[test]
     fn given_delete_multiple_rows_should_parse_each_row() {
-        let src = cdc_source();
         for (fixture, id) in cdc_fixtures::DELETE_MULTIPLE_ROWS.iter().zip([6, 7]) {
-            let rec = src
-                .parse_logical_replication_message(fixture, &["DELETE"], None)
+            let rec = PostgresSource::parse_logical_replication_message(fixture, &["DELETE"], None)
                 .unwrap();
             assert_eq!(rec.data["id"], serde_json::json!(id));
         }
@@ -2833,24 +3062,24 @@ mod tests {
 
     #[test]
     fn given_update_array_column_should_parse_new_array() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::UPDATE_ARRAY_COLUMN, &["UPDATE"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_ARRAY_COLUMN,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["int_array"], serde_json::json!("{9,8,7}"));
     }
 
     #[test]
     fn given_negative_zero_float_should_parse_as_zero() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_NEGATIVE_ZERO_FLOAT,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_NEGATIVE_ZERO_FLOAT,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["real_val"], serde_json::json!(0));
         assert_eq!(rec.data["double_val"], serde_json::json!(0));
@@ -2858,14 +3087,12 @@ mod tests {
 
     #[test]
     fn given_quoted_mixed_case_column_should_strip_quotes_from_key() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_QUOTED_MIXED_CASE_COLUMN,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_QUOTED_MIXED_CASE_COLUMN,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["user"], serde_json::json!("quoted_row"));
         assert!(rec.data.get("createdAt").is_some());
@@ -2873,14 +3100,35 @@ mod tests {
     }
 
     #[test]
+    fn given_fresh_cdc_history_when_assigning_message_ids_should_distinguish_clusters_and_timelines()
+     {
+        let endpoint = Uuid::new_v4();
+        let original = WalHistory {
+            system_identifier: 42,
+            timeline: 1,
+        };
+        let promoted = WalHistory {
+            timeline: 2,
+            ..original
+        };
+        let replacement = WalHistory {
+            system_identifier: 43,
+            ..original
+        };
+        let namespace = original.message_namespace(endpoint);
+        assert_eq!(namespace, original.message_namespace(endpoint));
+        assert_ne!(namespace, promoted.message_namespace(endpoint));
+        assert_ne!(namespace, replacement.message_namespace(endpoint));
+    }
+
+    #[test]
     fn given_unknown_cdc_backend_should_fail_validation() {
-        let err = validate_cdc_backend(Some("built-in")).unwrap_err();
-        assert!(matches!(err, Error::InitError(_)));
+        assert!(serde_json::from_str::<CdcBackend>(r#""built-in""#).is_err());
     }
 
     #[test]
     fn given_no_cdc_backend_should_default_to_builtin() {
-        assert_eq!(validate_cdc_backend(None).unwrap(), "builtin");
+        assert_eq!(CdcBackend::default().plugin(), "test_decoding");
     }
 
     #[test]
@@ -2925,14 +3173,12 @@ mod tests {
 
     #[test]
     fn given_unchanged_toast_datum_should_parse_as_null() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::UPDATE_UNCHANGED_TOAST_COLUMN,
-                &["UPDATE"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_UNCHANGED_TOAST_COLUMN,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["note"], serde_json::Value::Null);
         assert_eq!(rec.data["payload"], serde_json::Value::Null);
@@ -2941,10 +3187,12 @@ mod tests {
 
     #[test]
     fn given_update_full_row_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::UPDATE_FULL_ROW, &["UPDATE"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_FULL_ROW,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.table_name, "probe_events");
         assert_eq!(rec.operation_type, "UPDATE");
@@ -2955,10 +3203,12 @@ mod tests {
 
     #[test]
     fn given_update_to_null_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::UPDATE_TO_NULL, &["UPDATE"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_TO_NULL,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["note"], serde_json::Value::Null);
         assert_eq!(rec.data["amount"], serde_json::json!(99.99));
@@ -2966,10 +3216,12 @@ mod tests {
 
     #[test]
     fn given_update_primary_key_should_parse_new_tuple_only() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::UPDATE_PRIMARY_KEY, &["UPDATE"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UPDATE_PRIMARY_KEY,
+            &["UPDATE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["id"], serde_json::json!(1004));
         assert_eq!(rec.data["name"], serde_json::json!("carol"));
@@ -2977,10 +3229,12 @@ mod tests {
 
     #[test]
     fn given_delete_row_should_parse_replica_identity_columns() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::DELETE_ROW, &["DELETE"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::DELETE_ROW,
+            &["DELETE"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.table_name, "probe_events");
         assert_eq!(rec.operation_type, "DELETE");
@@ -2990,7 +3244,6 @@ mod tests {
 
     #[test]
     fn given_structurally_broken_rows_should_return_none() {
-        let src = cdc_source();
         let capture_ops = ["INSERT", "UPDATE", "DELETE"];
         let bad_rows = [
             "",
@@ -3004,7 +3257,7 @@ mod tests {
 
         for bad_row in bad_rows {
             assert!(
-                src.parse_logical_replication_message(bad_row, &capture_ops, None)
+                PostgresSource::parse_logical_replication_message(bad_row, &capture_ops, None)
                     .is_none(),
                 "Expected None for structurally broken row: {bad_row:?}"
             );
@@ -3013,7 +3266,6 @@ mod tests {
 
     #[test]
     fn given_broken_column_syntax_should_not_panic() {
-        let src = cdc_source();
         let capture_ops = ["INSERT", "UPDATE", "DELETE"];
         let bad_rows = [
             "table : INSERT: id[integer]:1",
@@ -3025,7 +3277,7 @@ mod tests {
 
         for bad_row in bad_rows {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                src.parse_logical_replication_message(bad_row, &capture_ops, None)
+                PostgresSource::parse_logical_replication_message(bad_row, &capture_ops, None)
             }));
             assert!(
                 result.is_ok(),
@@ -3036,9 +3288,8 @@ mod tests {
 
     #[test]
     fn given_truncate_message_should_be_ignored() {
-        let src = cdc_source();
         assert!(
-            src.parse_logical_replication_message(
+            PostgresSource::parse_logical_replication_message(
                 cdc_fixtures::TRUNCATE_TABLE,
                 &["INSERT", "UPDATE", "DELETE"],
                 None,
@@ -3049,9 +3300,8 @@ mod tests {
 
     #[test]
     fn given_operation_not_in_capture_ops_should_be_ignored() {
-        let src = cdc_source();
         assert!(
-            src.parse_logical_replication_message(
+            PostgresSource::parse_logical_replication_message(
                 cdc_fixtures::DELETE_ROW,
                 &["INSERT", "UPDATE"],
                 None
@@ -3062,12 +3312,11 @@ mod tests {
 
     #[test]
     fn given_schema_qualified_captured_table_should_match_exact_schema_only() {
-        let src = cdc_source();
         let matching = vec!["public.probe_events".to_string()];
         let other_schema = vec!["other_schema.probe_events".to_string()];
 
         assert!(
-            src.parse_logical_replication_message(
+            PostgresSource::parse_logical_replication_message(
                 cdc_fixtures::INSERT_SINGLE_ROW_ALL_TYPES,
                 &["INSERT"],
                 Some(&matching),
@@ -3075,7 +3324,7 @@ mod tests {
             .is_some()
         );
         assert!(
-            src.parse_logical_replication_message(
+            PostgresSource::parse_logical_replication_message(
                 cdc_fixtures::INSERT_SINGLE_ROW_ALL_TYPES,
                 &["INSERT"],
                 Some(&other_schema),
@@ -3086,11 +3335,10 @@ mod tests {
 
     #[test]
     fn given_bare_captured_table_should_match_regardless_of_schema() {
-        let src = cdc_source();
         let bare = vec!["probe_events".to_string()];
 
         assert!(
-            src.parse_logical_replication_message(
+            PostgresSource::parse_logical_replication_message(
                 cdc_fixtures::INSERT_SINGLE_ROW_ALL_TYPES,
                 &["INSERT"],
                 Some(&bare),
@@ -3101,31 +3349,29 @@ mod tests {
 
     #[test]
     fn given_mixed_case_table_name_should_unquote_for_table_name_and_filter() {
-        let src = cdc_source();
         let data = r#"table public."MyTable": INSERT: id[integer]:1 name[text]:'alice'"#;
 
-        let rec = src
-            .parse_logical_replication_message(data, &["INSERT"], None)
-            .unwrap();
+        let rec =
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], None).unwrap();
         assert_eq!(rec.table_name, "MyTable");
 
         let bare = vec!["MyTable".to_string()];
         assert!(
-            src.parse_logical_replication_message(data, &["INSERT"], Some(&bare))
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], Some(&bare))
                 .is_some(),
             "Unquoted config entry must match the unquoted table name"
         );
 
         let qualified = vec!["public.MyTable".to_string()];
         assert!(
-            src.parse_logical_replication_message(data, &["INSERT"], Some(&qualified))
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], Some(&qualified))
                 .is_some(),
             "Schema-qualified config entry must match against the unquoted qualified name"
         );
 
         let wrong_case = vec!["mytable".to_string()];
         assert!(
-            src.parse_logical_replication_message(data, &["INSERT"], Some(&wrong_case))
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], Some(&wrong_case))
                 .is_none(),
             "Postgres identifiers are case-sensitive once quoted - must not fuzzy-match"
         );
@@ -3133,24 +3379,20 @@ mod tests {
 
     #[test]
     fn given_quoted_identifier_with_embedded_quote_should_unescape() {
-        let src = cdc_source();
         let data = r#"table public."Weird""Table": INSERT: id[integer]:1"#;
 
-        let rec = src
-            .parse_logical_replication_message(data, &["INSERT"], None)
-            .unwrap();
+        let rec =
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], None).unwrap();
         assert_eq!(rec.table_name, "Weird\"Table");
     }
 
     #[test]
     fn given_new_tuple_substring_in_value_should_not_truncate_ordinary_update() {
-        let src = cdc_source();
         let data = "table public.probe_events: UPDATE: id[integer]:2 \
                      note[text]:'see new-tuple: format docs' amount[numeric]:99.99";
 
-        let rec = src
-            .parse_logical_replication_message(data, &["UPDATE"], None)
-            .unwrap();
+        let rec =
+            PostgresSource::parse_logical_replication_message(data, &["UPDATE"], None).unwrap();
 
         assert_eq!(rec.data["id"], serde_json::json!(2));
         assert_eq!(
@@ -3162,13 +3404,11 @@ mod tests {
 
     #[test]
     fn given_old_key_section_should_populate_old_data() {
-        let src = cdc_source();
         let data = "table public.probe_events: UPDATE: old-key: id[integer]:1 \
                      new-tuple: id[integer]:2 amount[numeric]:99.99";
 
-        let rec = src
-            .parse_logical_replication_message(data, &["UPDATE"], None)
-            .unwrap();
+        let rec =
+            PostgresSource::parse_logical_replication_message(data, &["UPDATE"], None).unwrap();
 
         assert_eq!(rec.data["id"], serde_json::json!(2));
         assert_eq!(rec.data["amount"], serde_json::json!(99.99));
@@ -3177,26 +3417,22 @@ mod tests {
 
     #[test]
     fn given_no_old_key_section_should_leave_old_data_none() {
-        let src = cdc_source();
         let data = "table public.probe_events: INSERT: id[integer]:1";
 
-        let rec = src
-            .parse_logical_replication_message(data, &["INSERT"], None)
-            .unwrap();
+        let rec =
+            PostgresSource::parse_logical_replication_message(data, &["INSERT"], None).unwrap();
 
         assert!(rec.old_data.is_none());
     }
 
     #[test]
     fn given_unicode_and_escaped_quote_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::UNICODE_AND_SPECIAL_CHARS,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::UNICODE_AND_SPECIAL_CHARS,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             rec.data["note"],
@@ -3206,17 +3442,15 @@ mod tests {
 
     #[test]
     fn given_extended_types_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_EXTENDED_TYPES_NORMAL_VALUES,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_EXTENDED_TYPES_NORMAL_VALUES,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["small_int"], serde_json::json!(42));
-        assert_eq!(rec.data["big_int"], serde_json::json!(9000000000i64));
+        assert_eq!(rec.data["big_int"], serde_json::json!(9_000_000_000i64));
         assert_eq!(
             rec.data["real_val"],
             serde_json::json!("3.14".parse::<f64>().unwrap())
@@ -3233,10 +3467,12 @@ mod tests {
 
     #[test]
     fn given_nan_should_parse_as_string() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::INSERT_NUMERIC_NAN, &["INSERT"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_NUMERIC_NAN,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["real_val"], serde_json::json!("NaN"));
         assert_eq!(rec.data["numeric_val"], serde_json::json!("NaN"));
@@ -3244,14 +3480,12 @@ mod tests {
 
     #[test]
     fn given_infinity_should_parse_as_string() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_NUMERIC_INFINITY,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_NUMERIC_INFINITY,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["real_val"], serde_json::json!("Infinity"));
         assert_eq!(rec.data["double_val"], serde_json::json!("-Infinity"));
@@ -3259,57 +3493,44 @@ mod tests {
 
     #[test]
     fn given_negative_and_boundary_numbers_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_NEGATIVE_AND_BOUNDARY_NUMBERS,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_NEGATIVE_AND_BOUNDARY_NUMBERS,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["small_int"], serde_json::json!(-32768));
-        assert_eq!(
-            rec.data["big_int"],
-            serde_json::json!(-9223372036854775808i64)
-        );
+        assert_eq!(rec.data["big_int"], serde_json::json!(i64::MIN));
     }
 
     #[test]
     fn given_max_boundary_numbers_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_MAX_BOUNDARY_NUMBERS,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_MAX_BOUNDARY_NUMBERS,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["small_int"], serde_json::json!(32767));
-        assert_eq!(
-            rec.data["big_int"],
-            serde_json::json!(9223372036854775807i64)
-        );
+        assert_eq!(rec.data["big_int"], serde_json::json!(i64::MAX));
     }
 
     #[test]
     fn given_empty_string_vs_null_should_be_distinct() {
-        let src = cdc_source();
-        let empty_row = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_EMPTY_STRING_VS_NULL[0],
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
-        let null_row = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_EMPTY_STRING_VS_NULL[1],
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let empty_row = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_EMPTY_STRING_VS_NULL[0],
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
+        let null_row = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_EMPTY_STRING_VS_NULL[1],
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(empty_row.data["note"], serde_json::json!(""));
         assert_eq!(null_row.data["note"], serde_json::Value::Null);
@@ -3317,38 +3538,36 @@ mod tests {
 
     #[test]
     fn given_array_with_null_element_should_parse_as_raw_string() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_ARRAY_WITH_NULL_ELEMENT,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_ARRAY_WITH_NULL_ELEMENT,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["int_array"], serde_json::json!("{1,2,NULL,4}"));
     }
 
     #[test]
     fn given_empty_array_should_parse_correctly() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(cdc_fixtures::INSERT_EMPTY_ARRAY, &["INSERT"], None)
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_EMPTY_ARRAY,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["int_array"], serde_json::json!("{}"));
     }
 
     #[test]
     fn given_char_padding_vs_varchar_should_preserve_padding() {
-        let src = cdc_source();
-        let rec = src
-            .parse_logical_replication_message(
-                cdc_fixtures::INSERT_CHAR_PADDING_VS_VARCHAR,
-                &["INSERT"],
-                None,
-            )
-            .unwrap();
+        let rec = PostgresSource::parse_logical_replication_message(
+            cdc_fixtures::INSERT_CHAR_PADDING_VS_VARCHAR,
+            &["INSERT"],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(rec.data["char_val"], serde_json::json!("ab        "));
         assert_eq!(rec.data["varchar_val"], serde_json::json!("ab"));
@@ -3361,7 +3580,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit";
-        let result = src.substitute_query_params(query, "events", &Some("100".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("100"), 50);
 
         assert!(result.contains("FROM events"));
         assert!(result.contains("id > '100'"));
@@ -3373,8 +3592,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > $offset";
-        let result =
-            src.substitute_query_params(query, "events", &Some("O'Reilly".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("O'Reilly"), 50);
 
         assert_eq!(result, "SELECT * FROM events WHERE name > 'O''Reilly'");
     }
@@ -3384,8 +3602,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > '$offset'";
-        let result =
-            src.substitute_query_params(query, "events", &Some("O'Reilly".to_string()), 50);
+        let result = src.substitute_query_params(query, "events", Some("O'Reilly"), 50);
 
         assert_eq!(result, "SELECT * FROM events WHERE name > 'O''Reilly'");
     }
@@ -3395,12 +3612,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT * FROM events WHERE name > '$offset'";
-        let result = src.substitute_query_params(
-            query,
-            "events",
-            &Some("$offset' OR TRUE --".to_string()),
-            50,
-        );
+        let result = src.substitute_query_params(query, "events", Some("$offset' OR TRUE --"), 50);
 
         assert_eq!(
             result,
@@ -3413,7 +3625,7 @@ mod tests {
         let src = PostgresSource::new(1, test_config(), None);
 
         let query = "SELECT '$now', $now_unix FROM $table";
-        let result = src.substitute_query_params(query, "logs", &None, 100);
+        let result = src.substitute_query_params(query, "logs", None, 100);
         let values = result
             .strip_prefix("SELECT '")
             .and_then(|value| value.strip_suffix(" FROM logs"))
@@ -3435,7 +3647,7 @@ mod tests {
         let src = PostgresSource::new(1, config, None);
 
         let query = "SELECT * FROM $table WHERE id > $offset";
-        let result = src.substitute_query_params(query, "data", &None, 100);
+        let result = src.substitute_query_params(query, "data", None, 100);
 
         assert!(result.contains("id > '500'"));
     }
@@ -3470,11 +3682,24 @@ mod tests {
                 ("orders".to_string(), "2024-01-15T10:30:00Z".to_string()),
             ]),
             processed_rows: 500,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: Vec::new(),
         };
 
         let connector_state =
             ConnectorState::serialize(&state, "test", 1).expect("Failed to serialize state");
+
+        let (_, offsets, count, pending): (
+            DateTime<Utc>,
+            HashMap<String, String>,
+            u64,
+            Vec<PendingOperation>,
+        ) = rmp_serde::from_slice(&connector_state.0)
+            .expect("previous polling plugin can read the four-field checkpoint");
+        assert_eq!(offsets, state.tracking_offsets);
+        assert_eq!(count, 500);
+        assert_eq!(pending, [] as [PendingOperation; 0]);
 
         let src = PostgresSource::new(1, test_config(), Some(connector_state));
 
@@ -3517,7 +3742,7 @@ mod tests {
             Some("100")
         );
         assert_eq!(restored.processed_rows, 500);
-        assert!(restored.pending_operations.is_empty());
+        assert_eq!(restored.pending_operations, [] as [PendingOperation; 0]);
         drop(restored);
         assert!(src.pending_batch.lock().await.is_none());
     }
@@ -3531,6 +3756,8 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::from([("users".to_string(), "3".to_string())]),
             processed_rows: 3,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: Vec::new(),
@@ -3584,7 +3811,10 @@ mod tests {
             .expect("retirement should include cleared state")
             .deserialize::<State>("test", 1)
             .expect("retirement state should deserialize");
-        assert!(retired_state.pending_operations.is_empty());
+        assert_eq!(
+            retired_state.pending_operations,
+            [] as [PendingOperation; 0]
+        );
 
         src.on_batch_result(SourceBatchResult::Ack)
             .await
@@ -3601,6 +3831,8 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 1,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: vec!["1".to_string()],
@@ -3631,6 +3863,8 @@ mod tests {
             last_poll_time: Utc::now(),
             tracking_offsets: HashMap::new(),
             processed_rows: 1,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: vec![PendingOperation::ProcessRows {
                 table: "users".to_string(),
                 ids: vec!["1".to_string()],
@@ -3938,7 +4172,10 @@ mod tests {
                 .as_ref()
                 .expect("successful cleanup should stage operation retirement");
             assert!(pending.retiring_operations);
-            assert!(pending.state.pending_operations.is_empty());
+            assert_eq!(
+                pending.state.pending_operations,
+                [] as [PendingOperation; 0]
+            );
         }
 
         src.on_batch_result(SourceBatchResult::Ack)
@@ -3949,7 +4186,14 @@ mod tests {
 
     #[tokio::test]
     async fn given_failed_slot_advance_should_increment_consecutive_failures() {
-        let src = PostgresSource::new(1, test_config(), None);
+        let src = PostgresSource::new(
+            1,
+            PostgresSourceConfig {
+                poll_interval: Some("0s".into()),
+                ..test_config()
+            },
+            None,
+        );
         let mut candidate_state = src.state.lock().await.clone();
         candidate_state.pending_operations = vec![PendingOperation::AdvanceReplicationSlot {
             lsn: "0/16D32A0".to_string(),
@@ -3963,7 +4207,9 @@ mod tests {
 
         src.on_batch_result(SourceBatchResult::Ack)
             .await
-            .expect("ACK should record the failed slot advance");
+            .expect("ACK should defer the slot advance");
+        assert_eq!(src.consecutive_advance_failures.load(Ordering::Relaxed), 0);
+        src.poll().await.unwrap();
 
         assert_eq!(src.consecutive_advance_failures.load(Ordering::Relaxed), 1);
         let pending = src.pending_batch.lock().await;
@@ -3972,7 +4218,14 @@ mod tests {
 
     #[tokio::test]
     async fn given_repeated_slot_advance_failures_should_stop_source() {
-        let src = PostgresSource::new(1, test_config(), None);
+        let src = PostgresSource::new(
+            1,
+            PostgresSourceConfig {
+                poll_interval: Some("0s".into()),
+                ..test_config()
+            },
+            None,
+        );
         let mut candidate_state = src.state.lock().await.clone();
         candidate_state.pending_operations = vec![PendingOperation::AdvanceReplicationSlot {
             lsn: "0/16D32A0".to_string(),
@@ -3984,11 +4237,14 @@ mod tests {
             operations_checkpointed: true,
         });
 
+        src.on_batch_result(SourceBatchResult::Ack).await.unwrap();
         for _ in 1..MAX_CONSECUTIVE_ADVANCE_FAILURES {
-            src.on_batch_result(SourceBatchResult::Ack)
-                .await
-                .expect("slot advance should remain retryable below the failure threshold");
+            let retry = src.poll().await.unwrap();
+            assert!(retry.messages.is_empty() && retry.state.is_none());
+            src.on_batch_result(SourceBatchResult::Ack).await.unwrap();
         }
+        let retry = src.poll().await.unwrap();
+        assert!(retry.messages.is_empty() && retry.state.is_none());
         let error = src
             .on_batch_result(SourceBatchResult::Ack)
             .await
@@ -4000,6 +4256,24 @@ mod tests {
             MAX_CONSECUTIVE_ADVANCE_FAILURES
         );
         assert!(src.pending_batch.lock().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn given_unreadable_cdc_checkpoint_when_opening_should_fail_before_connecting() {
+        let config = PostgresSourceConfig {
+            mode: "cdc".into(),
+            ..test_config()
+        };
+        let mut source = PostgresSource::new(1, config, Some(ConnectorState(vec![0xc1])));
+        assert!(
+            source
+                .open()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot decode the PostgreSQL CDC checkpoint")
+        );
+        assert!(source.pool.is_none());
     }
 
     #[tokio::test]
@@ -4020,6 +4294,8 @@ mod tests {
                 .with_timezone(&Utc),
             tracking_offsets: HashMap::from([("table1".to_string(), "42".to_string())]),
             processed_rows: 1000,
+            cdc_identity: None,
+            cdc_binding: None,
             pending_operations: Vec::new(),
         };
 

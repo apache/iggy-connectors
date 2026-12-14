@@ -12,7 +12,7 @@ The configuration file tells the runtime which connectors to load and how to con
 
 Set the broker credentials and connector configuration directory before starting the runtime. The embedded default has an empty connector directory and cannot start unchanged. Follow the [connector quick start](../README.md#quick-start) for a complete setup.
 
-The [docker image](https://hub.docker.com/r/apache/iggy-connect) is available, and can be fetched via `docker pull apache/iggy-connect:edge`.
+The [Docker image](../README.md#docker-image) at `0.6.0` contains only the runtime. The rolling `edge` tag includes every connector plugin and `edge-slim` contains only the runtime. The same split is planned for stable tags starting with 0.7.0.
 
 The runtime opens one Iggy TCP client that all sources share, and each sink opens its own client every time it starts. Set credentials matching the broker and a connector configuration provider. Omitted settings use the embedded defaults, including file-based source state storage. Save this example as `connectors.toml` in the repository root and replace `path/to/connectors` with your connector configuration directory.
 
@@ -141,11 +141,7 @@ At least once, the runtime behaves as follows:
 - A shutdown flushes once and stores what the flush proved. What it did not
   prove is delivered again at the next start.
 
-The guarantee needs a plugin that supports it, and a sink configured for it
-with a plugin that does not refuses to start. Of the bundled sinks, `http`
-and `iceberg` support it. It covers only messages the server still holds: use topic
-`durability = "persisted"` and a retention longer than the longest expected
-sink outage.
+The runtime requires the sink plugin to support at-least-once delivery. The HTTP and Iceberg sinks support it. The PostgreSQL sink supports it with `write_mode` set to `ignore`, `upsert`, or `cdc`. CDC requires this guarantee. Use a persisted topic with retention longer than the longest expected sink outage so the server can redeliver the messages.
 
 An older runtime ignores the `[delivery]` table, so after a rollback the server
 stores the offset of each sink poll when it answers it again, and the sink
@@ -358,7 +354,8 @@ api_key = "" # Optional API key for authentication to be passed as `api-key` hea
 # Enabling this with the shipped allowed_origins = ["*"] lets any page the
 # operator visits read these endpoints cross-origin, whatever address is bound.
 # Pin the origins you own, or set api_key, before turning it on.
-# "*" is honored only as the first entry; anywhere else it panics at startup.
+# Put "*" first to allow all origins. A wildcard after a specific origin fails startup.
+# With allow_credentials = true, use explicit origins and headers.
 enabled = false
 allowed_methods = ["GET", "POST", "PUT", "DELETE"]
 allowed_origins = ["*"]
@@ -476,6 +473,9 @@ Currently, it does expose the following endpoints:
 - `GET /sources/{key}/configs/plugin`: source plugin config, including the optional `format` query parameter to specify the config format.
 - `POST /sources/{key}/restart`: stop the source and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
 - `GET /sources/{key}/transforms`: source transforms to be applied to the fields.
+
+If the connector exists but the requested configuration version does not, the API returns
+`404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

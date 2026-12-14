@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Buffers messages by partition and uploads rotated files to S3.
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -25,9 +27,12 @@ use serde::{Deserialize, Serialize};
 
 mod buffer;
 mod client;
+mod compression;
 mod formatter;
 mod path;
 mod sink;
+
+pub use compression::Compression;
 
 sink_connector!(S3Sink);
 
@@ -39,7 +44,7 @@ const DEFAULT_OUTPUT_FORMAT: &str = "json_lines";
 const MAX_S3_SINGLE_PUT_SIZE: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct S3SinkConfig {
+struct S3SinkConfig {
     pub bucket: String,
     pub region: String,
     #[serde(default)]
@@ -66,6 +71,8 @@ pub struct S3SinkConfig {
     pub max_messages_per_file: Option<u64>,
     #[serde(default = "default_output_format")]
     pub output_format: String,
+    #[serde(default)]
+    pub compression: Compression,
     #[serde(default = "default_true")]
     pub include_metadata: bool,
     #[serde(default)]
@@ -96,6 +103,7 @@ impl fmt::Debug for S3SinkConfig {
             .field("max_file_size", &self.max_file_size)
             .field("max_messages_per_file", &self.max_messages_per_file)
             .field("output_format", &self.output_format)
+            .field("compression", &self.compression)
             .field("include_metadata", &self.include_metadata)
             .field("include_headers", &self.include_headers)
             .field("max_attempts", &self.max_attempts)
@@ -109,7 +117,7 @@ fn default_path_template() -> String {
     DEFAULT_PATH_TEMPLATE.to_string()
 }
 
-fn default_file_rotation() -> FileRotation {
+const fn default_file_rotation() -> FileRotation {
     FileRotation::Size
 }
 
@@ -121,13 +129,13 @@ fn default_output_format() -> String {
     DEFAULT_OUTPUT_FORMAT.to_string()
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FileRotation {
+enum FileRotation {
     Size,
     Messages,
 }
@@ -135,8 +143,8 @@ pub enum FileRotation {
 impl fmt::Display for FileRotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FileRotation::Size => write!(f, "size"),
-            FileRotation::Messages => write!(f, "messages"),
+            Self::Size => write!(f, "size"),
+            Self::Messages => write!(f, "messages"),
         }
     }
 }
@@ -153,9 +161,9 @@ impl TryFrom<&str> for OutputFormat {
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
         match s.to_lowercase().as_str() {
-            "json_lines" | "jsonl" | "jsonlines" => Ok(OutputFormat::JsonLines),
-            "json_array" => Ok(OutputFormat::JsonArray),
-            "raw" => Ok(OutputFormat::Raw),
+            "json_lines" | "jsonl" | "jsonlines" => Ok(Self::JsonLines),
+            "json_array" => Ok(Self::JsonArray),
+            "raw" => Ok(Self::Raw),
             other => Err(Error::InvalidConfigValue(format!(
                 "Unknown output format: '{other}'. Expected: json_lines, json_array, or raw"
             ))),
@@ -164,11 +172,11 @@ impl TryFrom<&str> for OutputFormat {
 }
 
 impl OutputFormat {
-    pub fn file_extension(&self) -> &'static str {
+    pub const fn file_extension(self) -> &'static str {
         match self {
-            OutputFormat::JsonLines => "jsonl",
-            OutputFormat::JsonArray => "json",
-            OutputFormat::Raw => "bin",
+            Self::JsonLines => "jsonl",
+            Self::JsonArray => "json",
+            Self::Raw => "bin",
         }
     }
 }
@@ -185,7 +193,7 @@ pub(crate) struct ResolvedConfig {
     pub max_attempts: u32,
 }
 
-pub struct S3Sink {
+struct S3Sink {
     id: u32,
     config: S3SinkConfig,
     bucket: Option<Box<s3::Bucket>>,
@@ -202,7 +210,7 @@ impl fmt::Debug for S3Sink {
             .field("bucket", &self.bucket.as_ref().map(|b| &b.name))
             .field("buffers_count", &self.buffers.len())
             .field("resolved", &self.resolved)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -215,28 +223,28 @@ pub(crate) struct BufferKey {
 
 #[derive(Debug)]
 struct SinkState {
-    messages_received: u64,
-    messages_uploaded: u64,
-    messages_lost: u64,
+    received: u64,
+    uploaded: u64,
+    lost: u64,
 }
 
 impl S3Sink {
-    pub fn new(id: u32, config: S3SinkConfig) -> Self {
-        S3Sink {
+    fn new(id: u32, config: S3SinkConfig) -> Self {
+        Self {
             id,
             config,
             bucket: None,
             buffers: DashMap::new(),
             resolved: None,
             state: tokio::sync::Mutex::new(SinkState {
-                messages_received: 0,
-                messages_uploaded: 0,
-                messages_lost: 0,
+                received: 0,
+                uploaded: 0,
+                lost: 0,
             }),
         }
     }
 
-    pub fn validate_and_parse_config(&mut self) -> Result<(), Error> {
+    fn validate_and_parse_config(&mut self) -> Result<(), Error> {
         if self.config.bucket.is_empty() {
             return Err(Error::InvalidConfigValue(
                 "bucket must not be empty".to_owned(),
@@ -274,7 +282,7 @@ impl S3Sink {
             .as_deref()
             .unwrap_or(DEFAULT_RETRY_DELAY);
         let retry_delay = humantime::Duration::from_str(delay_str)
-            .map(|d| d.into())
+            .map(std::convert::Into::into)
             .map_err(|e| {
                 Error::InvalidConfigValue(format!("Invalid retry_delay '{delay_str}': {e}"))
             })?;
@@ -319,7 +327,11 @@ impl S3Sink {
         Ok(())
     }
 
-    pub(crate) fn resolved(&self) -> &ResolvedConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "Opening validates and stores the resolved settings before any upload"
+    )]
+    pub(crate) const fn resolved(&self) -> &ResolvedConfig {
         self.resolved
             .as_ref()
             .expect("BUG: resolved config accessed before open()")
@@ -328,7 +340,7 @@ impl S3Sink {
 
 fn parse_file_size(s: &str) -> Result<u64, Error> {
     byte_unit::Byte::from_str(s)
-        .map(|b| b.as_u64())
+        .map(byte_unit::Byte::as_u64)
         .map_err(|e| Error::InvalidConfigValue(format!("Invalid file size '{s}': {e}")))
 }
 
@@ -412,6 +424,7 @@ mod tests {
         assert_eq!(config.path_template, DEFAULT_PATH_TEMPLATE);
         assert_eq!(config.max_file_size, DEFAULT_MAX_FILE_SIZE);
         assert_eq!(config.output_format, DEFAULT_OUTPUT_FORMAT);
+        assert_eq!(config.compression, Compression::None);
         assert!(config.include_metadata);
         assert!(!config.include_headers);
         assert_eq!(config.file_rotation, FileRotation::Size);
@@ -435,6 +448,7 @@ mod tests {
             "max_file_size": "16MiB",
             "max_messages_per_file": 5000,
             "output_format": "json_array",
+            "compression": "gzip",
             "include_metadata": false,
             "include_headers": true,
             "max_attempts": 5,
@@ -447,6 +461,7 @@ mod tests {
         assert_eq!(config.endpoint.as_deref(), Some("http://localhost:9000"));
         assert_eq!(config.file_rotation, FileRotation::Messages);
         assert_eq!(config.max_messages_per_file, Some(5000));
+        assert_eq!(config.compression, Compression::Gzip);
         assert!(!config.include_metadata);
         assert!(config.include_headers);
         assert_eq!(config.max_attempts, Some(5));
@@ -457,8 +472,7 @@ mod tests {
     fn partial_credentials_detected() {
         let json = r#"{"bucket":"b","region":"us-east-1","access_key_id":"key"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(client::create_bucket(&config));
+        let result = client::create_bucket(&config);
         assert!(result.is_err());
     }
 
@@ -467,7 +481,7 @@ mod tests {
         let json =
             r#"{"bucket":"b","region":"r","access_key_id":"AKIA","secret_access_key":"s3cr3t"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
-        let debug_output = format!("{:?}", config);
+        let debug_output = format!("{config:?}");
         assert!(!debug_output.contains("AKIA"));
         assert!(!debug_output.contains("s3cr3t"));
         assert!(debug_output.contains("REDACTED"));
@@ -478,7 +492,7 @@ mod tests {
         let json = r#"{"bucket":"b","region":"us-east-1","access_key_id":"AKIAIOSFODNN7EXAMPLE","secret_access_key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
         let sink = S3Sink::new(1, config);
-        let debug_output = format!("{:?}", sink);
+        let debug_output = format!("{sink:?}");
         assert!(
             !debug_output.contains("AKIAIOSFODNN7EXAMPLE"),
             "Debug output must not contain the access key"
@@ -494,5 +508,38 @@ mod tests {
         let json = r#"{"bucket":"b","region":"us-east-1","max_retries":5}"#;
         let config: S3SinkConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.max_attempts, Some(5));
+    }
+
+    #[test]
+    fn given_compression_settings_when_deserializing_should_accept_supported_codecs() {
+        for (value, expected) in [
+            ("none", Compression::None),
+            ("gzip", Compression::Gzip),
+            ("zstd", Compression::Zstd),
+        ] {
+            let json = serde_json::json!({
+                "bucket": "test",
+                "region": "us-east-1",
+                "compression": value,
+            });
+            let config: S3SinkConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(config.compression, expected);
+        }
+    }
+
+    #[test]
+    fn given_invalid_compression_when_deserializing_should_reject_config() {
+        for value in [
+            serde_json::json!("snappy"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let json = serde_json::json!({
+                "bucket": "test",
+                "region": "us-east-1",
+                "compression": value,
+            });
+            assert!(serde_json::from_value::<S3SinkConfig>(json).is_err());
+        }
     }
 }

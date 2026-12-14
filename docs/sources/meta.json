@@ -1,0 +1,13 @@
+{
+  "title": "Sources",
+  "pages": [
+    "source",
+    "elasticsearch",
+    "influxdb",
+    "oracle_xstream",
+    "postgres",
+    "random",
+    "mqtt",
+    "http"
+  ]
+}

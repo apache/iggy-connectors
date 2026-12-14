@@ -17,19 +17,15 @@
 
 use super::compute_value;
 use crate::{
-    DecodedMessage, Error, Payload, TopicMetadata,
+    DecodedMessage, Payload,
     transforms::{FieldValue, UpdateFields, update_fields::UpdateCondition},
 };
 use simd_json::OwnedValue;
 
 impl UpdateFields {
-    pub(crate) fn transform_json(
-        &self,
-        _metadata: &TopicMetadata,
-        mut message: DecodedMessage,
-    ) -> Result<Option<DecodedMessage>, Error> {
+    pub(crate) fn transform_json(&self, mut message: DecodedMessage) -> DecodedMessage {
         let Payload::Json(OwnedValue::Object(ref mut map)) = message.payload else {
-            return Ok(Some(message));
+            return message;
         };
 
         for field in &self.fields {
@@ -44,11 +40,11 @@ impl UpdateFields {
                     FieldValue::Static(v) => v.clone(),
                     FieldValue::Computed(c) => compute_value(c),
                 };
-                map.insert(field.key.clone(), val);
+                let _: Option<_> = map.insert(field.key.clone(), val);
             }
         }
 
-        Ok(Some(message))
+        message
     }
 }
 
@@ -77,13 +73,34 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
         assert_eq!(json_obj.len(), 2);
         assert_eq!(json_obj["id"], 1);
         assert_eq!(json_obj["status"], "updated");
+    }
+
+    #[test]
+    fn should_replace_a_key_that_repeats_in_the_message() {
+        let transform = UpdateFields::new(UpdateFieldsConfig {
+            fields: vec![Field {
+                key: "env".to_string(),
+                value: FieldValue::Static(OwnedValue::from("redacted")),
+                condition: None,
+            }],
+        });
+        let msg = create_test_message(r#"{"env": "staging", "msg": "login", "env": "prod"}"#);
+        let result = transform
+            .transform(&create_test_topic_metadata(), msg)
+            .unwrap()
+            .unwrap();
+        let bytes = result.payload.try_into_vec().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"{"msg":"login","env":"redacted"}"#
+        );
     }
 
     #[test]
@@ -104,7 +121,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -132,7 +149,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -160,7 +177,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();
@@ -188,7 +205,7 @@ mod tests {
         });
         let msg = create_test_message(r#"{"id": 1, "status": "pending"}"#);
         let result = transform
-            .transform_json(&create_test_topic_metadata(), msg)
+            .transform(&create_test_topic_metadata(), msg)
             .unwrap()
             .unwrap();
         let json_obj = extract_json_object(&result).unwrap();

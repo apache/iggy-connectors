@@ -24,6 +24,7 @@ use secrecy::{ExposeSecret, SecretString};
 pub struct RedshiftSinkConfig {
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
+    pub target_schema: Option<String>,
     pub target_table: String,
     pub batch_size: Option<u32>,
     pub max_connections: Option<u32>,
@@ -34,7 +35,7 @@ pub struct RedshiftSinkConfig {
     pub verbose_logging: Option<bool>,
     pub max_retries: Option<u32>,
     pub retry_delay: Option<String>,
-    /// aws_access_key_id and aws_secret_access_key MUST be provided
+    /// `aws_access_key_id` and `aws_secret_access_key` MUST be provided
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_optional_secret")]
     pub aws_access_key_id: Option<SecretString>,
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_optional_secret")]
@@ -62,8 +63,21 @@ impl RedshiftSinkConfig {
             errors.push_str("connection_string is empty\n");
         }
 
-        if self.target_table.is_empty() {
-            errors.push_str(", target_table is empty\n");
+        for (field, name) in [
+            ("target_table", Some(self.target_table.as_str())),
+            ("target_schema", self.target_schema.as_deref()),
+        ] {
+            if let Some(name) = name {
+                if name.is_empty() {
+                    errors.push_str(", ");
+                    errors.push_str(field);
+                    errors.push_str(" is empty\n");
+                } else if name.contains('\0') {
+                    errors.push_str(", ");
+                    errors.push_str(field);
+                    errors.push_str(" cannot contain null characters\n");
+                }
+            }
         }
 
         if self.s3_bucket.is_empty() {
@@ -97,10 +111,10 @@ impl RedshiftSinkConfig {
             }
         }
 
-        if !errors.is_empty() {
-            Err(Error::InvalidConfigValue(errors))
-        } else {
+        if errors.is_empty() {
             Ok(())
+        } else {
+            Err(Error::InvalidConfigValue(errors))
         }
     }
 }
@@ -111,7 +125,7 @@ impl RedshiftSinkConfig {
 ///
 /// We dont have Json because we are using parquet as a means to sink ingestion
 /// As at the development of this connector there's no direct parquet type that matches JSON
-/// For JSON needs Redshift has SUPER(VARCHAR can be parsed by JSON_PARSE)ß
+/// For JSON needs Redshift has SUPER(VARCHAR can be parsed by `JSON_PARSE)ß`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PayloadFormat {
     Text,
@@ -121,13 +135,13 @@ pub enum PayloadFormat {
 
 impl PayloadFormat {
     pub fn from_config(s: Option<&str>) -> Self {
-        match s.map(|s| s.to_lowercase()).as_deref() {
-            Some("text") => PayloadFormat::Text,
+        match s.map(str::to_lowercase).as_deref() {
+            Some("text") => Self::Text,
             Some("json") => {
                 tracing::warn!("Json is not supported, falling back to Text");
-                PayloadFormat::Text
+                Self::Text
             }
-            Some("varbyte") => PayloadFormat::Varbyte,
+            Some("varbyte") => Self::Varbyte,
             other => {
                 if other.is_some() {
                     tracing::warn!(
@@ -136,24 +150,24 @@ impl PayloadFormat {
                     );
                 }
 
-                PayloadFormat::Varbyte
+                Self::Varbyte
             }
         }
     }
 
-    pub fn sql_type(&self) -> &'static str {
+    pub const fn sql_type(self) -> &'static str {
         match self {
             // https://docs.aws.amazon.com/redshift/latest/dg/r_VARBYTE_type.html
-            PayloadFormat::Varbyte => "VARBYTE(16777216)",
+            Self::Varbyte => "VARBYTE(16777216)",
             // https://docs.aws.amazon.com/redshift/latest/dg/r_Character_types.html
-            PayloadFormat::Text => "VARCHAR(MAX)",
+            Self::Text => "VARCHAR(MAX)",
         }
     }
 
-    pub fn arrow_type(&self) -> DataType {
+    pub const fn arrow_type(self) -> DataType {
         match self {
-            PayloadFormat::Varbyte => DataType::Binary,
-            PayloadFormat::Text => DataType::Utf8,
+            Self::Varbyte => DataType::Binary,
+            Self::Text => DataType::Utf8,
         }
     }
 }

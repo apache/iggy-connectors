@@ -1,0 +1,26 @@
+{
+  "title": "Sinks",
+  "pages": [
+    "sink",
+    "clickhouse",
+    "delta",
+    "doris",
+    "elasticsearch",
+    "http",
+    "iceberg",
+    "influxdb",
+    "meilisearch",
+    "mongodb",
+    "postgres",
+    "questdb",
+    "quickwit",
+    "s3",
+    "sqlite",
+    "stdout",
+    "surrealdb",
+    "bigquery",
+    "rabbitmq",
+    "redshift",
+    "scopedb"
+  ]
+}

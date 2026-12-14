@@ -17,9 +17,13 @@ This repository holds the runtime, the plugin SDK, the sinks and the sources. Th
 - **Observability**: Prometheus metrics with per-stage latency histograms, and an opt-in per-batch timing log.
 - **Logging**: text or JSON logs, selected in the `[logging]` configuration.
 
-The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker.com/r/apache/iggy-connect). Run `docker pull apache/iggy-connect:edge` to fetch the image of the latest `master` commit.
+The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker.com/r/apache/iggy-connect). See [Docker image](#docker-image) to choose a tag with or without bundled plugins.
 
 ## Quick start
+
+To try the **fat image** with Docker and curl, follow [Run the fat image](https://iggy.apache.org/docs/connectors/introduction#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
+
+### Build from source
 
 Run these commands from the root of this repository. You need Docker and the Rust toolchain.
 
@@ -30,7 +34,7 @@ Run these commands from the root of this repository. You need Docker and the Rus
       -p iggy_connector_random_source -p iggy_connector_stdout_sink
     ```
 
-2. Start an Iggy server with the credentials of the example configuration:
+2. Start the Iggy edge server with the credentials of the example configuration. The 0.10.0 server uses an older protocol than this checkout.
 
     ```bash
     docker run -d --name iggy \
@@ -39,7 +43,7 @@ Run these commands from the root of this repository. You need Docker and the Rus
       -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
       -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
       -p 8090:8090 -p 3000:3000 \
-      apache/iggy
+      apache/iggy:edge
     ```
 
     The [Docker page](https://iggy.apache.org/docs/server/docker) of the Iggy documentation explains the options.
@@ -110,6 +114,47 @@ The Quickwit sink writes the records to the `events` index. The Quickwit UI at <
 | `.claude/skills/` |                          | Skills for AI agents, linked from `.agents/skills/`   |
 
 Only `iggy_connector_sdk` goes to crates.io. The runtime ships only as the Docker image, and the sinks and sources ship as source code.
+
+## Docker image
+
+The [`apache/iggy-connect:0.6.0`](https://hub.docker.com/r/apache/iggy-connect) image contains only the runtime. **0.7.0 is the first stable release planned to bundle plugins.** The next stable release moves `latest` to the fat image. Edge builds leave `latest` unchanged.
+
+| Contents                      | Rolling tag | Stable tags from 0.7.0 (planned) |
+| ----------------------------- | ----------- | -------------------------------- |
+| Runtime and all plugins       | `edge`      | `x.y.z`, `latest`                |
+| Runtime only                  | `edge-slim` | `x.y.z-slim`, `latest-slim`      |
+
+Merges to `master` that change image inputs refresh `edge` and `edge-slim`. If you supply your own plugins, switch from `latest` to `latest-slim` when 0.7.0 ships.
+
+To build locally from the repository root, use the default target for fat or the `runtime` target for slim.
+
+```bash
+docker build -f runtime/Dockerfile -t iggy-connect:local .
+docker build -f runtime/Dockerfile --target runtime -t iggy-connect:local-slim .
+```
+
+The default (fat) image places every plugin in `/usr/local/lib`. In a connector configuration, use the library name without a directory or extension. For example, set the following field in the [Stdout sink configuration](runtime/example_config/connectors/stdout_sink.toml).
+
+```toml
+path = "libiggy_connector_stdout_sink"
+```
+
+For a custom build, use an absolute path inside the container, such as `path = "/plugins/libiggy_connector_stdout_sink.so"`. If a relative path is missing, the runtime searches for the filename and can load the bundled plugin instead.
+
+Run the image with a configuration mounted in. `config.toml` must set `[connectors].config_dir` to a mounted directory of connector configurations, and `[iggy].address` to an Iggy server that the container can reach, because the default `localhost:8090` points at the container itself. The [runtime README](runtime/README.md) describes both settings.
+
+```bash
+docker run --rm \
+  -v "$PWD/my_config:/config" \
+  -e IGGY_CONNECTORS_CONFIG_PATH=/config/config.toml \
+  apache/iggy-connect:edge
+```
+
+The HTTP API listens on `127.0.0.1:8081` inside the container. To publish it, set `IGGY_CONNECTORS_HTTP_ADDRESS=0.0.0.0:8081` and a nonempty `IGGY_CONNECTORS_HTTP_API_KEY` together. Use TLS for remote access.
+
+Use a `-slim` tag when you supply your own plugins. Mount the plugin `.so` files into a search path directory such as `/usr/local/lib`.
+
+Sources save their state under `[state].path`, which is `/app/local_state` in the image. Mount a volume there, or the state is lost when the container is replaced.
 
 ## The core pin
 
@@ -193,12 +238,14 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | [Meilisearch](sinks/meilisearch_sink/README.md)     | a Meilisearch index                                                     |
 | [MongoDB](sinks/mongodb_sink/README.md)             | a MongoDB collection                                                    |
 | [OTLP](sinks/otlp_sink/README.md)                   | OpenTelemetry backends, as OTLP log records over HTTP                   |
-| [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables                                                       |
+| [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables, with batched inserts, upserts and CDC application    |
+| [QuestDB](sinks/questdb_sink/README.md)             | QuestDB tables, through QWP over WebSocket, with store-and-forward      |
 | [Quickwit](sinks/quickwit_sink/README.md)           | a Quickwit index                                                        |
 | [RabbitMQ](sinks/rabbitmq_sink/README.md)           | RabbitMQ exchanges, through AMQP 0.9.1                                  |
 | [Amazon Redshift](sinks/redshift_sink/README.md)    | Redshift tables, with Parquet files in S3 as the staging area           |
 | [Amazon S3](sinks/s3_sink/README.md)                | Amazon S3 and S3-compatible stores (MinIO, R2, B2, DigitalOcean Spaces) |
 | [ScopeDB](sinks/scopedb_sink/README.md)             | ScopeDB tables, with mapped columns or raw payloads                     |
+| [SQLite](sinks/sqlite_sink/README.md)               | a local SQLite table                                                    |
 | [Stdout](sinks/stdout_sink/README.md)               | the standard output, for debugging and development                      |
 | [SurrealDB](sinks/surrealdb_sink/README.md)         | SurrealDB, with deterministic record IDs for an idempotent replay       |
 
@@ -212,7 +259,9 @@ A source produces messages to an Iggy stream and topic. Configure one `[[streams
 | [HTTP](sources/http_source/README.md)                   | `POST` bodies on the paths of an embedded webhook server, with bearer or HMAC authentication |
 | [InfluxDB](sources/influxdb_source/README.md)           | InfluxDB V2 (Flux) and V3 (SQL), by polling                                                  |
 | [MQTT](sources/mqtt_source/README.md)                   | the topics of an MQTT 3.1.1 or MQTT 5 broker, with QoS 0, 1 or 2                             |
-| [PostgreSQL](sources/postgres_source/README.md)         | PostgreSQL tables, by table polling or Change Data Capture                                   |
+| [OpenSearch](sources/opensearch_source/README.md)       | documents of OpenSearch indices and index patterns, by polling with a timestamp watermark    |
+| [Oracle](sources/oracle_xstream_source/README.md)       | Oracle Database row changes, through XStream Out (Oracle GoldenGate licence required)        |
+| [PostgreSQL](sources/postgres_source/README.md)         | indexed table polling or Change Data Capture (CDC) with pgoutput and test_decoding           |
 | [Random](sources/random_source/README.md)               | random test messages, for testing and development                                            |
 | [SQL Server](sources/mssql_source/README.md)            | SQL Server change data capture (CDC) events, in commit order across tables                   |
 

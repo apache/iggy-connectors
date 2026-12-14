@@ -224,6 +224,50 @@ async fn elasticsearch_sink_preserves_json_structure(
     );
 }
 
+/// Elasticsearch rejects a document that repeats a key, so the sink must send the last value only.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/elasticsearch/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn json_message_with_a_repeated_key_is_indexed_with_its_last_value(
+    harness: &TestHarness,
+    fixture: ElasticsearchSinkFixture,
+) {
+    let client = harness.root_client().await.expect("root client");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("stream ID");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID");
+    // Raw bytes, because serde_json would drop the first copy before the message reaches Iggy.
+    let mut message = IggyMessage::builder()
+        .id(1)
+        .payload(Bytes::from_static(
+            br#"{"env":"staging","msg":"login","env":"prod"}"#,
+        ))
+        .build()
+        .expect("message with a repeated key");
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            std::slice::from_mut(&mut message),
+        )
+        .await
+        .expect("send message with a repeated key");
+
+    fixture
+        .wait_for_documents(1)
+        .await
+        .expect("Elasticsearch must index the document");
+    let search_result = fixture
+        .search_documents()
+        .await
+        .expect("Failed to search documents");
+
+    let source = &search_result.hits.hits[0].source;
+    assert_eq!(source["env"], "prod");
+    assert_eq!(source["msg"], "login");
+}
+
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/elasticsearch/sink.toml")),
     seed = seeds::connector_stream
@@ -296,7 +340,7 @@ async fn rejected_document_reports_runtime_error(
     );
 }
 
-fn message_with_header(id: u128, key: &str, value: &str) -> IggyMessage {
+fn message_with_header(id: u64, key: &str, value: &str) -> IggyMessage {
     let headers = BTreeMap::from([(
         HeaderKey::try_from(key).expect("valid header key"),
         HeaderValue::try_from(value).expect("valid header value"),
@@ -304,11 +348,11 @@ fn message_with_header(id: u128, key: &str, value: &str) -> IggyMessage {
     message_with_headers(id, headers)
 }
 
-fn message_with_headers(id: u128, headers: BTreeMap<HeaderKey, HeaderValue>) -> IggyMessage {
+fn message_with_headers(id: u64, headers: BTreeMap<HeaderKey, HeaderValue>) -> IggyMessage {
     IggyMessage::builder()
-        .id(id)
+        .id(u128::from(id))
         .payload(Bytes::from(
-            serde_json::to_vec(&serde_json::json!({"id": id as u64})).expect("serialize payload"),
+            serde_json::to_vec(&serde_json::json!({"id": id})).expect("serialize payload"),
         ))
         .user_headers(headers)
         .build()

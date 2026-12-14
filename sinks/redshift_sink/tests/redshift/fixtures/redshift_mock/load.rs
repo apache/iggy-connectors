@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "The mock rejects Arrow types outside the supported Redshift column types"
+)]
+
 use arrow::{
     array::{
         Array, BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch,
@@ -37,12 +42,13 @@ pub async fn fetch_table_columns(
     pg: &PgClient,
     table: &str,
 ) -> Result<Option<Vec<ColumnDef>>, String> {
-    let query = format!(
-        "SELECT column_name, udt_name FROM information_schema.columns WHERE table_name = '{}' ORDER BY ordinal_position",
-        table.replace('"', "")
-    );
+    // Resolve the quoted relation exactly as COPY does, including its schema.
+    let query = "SELECT attname, typname FROM pg_attribute
+         JOIN pg_type ON atttypid = pg_type.oid
+         WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped
+         ORDER BY attnum";
 
-    let rows = pg.query(&query, &[]).await.map_err(|e| {
+    let rows = pg.query(query, &[&table]).await.map_err(|e| {
         tracing::error!("{:?}", e);
         e.to_string()
     })?;
@@ -220,10 +226,9 @@ fn arrow_to_type(a_type: &DataType) -> Result<PgType, String> {
         DataType::Float32 | DataType::Float16 => Ok(PgType::FLOAT4),
         DataType::Int64 => Ok(PgType::INT8),
         DataType::Int32 => Ok(PgType::INT4),
-        DataType::Decimal128(_, _) => Ok(PgType::VARCHAR),
-        DataType::Decimal256(_, _) => Ok(PgType::VARCHAR),
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Ok(PgType::VARCHAR),
         DataType::Utf8 => Ok(PgType::TEXT),
-        other => Err(format!("Unsuppoerted type: {}", other)),
+        other => Err(format!("Unsuppoerted type: {other}")),
     }
 }
 
@@ -244,7 +249,6 @@ pub fn infer_parquet_schema(bytes: Bytes) -> Result<Vec<ColumnDef>, String> {
 }
 
 /// S3
-#[allow(unused)]
 #[derive(Clone)]
 pub struct S3Client {
     bucket_name: String,
@@ -252,7 +256,7 @@ pub struct S3Client {
 }
 
 impl S3Client {
-    pub async fn new(
+    pub fn new(
         bucket_name: &str,
         s3_endpoint: &str,
         access_key: &str,
@@ -271,7 +275,7 @@ impl S3Client {
             .map_err(|e| format!("failed to setup bucket: {e}"))?
             .with_path_style();
 
-        Ok(S3Client {
+        Ok(Self {
             bucket_name: bucket_name.into(),
             inner: bucket,
         })

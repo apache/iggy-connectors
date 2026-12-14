@@ -27,11 +27,12 @@ use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{CommitPolicy, Consumer, Identifier, PollOptions, PollingStrategy};
 use iggy_connector_sdk::api::ConnectorStatus;
-use iggy_connector_testing::create_test_messages;
+use iggy_connector_testing::{TestMessage, create_test_messages};
 use integration::harness::seeds;
 use integration::iggy_harness;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -150,17 +151,7 @@ async fn cdc_source_captures_insert_update_delete(
 
     // INSERT: basic capture, full column fidelity (id/name/count/amount/active).
     let [msg] = create_test_messages(1).try_into().unwrap();
-    fixture
-        .insert_row(
-            &pool,
-            msg.id as i32,
-            &msg.name,
-            msg.count as i32,
-            msg.amount,
-            msg.active,
-            msg.timestamp,
-        )
-        .await;
+    fixture.insert_row(&pool, &msg).await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
     assert_eq!(received.len(), 1, "Expected 1 INSERT message");
     assert_eq!(received[0].table_name, fixture.table_name());
@@ -174,7 +165,11 @@ async fn cdc_source_captures_insert_update_delete(
     // UPDATE: non-key column change.
     let updated_count = msg.count + 1;
     fixture
-        .update_row(&pool, msg.id as i32, updated_count as i32)
+        .update_row(
+            &pool,
+            i32::try_from(msg.id).unwrap(),
+            i32::try_from(updated_count).unwrap(),
+        )
         .await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
     assert_eq!(received.len(), 1, "Expected 1 UPDATE message");
@@ -184,9 +179,9 @@ async fn cdc_source_captures_insert_update_delete(
 
     // UPDATE: primary key change - test_decoding emits "old-key: ... new-tuple: ...",
     // the parser must report the new-tuple's id, not the old one.
-    let new_id = msg.id as i32 + 1000;
+    let new_id = i32::try_from(msg.id).unwrap() + 1000;
     fixture
-        .update_primary_key(&pool, msg.id as i32, new_id)
+        .update_primary_key(&pool, i32::try_from(msg.id).unwrap(), new_id)
         .await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
     assert_eq!(received.len(), 1, "Expected 1 UPDATE message for PK change");
@@ -218,17 +213,7 @@ async fn cdc_source_captures_insert_update_delete(
     // rolled-back row nor the untracked-table row leaked into the output.
     let batch = create_test_messages(BATCH_SIZE);
     for row in &batch {
-        fixture
-            .insert_row(
-                &pool,
-                row.id as i32,
-                &row.name,
-                row.count as i32,
-                row.amount,
-                row.active,
-                row.timestamp,
-            )
-            .await;
+        fixture.insert_row(&pool, row).await;
     }
 
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, BATCH_SIZE).await;
@@ -252,16 +237,18 @@ async fn cdc_source_captures_insert_update_delete(
     // Final sanity check: the slot/connector must still be healthy after the
     // earlier PK-changing UPDATE and the sustained batch, not left in some
     // degraded state that silently swallows further changes.
-    let final_id = new_id + BATCH_SIZE as i32 + 1;
+    let final_id = new_id + i32::try_from(BATCH_SIZE).unwrap() + 1;
     fixture
         .insert_row(
             &pool,
-            final_id,
-            "after_pk_change",
-            1,
-            1.0,
-            true,
-            msg.timestamp,
+            &TestMessage {
+                id: u64::try_from(final_id).unwrap(),
+                name: "after_pk_change".into(),
+                count: 1,
+                amount: 1.0,
+                active: true,
+                timestamp: msg.timestamp,
+            },
         )
         .await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
@@ -278,6 +265,27 @@ async fn cdc_source_captures_insert_update_delete(
     );
 
     pool.close().await;
+}
+
+async fn wait_for_idle_binding(path: &Path) -> std::time::SystemTime {
+    type IdleCheckpoint = (
+        IgnoredAny,
+        IgnoredAny,
+        u64,
+        Vec<IgnoredAny>,
+        IgnoredAny,
+        IgnoredAny,
+    );
+    for _ in 0..POLL_ATTEMPTS {
+        if let Ok(bytes) = tokio::fs::read(path).await
+            && let Ok((_, _, 0, pending, _, _)) = rmp_serde::from_slice::<IdleCheckpoint>(&bytes)
+            && pending.is_empty()
+        {
+            return tokio::fs::metadata(path).await.unwrap().modified().unwrap();
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    panic!("Idle CDC source did not persist its slot binding");
 }
 
 #[iggy_harness(
@@ -303,6 +311,7 @@ async fn idle_cdc_source_advances_slot_to_current_wal(
         .http_url();
     wait_for_source_status(&Client::new(), &api_url, ConnectorStatus::Running).await;
 
+    let bound_at = wait_for_idle_binding(&state_path).await;
     sqlx::query("CHECKPOINT")
         .execute(&pool)
         .await
@@ -322,9 +331,14 @@ async fn idle_cdc_source_advances_slot_to_current_wal(
         .await
         .expect("Failed to read replication slot position");
         if reached {
-            assert!(
-                !state_path.exists(),
-                "Idle CDC polling should not rewrite an unchanged checkpoint"
+            assert_eq!(
+                tokio::fs::metadata(&state_path)
+                    .await
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                bound_at,
+                "Idle CDC polling must preserve the initial binding without rewriting it"
             );
             pool.close().await;
             return;
@@ -375,17 +389,7 @@ async fn given_cdc_change_when_iggy_crashes_should_advance_slot_only_after_redel
     harness.kill_node(0).expect("Failed to kill Iggy server");
 
     let [expected] = create_test_messages(1).try_into().unwrap();
-    fixture
-        .insert_row(
-            &pool,
-            expected.id as i32,
-            &expected.name,
-            expected.count as i32,
-            expected.amount,
-            expected.active,
-            expected.timestamp,
-        )
-        .await;
+    fixture.insert_row(&pool, &expected).await;
 
     let failed_source = wait_for_source_errors(&http, &api_url, errors_before_failure + 2).await;
     assert_eq!(failed_source.status, ConnectorStatus::Error);
@@ -482,17 +486,7 @@ async fn given_delivery_failure_when_iggy_restarts_should_redeliver_cdc_without_
     harness.kill_node(0).expect("Failed to kill Iggy server");
 
     let [expected] = create_test_messages(1).try_into().unwrap();
-    fixture
-        .insert_row(
-            &pool,
-            expected.id as i32,
-            &expected.name,
-            expected.count as i32,
-            expected.amount,
-            expected.active,
-            expected.timestamp,
-        )
-        .await;
+    fixture.insert_row(&pool, &expected).await;
 
     let failed_source = wait_for_source_errors(&http, &api_url, errors_before_failure + 1).await;
     assert_eq!(failed_source.status, ConnectorStatus::Error);
@@ -658,7 +652,7 @@ async fn drop_replication_slot_retrying(pool: &sqlx::PgPool, slot: &str) {
 //    behind created with the pgoutput plugin. setup_cdc must refuse to
 //    silently reuse a mismatched slot (which used to fail forever on
 //    every poll instead) - it should fail loudly at startup, and recover
-//    cleanly once the operator drops the bad slot and restarts.
+//    once the operator restores a matching slot and restarts.
 // 2. Invalid plugin_config fields (capture_operations, payload_format).
 //    open() must reject each at restart instead of leaving a Running
 //    connector that silently drops every change or emits wrong data - the
@@ -690,6 +684,12 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
     let http = Client::new();
     wait_for_source_status(&http, &api_url, ConnectorStatus::Running).await;
 
+    let state_path = harness
+        .connectors_runtime()
+        .unwrap()
+        .state_path()
+        .join("source_postgres.state");
+    wait_for_idle_binding(&state_path).await;
     drop_replication_slot_retrying(&pool, DEFAULT_SLOT).await;
     sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
         .bind(DEFAULT_SLOT)
@@ -712,12 +712,24 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
         restart_resp.status()
     );
 
-    // Operator fix: drop the bad slot, restart so the connector recreates it.
     sqlx::query("SELECT pg_drop_replication_slot($1)")
         .bind(DEFAULT_SLOT)
         .execute(&pool)
         .await
         .expect("Failed to drop the bad slot");
+
+    restart_source_expect(
+        &http,
+        &api_url,
+        false,
+        "Saved CDC state requires an existing slot",
+    )
+    .await;
+    sqlx::query("SELECT pg_create_logical_replication_slot($1, 'test_decoding')")
+        .bind(DEFAULT_SLOT)
+        .execute(&pool)
+        .await
+        .expect("restore the matching slot before resuming the idle test source");
 
     let restart_resp = http
         .post(format!("{api_url}/sources/{SOURCE_KEY}/restart"))
@@ -733,17 +745,7 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
     wait_for_source_status(&http, &api_url, ConnectorStatus::Running).await;
 
     let [before] = create_test_messages(1).try_into().unwrap();
-    fixture
-        .insert_row(
-            &pool,
-            before.id as i32,
-            &before.name,
-            before.count as i32,
-            before.amount,
-            before.active,
-            before.timestamp,
-        )
-        .await;
+    fixture.insert_row(&pool, &before).await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
     assert_eq!(
         received.len(),
@@ -797,16 +799,18 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
     .await;
     wait_for_source_status(&http, &api_url, ConnectorStatus::Running).await;
 
-    let reconfigured_id = before.id as i32 + 1;
+    let reconfigured_id = i32::try_from(before.id).unwrap() + 1;
     fixture
         .insert_row(
             &pool,
-            reconfigured_id,
-            "reconfigured_row",
-            1,
-            1.0,
-            true,
-            before.timestamp,
+            &TestMessage {
+                id: u64::try_from(reconfigured_id).unwrap(),
+                name: "reconfigured_row".into(),
+                count: 1,
+                amount: 1.0,
+                active: true,
+                timestamp: before.timestamp,
+            },
         )
         .await;
     let received = poll_cdc_records(&client, &stream_id, &topic_id, &consumer_id, 1).await;
@@ -833,12 +837,14 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
     fixture
         .insert_row(
             &pool,
-            after_id,
-            "written_while_down",
-            1,
-            1.0,
-            true,
-            before.timestamp,
+            &TestMessage {
+                id: u64::try_from(after_id).unwrap(),
+                name: "written_while_down".into(),
+                count: 1,
+                amount: 1.0,
+                active: true,
+                timestamp: before.timestamp,
+            },
         )
         .await;
 

@@ -410,14 +410,14 @@ async fn given_national_character_columns_when_polling_should_deliver_readable_t
     assert_eq!(after["V"], "naïve");
 }
 
-/// Cancelling `open` while the attach runs in the blocking task must not lose the session: the task still attaches, and
-/// `close` waits for it and detaches what it stored. Without that, the outbound server stays attached to a client that
+/// Cancelling `open` while the attach runs in the blocking task must not lose the session: the task still attaches and
+/// stores it, and `close` finds it and detaches it. Without that, the outbound server stays attached to a client that
 /// no longer exists, and the next start cannot attach.
 ///
 /// A zero timeout drops the `open` future at its first suspension, which is the wait for the blocking task that was
-/// just spawned. An attach needs several database round trips, so it cannot have finished by then, and `close` starts
-/// while it runs. A broken guard lets `close` return early and the attach then outlives it, so the second `open` finds
-/// the server attached.
+/// just spawned, and the retry loop of `open` ends with it. So the server shows an attached session only when that
+/// one attach succeeded, and the test waits for it before `close`. Then the server must show it detached again, and a
+/// second source must attach.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -433,6 +433,7 @@ async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attac
         cancelled.is_err(),
         "open finished within one poll, so the test checks nothing"
     );
+    wait_for_attached(&fixture, true);
     source.close().await.expect("close");
     wait_for_attached(&fixture, false);
 
@@ -466,4 +467,58 @@ fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
         );
         std::thread::sleep(STATUS_POLL_INTERVAL);
     }
+}
+
+/// The sweep at the start of a suite drops the schemas and the servers of a dead run, which it finds by the start time
+/// in their names, and nothing else: not a name of another form, and not an object of a run that is still active.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_test_objects() {
+    const DEAD: &str = "IGGYT_00000001_0001_0";
+    const OTHER_FORM: &str = "IGGYT_DECOY";
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let pdb = env.pdb.clone();
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let active = format!("{}9", fixture.server());
+    for name in [DEAD, OTHER_FORM, active.as_str()] {
+        fixture.sql(&format!(
+            "CREATE USER {name} IDENTIFIED BY \"Iggy_test_1\";\n"
+        ));
+    }
+    fixture.sql_admin(&format!(
+        "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{DEAD}', source_database => '{pdb}', schema_names => '{DEAD}');\nEND;\n/\n"
+    ));
+
+    fixture.drop_leftovers().expect("the sweep");
+
+    let users =
+        fixture.query_root("SELECT username FROM cdb_users WHERE username LIKE 'IGGYT%';\n");
+    let servers = fixture.query_root("SELECT server_name FROM dba_xstream_outbound;\n");
+    fixture.sql(&format!(
+        "DROP USER {OTHER_FORM} CASCADE;\nDROP USER {active} CASCADE;\n"
+    ));
+    let listed = |output: &str, name: &str| output.lines().any(|line| line.trim() == name);
+    assert!(
+        !listed(&users, DEAD),
+        "the schema of the dead run stayed: {users}"
+    );
+    assert!(
+        !listed(&servers, DEAD),
+        "the server of the dead run stayed: {servers}"
+    );
+    assert!(
+        listed(&users, OTHER_FORM),
+        "a name of another form was dropped: {users}"
+    );
+    assert!(
+        listed(&users, &active),
+        "a schema of an active run was dropped: {users}"
+    );
+    assert!(
+        listed(&users, fixture.server()) && listed(&servers, fixture.server()),
+        "the objects of this fixture were dropped: {users} {servers}"
+    );
 }

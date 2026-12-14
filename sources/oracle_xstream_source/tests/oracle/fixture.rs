@@ -19,33 +19,35 @@
 //! The tables exist before the outbound server, so their `CREATE TABLE` never reaches the stream. All SQL runs in a DBA
 //! session of the PDB, which captures the same changes as a session of the table owner.
 //!
-//! A fixture removes only what it created itself. Each creation is recorded in the table `IGGYT_OWNED` of the `XStream`
-//! administrator, and the removal of leftovers from a dead run reads only that table, so an object that the harness did
-//! not create is never dropped.
+//! A fixture removes only what it created itself. The name of every object carries the start time of its run, so the
+//! removal of leftovers from a dead run drops only objects with a test name that are old enough to be dead.
 
 use std::fmt::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::OracleSourceConfig;
 use serde_json::{Value, json};
 
 use crate::env::OracleEnv;
 
-/// Prefix of every schema and outbound server of the tests.
+/// Every schema and outbound server of the tests is named `IGGYT_<start of the run>_<process>_<number>`. The start of
+/// the run is the time of the database in seconds since the epoch, in 8 hex digits. The name is the only record of who
+/// owns an object. `xstream_teardown.sql` and `xstream_teardown_pdb.sql` repeat `NAME_PATTERN`, so change them together.
 const NAME_PREFIX: &str = "IGGYT";
-/// The table of the `XStream` administrator that lists every schema and outbound server that a fixture created.
-const REGISTRY: &str = "IGGYT_OWNED";
-const SCHEMA_KIND: &str = "SCHEMA";
-const SERVER_KIND: &str = "SERVER";
-/// A recorded object older than this belongs to a dead run. The workflow limits the suite to 150 minutes, so a run that
-/// is still active is younger. The registry holds the creation time in seconds since the epoch, in UTC, from the clock
-/// of the database, and the cutoff comes from the same clock.
+const NAME_PATTERN: &str = "^IGGYT_[0-9A-F]{8}_[0-9A-F]{4}_[0-9]+$";
+/// Position, length and number format of the start time inside a name that matches `NAME_PATTERN`.
+const START_OFFSET: usize = 7;
+const START_DIGITS: usize = 8;
+const START_FORMAT: &str = "XXXXXXXX";
+/// An object whose run started longer ago than this belongs to a dead run. The workflow limits the suite to 150
+/// minutes, so a run that is still active is younger. Both times come from the clock of the database, so the clocks
+/// of the machines that run the tests do not matter.
 const STALE_AFTER_SECONDS: u64 = 6 * 60 * 60;
 const DATABASE_EPOCH_SECONDS: &str =
     "ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE '1970-01-01') * 86400)";
-const RUN_ID_MASK: u128 = 0x00FF_FFFF;
+const PROCESS_ID_MASK: u32 = 0xFFFF;
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
 const SCHEMA_PASSWORD: &str = "Iggy_test_1";
@@ -71,7 +73,7 @@ impl OracleFixture {
     /// for example `("ORDERS", "(ID NUMBER PRIMARY KEY, STATUS VARCHAR2(20))")`. Every table gets full supplemental
     /// logging, so updates carry their before image.
     pub fn start(env: OracleEnv, tables: &[(&str, &str)]) -> Self {
-        let run = RUN_ID.get_or_init(run_id);
+        let run = RUN_ID.get_or_init(|| run_id(&env));
         let name = format!(
             "{NAME_PREFIX}_{run}_{}",
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
@@ -113,7 +115,16 @@ impl OracleFixture {
 
     /// Like `sql_root`, and returns what the script printed.
     pub fn query_root(&self, script: &str) -> String {
-        match self.env.sqlplus.run(&self.env.admin_connect, script) {
+        self.run_checked(&self.env.admin_connect, script)
+    }
+
+    /// Runs the script as the `XStream` administrator, who owns the outbound servers.
+    pub fn sql_admin(&self, script: &str) {
+        self.run_checked(&self.login(), script);
+    }
+
+    fn run_checked(&self, connect: &str, script: &str) -> String {
+        match self.env.sqlplus.run(connect, script) {
             Ok(output) => output,
             Err(error) => panic!(
                 "SQL failed for {}: {error}\n--- script ---\n{}",
@@ -225,52 +236,12 @@ impl OracleFixture {
         }
     }
 
-    /// Records the schema as owned and creates it in one PL/SQL block, then creates the tables. The block checks that the
-    /// name is free before it records anything, so a name that exists fails first and `Drop` never removes a user that
-    /// this fixture did not create. The record comes before `CREATE USER`, so a session that dies in between leaves a
-    /// row with no user, which cleanup skips because it looks for the user first, and never a user without a row. A
-    /// block can switch into a PDB once and not back, so the root registry is written before the switch.
+    /// Creates the schema and its tables. `CREATE USER` fails on a name that exists, and the fixture remembers the PDB
+    /// only after it succeeded, so `Drop` never removes a user that this fixture did not create.
     fn create_schema(&mut self, pdb: &str, tables: &[(&str, &str)]) {
-        let script = format!(
-            "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE u.username = '{name}' AND p.pdb_name = '{pdb}';\n  IF found > 0 THEN\n    RAISE_APPLICATION_ERROR(-20010, 'user {name} already exists in {pdb}');\n  END IF;\n{record}  EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n  EXECUTE IMMEDIATE '{create_user}';\nEND;\n/\n",
-            name = self.name,
-            record = self.record_sql(SCHEMA_KIND, pdb),
-            create_user = self.create_user_statement()
-        );
-        if let Err(error) = self.env.sqlplus.run(&self.env.admin_connect, &script) {
-            self.forget_failed(SCHEMA_KIND, pdb);
-            panic!("cannot create the schema {} in {pdb}: {error}", self.name);
-        }
+        self.sql_in(pdb, &format!("{};\n", self.create_user_statement()));
         self.schema_pdbs.push(pdb.to_owned());
         self.sql_in(pdb, &self.create_tables_sql(tables));
-    }
-
-    fn record_sql(&self, kind: &str, pdb: &str) -> String {
-        format!(
-            "INSERT INTO {}.{REGISTRY} (kind, name, pdb) VALUES ('{kind}', '{}', '{pdb}');\nCOMMIT;\n",
-            self.env.user, self.name
-        )
-    }
-
-    /// Removes the record of an object whose creation failed. Without this, the record of a name that another session
-    /// won would let a later cleanup drop that session's object. Only a record of this fixture can match, because its
-    /// name is unique.
-    fn forget_failed(&self, kind: &str, pdb: &str) {
-        let script = format!("{}COMMIT;\n", self.forget_sql(kind, pdb));
-        if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
-            eprintln!(
-                "cannot remove the record of {} after its creation failed, a later cleanup may drop an object of \
-                 another session with this name:\n{error}",
-                self.name
-            );
-        }
-    }
-
-    fn forget_sql(&self, kind: &str, pdb: &str) -> String {
-        format!(
-            "DELETE FROM {REGISTRY} WHERE kind = '{kind}' AND name = '{}' AND pdb = '{pdb}';\n",
-            self.name
-        )
     }
 
     fn create_user_statement(&self) -> String {
@@ -302,62 +273,55 @@ impl OracleFixture {
         )
     }
 
-    /// Records the server as owned and creates it in one PL/SQL block, with the name checked first, for the same reasons
-    /// as `create_schema`.
+    /// Creates the server. `CREATE_OUTBOUND` fails on a name that exists, so `Drop` never removes a server that this
+    /// fixture did not create.
     fn create_outbound_server(&mut self) {
         let script = format!(
-            "DECLARE\n  found NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO found FROM dba_xstream_outbound WHERE server_name = '{name}';\n  IF found > 0 THEN\n    RAISE_APPLICATION_ERROR(-20011, 'outbound server {name} already exists');\n  END IF;\n{record}  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
+            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
             name = self.name,
-            pdb = self.env.pdb,
-            record = self.record_sql(SERVER_KIND, &self.env.pdb)
+            pdb = self.env.pdb
         );
         if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
-            self.forget_failed(SERVER_KIND, &self.env.pdb);
             panic!("cannot create the outbound server {}: {error}", self.name);
         }
         self.server_created = true;
     }
 
-    /// Removes the servers and schemas that a dead run recorded and did not remove, for example because its process was
-    /// killed. Only recorded objects older than `STALE_AFTER_SECONDS` are touched, so another run that is active stays.
-    /// It stops at the first error, so a server that cannot be dropped keeps its schema, and the next run tries again.
-    /// A PL/SQL block can switch the session into one PDB, and a second switch fails with ORA-01031. So each PDB gets a
-    /// block, and a plain statement returns to the root before the registry is read again.
-    fn drop_leftovers(&self) -> Result<(), String> {
-        let registry = format!("{}.{REGISTRY}", self.env.user);
-        let cutoff = self
-            .env
-            .sqlplus
-            .run(
-                &self.env.admin_connect,
-                &format!("SELECT {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS} FROM dual;\n"),
-            )?
-            .trim()
-            .parse::<u64>()
-            .map_err(|error| format!("cannot read the cutoff from the database clock: {error}"))?;
-        let stale = format!("created_at < {cutoff}");
-        let create_registry = format!(
-            "BEGIN\n  EXECUTE IMMEDIATE 'CREATE TABLE {REGISTRY} (kind VARCHAR2(6) NOT NULL, name VARCHAR2(128) NOT NULL, pdb VARCHAR2(128) NOT NULL, created_at NUMBER DEFAULT ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE ''1970-01-01'') * 86400) NOT NULL, PRIMARY KEY (kind, name, pdb))';\nEXCEPTION\n  WHEN OTHERS THEN\n    IF SQLCODE != -955 THEN\n      RAISE;\n    END IF;\nEND;\n/\n"
-        );
-        let mut drop_stale = format!(
-            "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\n  found NUMBER;\nBEGIN\n  SELECT name BULK COLLECT INTO names FROM {registry} WHERE kind = '{SERVER_KIND}' AND {stale};\n  FOR i IN 1 .. names.COUNT LOOP\n    SELECT COUNT(*) INTO found FROM dba_xstream_outbound WHERE server_name = names(i);\n    IF found > 0 THEN\n      DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n    END IF;\n    DELETE FROM {registry} WHERE kind = '{SERVER_KIND}' AND name = names(i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n"
+    /// Removes the servers and schemas of a dead run, for example one whose process was killed. The name of an object
+    /// holds the start time of its run, so only names of the exact test pattern that are older than
+    /// `STALE_AFTER_SECONDS` are touched, and another run that is active stays. It stops at the first error, so a server
+    /// that cannot be dropped keeps its schema, and the next run tries again. A PL/SQL block can switch the session into
+    /// one PDB, and a second switch fails with ORA-01031. So each PDB gets a block, and a plain statement returns to the
+    /// root before the next block.
+    pub fn drop_leftovers(&self) -> Result<(), String> {
+        let mut script = format!(
+            "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE {};\n  FOR i IN 1 .. names.COUNT LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n  END LOOP;\nEND;\n/\n",
+            stale("server_name")
         );
         for pdb in std::iter::once(&self.env.pdb).chain(&self.env.second_pdb) {
             write!(
-                drop_stale,
-                "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\n  found NUMBER;\nBEGIN\n  SELECT name BULK COLLECT INTO names FROM {registry} WHERE kind = '{SCHEMA_KIND}' AND pdb = '{pdb}' AND {stale};\n  IF names.COUNT > 0 THEN\n    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n    FOR i IN 1 .. names.COUNT LOOP\n      SELECT COUNT(*) INTO found FROM dba_users WHERE username = names(i);\n      IF found > 0 THEN\n        EXECUTE IMMEDIATE 'DROP USER ' || names(i) || ' CASCADE';\n      END IF;\n    END LOOP;\n  END IF;\nEND;\n/\nALTER SESSION SET CONTAINER = CDB$ROOT;\nDELETE FROM {registry} WHERE kind = '{SCHEMA_KIND}' AND pdb = '{pdb}' AND {stale};\nCOMMIT;\n"
+                script,
+                "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT u.username BULK COLLECT INTO names FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE p.pdb_name = '{pdb}' AND {};\n  IF names.COUNT > 0 THEN\n    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n    FOR i IN 1 .. names.COUNT LOOP\n      EXECUTE IMMEDIATE 'DROP USER ' || names(i) || ' CASCADE';\n    END LOOP;\n  END IF;\nEND;\n/\nALTER SESSION SET CONTAINER = CDB$ROOT;\n",
+                stale("u.username")
             )
             .expect("writing to a String cannot fail");
         }
         self.env
             .sqlplus
-            .run(&self.login(), &create_registry)
-            .and_then(|_| self.env.sqlplus.run(&self.env.admin_connect, &drop_stale))
+            .run(&self.env.admin_connect, &script)
             .map(drop)
             .map_err(|error| {
                 format!("cannot remove what an earlier run left, the next run retries it:\n{error}")
             })
     }
+}
+
+/// An SQL condition that holds when `column` is a test name whose run started more than `STALE_AFTER_SECONDS` ago on
+/// the clock of the database. The `CASE` keeps the number conversion away from names of other objects.
+fn stale(column: &str) -> String {
+    format!(
+        "CASE WHEN REGEXP_LIKE({column}, '{NAME_PATTERN}') THEN TO_NUMBER(SUBSTR({column}, {START_OFFSET}, {START_DIGITS}), '{START_FORMAT}') END < {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS}"
+    )
 }
 
 impl Drop for OracleFixture {
@@ -382,20 +346,7 @@ impl Drop for OracleFixture {
             )
             .expect("writing to a String cannot fail");
         }
-        let mut forget: String = self
-            .schema_pdbs
-            .iter()
-            .map(|pdb| self.forget_sql(SCHEMA_KIND, pdb))
-            .collect();
-        if self.server_created {
-            forget.push_str(&self.forget_sql(SERVER_KIND, &self.env.pdb));
-        }
-        forget.push_str("COMMIT;\n");
-        let result = self
-            .env
-            .sqlplus
-            .run(&self.env.admin_connect, &script)
-            .and_then(|_| self.env.sqlplus.run(&self.login(), &forget));
+        let result = self.env.sqlplus.run(&self.env.admin_connect, &script);
         if let Err(error) = result {
             let message = format!(
                 "cleanup of {} failed, the next run retries it:\n{error}",
@@ -410,12 +361,16 @@ impl Drop for OracleFixture {
     }
 }
 
-fn run_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    format!(
-        "{:06X}",
-        (nanos ^ u128::from(std::process::id())) & RUN_ID_MASK
-    )
+fn run_id(env: &OracleEnv) -> String {
+    let output = env
+        .sqlplus
+        .run(
+            &env.admin_connect,
+            &format!("SELECT {DATABASE_EPOCH_SECONDS} FROM dual;\n"),
+        )
+        .unwrap_or_else(|error| panic!("cannot read the clock of the database: {error}"));
+    let seconds: u64 = output.trim().parse().unwrap_or_else(|error| {
+        panic!("the clock of the database is not a number ({error}): {output}")
+    });
+    format!("{seconds:08X}_{:04X}", std::process::id() & PROCESS_ID_MASK)
 }

@@ -28,7 +28,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, collect, settle};
+use crate::support::{DEFAULT_DEADLINE, collect, event, settle};
 
 const TABLE: (&str, &str) = ("T", "(ID NUMBER PRIMARY KEY)");
 
@@ -82,7 +82,9 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
 }
 
 /// The known limit until the connector accepts a list of PDBs: the connector binds to the PDB of the first change, and
-/// the first change of the other PDB stops it with the names of both. No change of the other PDB is delivered.
+/// the first change of the other PDB stops it with the names of both. The first change is the DDL that `add_pdb` ran in
+/// the second PDB, so the insert of the second PDB is the one that arrives, and the insert of the first PDB stops the
+/// connector.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator and a second PDB, see the README"]
@@ -98,11 +100,11 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         fixture.global_name(&second_pdb),
     );
     let table = fixture.table("T");
-    fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
     fixture.sql_in(
         &second_pdb,
         &format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"),
     );
+    fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
     source.open().await.expect("open");
@@ -118,21 +120,37 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         matches!(&stop, Error::SchemaMismatch(message) if message.contains(&first_database) && message.contains(&second_database)),
         "{stop:?}"
     );
-    let databases: std::collections::HashSet<_> = delivered
+    let events: Vec<_> = delivered
         .iter()
-        .map(|message| {
-            let event: serde_json::Value =
-                serde_json::from_slice(&message.payload).expect("json payload");
-            event["source_database"]
-                .as_str()
-                .expect("source")
-                .to_owned()
-        })
+        .map(|message| event(&message.payload))
+        .collect();
+    let databases: std::collections::HashSet<_> = events
+        .iter()
+        .map(|event| &event["source_database"])
         .collect();
     assert_eq!(
         databases.len(),
         1,
-        "the changes of two PDBs were delivered: {databases:?}"
+        "the changes of two PDBs were delivered: {events:?}"
+    );
+    let inserts: Vec<_> = events
+        .iter()
+        .filter(|event| event["op"] == "insert")
+        .collect();
+    assert_eq!(
+        inserts.len(),
+        1,
+        "exactly one insert of one PDB must arrive: {events:?}"
+    );
+    let expected = match inserts[0]["after"]["ID"].as_i64() {
+        Some(1) => &first_database,
+        Some(2) => &second_database,
+        other => panic!("unexpected ID {other:?} in {events:?}"),
+    };
+    assert_eq!(
+        inserts[0]["source_database"],
+        expected.as_str(),
+        "the delivered insert carries the database of another PDB: {events:?}"
     );
     source.close().await.expect("close");
 }

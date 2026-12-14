@@ -44,7 +44,7 @@ concurrency:
 
 env:
   ORACLE_DIR: sources/oracle_xstream_source/scripts/oracle
-  ORACLE_CONTAINER: iggy-oracle-19c
+  ORACLE_CONTAINER: iggy-test-oracle-19c
   ORACLE_PORT: "15211"
   XSTREAM_ADMIN: c##xstrmadmin
   FIRST_PDB: ORCLPDB1

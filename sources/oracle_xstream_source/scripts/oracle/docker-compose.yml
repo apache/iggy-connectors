@@ -24,7 +24,7 @@
 services:
   oracle:
     image: container-registry.oracle.com/database/enterprise:19.3.0.0
-    container_name: iggy-oracle-19c
+    container_name: iggy-test-oracle-19c
     platform: linux/amd64
     environment:
       ORACLE_SID: ORCLCDB

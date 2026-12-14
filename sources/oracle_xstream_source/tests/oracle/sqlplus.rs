@@ -36,7 +36,7 @@ pub struct Sqlplus {
 
 impl Sqlplus {
     /// `command` is the program and its leading arguments, for example
-    /// `docker exec -i -e NLS_LANG=.AL32UTF8 iggy-oracle-19c sqlplus`.
+    /// `docker exec -i -e NLS_LANG=.AL32UTF8 iggy-test-oracle-19c sqlplus`.
     pub fn new(command: &str) -> Option<Self> {
         let command: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
         (!command.is_empty()).then_some(Self { command })
@@ -44,7 +44,7 @@ impl Sqlplus {
 
     /// Runs `script` after `connect` and fails on the first Oracle error.
     pub fn run(&self, connect: &str, script: &str) -> Result<String, String> {
-        self.run_within(connect, script, CALL_TIMEOUT)
+        self.run_before(connect, script, Instant::now() + CALL_TIMEOUT)
     }
 
     /// Like `run`, and kills `sqlplus` when it is still running at `deadline`, so that one slow query cannot outlast
@@ -55,15 +55,11 @@ impl Sqlplus {
         script: &str,
         deadline: Instant,
     ) -> Result<String, String> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or("the deadline passed before the query started")?;
-        self.run_within(connect, script, remaining.min(CALL_TIMEOUT))
+        self.run_before(connect, script, deadline.min(Instant::now() + CALL_TIMEOUT))
     }
 
-    fn run_within(&self, connect: &str, script: &str, timeout: Duration) -> Result<String, String> {
-        let output = self.execute(connect, script, timeout)?;
+    fn run_before(&self, connect: &str, script: &str, deadline: Instant) -> Result<String, String> {
+        let output = self.execute(connect, script, deadline)?;
         match first_error(&output.text) {
             Some(line) => Err(format!("{line}\n--- output ---\n{}", output.text)),
             None if !output.success => Err(format!("sqlplus failed\n{}", output.text)),
@@ -71,7 +67,10 @@ impl Sqlplus {
         }
     }
 
-    fn execute(&self, connect: &str, script: &str, timeout: Duration) -> Result<Output, String> {
+    fn execute(&self, connect: &str, script: &str, deadline: Instant) -> Result<Output, String> {
+        if Instant::now() >= deadline {
+            return Err("the deadline passed before the query started".to_owned());
+        }
         let input = format!(
             "{SETTINGS}\nWHENEVER SQLERROR EXIT FAILURE\nWHENEVER OSERROR EXIT FAILURE\nCONNECT {connect}\n{script}\nEXIT\n"
         );
@@ -88,18 +87,17 @@ impl Sqlplus {
         let stdout = read_in_thread(child.stdout.take().ok_or("no stdout")?);
         let stderr = read_in_thread(child.stderr.take().ok_or("no stderr")?);
 
-        let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                break status;
-            }
+            let exited = child.try_wait().map_err(|error| error.to_string())?;
             if Instant::now() >= deadline {
                 child.kill().ok();
                 child.wait().ok();
-                return Err(format!(
-                    "sqlplus did not finish within {timeout:?}. The command that started it is stopped, but a \
+                return Err("sqlplus did not finish before the deadline. The command that started it is stopped, but a \
                      `sqlplus` inside a container can keep running its statement"
-                ));
+                    .to_owned());
+            }
+            if let Some(status) = exited {
+                break status;
             }
             thread::sleep(WAIT_STEP);
         };

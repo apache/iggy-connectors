@@ -28,7 +28,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, row_id, settle};
+use crate::support::{DEFAULT_DEADLINE, SavedState, acknowledge, collect, row_id, settle};
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
     events
@@ -181,9 +181,13 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
         second.messages.len()
     );
     let mut state: Option<ConnectorState> = None;
-    let mut delivered: HashSet<_> = second.messages.iter().map(|message| message.id).collect();
+    let mut delivered = HashSet::new();
+    for message in &second.messages {
+        let id = message.id.expect("every replayed message has an id");
+        assert!(delivered.insert(id), "a change arrived twice");
+    }
     for (id, _) in collect(&source, &mut state, 3 - delivered.len()).await {
-        assert!(delivered.insert(Some(id)), "a change arrived twice");
+        assert!(delivered.insert(id), "a change arrived twice");
     }
     assert_eq!(delivered.len(), 3);
     settle(&source, &mut state).await;
@@ -291,6 +295,10 @@ async fn given_a_transaction_of_300000_rows_when_polling_should_deliver_every_ro
     }
     assert_eq!(next, ROWS + 1, "rows missing after {DEADLINE:?}");
     settle(&source, &mut state).await;
+    let checkpoint = state
+        .as_ref()
+        .expect("the transaction produced no checkpoint");
+    fixture.wait_until_processed(&SavedState::acked_position(checkpoint));
     source.close().await.expect("close");
 }
 

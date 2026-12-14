@@ -1098,7 +1098,7 @@ impl OpenSearchSink {
                 Some(&BulkQuery {
                     refresh: self.config.refresh,
                 }),
-                Some(body.clone()),
+                Some(body),
                 None,
             )
             .await

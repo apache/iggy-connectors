@@ -950,13 +950,15 @@ async fn given_backlog_of_wide_rows_should_deliver_it_without_waiting_between_re
     let payloads = fixture.payloads();
 
     let client = harness.root_client().await.unwrap();
-    let received = drain_records_and_settle(&client, payloads.len(), WIDE_ROWS_TIMEOUT).await;
+    let mut received = drain_rows(&client, payloads.len(), WIDE_ROWS_TIMEOUT).await;
+    let delivered = distinct_rows(&received);
+    received.extend(drain_rows(&client, usize::MAX, SETTLE_TIME).await);
+    let received = into_records(received);
 
     assert!(
-        received.len() >= payloads.len(),
-        "Only {} of {} rows arrived within {WIDE_ROWS_TIMEOUT:?}, as if the source waited \
-         poll_interval after each read",
-        received.len(),
+        delivered >= payloads.len(),
+        "Only {delivered} of {} rows arrived within {WIDE_ROWS_TIMEOUT:?}, as if the source \
+         waited poll_interval after each read",
         payloads.len()
     );
     assert_bucket_delivered_once(&received, 0, 0, payloads);

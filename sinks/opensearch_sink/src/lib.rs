@@ -48,6 +48,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     future::Future,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -824,10 +825,11 @@ impl OpenSearchSink {
             return Ok(None);
         };
 
-        let id = match value {
-            Value::String(text) => text.clone(),
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
+        // Borrowed until it passes the checks, so a rejected string is never cloned.
+        let id: Cow<'_, str> = match value {
+            Value::String(text) => Cow::Borrowed(text),
+            Value::Number(number) => Cow::Owned(number.to_string()),
+            Value::Bool(flag) => Cow::Owned(flag.to_string()),
             Value::Null | Value::Array(_) | Value::Object(_) => {
                 return Err(Error::InvalidRecordValue(format!(
                     "OpenSearch document_id_field '{field}' must be a string, number, or boolean"
@@ -847,7 +849,7 @@ impl OpenSearchSink {
             )));
         }
 
-        Ok(Some(id))
+        Ok(Some(id.into_owned()))
     }
 
     async fn index_documents(

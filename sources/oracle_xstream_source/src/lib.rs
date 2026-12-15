@@ -378,11 +378,13 @@ impl OracleSource {
     }
 
     async fn set_low_position(&self, position: Vec<u8>) {
+        let receiving = Arc::clone(&self.receiving).lock_owned().await;
         let Some(mut session) = self.session.lock().await.take() else {
             return;
         };
         let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
         let outcome = blocking("low position", move || {
+            let _receiving = receiving;
             session.set_processed_low_position(&position)?;
             store_session(&slot, &closed, session);
             Ok::<(), StreamError>(())

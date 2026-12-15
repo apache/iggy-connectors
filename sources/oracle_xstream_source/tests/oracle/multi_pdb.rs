@@ -82,9 +82,9 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
 }
 
 /// The known limit until the connector accepts a list of PDBs: the connector binds to the PDB of the first change, and
-/// the first change of the other PDB stops it with the names of both. The first change is the DDL that `add_pdb` ran in
-/// the second PDB, so the insert of the second PDB is the one that arrives, and the insert of the first PDB stops the
-/// connector.
+/// the first change of the other PDB stops it with the names of both. Which PDB comes first depends on the order of
+/// the changes, so the test accepts either one and checks that the one insert that arrives carries the database of its
+/// own PDB.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator and a second PDB, see the README"]

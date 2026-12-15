@@ -281,9 +281,11 @@ impl OracleFixture {
         )
     }
 
-    /// Creates the server. `CREATE_OUTBOUND` fails on a name that exists, so `Drop` never removes a server that this
-    /// fixture did not create.
+    /// Creates the server. The schema of the same name exists by now and `CREATE USER` fails on a name that exists, so
+    /// a server of this name is ours. The flag is set before the call because a call that times out can still have
+    /// created the server, and `Drop` checks that the server exists before it drops it.
     fn create_outbound_server(&mut self) {
+        self.server_created = true;
         let script = format!(
             "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
             name = self.name,
@@ -292,7 +294,6 @@ impl OracleFixture {
         if let Err(error) = self.env.sqlplus.run(&self.login(), &script) {
             panic!("cannot create the outbound server {}: {error}", self.name);
         }
-        self.server_created = true;
     }
 
     /// Removes the servers and schemas of a dead run, for example one whose process was killed. The name of an object
@@ -358,7 +359,7 @@ impl Drop for OracleFixture {
         let result = self.env.sqlplus.run(&self.env.admin_connect, &script);
         if let Err(error) = result {
             let message = format!(
-                "cleanup of {} failed, the next run retries it:\n{error}",
+                "cleanup of {} failed, a run that starts after {STALE_AFTER_SECONDS} seconds or the teardown script removes it:\n{error}",
                 self.name
             );
             if std::thread::panicking() {

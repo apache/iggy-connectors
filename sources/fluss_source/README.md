@@ -10,7 +10,7 @@ After five rejected batches in a row the source stops and needs a manual connect
 
 | Field | Required | Default | Description |
 | ----- | -------- | ------- | ----------- |
-| `bootstrap_servers` | yes | | Coordinator server address, for example `localhost:9123`, or several of them separated by commas. The connector resolves the names itself each time it connects, each within half of `request_timeout`, and hands the client the addresses. When the check that runs once per `request_timeout` gets only errors back, and a name now resolves to an address the client does not have, it connects again. |
+| `bootstrap_servers` | yes | | Coordinator server address, for example `localhost:9123`, or several of them separated by commas. The connector resolves the names itself each time it connects, each within half of `request_timeout`, and hands the client the addresses. When the check that runs once per `request_timeout` gets only errors back, and the address a name would get now (its first IPv4 address, or else its first IPv6 one) is not the one the client has, it connects again. |
 | `database` | yes | | Apache Fluss database name. |
 | `table` | yes | | Apache Fluss table name. |
 | `table_type` | no | `log` | Only `log` is accepted. See [Limitations](#limitations). |

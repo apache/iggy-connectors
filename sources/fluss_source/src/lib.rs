@@ -726,28 +726,13 @@ impl FlussSource {
 
     /// fluss-rs 1.0 keeps the bootstrap addresses it got and dials them again once every server
     /// it knew went away. A check that the cluster answered with errors alone looks every
-    /// configured name up again. It plans a reconnect when a name resolves without the address
-    /// the client has for it, or resolves now but did not when the client connected, as when
-    /// the coordinator came back elsewhere. A name without an address now changes nothing, and
-    /// a cluster that is down at the same addresses is left to the client, which finds it again
-    /// by itself.
+    /// configured name up again, and plans a reconnect when `bootstrap_moved` finds a name that
+    /// a new client would dial at another address, as when the coordinator came back elsewhere.
+    /// A name without an address now changes nothing, and a cluster that is down at the same
+    /// addresses is left to the client, which finds it again by itself.
     async fn reconnect_if_bootstrap_moved(&self, reader: &Reader) {
         let looked_up = self.look_up_bootstrap_servers().await;
-        let moved = looked_up.iter().find_map(|(name, addresses)| {
-            let addresses = addresses
-                .as_ref()
-                .ok()
-                .filter(|addresses| !addresses.is_empty())?;
-            match reader.bootstrap.iter().find(|server| server.name == *name) {
-                Some(server) if addresses.contains(&server.address) => None,
-                Some(server) => Some(format!(
-                    "bootstrap server {name} no longer resolves to {}",
-                    server.address
-                )),
-                None => Some(format!("bootstrap server {name} resolves now")),
-            }
-        });
-        if let Some(reason) = moved {
+        if let Some(reason) = bootstrap_moved(&looked_up, &reader.bootstrap) {
             let wait = self.plan_reconnect();
             warn!(
                 "{CONNECTOR_NAME} connector with ID: {} connects again in {wait:?}, since {reason}",
@@ -1852,6 +1837,27 @@ fn preferred_address(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<
     addresses.into_iter().min_by_key(SocketAddr::is_ipv6)
 }
 
+/// Why the client is to be replaced, if a name now resolves first to an address other than the
+/// one the client has for it, or resolves now but did not when the client connected. A new
+/// client takes the preferred address of each name, so an old address that is still listed
+/// behind a new one does not keep the client in place.
+fn bootstrap_moved(
+    looked_up: &[(String, Result<Vec<SocketAddr>, String>)],
+    in_use: &[BootstrapServer],
+) -> Option<String> {
+    looked_up.iter().find_map(|(name, addresses)| {
+        let preferred = preferred_address(addresses.as_ref().ok()?.iter().copied())?;
+        match in_use.iter().find(|server| server.name == *name) {
+            Some(server) if server.address == preferred => None,
+            Some(server) => Some(format!(
+                "bootstrap server {name} now resolves first to {preferred}, not {}",
+                server.address
+            )),
+            None => Some(format!("bootstrap server {name} resolves now")),
+        }
+    })
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Passed to map_err, which hands the error over by value"
@@ -2675,6 +2681,39 @@ mod tests {
             };
 
             assert_eq!(source.reconnect_planned(), moved, "{case}");
+        }
+    }
+
+    /// A new client takes the preferred address of each name, so a client is replaced once that
+    /// address is another one, even while its own address is still listed.
+    #[test]
+    fn given_name_that_now_resolves_first_elsewhere_should_count_as_moved() {
+        let old: SocketAddr = "127.0.0.1:9123".parse().expect("Failed to parse address");
+        let new: SocketAddr = "127.0.0.2:9123".parse().expect("Failed to parse address");
+        let ipv6: SocketAddr = "[::1]:9123".parse().expect("Failed to parse address");
+        let in_use = [BootstrapServer {
+            name: "fluss:9123".to_owned(),
+            address: old,
+        }];
+        for (case, now, moved) in [
+            ("same address", Ok(vec![old]), false),
+            (
+                "old address listed behind a new one",
+                Ok(vec![new, old]),
+                true,
+            ),
+            ("old address still first", Ok(vec![old, new]), false),
+            ("IPv6 address listed first", Ok(vec![ipv6, old]), false),
+            ("no address", Ok(Vec::new()), false),
+            ("lookup failed", Err("no answer".to_owned()), false),
+        ] {
+            let looked_up = [("fluss:9123".to_owned(), now)];
+
+            assert_eq!(
+                bootstrap_moved(&looked_up, &in_use).is_some(),
+                moved,
+                "{case}"
+            );
         }
     }
 

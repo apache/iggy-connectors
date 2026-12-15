@@ -157,7 +157,10 @@ These are planned for later PRs.
 
 This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch only between transactions, so a batch can hold several transactions and a large transaction is read to its commit.
+- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions and a large transaction is read to its commit.
+  One exception exists: a record that the table filter skips can end the batch inside a transaction when the budget is spent.
+  The limit `max_batch_events` can also end a batch inside a transaction.
+  In both cases the saved position stays at the last commit, and the rest of that transaction arrives again in the next batch.
 - A poll with no changes lasts as long as the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
 - Oracle's capture speed, not the connector, is the usual limit. A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
@@ -167,7 +170,7 @@ This project publishes no performance figures. The notes below describe how the 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
 The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. The name holds the start time of the run, so the first test of a later run also removes the objects of a run that died more than 6 hours ago.
-A test removes only what it created itself. A run also removes objects with a test name that are older than 6 hours, so it never drops a schema or a server that the tests did not make and never touches a run that is still active.
+A test removes only what it created itself. A run also removes objects with a test name whose schema was created more than 6 hours ago, so it never drops an object with another name and never touches a run that is still active. The age comes from the creation time of the schema in the database, not from the name.
 Objects left by an earlier version of the tests have another name form, so drop them by hand.
 
 ```bash

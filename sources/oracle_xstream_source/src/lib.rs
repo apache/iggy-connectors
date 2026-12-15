@@ -360,7 +360,7 @@ impl OracleSource {
     async fn try_open(&mut self) -> Result<(), Error> {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
-        self.closed.store(false, Ordering::SeqCst);
+        self.reset_closed();
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -375,6 +375,12 @@ impl OracleSource {
             self.id, self.config.outbound_server, self.config.tables
         );
         Ok(())
+    }
+
+    /// A worker that outlived a `close` keeps the flag of its own open, so it still detaches its session after the
+    /// source is opened again.
+    fn reset_closed(&mut self) {
+        self.closed = Arc::new(AtomicBool::new(false));
     }
 
     async fn set_low_position(&self, position: Vec<u8>) {
@@ -1213,6 +1219,33 @@ mod tests {
         assert!(
             source.session.lock().await.is_none(),
             "a session that ended after close must not stay in the slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_reopen_after_close_gave_up_should_still_detach_the_late_session() {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.close_wait = Duration::from_millis(50);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(600));
+        let detached = stream.detached();
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        source.close().await.expect("close");
+        source.reset_closed();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !detached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker of the closed open must detach its session"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            source.session.lock().await.is_none(),
+            "the late session must not take the slot of the new open"
         );
     }
 

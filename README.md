@@ -21,6 +21,10 @@ The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker
 
 ## Quick start
 
+For Kubernetes, use the [iggy-connectors chart](https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors).
+
+The [Helm guide](https://iggy.apache.org/docs/connectors/helm) shows how to run the Random source and Stdout sink.
+
 To try the **fat image** with Docker and curl, follow [Run the fat image](https://iggy.apache.org/docs/connectors/introduction#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
 
 ### Build from source
@@ -110,6 +114,7 @@ The Quickwit sink writes the records to the `events` index. The Quickwit UI at <
 | `sinks/<name>/`   | `iggy_connector_<name>`  | One sink plugin with its integration tests            |
 | `sources/<name>/` | `iggy_connector_<name>`  | One source plugin with its integration tests          |
 | `testing/`        | `iggy_connector_testing` | Test fixtures that several test targets share         |
+| `helm/`           | `iggy-connectors`        | Helm chart for Kubernetes and example values          |
 | `scripts/`        |                          | CI checks, test server build and the core pin bump    |
 | `.claude/skills/` |                          | Skills for AI agents, linked from `.agents/skills/`   |
 

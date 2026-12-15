@@ -541,3 +541,17 @@ jobs:
             Tag: ${{ steps.ver.outputs.tag }}
             Commit: ${{ needs.validate.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
+
+  helm-charts:
+    name: Helm charts
+    needs: [validate, docker-manifests]
+    if: >-
+      !cancelled() && needs.docker-manifests.result == 'success' &&
+      !inputs.dry_run && !inputs.skip_tag_creation && !inputs.create_edge_docker_tag &&
+      contains(inputs.publish_dockerhub, 'rust-connectors')
+    uses: ./.github/workflows/helm.yml
+    permissions:
+      contents: read
+    with:
+      commit: ${{ needs.validate.outputs.commit }}
+      components: ${{ inputs.publish_dockerhub }}

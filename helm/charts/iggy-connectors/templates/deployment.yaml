@@ -1,0 +1,169 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+{{- include "iggy-connectors.validate" . }}
+{{- $name := include "iggy-connectors.fullname" . }}
+{{- $serviceAccountName := include "iggy-connectors.serviceAccountName" . }}
+{{- $auth := .Values.iggy.existingSecret }}
+{{- $annotations := deepCopy .Values.podAnnotations }}
+{{- if .Values.connectors.files }}
+  {{- $_ := set $annotations "checksum/connectors" (toJson .Values.connectors.files | sha256sum) }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name | quote }}
+  labels:
+    {{- include "iggy-connectors.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "iggy-connectors.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "iggy-connectors.labels" . | nindent 8 }}
+{{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+{{- with $annotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+    spec:
+{{- if $serviceAccountName }}
+      serviceAccountName: {{ $serviceAccountName | quote }}
+{{- end }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+{{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+      containers:
+        - name: iggy-connectors
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: IGGY_CONNECTORS_IGGY_ADDRESS
+              value: {{ .Values.iggy.address | quote }}
+{{- if $auth.tokenKey }}
+            - name: IGGY_CONNECTORS_IGGY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $auth.name | quote }}
+                  key: {{ $auth.tokenKey | quote }}
+{{- else }}
+            - name: IGGY_CONNECTORS_IGGY_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $auth.name | quote }}
+                  key: {{ $auth.usernameKey | quote }}
+            - name: IGGY_CONNECTORS_IGGY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $auth.name | quote }}
+                  key: {{ $auth.passwordKey | quote }}
+{{- end }}
+            - name: IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR
+              value: /connectors
+            - name: IGGY_CONNECTORS_STATE_PATH
+              value: /app/local_state
+{{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+{{- end }}
+          startupProbe:
+            exec:
+              command:
+                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
+            periodSeconds: 10
+            failureThreshold: 6
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command:
+                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: connectors
+              mountPath: /connectors
+              readOnly: true
+            - name: state
+              mountPath: /app/local_state
+            - name: tmp
+              mountPath: /tmp
+{{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+{{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: connectors
+{{- if .Values.connectors.existingSecret }}
+          secret:
+            secretName: {{ .Values.connectors.existingSecret | quote }}
+{{- else }}
+          configMap:
+            name: {{ $name | quote }}
+{{- end }}
+        - name: state
+{{- with .Values.state.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ . | quote }}
+{{- else }}
+          emptyDir: {}
+{{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+{{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+{{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
+{{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+{{- end }}

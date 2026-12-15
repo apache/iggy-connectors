@@ -80,10 +80,12 @@ BEGIN
       EXECUTE IMMEDIATE 'DROP USER ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name'));
     EXCEPTION
       WHEN OTHERS THEN
+        -- The marker comes back so that a second run still knows that the setup created the account.
+        EXECUTE IMMEDIATE 'CREATE TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.IGGYT_ADMIN_CREATED (created_by_setup NUMBER)';
         IF SQLCODE != -1922 THEN
           RAISE;
         END IF;
-        DBMS_OUTPUT.PUT_LINE('The account &admin_name got another object during the run, so it stays. The marker table is gone.');
+        DBMS_OUTPUT.PUT_LINE('The account &admin_name got another object during the run, so it stays with its marker table.');
     END;
   END IF;
 END;

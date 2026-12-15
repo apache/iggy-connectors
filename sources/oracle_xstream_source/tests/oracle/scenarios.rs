@@ -476,14 +476,27 @@ fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
 }
 
 /// Drops the users that a test planted when the test ends, also when an assertion fails, because no sweep removes a name
-/// of another form or a name of the active run.
+/// of another form or a young schema. A user is registered only after its `CREATE USER` succeeded, so the guard never
+/// drops an account that the test did not create.
 struct PlantedUsers<'a> {
     fixture: &'a OracleFixture,
-    names: [String; 2],
+    names: Vec<String>,
+}
+
+impl PlantedUsers<'_> {
+    fn create(&mut self, name: &str) {
+        self.fixture.sql(&format!(
+            "CREATE USER {name} IDENTIFIED BY \"Iggy_test_1\";\n"
+        ));
+        self.names.push(name.to_owned());
+    }
 }
 
 impl Drop for PlantedUsers<'_> {
     fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
         let drops: Vec<String> = self
             .names
             .iter()
@@ -496,34 +509,40 @@ impl Drop for PlantedUsers<'_> {
     }
 }
 
-/// The sweep at the start of a suite drops the schemas and the servers of a dead run, which it finds by the start time
-/// in their names, and nothing else: not a name of another form, and not an object of a run that is still active.
+/// The sweep drops the schema and the server of a dead run, which it finds by the age of the schema, and nothing else:
+/// not a name of another form, not a young schema with a made-up old start time in its name, and not an object of this
+/// fixture.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_test_objects() {
     const DEAD: &str = "IGGYT_00000001_0001_0";
+    const YOUNG_WITH_OLD_NAME: &str = "IGGYT_00000001_0001_1";
+    const AGE_OF_DEAD_RUN: Duration = Duration::from_secs(20);
+    const STALE_AFTER: Duration = Duration::from_secs(12);
     let Some(env) = OracleEnv::require() else {
         return;
     };
     let pdb = env.pdb.clone();
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
-    let active = format!("{}9", fixture.server());
     let other_form = format!("{}_DECOY", fixture.server());
-    let planted = PlantedUsers {
+    let mut planted = PlantedUsers {
         fixture: &fixture,
-        names: [active.clone(), other_form.clone()],
+        names: Vec::new(),
     };
-    for name in [DEAD, active.as_str(), other_form.as_str()] {
-        fixture.sql(&format!(
-            "CREATE USER {name} IDENTIFIED BY \"Iggy_test_1\";\n"
-        ));
-    }
+    fixture.sql(&format!(
+        "CREATE USER {DEAD} IDENTIFIED BY \"Iggy_test_1\";\n"
+    ));
     fixture.sql_admin(&format!(
         "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{DEAD}', source_database => '{pdb}', schema_names => '{DEAD}');\nEND;\n/\n"
     ));
+    tokio::time::sleep(AGE_OF_DEAD_RUN).await;
+    planted.create(YOUNG_WITH_OLD_NAME);
+    planted.create(&other_form);
 
-    fixture.drop_leftovers().expect("the sweep");
+    fixture
+        .drop_leftovers(STALE_AFTER.as_secs())
+        .expect("the sweep");
 
     let users =
         fixture.query_root("SELECT username FROM cdb_users WHERE username LIKE 'IGGYT%';\n");
@@ -543,8 +562,8 @@ async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_te
         "a name of another form was dropped: {users}"
     );
     assert!(
-        listed(&users, &active),
-        "a schema of an active run was dropped: {users}"
+        listed(&users, YOUNG_WITH_OLD_NAME),
+        "a young schema with an old start time in its name was dropped: {users}"
     );
     assert!(
         listed(&users, fixture.server()) && listed(&servers, fixture.server()),

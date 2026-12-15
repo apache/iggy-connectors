@@ -73,9 +73,14 @@ pub async fn poll_before(
 
 /// Awaits `call` for at most the time that is left until `deadline`, and panics when it is not done by then.
 async fn before<T>(deadline: Instant, call: impl Future<Output = T>) -> T {
-    tokio::time::timeout_at(deadline.into(), call)
+    let result = tokio::time::timeout_at(deadline.into(), call)
         .await
-        .unwrap_or_else(|_| panic!("a call did not return before its deadline"))
+        .unwrap_or_else(|_| panic!("a call did not return before its deadline"));
+    assert!(
+        Instant::now() <= deadline,
+        "a call returned after its deadline"
+    );
+    result
 }
 
 /// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
@@ -154,6 +159,14 @@ mod tests {
     async fn given_call_done_in_time_when_awaiting_should_return_its_value() {
         let value = before(Instant::now() + Duration::from_secs(5), async { 7 }).await;
         assert_eq!(value, 7);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "returned after its deadline")]
+    async fn given_ready_call_when_the_deadline_has_passed_should_fail() {
+        let deadline = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        before(deadline, std::future::ready(())).await;
     }
 
     #[tokio::test]

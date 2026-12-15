@@ -33,18 +33,18 @@ use serde_json::{Value, json};
 use crate::env::OracleEnv;
 
 /// Every schema and outbound server of the tests is named `IGGYT_<start of the run>_<process>_<number>`. The start of
-/// the run is the time of the database in seconds since the epoch, in 8 hex digits. The name is the only record of who
-/// owns an object. `xstream_teardown.sql` and `xstream_teardown_pdb.sql` repeat `NAME_PATTERN`, so change them together.
+/// the run is the time of the database in seconds since the epoch, in 8 hex digits, and only makes the name unique. The
+/// name marks an object as a test object, and the creation time of its schema (`CREATED` in `cdb_users`) tells its age,
+/// so a name with a made-up start time does not make a fresh schema stale. `xstream_teardown.sql` and
+/// `xstream_teardown_pdb.sql` repeat `NAME_PATTERN`, so change them together.
 const NAME_PREFIX: &str = "IGGYT";
 const NAME_PATTERN: &str = "^IGGYT_[0-9A-F]{8}_[0-9A-F]{4}_[0-9]+$";
-/// Position, length and number format of the start time inside a name that matches `NAME_PATTERN`.
-const START_OFFSET: usize = 7;
-const START_DIGITS: usize = 8;
-const START_FORMAT: &str = "XXXXXXXX";
-/// An object whose run started longer ago than this belongs to a dead run. The workflow limits the suite to 150
-/// minutes, so a run that is still active is younger. Both times come from the clock of the database, so the clocks
-/// of the machines that run the tests do not matter.
-const STALE_AFTER_SECONDS: u64 = 6 * 60 * 60;
+/// An object created longer ago than this belongs to a dead run. The workflow limits the suite to 150 minutes, so a run
+/// that is still active is younger. Both times come from the clock of the database, so the clocks of the machines that
+/// run the tests do not matter.
+pub const STALE_AFTER_SECONDS: u64 = 6 * 60 * 60;
+const DATABASE_NOW_SECONDS: &str = "(SYSDATE - DATE '1970-01-01') * 86400";
+const CREATED_SECONDS: &str = "(u.created - DATE '1970-01-01') * 86400";
 const DATABASE_EPOCH_SECONDS: &str =
     "ROUND((CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) - DATE '1970-01-01') * 86400)";
 const PROCESS_ID_MASK: u32 = 0xFFFF;
@@ -84,7 +84,7 @@ impl OracleFixture {
             schema_pdbs: Vec::new(),
             server_created: false,
         };
-        if let Err(error) = LEFTOVERS.get_or_init(|| fixture.drop_leftovers()) {
+        if let Err(error) = LEFTOVERS.get_or_init(|| fixture.drop_leftovers(STALE_AFTER_SECONDS)) {
             panic!("{error}");
         }
         let pdb = fixture.env.pdb.clone();
@@ -296,22 +296,22 @@ impl OracleFixture {
         }
     }
 
-    /// Removes the servers and schemas of a dead run, for example one whose process was killed. The name of an object
-    /// holds the start time of its run, so only names of the exact test pattern that are older than
-    /// `STALE_AFTER_SECONDS` are touched, and another run that is active stays. It stops at the first error, so a server
-    /// that cannot be dropped keeps its schema, and the next run tries again. A PL/SQL block can switch the session into
-    /// one PDB, and a second switch fails with ORA-01031. So each PDB gets a block, and a plain statement returns to the
-    /// root before the next block.
-    pub fn drop_leftovers(&self) -> Result<(), String> {
+    /// Removes the servers and schemas of a dead run, for example one whose process was killed. Only objects with a
+    /// name of the exact test pattern whose schema was created more than `stale_after` seconds ago are touched, so
+    /// another run that is active stays, and the objects of this fixture stay. A server counts as stale when no schema
+    /// of its name is younger than that, which also removes a server whose schema is gone. It stops at the first
+    /// error, so a server that cannot be dropped keeps its schema, and the next run tries again. A PL/SQL block can
+    /// switch the session into one PDB, and a second switch fails with ORA-01031. So each PDB gets a block, and a plain
+    /// statement returns to the root before the next block.
+    pub fn drop_leftovers(&self, stale_after: u64) -> Result<(), String> {
+        let own = &self.name;
         let mut script = format!(
-            "VARIABLE cutoff NUMBER\nBEGIN\n  SELECT {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS} INTO :cutoff FROM dual;\nEND;\n/\nDECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE {};\n  FOR i IN 1 .. names.COUNT LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n  END LOOP;\nEND;\n/\n",
-            stale("server_name")
+            "VARIABLE cutoff NUMBER\nBEGIN\n  SELECT {DATABASE_NOW_SECONDS} - {stale_after} INTO :cutoff FROM dual;\nEND;\n/\nDECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT o.server_name BULK COLLECT INTO names FROM dba_xstream_outbound o WHERE REGEXP_LIKE(o.server_name, '{NAME_PATTERN}') AND o.server_name <> '{own}' AND NOT EXISTS (SELECT 1 FROM cdb_users u WHERE u.username = o.server_name AND {CREATED_SECONDS} >= :cutoff);\n  FOR i IN 1 .. names.COUNT LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n  END LOOP;\nEND;\n/\n"
         );
         for pdb in std::iter::once(&self.env.pdb).chain(&self.env.second_pdb) {
             write!(
                 script,
-                "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT u.username BULK COLLECT INTO names FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE p.pdb_name = '{pdb}' AND {};\n  IF names.COUNT > 0 THEN\n    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n    FOR i IN 1 .. names.COUNT LOOP\n      EXECUTE IMMEDIATE 'DROP USER ' || names(i) || ' CASCADE';\n    END LOOP;\n  END IF;\nEND;\n/\nALTER SESSION SET CONTAINER = CDB$ROOT;\n",
-                stale("u.username")
+                "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT u.username BULK COLLECT INTO names FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE p.pdb_name = '{pdb}' AND REGEXP_LIKE(u.username, '{NAME_PATTERN}') AND u.username <> '{own}' AND {CREATED_SECONDS} < :cutoff;\n  IF names.COUNT > 0 THEN\n    EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = {pdb}';\n    FOR i IN 1 .. names.COUNT LOOP\n      EXECUTE IMMEDIATE 'DROP USER ' || names(i) || ' CASCADE';\n    END LOOP;\n  END IF;\nEND;\n/\nALTER SESSION SET CONTAINER = CDB$ROOT;\n",
             )
             .expect("writing to a String cannot fail");
         }
@@ -323,15 +323,6 @@ impl OracleFixture {
                 format!("cannot remove what an earlier run left, the next run retries it:\n{error}")
             })
     }
-}
-
-/// An SQL condition that holds when `column` is a test name whose run started before the bind variable `:cutoff`. The
-/// sweep sets it once from the clock of the database, so every statement of the sweep judges by the same age. The `CASE`
-/// keeps the number conversion away from names of other objects.
-fn stale(column: &str) -> String {
-    format!(
-        "CASE WHEN REGEXP_LIKE({column}, '{NAME_PATTERN}') THEN TO_NUMBER(SUBSTR({column}, {START_OFFSET}, {START_DIGITS}), '{START_FORMAT}') END < :cutoff"
-    )
 }
 
 impl Drop for OracleFixture {

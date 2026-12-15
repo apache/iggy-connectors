@@ -24,6 +24,8 @@ use super::container::{
     ENV_SOURCE_TABLES, ENV_SOURCE_TRACKING_COLUMN, MySqlContainer, MySqlOps, MySqlSourceOps,
 };
 use async_trait::async_trait;
+use iggy_connector_mysql_source::MySqlSource;
+use iggy_connector_sdk::ConnectorState;
 use iggy_connector_testing::TestMessage;
 use integration::harness::{TestBinaryError, TestFixture};
 use sqlx::{MySql, Pool};
@@ -985,6 +987,95 @@ impl<const TABLE_AT_STARTUP: bool> TestFixture
     }
 }
 
+/// MySQL source fixture with `delete_after_read` on a parent and its child table.
+///
+/// `TABLES_AT_STARTUP` decides which check sees the foreign key: `open()`, or the first
+/// poll after the child is created.
+pub struct MySqlSourceCascadeFixture<const TABLES_AT_STARTUP: bool> {
+    container: MySqlContainer,
+}
+
+pub type MySqlSourceCascadeAtStartupFixture = MySqlSourceCascadeFixture<true>;
+pub type MySqlSourceCascadeAtPollFixture = MySqlSourceCascadeFixture<false>;
+
+impl<const TABLES_AT_STARTUP: bool> MySqlOps for MySqlSourceCascadeFixture<TABLES_AT_STARTUP> {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl<const TABLES_AT_STARTUP: bool> MySqlSourceOps
+    for MySqlSourceCascadeFixture<TABLES_AT_STARTUP>
+{
+    fn table_name(&self) -> &str {
+        Self::PARENT
+    }
+}
+
+impl<const TABLES_AT_STARTUP: bool> MySqlSourceCascadeFixture<TABLES_AT_STARTUP> {
+    const PARENT: &'static str = "test_customers";
+    const CHILD: &'static str = "test_orders";
+
+    pub async fn create_parent(pool: &Pool<MySql>) -> Result<(), sqlx::Error> {
+        let query = format!("CREATE TABLE `{}` (id INT PRIMARY KEY)", Self::PARENT);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn create_child(pool: &Pool<MySql>, delete_rule: &str) -> Result<(), sqlx::Error> {
+        let query = format!(
+            "CREATE TABLE `{}` (
+                id INT PRIMARY KEY,
+                customer_id INT,
+                FOREIGN KEY (customer_id) REFERENCES `{}` (id) ON DELETE {delete_rule}
+            )",
+            Self::CHILD,
+            Self::PARENT
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn insert_parent(&self, pool: &Pool<MySql>, id: i32) {
+        let query = format!("INSERT INTO `{}` (id) VALUES (?)", Self::PARENT);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert parent: {e}"));
+    }
+}
+
+#[async_trait]
+impl<const TABLES_AT_STARTUP: bool> TestFixture for MySqlSourceCascadeFixture<TABLES_AT_STARTUP> {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        if TABLES_AT_STARTUP {
+            let pool = container.create_pool().await?;
+            let failed = |e: sqlx::Error| TestBinaryError::FixtureSetup {
+                fixture_type: "MySqlSourceCascadeFixture".to_string(),
+                message: format!("Failed to create tables: {e}"),
+            };
+            Self::create_parent(&pool).await.map_err(failed)?;
+            Self::create_child(&pool, "CASCADE").await.map_err(failed)?;
+            pool.close().await;
+        }
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let tables = format!("{},{}", Self::PARENT, Self::CHILD);
+        let mut envs = base_envs(&self.container, &tables, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_DELETE_AFTER_READ.to_string(), "true".to_string());
+        envs
+    }
+}
+
 /// MySQL source fixture that marks by a natural key whose unique index can be dropped.
 ///
 /// `sku` is the `primary_key_column` and `seq` the tracking column. The table is
@@ -1787,6 +1878,24 @@ impl MySqlSourceTimestampTrackingFixture {
     /// Below every row and non-numeric, which the config env provider requires: it
     /// types a bare number and then fails to deserialize it into the string field.
     const INITIAL_OFFSET: &'static str = "2000-01-01 00:00:00";
+
+    /// A source outside the runtime, whose config the harness cannot change on a restart.
+    pub fn source(
+        &self,
+        url_query: &str,
+        table: &str,
+        state: Option<ConnectorState>,
+    ) -> MySqlSource {
+        let config = serde_json::json!({
+            "connection_string": format!("{}{url_query}", self.container.connection_string),
+            "tables": [table],
+            "poll_interval": "10ms",
+            "tracking_column": "updated_at",
+            "primary_key_column": "id",
+        });
+        let config = serde_json::from_value(config).expect("Failed to build source config");
+        MySqlSource::new(1, config, state)
+    }
 
     pub async fn create_table(&self, pool: &Pool<MySql>) {
         // NOT NULL is explicit because `explicit_defaults_for_timestamp` (ON since

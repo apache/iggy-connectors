@@ -19,7 +19,8 @@ use super::{DatabaseRecord, POLL_ATTEMPTS, POLL_INTERVAL_MS, TEST_MESSAGE_COUNT}
 use crate::fixtures::{
     MySqlOps, MySqlSourceAliasedTextTrackingFixture, MySqlSourceAliasedTrackingFixture,
     MySqlSourceBinCollationTrackingAtPollFixture, MySqlSourceBinCollationTrackingAtStartupFixture,
-    MySqlSourceBinCollationTrackingFixture, MySqlSourceCaseMismatchedTrackingFixture,
+    MySqlSourceBinCollationTrackingFixture, MySqlSourceCascadeAtPollFixture,
+    MySqlSourceCascadeAtStartupFixture, MySqlSourceCaseMismatchedTrackingFixture,
     MySqlSourceComputedBinaryTrackingFixture, MySqlSourceComputedTrackingDeleteAtPollFixture,
     MySqlSourceComputedTrackingDeleteAtStartupFixture, MySqlSourceComputedTrackingFixture,
     MySqlSourceDecimalTrackingFixture, MySqlSourceDeleteFixture, MySqlSourceDescendingQueryFixture,
@@ -41,8 +42,10 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     CommitPolicy, Consumer, Identifier, IggyTimestamp, PollOptions, PollingStrategy,
 };
+use iggy_connector_sdk::Source;
+use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_testing::create_test_messages;
-use integration::harness::{TestHarness, seeds};
+use integration::harness::{TestFixture, TestHarness, seeds};
 use integration::iggy_harness;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -303,7 +306,6 @@ async fn missing_payload_column_source_produces_no_messages(
     harness: &TestHarness,
     fixture: MySqlSourceMissingPayloadColumnFixture,
 ) {
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -312,42 +314,10 @@ async fn missing_payload_column_source_produces_no_messages(
     }
     pool.close().await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "test_consumer".try_into().unwrap();
-
-    let mut received: Vec<Vec<u8>> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                received.push(msg.payload.to_vec());
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
-
-    assert!(
-        received.is_empty(),
-        "Expected no messages when payload_column is absent from the table, got {}: {:?}",
-        received.len(),
-        received
-            .iter()
-            .map(|payload| String::from_utf8_lossy(payload).into_owned())
-            .collect::<Vec<_>>()
+    let received = count_published_messages(harness, "missing_payload_consumer").await;
+    assert_eq!(
+        received, 0,
+        "Expected no messages when payload_column is absent from the table, got {received}"
     );
 
     // The rows stay in MySQL so the operator can fix the config and replay them.
@@ -668,6 +638,74 @@ async fn wrong_processed_column_with_custom_query_disables_a_late_table(
     assert!(
         logs.contains("Table disabled until restart"),
         "Expected the table to be disabled before anything was published"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn delete_after_read_on_a_table_that_cascades_fails_startup(
+    harness: &TestHarness,
+    _fixture: MySqlSourceCascadeAtStartupFixture,
+) {
+    assert!(
+        wait_for_log(
+            harness,
+            "delete_after_read on table 'test_customers' also deletes or changes unread rows of \
+             table 'test_orders'"
+        )
+        .await,
+        "Expected open() to refuse the cascade and name both tables"
+    );
+    assert!(
+        wait_for_log(harness, "Plugin initialization failed").await,
+        "Expected the connector to refuse to start"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn delete_after_read_stops_the_parent_once_a_late_table_references_it(
+    harness: &TestHarness,
+    fixture: MySqlSourceCascadeAtPollFixture,
+) {
+    // The first delete verifies the parent and caches that, so only a late table that
+    // resets the cache gets the second parent row checked again.
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    MySqlSourceCascadeAtPollFixture::create_parent(&pool)
+        .await
+        .expect("Failed to create parent table");
+    fixture.insert_parent(&pool, 1).await;
+    let mut first_deleted = false;
+    for _ in 0..POLL_ATTEMPTS {
+        if fixture.count_rows(&pool).await == 0 {
+            first_deleted = true;
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    assert!(first_deleted, "Expected the first parent row to be deleted");
+
+    MySqlSourceCascadeAtPollFixture::create_child(&pool, "SET NULL")
+        .await
+        .expect("Failed to create child table");
+    fixture.insert_parent(&pool, 2).await;
+
+    let received = count_published_messages(harness, "cascade_poll_consumer").await;
+    let remaining = fixture.count_rows(&pool).await;
+    pool.close().await;
+
+    assert_eq!(
+        received, 1,
+        "Expected only the parent row read before the child existed, got {received}"
+    );
+    assert_eq!(remaining, 1, "Expected the second parent row to stay");
+    assert!(
+        wait_for_log(harness, "Table disabled until restart").await,
+        "Expected the parent table to be disabled"
     );
 }
 
@@ -1394,7 +1432,6 @@ async fn custom_query_aliasing_the_tracking_column_publishes_nothing_and_stays_d
     // the batch anyway would emit every row and leave the offset unset, replaying the
     // same result set on every poll. The query cannot correct itself, so the table is
     // disabled: rows inserted later must not be published either.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -1402,41 +1439,12 @@ async fn custom_query_aliasing_the_tracking_column_publishes_nothing_and_stays_d
         fixture.insert_row(&pool, &format!("row_{i}")).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "aliased_tracking_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    let mut inserted_more = false;
-    for attempt in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-
-        // New rows partway through: a table that merely skipped a cycle would pick
-        // these up, a disabled one stays silent.
-        if !inserted_more && attempt == POLL_ATTEMPTS / 2 {
-            for i in 0..TEST_MESSAGE_COUNT {
-                fixture.insert_row(&pool, &format!("late_{i}")).await;
-            }
-            inserted_more = true;
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    let mut received = count_published_messages(harness, "aliased_tracking_consumer").await;
+    // A table that merely skipped a cycle would pick these up, a disabled one stays silent.
+    for i in 0..TEST_MESSAGE_COUNT {
+        fixture.insert_row(&pool, &format!("late_{i}")).await;
     }
+    received += count_published_messages(harness, "aliased_tracking_consumer").await;
 
     let expected_rows = i64::try_from(TEST_MESSAGE_COUNT * 2).unwrap();
     let remaining = fixture.count_rows(&pool).await;
@@ -1487,7 +1495,6 @@ async fn null_tracking_value_publishes_nothing_until_the_row_is_repaired(
     // is published. Unlike a query that cannot project the column, the row itself can
     // be fixed, so the table stays enabled: once the values are backfilled every row
     // must arrive, which is also what proves the offset never moved while it stalled.
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -1495,31 +1502,7 @@ async fn null_tracking_value_publishes_nothing_until_the_row_is_repaired(
         fixture.insert_row(&pool, &format!("row_{i}")).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "null_tracking_consumer".try_into().unwrap();
-
-    let mut received = 0usize;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received = count_published_messages(harness, "null_tracking_consumer").await;
     assert_eq!(
         received, 0,
         "Expected no messages while every tracking value is NULL, got {received}"
@@ -1527,30 +1510,7 @@ async fn null_tracking_value_publishes_nothing_until_the_row_is_repaired(
 
     fixture.backfill_tracking_values(&pool).await;
 
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            received += polled.messages.len();
-        }
-        if received >= TEST_MESSAGE_COUNT {
-            break;
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
-
+    let repaired = count_published_messages(harness, "null_tracking_consumer").await;
     let remaining = fixture.count_rows(&pool).await;
     pool.close().await;
 
@@ -1559,9 +1519,9 @@ async fn null_tracking_value_publishes_nothing_until_the_row_is_repaired(
     // table was never disabled, and the offset never moved past rows it had not
     // published. The zero above is what makes the pair discriminating.
     assert!(
-        received >= TEST_MESSAGE_COUNT,
+        repaired >= TEST_MESSAGE_COUNT,
         "Expected all {TEST_MESSAGE_COUNT} rows once the tracking values were repaired, \
-         got {received}: the table was disabled, or the offset advanced past rows that \
+         got {repaired}: the table was disabled, or the offset advanced past rows that \
          were never published"
     );
     assert_eq!(
@@ -1704,6 +1664,151 @@ async fn timestamp_tracking_column_resumes_from_the_cursor_it_published(
              every existing deployment already parses, and only the cursor changes"
         );
     }
+}
+
+#[tokio::test]
+async fn timestamp_cursor_survives_a_restart_with_another_url_time_zone() {
+    let fixture = MySqlSourceTimestampTrackingFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_row(&pool, 0, "first").await;
+
+    let mut source = fixture.source("?timezone=%2B08:00", fixture.table_name(), None);
+    source.open().await.expect("Failed to open source");
+    let first = source.poll().await.expect("Failed to poll");
+    assert_eq!(first.messages.len(), 1);
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("Failed to acknowledge the batch");
+    source.close().await.expect("Failed to close source");
+
+    // One hour later, so a cursor shifted by the eight hours of the first URL skips it.
+    fixture.insert_row(&pool, 3600, "second").await;
+    pool.close().await;
+
+    let mut restarted = fixture.source("", fixture.table_name(), first.state);
+    restarted.open().await.expect("Failed to reopen source");
+    let second = restarted.poll().await.expect("Failed to poll");
+    restarted.close().await.expect("Failed to close source");
+
+    assert_eq!(
+        second.messages.len(),
+        1,
+        "Expected only the row inserted after the restart"
+    );
+    let second: serde_json::Value = serde_json::from_slice(&second.messages[0].payload).unwrap();
+    assert_eq!(second["data"]["name"], "second");
+    let first: serde_json::Value = serde_json::from_slice(&first.messages[0].payload).unwrap();
+    assert_eq!(first["data"]["updated_at"], "2023-11-14 22:13:20 UTC");
+}
+
+#[tokio::test]
+async fn table_respelled_with_its_database_keeps_its_offset_and_message_ids() {
+    let fixture = MySqlSourceTimestampTrackingFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_row(&pool, 0, "first").await;
+    let qualified = format!("test.{}", fixture.table_name());
+
+    let mut source = fixture.source("", fixture.table_name(), None);
+    source.open().await.expect("Failed to open source");
+    let first = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+    assert_eq!(first.messages.len(), 1);
+
+    let mut replayed = fixture.source("", &qualified, None);
+    replayed.open().await.expect("Failed to open source");
+    let replay = replayed.poll().await.expect("Failed to poll");
+    replayed.close().await.expect("Failed to close source");
+    assert_eq!(replay.messages.len(), 1);
+    assert_eq!(replay.messages[0].id, first.messages[0].id);
+
+    fixture.insert_row(&pool, 1, "second").await;
+    pool.close().await;
+
+    let mut restarted = fixture.source("", &qualified, first.state);
+    restarted.open().await.expect("Failed to reopen source");
+    let second = restarted.poll().await.expect("Failed to poll");
+    restarted.close().await.expect("Failed to close source");
+    assert_eq!(
+        second.messages.len(),
+        1,
+        "Expected only the row after the saved offset"
+    );
+    assert_ne!(second.messages[0].id, first.messages[0].id);
+}
+
+#[tokio::test]
+async fn zero_dates_are_published_apart_from_null_but_never_track() {
+    let fixture = MySqlSourceTimestampTrackingFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    for query in [
+        // The default sql_mode refuses zero dates.
+        "SET SESSION sql_mode = ''",
+        "CREATE TABLE test_zero_dates (
+            id INT PRIMARY KEY,
+            updated_at TIMESTAMP NOT NULL,
+            day DATE,
+            local_time DATETIME,
+            instant TIMESTAMP NULL
+        )",
+        "INSERT INTO test_zero_dates VALUES
+            (1, '2026-01-01', '0000-00-00', '0000-00-00', '0000-00-00'),
+            (2, '2026-01-02', NULL, NULL, NULL)",
+    ] {
+        sqlx::query(query)
+            .execute(&pool)
+            .await
+            .expect("Failed to prepare zero dates");
+    }
+
+    let mut source = fixture.source("", "test_zero_dates", None);
+    source.open().await.expect("Failed to open source");
+    let polled = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+
+    let published: Vec<serde_json::Value> = polled
+        .messages
+        .iter()
+        .map(|message| serde_json::from_slice(&message.payload).unwrap())
+        .map(|record: serde_json::Value| {
+            serde_json::json!([
+                record["data"]["day"],
+                record["data"]["local_time"],
+                record["data"]["instant"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        published,
+        [
+            serde_json::json!([
+                "0000-00-00",
+                "0000-00-00 00:00:00",
+                "0000-00-00 00:00:00 UTC"
+            ]),
+            serde_json::json!([null, null, null]),
+        ]
+    );
+
+    sqlx::query("UPDATE test_zero_dates SET updated_at = '0000-00-00' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .expect("Failed to zero the tracking value");
+    pool.close().await;
+
+    let mut stalled = fixture.source("", "test_zero_dates", None);
+    stalled.open().await.expect("Failed to open source");
+    let unusable = stalled.poll().await.expect("Failed to poll");
+    stalled.close().await.expect("Failed to close source");
+    assert_eq!(unusable.messages.len(), 0, "A zero date cannot be a cursor");
 }
 
 #[iggy_harness(
@@ -2107,40 +2212,12 @@ async fn dropped_unique_index_on_primary_key_column_rolls_back_the_mark(
 
     fixture.insert_row(&pool, "sku-c").await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer = Consumer::new("dropped_unique_key_consumer".try_into().unwrap());
-    let client = harness.root_client().await.unwrap();
-    let mut published_after_drop = false;
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &consumer,
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            published_after_drop |= polled
-                .messages
-                .iter()
-                .any(|message| String::from_utf8_lossy(&message.payload).contains("sku-c"));
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
-
+    let received = count_published_messages(harness, "dropped_unique_key_consumer").await;
     let processed = fixture.count_processed(&pool).await;
     pool.close().await;
 
-    assert!(
-        !published_after_drop,
+    assert_eq!(
+        received, 2,
         "Expected the pending cleanup to block the row inserted after the drop"
     );
     assert_eq!(

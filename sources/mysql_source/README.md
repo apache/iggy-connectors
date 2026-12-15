@@ -46,7 +46,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`) |
+| `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`). A `timezone` parameter is ignored: sessions always use UTC, also for `NOW()` in a `custom_query` |
 | `tables` | array | required | List of tables to monitor. Listing a table twice fails startup, also as `users` and `shop.users` when `shop` is the default database |
 | `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`) |
 | `batch_size` | u32 | `1000` | Max rows per poll; must be greater than 0, greater than 1 when `custom_query` filters on `$offset`, and at most 65535 when `delete_after_read` or `processed_column` is set (see [Ordering is checked on the rows](#ordering-is-checked-on-the-rows)) |
@@ -421,7 +421,15 @@ stops its table until the row is fixed. `primary_key_column`
 defaults to `tracking_column`, so set it explicitly when the tracking column is
 not unique.
 
-The check is repeated at most once a minute while rows keep arriving, so a
+`delete_after_read` is refused the same way when deleting from a table would also
+delete or change rows of a configured table, directly or through other tables:
+
+- `ON DELETE CASCADE` and `ON DELETE SET NULL` are refused, also when a table
+  references itself. Use `processed_column` instead.
+- MySQL hides foreign keys of tables the user cannot access, so grant access to
+  the tables in between.
+
+The checks are repeated at most once a minute while rows keep arriving, so a
 unique index dropped while the connector runs is noticed within about a minute.
 Until then, a mark or delete that hits more rows than the keys it was given is
 rolled back and counts as a failed cleanup, so the connector stops after 3 in a
@@ -465,18 +473,24 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   3 mark/delete statements in a row have failed. The pending cleanup is saved with the batch's offsets, so
   a restart runs it before reading anything new. It refuses to start if
   `delete_after_read`, `processed_column` or `primary_key_column` changed in the
-  meantime.
+  meantime, or if `tables` no longer lists the table. Cleanup of a table that no
+  longer exists is dropped with a warning.
 - **The connector crashes after the send but before the state is saved.** The
   batch is read and sent again on restart.
 - **`tracking_column` changes.** The connector refuses to start. Restore it, or
   remove the state to re-read from `initial_offset`.
 - **The server or database changes.** The state records `@@server_uuid` and the
   default database. On a mismatch the connector refuses to start, and a running
-  one stops reading and cleaning up. Failover and backup restores count as a
-  change. Remove the state to re-read from `initial_offset`.
+  one stops reading and cleaning up. A failover to a replica counts as a change.
+  Remove the state to re-read from `initial_offset`.
+- **A dump is restored into the same server and database.** The connector cannot
+  detect this. Its saved offsets can skip restored rows, and its pending cleanup
+  can delete or mark them. Stop it before the restore and remove its state, which
+  holds both, before starting it again.
 
 Delivery is therefore at-least-once for selected rows with every option,
-including plain offset tracking. A row that commits below the cursor is never
+including plain offset tracking. A row that a transform filters out is not
+published, but it is still deleted or marked. A row that commits below the cursor is never
 selected (see
 [Commit-order visibility requirements](#commit-order-visibility-requirements)).
 Replays carry the same message ids (see
@@ -525,6 +539,7 @@ The connector handles these MySQL types in JSON mode:
 | `BINARY`, `VARBINARY`, `TINYBLOB`, `BLOB`, `MEDIUMBLOB`, `LONGBLOB` | base64 string |
 | `JSON` | object |
 | `NULL` | null |
+| Zero date in `DATE`, `DATETIME` or `TIMESTAMP` | string of zeros in the format of its type (`0000-00-00`) |
 | Unknown | string (text fallback), or base64 string (binary fallback). A non-null value that decodes as neither (e.g. `GEOMETRY`) fails the batch and stalls the table until the value is cleared or the column is left out of a `custom_query` |
 
 > **TIMESTAMP suffix:** `TIMESTAMP` is the only type that reaches the payload with a zone suffix, because it is the only one that arrives as a zoned value rather than a naive one. The cursor and the primary-key binding are written without it (see [Tracking Column Requirements](#tracking-column-requirements)); the suffix is the payload's alone.
@@ -567,11 +582,11 @@ The per-cycle error log identifies the table, the resume offset, the offending c
 
 ### Message IDs and Idempotent Replay
 
-Each message id is deterministic: a UUID v5 derived from the server's `@@server_uuid`, the default database, the table name, the row's primary key and its tracking value. When `primary_key_column` is the tracking column, the value is used once. The same source row therefore always produces the same message id.
+Each message id is deterministic: a UUID v5 derived from the server's `@@server_uuid`, the default database, the full table name, the row's primary key and its tracking value. When `primary_key_column` is the tracking column, the value is used once. The same source row therefore always produces the same message id.
 
 The tracking value is part of the id so that a row reusing a delivered key gets a new one. After `delete_after_read`, or with `REPLACE INTO`, a new row can carry the key of a row already published. Its tracking value is new, so its id is new too, and an id-deduplicating sink does not drop its payload as a replay.
 
-The server and database are part of the id so that two sources sharing a table name and key do not drop each other's rows. After a failover or a restore from backup the `@@server_uuid` is new, so rows re-read after removing the state get new ids and are not recognized as replays.
+The server and database are part of the id so that two sources sharing a table name and key do not drop each other's rows. After a failover to a replica the `@@server_uuid` is new, so rows re-read after removing the state get new ids and are not recognized as replays.
 
 This matters because offset tracking narrows but does not fully close the duplicate window: if the connector crashes after a batch reaches Iggy but before its offset is persisted, those rows are re-polled and re-emitted on restart. Because the replayed messages carry the *same* ids as the originals, a downstream consumer or an idempotent sink can recognize and drop them. A random id per message would make those replays indistinguishable from new data.
 

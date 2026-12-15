@@ -61,24 +61,31 @@ batch_size = 1000
 tracking_column = "id"
 ```
 
-Create the destination before starting the runtime:
+Start the Iggy edge server and create the destination before starting the runtime:
 
 ```bash
-./target/release/iggy --username iggy --password iggy stream create database_changes
-./target/release/iggy --username iggy --password iggy topic create database_changes orders 1 none 1d --durability persisted
+docker run -d --name iggy \
+  --cap-add=SYS_NICE --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
+  -e IGGY_ROOT_USERNAME=iggy -e IGGY_ROOT_PASSWORD=iggy \
+  -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
+  -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
+  -p 8090:8090 -p 3000:3000 \
+  apache/iggy:edge
+docker exec iggy iggy -u iggy -p iggy stream create database_changes
+docker exec iggy iggy -u iggy -p iggy topic create database_changes orders 1 none 1d --durability persisted
 ```
 
 After a polling cycle, read the produced records:
 
 ```bash
-./target/release/iggy --username iggy --password iggy message poll --offset 0 database_changes orders 0
+docker exec iggy iggy -u iggy -p iggy message poll --offset 0 database_changes orders 0
 ```
 
 ### Plugin config options
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`) |
+| `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`). A `timezone` parameter is ignored: sessions always use UTC, also for `NOW()` in a `custom_query` |
 | `tables` | array | required | Tables to poll, one after another each cycle. An empty list, or the same table listed twice, fails startup |
 | `tracking_column` | string | required | Column used by the strict `>` polling cursor. Must be unique and increase in MySQL's sort order for its type |
 | `poll_interval` | string | `10s` | Delay between polling cycles |
@@ -107,15 +114,17 @@ Rows are only read in order when tracking values become visible in the order the
 
 A `custom_query` can use the placeholders `$table`, `$offset`, `$limit`, `$now` (RFC3339 UTC) and `$now_unix` (seconds). It must be a read: polls run read-only, so MySQL refuses a query that writes, and also `SELECT ... FOR UPDATE`. With `$offset` it needs an `ORDER BY`, and without `$offset` it needs `delete_after_read` or `processed_column`. With more than one table it must contain `$table`. Include `LIMIT $limit`: without it the source still stops reading at `batch_size` rows, but MySQL computes the whole result. The query must project `tracking_column` under that exact name, and only once: a join such as `SELECT o.*, c.id` returns two `id` columns, so alias all but one. The same applies to `primary_key_column` and `payload_column`. The connector does not parse the query, so it checks the order on the rows instead. For a text tracking column it checks only under a collation whose order it can reproduce, such as `utf8mb4_0900_ai_ci`, `utf8mb4_general_ci` or a `_bin` collation. Under a locale collation, or for an aliased text column, the order is not checked. A batch that arrives out of order, a bound column projected twice, or two columns published under one name all publish nothing and disable that table until restart, while the other tables keep running.
 
-The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once, and each message ID is a UUID v5 derived from the server's `@@server_uuid`, the default database, the table name, the row's key and its tracking value, so a replay carries the same IDs as the original. A new row that reuses a delivered key, for example through `REPLACE INTO`, has a new tracking value and so a new ID.
+The source stages each batch's offsets and cleanup until the runtime has sent the batch to Iggy and saved the connector state. A failed send or state save leaves every row in place for the next poll. A crash between the send and the state save replays the batch on restart. Delivery is at-least-once for rows that the transforms keep. A row that a transform filters out is not published, but it is still deleted or marked. Each message ID is a UUID v5 derived from the server's `@@server_uuid`, the default database, the full table name, the row's key and its tracking value, so a replay carries the same IDs as the original. A new row that reuses a delivered key, for example through `REPLACE INTO`, has a new tracking value and so a new ID.
 
-`delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A cleanup that hits more rows than the batch's keys, for example after the unique index on `primary_key_column` was dropped, is rolled back and counts as failed. A row whose `primary_key_column` is `NULL` stops its table until the row is fixed. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart.
+`delete_after_read` and `processed_column` run after delivery and only touch rows up to the batch's highest tracking value. A cleanup that hits more rows than the batch's keys, for example after the unique index on `primary_key_column` was dropped, is rolled back and counts as failed. A row whose `primary_key_column` is `NULL` stops its table until the row is fixed. `delete_after_read` is refused when an `ON DELETE CASCADE` or `ON DELETE SET NULL` foreign key would also delete or change rows of a configured table. Use `processed_column` instead. A failed cleanup blocks new reads and is retried on each poll. The connector stops after 3 consecutive cleanup failures. Pending cleanup is saved with the offsets and runs again after a restart. The connector refuses to start if `tables` no longer lists a table with pending cleanup. Cleanup of a table that no longer exists is dropped with a warning.
 
 The state records the server's `@@server_uuid` and the default database. When either changes, the connector refuses to start, and a running one stops reading and cleaning up:
 
 - Saved cleanup would otherwise delete unread rows, and saved offsets would skip them.
-- A failover to a replica or a restore from backup changes `@@server_uuid` too.
+- A failover to a replica changes `@@server_uuid` too.
 - To recover, remove the connector's state. It re-reads from `initial_offset` and sends delivered rows again, with new message IDs.
+
+A dump restored into the same server and database changes neither, so the connector cannot detect it. Its saved offsets can skip restored rows, and its pending cleanup can delete or mark them. Stop the connector before the restore and remove its state, which holds both, before starting it again.
 
 The connector also refuses to start when `tracking_column` changes. Restore it, or remove the state.
 
@@ -143,7 +152,7 @@ By default (no `payload_column`), each row is wrapped in a JSON envelope:
 
 The stream config should use `schema = "json"`. With `include_metadata = false` the source emits the `data` object alone. Flat-schema sinks such as Iceberg can also use the `unwrap_envelope` transform to extract the `data` field. See the [transforms documentation](/docs/connectors/transforms).
 
-`DECIMAL` values arrive as JSON strings with the exact value. `BINARY`, `VARBINARY` and `BLOB` values arrive as base64 strings. `TIMESTAMP` values carry a ` UTC` suffix, and `DATETIME` values do not.
+`DECIMAL` values arrive as JSON strings with the exact value. `BINARY`, `VARBINARY` and `BLOB` values arrive as base64 strings. A zero date arrives as a string such as `0000-00-00`, not as null. `TIMESTAMP` values carry a ` UTC` suffix, and `DATETIME` values do not.
 
 ### Payload Column Extraction
 

@@ -22,7 +22,8 @@ pub use container::{MySqlOps, MySqlSourceOps};
 pub use source::{
     MySqlSourceAliasedTextTrackingFixture, MySqlSourceAliasedTrackingFixture,
     MySqlSourceBinCollationTrackingAtPollFixture, MySqlSourceBinCollationTrackingAtStartupFixture,
-    MySqlSourceBinCollationTrackingFixture, MySqlSourceCaseMismatchedTrackingFixture,
+    MySqlSourceBinCollationTrackingFixture, MySqlSourceCascadeAtPollFixture,
+    MySqlSourceCascadeAtStartupFixture, MySqlSourceCaseMismatchedTrackingFixture,
     MySqlSourceComputedBinaryTrackingFixture, MySqlSourceComputedTrackingDeleteAtPollFixture,
     MySqlSourceComputedTrackingDeleteAtStartupFixture, MySqlSourceComputedTrackingFixture,
     MySqlSourceDecimalTrackingFixture, MySqlSourceDeleteFixture, MySqlSourceDescendingQueryFixture,

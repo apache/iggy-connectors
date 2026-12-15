@@ -89,7 +89,7 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
     restarted.open().await.expect("reopen with the saved state");
     let observation = Instant::now() + RESTART_OBSERVATION;
     while Instant::now() < observation {
-        let batch = poll_before(&restarted, observation)
+        let batch = poll_before(&restarted, Instant::now() + DEFAULT_DEADLINE)
             .await
             .expect("poll after restart");
         assert!(

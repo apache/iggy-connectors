@@ -92,7 +92,9 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     restarted.open().await.expect("reopen");
     let until = Instant::now() + NO_REPLAY_OBSERVATION;
     while Instant::now() < until {
-        let batch = poll_before(&restarted, until).await.expect("poll");
+        let batch = poll_before(&restarted, Instant::now() + DEFAULT_DEADLINE)
+            .await
+            .expect("poll");
         assert!(
             batch.messages.is_empty(),
             "a row was delivered again after the final acknowledgement: {}",

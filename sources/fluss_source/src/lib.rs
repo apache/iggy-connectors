@@ -1235,27 +1235,32 @@ impl FlussSource {
             state.bucket_offsets.keys().copied().collect()
         };
         // Both requests are awaited, so one that fails fast cannot hide the other going
-        // unanswered.
-        let (end_offsets, current_table) = self
+        // unanswered. The table is compared as soon as its answer comes, so a leader that does
+        // not answer cannot hold back the refusal of another table.
+        let check_table = async {
+            let current_table = reader.client.current_table().await?;
+            let opened_table = self.state.lock().await.table.clone();
+            Ok::<_, fluss::error::Error>(
+                self.remember_refusal(ensure_same_table(opened_table.as_ref(), &current_table)),
+            )
+        };
+        let (end_offsets, table_checked) = self
             .answered(
                 "a request for its end offsets and table id",
                 self.request_timeout,
                 async {
                     tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Latest),
-                        reader.client.current_table(),
+                        check_table,
                     )
                 },
             )
             .await?;
         self.unanswered.store(0, Ordering::Release);
         reader.checked_at = Some(Instant::now());
-        let only_errors = end_offsets.is_err() && current_table.is_err();
-        match current_table {
-            Ok(current_table) => {
-                let opened_table = self.state.lock().await.table.clone();
-                self.remember_refusal(ensure_same_table(opened_table.as_ref(), &current_table))?;
-            }
+        let only_errors = end_offsets.is_err() && table_checked.is_err();
+        match table_checked {
+            Ok(checked) => checked?,
             Err(error) => warn!(
                 "{CONNECTOR_NAME} connector with ID: {} could not read the id of table '{}': \
                  {error}",
@@ -3128,6 +3133,37 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(source.refusal.get().is_some());
+    }
+
+    /// The table id and the end offsets are asked for under one limit, and a leader that does
+    /// not answer must not hold back the refusal of a table that already answered.
+    #[test]
+    fn given_leader_without_an_answer_should_still_refuse_a_table_created_again() {
+        let mut table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1)]);
+        table.current_table = Some(events_table(2));
+        let mut config = test_config();
+        config.request_timeout = Some("50ms".to_owned());
+        let mut source = source_reading(table, config, 0);
+        source.state.get_mut().table = Some(events_table(1));
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let error = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The end offsets should get no answer");
+        let refused = runtime
+            .block_on(source.read())
+            .err()
+            .expect("The next read should be refused");
+
+        assert!(
+            matches!(&error, Error::Connection(message) if message.contains("did not answer")),
+            "unexpected error: {error}"
+        );
+        assert!(
+            matches!(&refused, Error::InitError(message) if message.contains("not from table")),
+            "unexpected error: {refused}"
+        );
     }
 
     /// fluss-rs 1.0 keeps waiting on an offset request the connector gave up on, so a silent

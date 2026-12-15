@@ -23,8 +23,8 @@
     reason = "Live tests stop on failed setup or an unexpected Oracle response"
 )]
 
-//! Tests of the Oracle source against a real `XStream` outbound server. Every live test is ignored by default, and two
-//! unit tests of the SQL*Plus output parser run by default. All live tests but the runtime
+//! Tests of the Oracle source against a real `XStream` outbound server. Every live test is ignored by default, and the
+//! unit tests of the SQL*Plus output parser and of the deadline helper run by default. All live tests but the runtime
 //! test skip with a message when the `ORACLE_XSTREAM_*` settings of the README are missing, unless
 //! `ORACLE_XSTREAM_REQUIRE_ALL=1` turns a skip into a failure, and the runtime test always fails. Each test creates its
 //! own schema and outbound server and removes them at the end.

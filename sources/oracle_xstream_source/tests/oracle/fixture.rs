@@ -118,6 +118,14 @@ impl OracleFixture {
         self.run_checked(&self.env.admin_connect, script)
     }
 
+    /// Like `sql`, and returns the error, for cleanup that runs while a test panics.
+    pub fn try_sql(&self, script: &str) -> Result<String, String> {
+        self.env.sqlplus.run(
+            &self.env.admin_connect,
+            &format!("ALTER SESSION SET CONTAINER = {};\n{script}", self.env.pdb),
+        )
+    }
+
     /// Runs the script as the `XStream` administrator, who owns the outbound servers.
     pub fn sql_admin(&self, script: &str) {
         self.run_checked(&self.login(), script);
@@ -295,7 +303,7 @@ impl OracleFixture {
     /// root before the next block.
     pub fn drop_leftovers(&self) -> Result<(), String> {
         let mut script = format!(
-            "DECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE {};\n  FOR i IN 1 .. names.COUNT LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n  END LOOP;\nEND;\n/\n",
+            "VARIABLE cutoff NUMBER\nBEGIN\n  SELECT {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS} INTO :cutoff FROM dual;\nEND;\n/\nDECLARE\n  names SYS.ODCIVARCHAR2LIST;\nBEGIN\n  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE {};\n  FOR i IN 1 .. names.COUNT LOOP\n    DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));\n  END LOOP;\nEND;\n/\n",
             stale("server_name")
         );
         for pdb in std::iter::once(&self.env.pdb).chain(&self.env.second_pdb) {
@@ -316,11 +324,12 @@ impl OracleFixture {
     }
 }
 
-/// An SQL condition that holds when `column` is a test name whose run started more than `STALE_AFTER_SECONDS` ago on
-/// the clock of the database. The `CASE` keeps the number conversion away from names of other objects.
+/// An SQL condition that holds when `column` is a test name whose run started before the bind variable `:cutoff`. The
+/// sweep sets it once from the clock of the database, so every statement of the sweep judges by the same age. The `CASE`
+/// keeps the number conversion away from names of other objects.
 fn stale(column: &str) -> String {
     format!(
-        "CASE WHEN REGEXP_LIKE({column}, '{NAME_PATTERN}') THEN TO_NUMBER(SUBSTR({column}, {START_OFFSET}, {START_DIGITS}), '{START_FORMAT}') END < {DATABASE_EPOCH_SECONDS} - {STALE_AFTER_SECONDS}"
+        "CASE WHEN REGEXP_LIKE({column}, '{NAME_PATTERN}') THEN TO_NUMBER(SUBSTR({column}, {START_OFFSET}, {START_DIGITS}), '{START_FORMAT}') END < :cutoff"
     )
 }
 

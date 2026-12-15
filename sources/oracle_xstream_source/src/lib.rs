@@ -188,8 +188,11 @@ impl OracleSource {
         // The slot lock must be free here: the attach task stores its session in the slot.
         let receiving = self.connect(receiving).await?;
         let attached = self.session.lock().await.take();
-        let session = attached
-            .ok_or_else(|| Error::Connection("the attach task stored no session".to_owned()))?;
+        let session = attached.ok_or_else(|| {
+            Error::Connection(
+                "the attach stored no session, because the source was closed".to_owned(),
+            )
+        })?;
         Ok((receiving, session))
     }
 

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
-use iggy_connector_sdk::{ConnectorState, Source};
+use iggy_connector_sdk::{ConnectorState, Error, ProducedMessages, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,10 +54,28 @@ impl SavedState {
 }
 
 pub async fn acknowledge(source: &OracleSource) {
-    source
-        .on_batch_result(SourceBatchResult::Ack)
+    before(
+        Instant::now() + DEFAULT_DEADLINE,
+        source.on_batch_result(SourceBatchResult::Ack),
+    )
+    .await
+    .expect("acknowledgement");
+}
+
+/// Polls once and fails the test when the poll does not return before `deadline`, so that a loop which checks its
+/// deadline only between polls cannot accept a batch that arrives late.
+pub async fn poll_before(
+    source: &OracleSource,
+    deadline: Instant,
+) -> Result<ProducedMessages, Error> {
+    before(deadline, source.poll()).await
+}
+
+/// Awaits `call` for at most the time that is left until `deadline`, and panics when it is not done by then.
+async fn before<T>(deadline: Instant, call: impl Future<Output = T>) -> T {
+    tokio::time::timeout_at(deadline.into(), call)
         .await
-        .expect("acknowledgement");
+        .unwrap_or_else(|_| panic!("a call did not return before its deadline"))
 }
 
 /// A batch that fills with the last row ends before the commit record is read, and only a later batch checkpoints the
@@ -72,7 +90,7 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
             Instant::now() < deadline,
             "the stream was not quiet after {DEFAULT_DEADLINE:?}"
         );
-        let batch = source.poll().await.expect("poll");
+        let batch = before(deadline, source.poll()).await.expect("poll");
         assert!(
             batch.messages.is_empty(),
             "{} more messages arrived after the expected ones, the first is {}",
@@ -81,7 +99,7 @@ pub async fn settle(source: &OracleSource, state: &mut Option<ConnectorState>) {
         );
         quiet = if batch.state.is_none() { quiet + 1 } else { 0 };
         *state = batch.state.or_else(|| state.take());
-        acknowledge(source).await;
+        before(deadline, acknowledge(source)).await;
     }
 }
 
@@ -96,12 +114,12 @@ pub async fn collect(
     let mut events = Vec::with_capacity(count);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while events.len() < count && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = before(deadline, source.poll()).await.expect("poll");
         for message in &batch.messages {
             events.push((message.id.expect("message id"), event(&message.payload)));
         }
         *state = batch.state.or_else(|| state.take());
-        acknowledge(source).await;
+        before(deadline, acknowledge(source)).await;
     }
     assert_eq!(
         events.len(),
@@ -124,4 +142,27 @@ pub fn row_id(payload: &[u8]) -> i64 {
     event(payload)["after"]["ID"]
         .as_i64()
         .expect("numeric ID column")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::before;
+
+    #[tokio::test]
+    async fn given_call_done_in_time_when_awaiting_should_return_its_value() {
+        let value = before(Instant::now() + Duration::from_secs(5), async { 7 }).await;
+        assert_eq!(value, 7);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "did not return before its deadline")]
+    async fn given_call_past_the_deadline_when_awaiting_should_fail() {
+        before(
+            Instant::now() + Duration::from_millis(50),
+            tokio::time::sleep(Duration::from_secs(5)),
+        )
+        .await;
+    }
 }

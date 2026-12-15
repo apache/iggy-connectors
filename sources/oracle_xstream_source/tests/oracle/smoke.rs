@@ -25,7 +25,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, settle};
+use crate::support::{DEFAULT_DEADLINE, acknowledge, collect, poll_before, settle};
 
 const RESTART_OBSERVATION: Duration = Duration::from_secs(20);
 const EXPECTED_CHANGES: usize = 5;
@@ -56,7 +56,7 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
     let mut state: Option<ConnectorState> = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while ids.len() < EXPECTED_CHANGES && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         for message in &batch.messages {
             let event: Value = serde_json::from_slice(&message.payload).expect("JSON payload");
             assert_eq!(event["table"], table);
@@ -89,7 +89,9 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
     restarted.open().await.expect("reopen with the saved state");
     let observation = Instant::now() + RESTART_OBSERVATION;
     while Instant::now() < observation {
-        let batch = restarted.poll().await.expect("poll after restart");
+        let batch = poll_before(&restarted, observation)
+            .await
+            .expect("poll after restart");
         assert!(
             batch.messages.is_empty(),
             "a change was delivered again after the restart: {}",

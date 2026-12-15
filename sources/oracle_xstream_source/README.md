@@ -166,7 +166,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-The live tests in `tests/oracle/` run against a real database and are ignored by default. Two tests of the `sqlplus` output parser need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. The name holds the start time of the run, so the first test of a later run also removes the objects of a run that died more than 6 hours ago.
+The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. The name holds the start time of the run, so the first test of a later run also removes the objects of a run that died more than 6 hours ago.
 A test removes only what it created itself. A run also removes objects with a test name that are older than 6 hours, so it never drops a schema or a server that the tests did not make and never touches a run that is still active.
 Objects left by an earlier version of the tests have another name form, so drop them by hand.
 

@@ -29,7 +29,8 @@ use serial_test::serial;
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{
-    DEFAULT_DEADLINE, STATE_CONNECTOR_NAME, SavedState, acknowledge, collect, row_id, settle,
+    DEFAULT_DEADLINE, STATE_CONNECTOR_NAME, SavedState, acknowledge, collect, poll_before, row_id,
+    settle,
 };
 
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
@@ -66,7 +67,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     let mut state = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while ids.len() < LARGE_TRANSACTION_ROWS && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         batches += usize::from(!batch.messages.is_empty());
         for message in &batch.messages {
             assert!(
@@ -91,7 +92,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
     restarted.open().await.expect("reopen");
     let until = Instant::now() + NO_REPLAY_OBSERVATION;
     while Instant::now() < until {
-        let batch = restarted.poll().await.expect("poll");
+        let batch = poll_before(&restarted, until).await.expect("poll");
         assert!(
             batch.messages.is_empty(),
             "a row was delivered again after the final acknowledgement: {}",
@@ -137,7 +138,7 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
     let mut state = None;
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while first.is_empty() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         for message in &batch.messages {
             first.push((row_id(&message.payload), message.id.expect("message id")));
         }
@@ -149,28 +150,31 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
 
     let mut restarted = OracleSource::new(1, config(), state);
     restarted.open().await.expect("reopen");
-    let mut second: HashMap<i64, u128> = HashMap::new();
+    let mut second = Vec::new();
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while second.len() < LARGE_TRANSACTION_ROWS && Instant::now() < deadline {
-        let batch = restarted.poll().await.expect("poll");
+        let batch = poll_before(&restarted, deadline).await.expect("poll");
         for message in &batch.messages {
-            second.insert(row_id(&message.payload), message.id.expect("message id"));
+            second.push((row_id(&message.payload), message.id.expect("message id")));
         }
         acknowledge(&restarted).await;
     }
+    settle(&restarted, &mut None).await;
+    let expected: Vec<i64> = (1..).take(LARGE_TRANSACTION_ROWS).collect();
+    let replayed: Vec<i64> = second.iter().map(|(row, _)| *row).collect();
     assert_eq!(
-        second.len(),
-        LARGE_TRANSACTION_ROWS,
-        "rows missing after the restart"
+        replayed, expected,
+        "the replay is not each row once, in order"
     );
+    let ids: HashMap<i64, u128> = second.iter().copied().collect();
     for (row, id) in &first {
         assert_eq!(
-            second.get(row),
+            ids.get(row),
             Some(id),
             "row {row} came back with another id"
         );
     }
-    let distinct: HashSet<&u128> = second.values().collect();
+    let distinct: HashSet<&u128> = ids.values().collect();
     assert_eq!(
         distinct.len(),
         LARGE_TRANSACTION_ROWS,
@@ -208,7 +212,7 @@ async fn given_large_excluded_transaction_when_polling_should_deliver_only_the_k
     let (mut delivered, mut state) = (Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while delivered.is_empty() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         delivered = batch.messages;
         state = batch.state.or(state);
         acknowledge(&source).await;
@@ -256,7 +260,7 @@ async fn given_unsupported_column_when_polling_should_deliver_earlier_commits_th
     let (mut delivered, mut stop) = (Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while stop.is_none() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         delivered.extend(batch.messages);
         stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
     }
@@ -306,7 +310,7 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
     let (mut delivered, mut stop) = (0, None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while stop.is_none() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         delivered += batch.messages.len();
         stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
     }
@@ -469,6 +473,27 @@ fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
     }
 }
 
+/// Drops the users that a test planted when the test ends, also when an assertion fails, because no sweep removes a name
+/// of another form or a name of the active run.
+struct PlantedUsers<'a> {
+    fixture: &'a OracleFixture,
+    names: [String; 2],
+}
+
+impl Drop for PlantedUsers<'_> {
+    fn drop(&mut self) {
+        let drops: Vec<String> = self
+            .names
+            .iter()
+            .map(|name| format!("DROP USER {name} CASCADE;"))
+            .collect();
+        let script = format!("{}\n", drops.join("\n"));
+        if let Err(error) = self.fixture.try_sql(&script) {
+            eprintln!("cannot drop the planted users {:?}: {error}", self.names);
+        }
+    }
+}
+
 /// The sweep at the start of a suite drops the schemas and the servers of a dead run, which it finds by the start time
 /// in their names, and nothing else: not a name of another form, and not an object of a run that is still active.
 #[tokio::test]
@@ -476,14 +501,18 @@ fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
 async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_test_objects() {
     const DEAD: &str = "IGGYT_00000001_0001_0";
-    const OTHER_FORM: &str = "IGGYT_DECOY";
     let Some(env) = OracleEnv::require() else {
         return;
     };
     let pdb = env.pdb.clone();
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
     let active = format!("{}9", fixture.server());
-    for name in [DEAD, OTHER_FORM, active.as_str()] {
+    let other_form = format!("{}_DECOY", fixture.server());
+    let planted = PlantedUsers {
+        fixture: &fixture,
+        names: [active.clone(), other_form.clone()],
+    };
+    for name in [DEAD, active.as_str(), other_form.as_str()] {
         fixture.sql(&format!(
             "CREATE USER {name} IDENTIFIED BY \"Iggy_test_1\";\n"
         ));
@@ -497,9 +526,7 @@ async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_te
     let users =
         fixture.query_root("SELECT username FROM cdb_users WHERE username LIKE 'IGGYT%';\n");
     let servers = fixture.query_root("SELECT server_name FROM dba_xstream_outbound;\n");
-    fixture.sql(&format!(
-        "DROP USER {OTHER_FORM} CASCADE;\nDROP USER {active} CASCADE;\n"
-    ));
+    drop(planted);
     let listed = |output: &str, name: &str| output.lines().any(|line| line.trim() == name);
     assert!(
         !listed(&users, DEAD),
@@ -510,7 +537,7 @@ async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_te
         "the server of the dead run stayed: {servers}"
     );
     assert!(
-        listed(&users, OTHER_FORM),
+        listed(&users, &other_form),
         "a name of another form was dropped: {users}"
     );
     assert!(

@@ -28,7 +28,7 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, collect, event, settle};
+use crate::support::{DEFAULT_DEADLINE, collect, event, poll_before, settle};
 
 const TABLE: (&str, &str) = ("T", "(ID NUMBER PRIMARY KEY)");
 
@@ -111,7 +111,7 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
     let (mut delivered, mut stop) = (Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while stop.is_none() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         delivered.extend(batch.messages);
         stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
     }

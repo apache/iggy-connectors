@@ -28,7 +28,9 @@ use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{DEFAULT_DEADLINE, SavedState, acknowledge, collect, row_id, settle};
+use crate::support::{
+    DEFAULT_DEADLINE, SavedState, acknowledge, collect, poll_before, row_id, settle,
+};
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
     events
@@ -158,7 +160,7 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     let mut first = None;
     while first.is_none() && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         if batch.messages.is_empty() {
             acknowledge(&source).await;
         } else {
@@ -171,7 +173,9 @@ async fn given_a_rejected_batch_when_polling_again_should_resend_the_same_messag
         .await
         .expect("nack");
 
-    let second = source.poll().await.expect("poll after the nack");
+    let second = poll_before(&source, Instant::now() + DEFAULT_DEADLINE)
+        .await
+        .expect("poll after the nack");
     assert_eq!(batch_view(&first), batch_view(&second));
     acknowledge(&source).await;
 
@@ -227,7 +231,7 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
     let (mut failures, mut rows, mut last_error) = (0, Vec::new(), None);
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while rows.is_empty() && Instant::now() < deadline {
-        match source.poll().await {
+        match poll_before(&source, deadline).await {
             Ok(batch) => {
                 rows.extend(
                     batch
@@ -284,7 +288,7 @@ async fn given_a_transaction_of_300000_rows_when_polling_should_deliver_every_ro
     let (mut next, mut state) = (1, None);
     let deadline = Instant::now() + DEADLINE;
     while next <= ROWS && Instant::now() < deadline {
-        let batch = source.poll().await.expect("poll");
+        let batch = poll_before(&source, deadline).await.expect("poll");
         assert!(batch.messages.len() <= BATCH_EVENTS, "batch over the limit");
         for message in &batch.messages {
             assert_eq!(row_id(&message.payload), next, "row out of order or lost");

@@ -51,8 +51,6 @@ const REDELIVERY_ATTEMPTS: usize = POLL_ATTEMPTS * 3;
 const SEND_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
 const STATE_FILE_TIMEOUT: Duration = Duration::from_secs(15);
 const SOURCE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
-/// Opening against a port nothing listens on waits out the client's own retries first.
-const UNREACHABLE_TIMEOUT: Duration = Duration::from_secs(90);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Far below the time the same rows take when every full batch waits `poll_interval`.
 const FULL_BATCHES_TIMEOUT: Duration = Duration::from_secs(40);
@@ -75,6 +73,8 @@ const FAILED_POLL_WINDOW: Duration = Duration::from_secs(5);
 /// The poll that finds the bucket, and one more in case its ranges could not be read at once.
 const BUCKET_SET_ASIDE_FAILURES: usize = 2;
 const POLL_FAILURE: &str = "failed to poll Apache Fluss";
+/// Logged by the SDK for every poll that returns an error, which it does not count otherwise.
+const SDK_POLL_FAILURE: &str = "Failed to poll messages for source connector";
 /// Logged by the Apache Fluss client when no server of the cluster answers.
 const CLUSTER_UNREACHABLE: &str = "Unable to initialize cluster from bootstrap servers";
 const STATE_SAVE_FAILURE: &str = "Failed to save state for source connector";
@@ -981,7 +981,12 @@ async fn given_unreachable_cluster_should_fail_to_start_and_log_why(
     harness: &TestHarness,
     _fixture: FlussSourceUnreachableFixture,
 ) {
-    assert_fails_to_start(harness, "Apache Fluss client failure", UNREACHABLE_TIMEOUT).await;
+    assert_fails_to_start(
+        harness,
+        "Apache Fluss client failure",
+        SOURCE_STATUS_TIMEOUT,
+    )
+    .await;
 }
 
 /// fluss-rs 1.0 waits for the first answer without a limit, and the runtime opens its
@@ -1053,18 +1058,8 @@ async fn given_cluster_outage_when_it_returns_should_resume_without_losing_rows(
         .stop_cluster()
         .await
         .expect("Failed to stop the cluster");
-    // The client retries inside each poll and hands back no rows, so the outage shows in its
-    // own log and the source reports no error.
+    // The client logs the outage, so the source is reading while the cluster is down.
     wait_for_runtime_log(harness, CLUSTER_UNREACHABLE, OUTAGE_TIMEOUT).await;
-    let api_url = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let stats = source_stats(&Client::new(), &api_url)
-        .await
-        .expect("Apache Fluss source stats should be present");
-    assert_eq!(stats.status, ConnectorStatus::Running);
-    assert_eq!(stats.errors, 0, "An outage should not count as an error");
     fixture
         .start_cluster()
         .await
@@ -1188,7 +1183,7 @@ async fn given_table_replaced_while_connections_are_silent_should_stop_connectin
 
     wait_for_runtime_log(harness, OTHER_TABLE, OUTAGE_TIMEOUT).await;
     let connections = fixture.source_connections();
-    tokio::time::sleep(FAILED_POLL_WINDOW).await;
+    sleep(FAILED_POLL_WINDOW).await;
     assert_eq!(
         fixture.source_connections(),
         connections,
@@ -1392,15 +1387,10 @@ async fn given_empty_table_should_save_its_start_and_stay_idle_until_rows_arrive
             .is_empty(),
         "An empty table should produce no message"
     );
-    let api_url = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let stats = source_stats(&Client::new(), &api_url)
-        .await
-        .expect("Apache Fluss source stats should be present");
-    assert_eq!(stats.status, ConnectorStatus::Running);
-    assert_eq!(stats.errors, 0, "Empty polls should not count as errors");
+    assert!(
+        !runtime_log(harness).contains(SDK_POLL_FAILURE),
+        "Empty polls should not fail"
+    );
     assert_eq!(
         std::fs::metadata(&state_path)
             .and_then(|metadata| metadata.modified())

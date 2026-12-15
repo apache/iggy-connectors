@@ -3506,38 +3506,41 @@ mod tests {
         assert_eq!(source.request_timeout, Duration::from_secs(45));
     }
 
-    /// A server that takes every connection, reads what comes and never writes back.
-    fn silent_server() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to listen");
+    /// A server that takes every connection and never writes back. It runs on the test's
+    /// runtime, so the listener and the connections it holds close when the test drops it.
+    fn silent_server(runtime: &tokio::runtime::Runtime) -> u16 {
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("Failed to listen");
         let port = listener
             .local_addr()
             .expect("Failed to read the listener's address")
             .port();
-        thread::spawn(move || {
+        drop(runtime.spawn(async move {
             #[expect(
                 clippy::collection_is_never_read,
                 reason = "Holding each connection keeps it open without an answer"
             )]
             let mut connections = Vec::new();
-            while let Ok((connection, _)) = listener.accept() {
+            while let Ok((connection, _)) = listener.accept().await {
                 connections.push(connection);
             }
-        });
+        }));
         port
     }
 
     #[test]
     fn given_reconnect_attempt_without_an_answer_should_keep_the_reader_and_wait_longer() {
         let table = ScriptedTable::new(0, Some(100), vec![ScriptedPoll::Rows(2)]);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
         let mut config = test_config();
-        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server(&runtime));
         config.request_timeout = Some("300ms".to_owned());
         let source = source_reading(table, config, 0);
         // Four reconnects were planned before, so the next wait is long enough for a slow
         // machine not to reach the attempt after this one.
         source.unanswered.store(4, Ordering::Release);
         *source.lock_reconnect_at() = Some(Instant::now());
-        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
         let error = runtime
             .block_on(source.read())
@@ -3558,11 +3561,11 @@ mod tests {
 
     #[test]
     fn given_server_that_never_answers_should_fail_to_open_after_the_request_timeout() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
         let mut config = test_config();
-        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server(&runtime));
         config.request_timeout = Some("300ms".to_owned());
         let mut source = FlussSource::new(1, config, None);
-        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
         let opened = runtime.block_on(async { timeout(SILENT_SERVER_LIMIT, source.open()).await });
 
@@ -4034,12 +4037,12 @@ mod tests {
     #[test]
     fn given_long_poll_interval_when_attempts_get_no_answer_should_poll_between_them() {
         let table = ScriptedTable::new(0, None, vec![ScriptedPoll::Rows(1), ScriptedPoll::Rows(2)]);
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
         let mut config = test_config();
-        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server());
+        config.bootstrap_servers = format!("127.0.0.1:{}", silent_server(&runtime));
         config.request_timeout = Some("50ms".to_owned());
         config.poll_interval = Some("10m".to_owned());
         let source = source_reading(table, config, 0);
-        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
         let come_due = || *source.lock_reconnect_at() = Some(Instant::now());
 
         let error = runtime

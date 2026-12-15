@@ -622,9 +622,14 @@ impl FlussSource {
         checked
     }
 
-    fn client_config(&self) -> Config {
+    /// The client configuration, with the addresses that the bootstrap servers resolved to.
+    fn client_config(&self, bootstrap: &[BootstrapServer]) -> Config {
+        let addresses: Vec<String> = bootstrap
+            .iter()
+            .map(|server| server.address.to_string())
+            .collect();
         let mut config = Config {
-            bootstrap_servers: self.config.bootstrap_servers.clone(),
+            bootstrap_servers: addresses.join(","),
             ..Config::default()
         };
         config.scanner_log_max_poll_records = self.max_poll_records;
@@ -648,10 +653,6 @@ impl FlussSource {
     /// come back with the client, since fluss-rs dials them again after it lost every server.
     async fn connect(&self) -> Result<(FlussConnection, Vec<BootstrapServer>), Error> {
         let bootstrap = self.resolve_bootstrap_servers().await?;
-        let addresses: Vec<String> = bootstrap
-            .iter()
-            .map(|server| server.address.to_string())
-            .collect();
         debug!(
             "{CONNECTOR_NAME} connector with ID: {} connects to the bootstrap servers {}",
             self.id,
@@ -661,9 +662,7 @@ impl FlussSource {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let mut config = self.client_config();
-        config.bootstrap_servers = addresses.join(",");
-        let connection = FlussConnection::new(config)
+        let connection = FlussConnection::new(self.client_config(&bootstrap))
             .await
             .map_err(connection_error)?;
         Ok((connection, bootstrap))
@@ -2008,7 +2007,7 @@ fn ensure_no_metadata_collision<'a>(
 )]
 mod tests {
     use super::*;
-    use fluss::metadata::{DataTypes, TableBucket};
+    use fluss::metadata::{DataType, DataTypes, Schema as TableSchema, TableBucket};
     use fluss::record::{ArrowReader, ChangeType, RowAppendRecordBatchBuilder, ScanRecord};
     use fluss::row::{Date, GenericRow};
     use serde_json::Value;
@@ -2580,7 +2579,7 @@ mod tests {
         config.sasl_password = Some(SecretString::from("secret"));
         let source = FlussSource::new(1, config, None);
 
-        let client_config = source.client_config();
+        let client_config = source.client_config(&[]);
 
         assert!(client_config.is_sasl_enabled());
         assert_eq!(client_config.validate_security(), Ok(()));
@@ -2592,7 +2591,76 @@ mod tests {
     fn given_no_sasl_credentials_should_build_a_plaintext_client_config() {
         let source = FlussSource::new(1, test_config(), None);
 
-        assert!(!source.client_config().is_sasl_enabled());
+        assert!(!source.client_config(&[]).is_sasl_enabled());
+    }
+
+    /// A log table with these columns, as the cluster describes it.
+    fn log_table(columns: &[(&str, DataType)]) -> TableInfo {
+        let schema = columns
+            .iter()
+            .fold(TableSchema::builder(), |schema, (name, data_type)| {
+                schema.column(*name, data_type.clone())
+            })
+            .build()
+            .expect("Failed to build the schema");
+        TableInfo::new(
+            events_path(),
+            1,
+            1,
+            schema,
+            Vec::new(),
+            Arc::from(Vec::new()),
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            0,
+            0,
+        )
+    }
+
+    /// The mapping cannot write a nested type, but only the columns that `columns` picks are
+    /// read, so such a column is a problem only once it is picked.
+    #[test]
+    fn given_unsupported_column_should_be_rejected_only_when_selected() {
+        let table = log_table(&[
+            ("id", DataTypes::int()),
+            ("tags", DataTypes::array(DataTypes::string())),
+        ]);
+        for (case, columns, accepted) in [
+            ("left out", Some(vec!["id".to_owned()]), true),
+            (
+                "selected",
+                Some(vec!["id".to_owned(), "tags".to_owned()]),
+                false,
+            ),
+            ("every column", None, false),
+        ] {
+            let mut config = test_config();
+            config.columns = columns;
+            let source = FlussSource::new(1, config, None);
+
+            assert_eq!(source.readable_columns(&table).is_ok(), accepted, "{case}");
+        }
+    }
+
+    /// The metadata names are added only while `include_metadata` is on, so only then can a
+    /// column of the table clash with them.
+    #[test]
+    fn given_column_named_like_metadata_should_be_rejected_only_with_metadata_on() {
+        let table = log_table(&[
+            ("id", DataTypes::int()),
+            ("_fluss_offset", DataTypes::bigint()),
+        ]);
+        for (case, include_metadata, accepted) in
+            [("metadata off", false, true), ("metadata on", true, false)]
+        {
+            let mut config = test_config();
+            config.include_metadata = Some(include_metadata);
+            let source = FlussSource::new(1, config, None);
+
+            assert_eq!(source.readable_columns(&table).is_ok(), accepted, "{case}");
+        }
     }
 
     #[test]
@@ -2615,16 +2683,18 @@ mod tests {
         let source = FlussSource::new(1, config, None);
         let runtime = tokio::runtime::Runtime::new().expect("Failed to build runtime");
 
-        let resolved: Vec<String> = runtime
+        let resolved = runtime
             .block_on(source.resolve_bootstrap_servers())
-            .expect("The servers that resolve should be kept")
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+            .expect("The servers that resolve should be kept");
+        let named: Vec<String> = resolved.iter().map(ToString::to_string).collect();
 
         assert_eq!(
-            resolved,
+            named,
             ["127.0.0.1:9123 (127.0.0.1:9123)", "[::1]:9124 ([::1]:9124)"]
+        );
+        assert_eq!(
+            source.client_config(&resolved).bootstrap_servers,
+            "127.0.0.1:9123,[::1]:9124"
         );
     }
 
@@ -3092,7 +3162,7 @@ mod tests {
             Config::default().scanner_log_max_poll_records
         );
         assert_eq!(
-            source.client_config().scanner_log_max_poll_records,
+            source.client_config(&[]).scanner_log_max_poll_records,
             source.max_poll_records
         );
     }
@@ -4693,7 +4763,7 @@ mod tests {
             Config::default().scanner_log_max_poll_records
         );
         assert!(!source.include_metadata);
-        assert!(!source.client_config().is_sasl_enabled());
+        assert!(!source.client_config(&[]).is_sasl_enabled());
         assert!(matches!(
             source.validate_config(),
             Ok(StartingOffset::Earliest)

@@ -27,6 +27,7 @@ use fluss::metadata::{DataField, RowType, TableInfo, TablePath};
 use fluss::record::ScanRecords;
 use fluss::row::InternalRow;
 use fluss::rpc::message::OffsetSpec;
+use futures::future::join_all;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     retry::exponential_backoff, source::SourceBatchResult, source_connector,
@@ -702,24 +703,15 @@ impl FlussSource {
     /// limit. The servers keep the order they are configured in.
     async fn look_up_bootstrap_servers(&self) -> Vec<(String, Result<Vec<SocketAddr>, String>)> {
         let limit = self.request_timeout / 2;
-        let lookups: Vec<_> = self
-            .bootstrap_names()
-            .map(|name| {
-                let lookup = tokio::spawn(timeout(limit, lookup_host(name.to_owned())));
-                (name.to_owned(), lookup)
-            })
-            .collect();
-        let mut looked_up = Vec::with_capacity(lookups.len());
-        for (name, lookup) in lookups {
-            let addresses = match lookup.await {
-                Ok(Ok(Ok(addresses))) => Ok(addresses.collect()),
-                Ok(Ok(Err(error))) => Err(error.to_string()),
-                Ok(Err(_)) => Err(format!("no answer within {limit:?}")),
-                Err(error) => Err(error.to_string()),
+        join_all(self.bootstrap_names().map(|name| async move {
+            let addresses = match timeout(limit, lookup_host(name)).await {
+                Ok(Ok(addresses)) => Ok(addresses.collect()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err(format!("no answer within {limit:?}")),
             };
-            looked_up.push((name, addresses));
-        }
-        looked_up
+            (name.to_owned(), addresses)
+        }))
+        .await
     }
 
     /// fluss-rs 1.0 keeps the bootstrap addresses it got and dials them again once every server

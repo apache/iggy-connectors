@@ -3126,6 +3126,51 @@ mod tests {
     }
 
     #[test]
+    fn given_raw_document_ids_beyond_u64_should_stay_distinct() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let mut documents: Vec<PreparedDocument> = [
+            br#"{"order_id":18446744073709551616}"#,
+            br#"{"order_id":18446744073709551617}"#,
+        ]
+        .into_iter()
+        .map(|bytes| {
+            sink.prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(bytes.to_vec())),
+            )
+            .expect("prepare document")
+        })
+        .collect();
+        retain_last_per_id(&mut documents);
+
+        let ids: Vec<&str> = documents
+            .iter()
+            .map(|document| document.id.as_str())
+            .collect();
+        assert_eq!(ids, ["18446744073709551616", "18446744073709551617"]);
+    }
+
+    #[test]
+    fn given_raw_payload_with_number_beyond_u64_should_keep_it_exact_in_the_document() {
+        let sink = sink_with_config(base_config());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(br#"{"total":18446744073709551617}"#.to_vec())),
+            )
+            .expect("prepare document");
+
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        assert!(lines.contains(r#""total":18446744073709551617"#), "{lines}");
+    }
+
+    #[test]
     fn given_boolean_document_id_field_should_stringify_it() {
         let mut config = base_config();
         config.document_id_field = Some("archived".to_string());

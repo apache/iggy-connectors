@@ -44,7 +44,9 @@ iggy_connector_sdk = { workspace = true }
 opensearch = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Without `arbitrary_precision` a raw payload's numbers go through f64, and
+# another workspace member enables the feature in some builds and not others.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }

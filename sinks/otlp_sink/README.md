@@ -23,20 +23,29 @@ A message is dropped and logged when it does not decode, when it holds no resour
 
 Use this encoding for topics that hold application data, such as JSON events or lines of text. Each message becomes one log record, and the sink drops none. The runtime drops a message that the stream `schema` cannot decode before the sink gets it, for example a message that is not JSON with the `json` schema.
 
+The `raw`, `text` and `json` encodings of the OpenTelemetry Collector's Kafka receiver match `log_record` with the `raw`, `text` and `json` stream `schema`.
+
 | Log record field | Value |
 | --- | --- |
-| `body` | The payload. A JSON payload becomes a structured body: an object becomes a key-value list, an array stays an array, and strings, numbers and booleans keep their types. A text payload becomes a string. A binary payload becomes bytes, and with the `raw` schema every payload is binary. A value nested in more than 30 objects or arrays becomes its JSON text, because most protobuf decoders refuse a deeper request. |
+| `body` | The payload. A JSON payload becomes a structured body, a text payload becomes a string, and a binary payload becomes bytes. With the `raw` schema every payload is binary. |
 | `time_unix_nano` | The origin timestamp of the message, or its append time when the producer set none. |
 | `observed_time_unix_nano` | The append time of the message. |
 | `attributes` | One per user header, and the Iggy coordinates of the message. |
+| `severity_number`, `severity_text` | Not set. The sink does not read a level from the payload. |
+
+In a structured body, an object becomes a key-value list, an array stays an array, strings, numbers and booleans keep their types, and a `null` becomes a value with nothing set. The first 30 levels of objects and arrays stay structured. An object or array below them becomes its JSON text, because most protobuf decoders refuse a deeper request.
+
+Text from the `proto_convert` transform becomes a structured body when it is a JSON document, which `proto_convert` passes on when it has no descriptor, and a string otherwise.
 
 Each user header becomes an attribute. Its key is the [header name](../../sdk/README.md#user-header-names) that every sink uses. Its value keeps the type of the header: a string, a boolean, an integer, a float or bytes. A string value that is not valid UTF-8 becomes bytes.
 
-With `include_metadata`, which is the default, each record also has the attributes `iggy.stream`, `iggy.topic`, `iggy.partition_id`, `iggy.offset` and `iggy.message_id`, so a record can be traced back to its message. `iggy.message_id` is a string, because a message ID is 128 bits wide. A header with one of these names is then not exported, because the keys of OTLP attributes must be unique.
+With `include_metadata`, which is the default, each record also has the attributes `iggy.stream`, `iggy.topic`, `iggy.partition_id`, `iggy.offset` and `iggy.message_id`, so a record can be traced back to its message. `iggy.message_id` is a string, because a message ID is 128 bits wide. A header with one of these names is then not exported, because the keys of OTLP attributes must be unique. The sink logs the header name at `debug`.
 
-An OTLP integer is 64 bits wide and signed. In a body and in an attribute, an integer outside of that range becomes its decimal text.
+These names follow the OpenTelemetry convention for the attributes of one messaging system, such as `kafka.offset`. The general `messaging.*` attributes describe the operation of a producer or a consumer, and are still in development.
 
-Every record is exported under one resource, which holds the `resource_attributes`, and under the scope `iggy_connector_otlp_sink`. Set `service.name` there, because most backends name and group logs by it.
+An OTLP integer is 64 bits wide and signed. In a body and in `iggy.offset`, an integer outside of that range becomes its decimal text. A header of kind `uint64`, `int128` or `uint128` is always text, even when its value fits, so that a header has one type in every record.
+
+Every record is exported under one resource, which holds the `resource_attributes`, and under the scope `iggy_connector_otlp_sink`. Set `service.name` there, because most backends name and group logs by it. Without it, they show the records as `unknown_service`, and the sink logs a warning at start.
 
 ## Configuration
 

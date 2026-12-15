@@ -55,6 +55,8 @@ const LOGS_PATH: &str = "/v1/logs";
 /// Set by the exporter for every request. A configured `content-encoding` would label an
 /// uncompressed body as compressed, and a configured `content-type` would be overwritten.
 const RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
+/// The resource attribute that most backends name and group logs by.
+const SERVICE_NAME: &str = "service.name";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,6 +205,15 @@ impl Settings {
                     return Err(Error::InvalidConfigValue(
                         "resource_attributes has an empty key: an OTLP attribute key must not be empty".to_owned(),
                     ));
+                }
+                if !config
+                    .resource_attributes
+                    .as_ref()
+                    .is_some_and(|attributes| attributes.contains_key(SERVICE_NAME))
+                {
+                    warn!(
+                        "OTLP sink ID: {id} sets no {SERVICE_NAME} in resource_attributes, so most backends show its log records as unknown_service"
+                    );
                 }
                 let template = LogRecordTemplate::new(
                     config.resource_attributes.iter().flatten(),
@@ -535,6 +546,7 @@ impl Sink for OtlpSink {
         let prepared = match &settings.packing {
             Packing::OtlpProto => batch::pack_requests(messages, settings.max_request_bytes),
             Packing::LogRecord(template) => log_record::pack_log_records(
+                self.id,
                 template,
                 topic_metadata,
                 &messages_metadata,

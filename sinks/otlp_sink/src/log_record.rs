@@ -38,6 +38,7 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use simd_json::prelude::Writable;
 use simd_json::{OwnedValue, StaticNode};
+use tracing::debug;
 
 /// The scope every record is exported under names this connector, which created the record.
 const SCOPE_NAME: &str = "iggy_connector_otlp_sink";
@@ -133,6 +134,7 @@ struct Chunk {
 
 /// Wrap each message in a log record, then pack the records.
 pub(crate) fn pack_log_records(
+    id: u32,
     template: &LogRecordTemplate,
     topic_metadata: &TopicMetadata,
     messages_metadata: &MessagesMetadata,
@@ -140,16 +142,14 @@ pub(crate) fn pack_log_records(
     max_request_bytes: usize,
 ) -> Prepared {
     let budget = max_request_bytes.saturating_sub(template.overhead);
+    let coordinates = template
+        .include_metadata
+        .then(|| coordinates(topic_metadata, messages_metadata));
     let mut requests = Vec::new();
     let mut current = Chunk::default();
     for message in messages {
         let offset = message.offset;
-        let record = log_record(
-            template.include_metadata,
-            topic_metadata,
-            messages_metadata,
-            message,
-        );
+        let record = log_record(id, coordinates.as_ref(), message);
         let size = framed_len(&record);
         if !current.log_records.is_empty() && current.size + size > budget {
             requests.push(template.pack(std::mem::take(&mut current), max_request_bytes));
@@ -173,27 +173,33 @@ pub(crate) fn pack_log_records(
     }
 }
 
-fn log_record(
-    include_metadata: bool,
+/// The metadata attributes that are the same for every message of a `consume` call. Each
+/// record still gets its own copy, because a `LogRecord` owns its attributes.
+fn coordinates(
     topic_metadata: &TopicMetadata,
     messages_metadata: &MessagesMetadata,
-    message: ConsumedMessage,
-) -> LogRecord {
-    let header_count = message.headers.as_ref().map_or(0, |headers| headers.len());
-    let mut attributes = Vec::with_capacity(METADATA_ATTRIBUTES + header_count);
-    if include_metadata {
-        attributes.push(key_value(
+) -> [KeyValue; 3] {
+    [
+        key_value(
             "iggy.stream",
             any_value::Value::StringValue(topic_metadata.stream.clone()),
-        ));
-        attributes.push(key_value(
+        ),
+        key_value(
             "iggy.topic",
             any_value::Value::StringValue(topic_metadata.topic.clone()),
-        ));
-        attributes.push(key_value(
+        ),
+        key_value(
             "iggy.partition_id",
             any_value::Value::IntValue(i64::from(messages_metadata.partition_id)),
-        ));
+        ),
+    ]
+}
+
+fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMessage) -> LogRecord {
+    let header_count = message.headers.as_ref().map_or(0, |headers| headers.len());
+    let mut attributes = Vec::with_capacity(METADATA_ATTRIBUTES + header_count);
+    if let Some(coordinates) = coordinates {
+        attributes.extend_from_slice(coordinates);
         attributes.push(key_value("iggy.offset", int_or_text(message.offset)));
         // A message ID is 128 bits wide, and an OTLP integer holds 64.
         attributes.push(key_value(
@@ -211,6 +217,10 @@ fn log_record(
             .iter()
             .any(|attribute| attribute.key == name)
         {
+            debug!(
+                "OTLP sink ID: {id} does not export header \"{name}\" of the message at offset {}, because a metadata attribute has that name",
+                message.offset
+            );
             continue;
         }
         attributes.push(key_value(name, header_value(value)));
@@ -289,16 +299,19 @@ fn header_value(value: &HeaderValue) -> any_value::Value {
             Err(_) => any_value::Value::BytesValue(value.as_bytes().to_vec()),
         }),
         HeaderKind::Bool => value.as_bool().ok().map(any_value::Value::BoolValue),
-        HeaderKind::Int8 => value.as_int8().ok().map(int_or_text),
-        HeaderKind::Int16 => value.as_int16().ok().map(int_or_text),
-        HeaderKind::Int32 => value.as_int32().ok().map(int_or_text),
-        HeaderKind::Int64 => value.as_int64().ok().map(int_or_text),
-        HeaderKind::Int128 => value.as_int128().ok().map(int_or_text),
-        HeaderKind::Uint8 => value.as_uint8().ok().map(int_or_text),
-        HeaderKind::Uint16 => value.as_uint16().ok().map(int_or_text),
-        HeaderKind::Uint32 => value.as_uint32().ok().map(int_or_text),
-        HeaderKind::Uint64 => value.as_uint64().ok().map(int_or_text),
-        HeaderKind::Uint128 => value.as_uint128().ok().map(int_or_text),
+        HeaderKind::Int8 => value.as_int8().ok().map(integer),
+        HeaderKind::Int16 => value.as_int16().ok().map(integer),
+        HeaderKind::Int32 => value.as_int32().ok().map(integer),
+        HeaderKind::Int64 => value.as_int64().ok().map(integer),
+        HeaderKind::Uint8 => value.as_uint8().ok().map(integer),
+        HeaderKind::Uint16 => value.as_uint16().ok().map(integer),
+        HeaderKind::Uint32 => value.as_uint32().ok().map(integer),
+        // These kinds hold values that an OTLP integer does not. They are always text, so a
+        // header keeps one type in every record, and a backend that types a field by its
+        // first value accepts the others.
+        HeaderKind::Int128 => value.as_int128().ok().map(decimal),
+        HeaderKind::Uint64 => value.as_uint64().ok().map(decimal),
+        HeaderKind::Uint128 => value.as_uint128().ok().map(decimal),
         HeaderKind::Float32 => value
             .as_float32()
             .ok()
@@ -318,8 +331,16 @@ where
 {
     match i64::try_from(number) {
         Ok(number) => any_value::Value::IntValue(number),
-        Err(_) => any_value::Value::StringValue(number.to_string()),
+        Err(_) => decimal(number),
     }
+}
+
+fn integer(number: impl Into<i64>) -> any_value::Value {
+    any_value::Value::IntValue(number.into())
+}
+
+fn decimal(number: impl ToString) -> any_value::Value {
+    any_value::Value::StringValue(number.to_string())
 }
 
 fn key_value(key: impl Into<String>, value: any_value::Value) -> KeyValue {
@@ -350,6 +371,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     const NO_LIMIT: usize = usize::MAX;
+    const CONNECTOR_ID: u32 = 1;
 
     fn topic() -> TopicMetadata {
         TopicMetadata {
@@ -426,6 +448,7 @@ mod tests {
 
     fn record_of(template: &LogRecordTemplate, consumed: ConsumedMessage) -> LogRecord {
         first_record(&pack_log_records(
+            CONNECTOR_ID,
             template,
             &topic(),
             &metadata(),
@@ -523,7 +546,7 @@ mod tests {
 
     fn json_payload(text: &str) -> Payload {
         let mut bytes = text.as_bytes().to_vec();
-        Payload::Json(simd_json::to_owned_value(&mut bytes).expect("valid JSON"))
+        Payload::Json(iggy_connector_sdk::json::to_owned_value(&mut bytes).expect("valid JSON"))
     }
 
     /// Follow the first entry of each list or array down from `value`. Return how many it
@@ -592,6 +615,23 @@ mod tests {
             document.body
         );
         assert_eq!(body(&plain), Some(&text("level: warn")));
+    }
+
+    // The OTLP proto requires the keys of a key-value list to be unique.
+    #[test]
+    fn given_json_with_a_repeated_key_should_keep_one_entry_with_the_last_value() {
+        let repeated = r#"{"a":1,"a":2}"#;
+        for payload in [json_payload(repeated), Payload::Proto(repeated.to_owned())] {
+            let record = record_of(&bare_template(), message(payload));
+
+            let Some(any_value::Value::KvlistValue(fields)) = body(&record) else {
+                panic!("expected a key-value body, got {:?}", record.body);
+            };
+            assert_eq!(
+                fields.values,
+                [key_value("a", any_value::Value::IntValue(2))]
+            );
+        }
     }
 
     #[test]
@@ -710,8 +750,12 @@ mod tests {
             any_value::Value::IntValue(7)
         );
         assert_eq!(
-            header_value(&HeaderValue::from(-7i128)),
-            any_value::Value::IntValue(-7)
+            header_value(&HeaderValue::from(i64::MIN)),
+            any_value::Value::IntValue(i64::MIN)
+        );
+        assert_eq!(
+            header_value(&HeaderValue::from(u32::MAX)),
+            any_value::Value::IntValue(i64::from(u32::MAX))
         );
         assert_eq!(
             header_value(&HeaderValue::from(true)),
@@ -731,20 +775,26 @@ mod tests {
         );
     }
 
+    // A small value of a wide kind is text too, so the type of a header does not depend on
+    // its value.
     #[test]
-    fn given_integer_header_outside_i64_should_keep_exact_value_as_string() {
-        assert_eq!(
-            header_value(&HeaderValue::from(u64::MAX)),
-            text(&u64::MAX.to_string())
-        );
-        assert_eq!(
-            header_value(&HeaderValue::from(i128::MIN)),
-            text(&i128::MIN.to_string())
-        );
-        assert_eq!(
-            header_value(&HeaderValue::from(u128::MAX)),
-            text(&u128::MAX.to_string())
-        );
+    fn given_wide_integer_header_should_be_text_for_every_value() {
+        for (value, expected) in [
+            (HeaderValue::from(7u64), "7"),
+            (HeaderValue::from(u64::MAX), "18446744073709551615"),
+            (HeaderValue::from(-7i128), "-7"),
+            (
+                HeaderValue::from(i128::MIN),
+                "-170141183460469231731687303715884105728",
+            ),
+            (HeaderValue::from(7u128), "7"),
+            (
+                HeaderValue::from(u128::MAX),
+                "340282366920938463463374607431768211455",
+            ),
+        ] {
+            assert_eq!(header_value(&value), text(expected), "{expected}");
+        }
     }
 
     #[test]
@@ -763,7 +813,14 @@ mod tests {
             .map(|offset| message_at(offset, Payload::Text("x".repeat(50))))
             .collect();
 
-        let prepared = pack_log_records(&template(), &topic(), &metadata(), messages, 400);
+        let prepared = pack_log_records(
+            CONNECTOR_ID,
+            &template(),
+            &topic(),
+            &metadata(),
+            messages,
+            400,
+        );
 
         assert!(prepared.requests.len() > 1);
         for packed in &prepared.requests {
@@ -796,7 +853,14 @@ mod tests {
             .map(|offset| message_at(offset, Payload::Text(format!("record {offset}"))))
             .collect();
 
-        let prepared = pack_log_records(&template(), &topic(), &metadata(), messages, NO_LIMIT);
+        let prepared = pack_log_records(
+            CONNECTOR_ID,
+            &template(),
+            &topic(),
+            &metadata(),
+            messages,
+            NO_LIMIT,
+        );
 
         assert_eq!(prepared.dropped, 0);
         assert!(prepared.first_dropped.is_none());
@@ -830,7 +894,14 @@ mod tests {
                 .map(|offset| message_at(offset, Payload::Text("x".repeat(50))))
                 .collect();
 
-            let prepared = pack_log_records(&template, &topic(), &metadata(), messages, limit);
+            let prepared = pack_log_records(
+                CONNECTOR_ID,
+                &template,
+                &topic(),
+                &metadata(),
+                messages,
+                limit,
+            );
 
             assert!(prepared.requests[0].messages > 1, "limit {limit}");
             let total: u64 = prepared.requests.iter().map(|packed| packed.messages).sum();
@@ -858,7 +929,14 @@ mod tests {
             message_at(5, small()),
         ];
 
-        let prepared = pack_log_records(&bare_template(), &topic(), &metadata(), messages, 200);
+        let prepared = pack_log_records(
+            CONNECTOR_ID,
+            &bare_template(),
+            &topic(),
+            &metadata(),
+            messages,
+            200,
+        );
 
         let requests: Vec<_> = prepared
             .requests

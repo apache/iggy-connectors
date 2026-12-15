@@ -22,7 +22,7 @@ use crate::fixtures::{
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
-use iggy_common::{Identifier, MessageClient};
+use iggy_common::{HeaderKey, HeaderValue, Identifier, IggyTimestamp, MessageClient};
 use iggy_connector_testing::create_test_messages;
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
@@ -31,12 +31,16 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::time::sleep;
 
 const TEST_TOKEN_HEADER: &str = "Bearer iggy-test-token";
 // The resource attribute that `tests/otlp/log_record_config/otlp.toml` sets.
 const LOG_RECORD_SERVICE_NAME: &str = "iggy-otlp-sink-test";
+// A user header that each log_record message carries.
+const TENANT_HEADER: &str = "tenant";
+const TENANT: &str = "acme";
 // Comfortably longer than every retry the sink config allows (3 attempts, 200 ms cap).
 const NO_RETRY_GRACE: Duration = Duration::from_millis(1_500);
 
@@ -343,11 +347,26 @@ async fn plain_json_messages_are_exported_as_log_records(
     harness: &TestHarness,
     fixture: OtlpHttpProtoLogsFixture,
 ) {
-    let payloads: Vec<Vec<u8>> = create_test_messages(3)
+    // Iggy stamps in microseconds and OTLP in nanoseconds. The builder stamps the origin
+    // timestamp and the server stamps the append time, both from the clock of this machine.
+    let before = IggyTimestamp::now().as_micros();
+    let messages = create_test_messages(3)
         .iter()
-        .map(|message| serde_json::to_vec(message).expect("serialize"))
+        .enumerate()
+        .map(|(i, message)| {
+            IggyMessage::builder()
+                .id(1 + i as u128)
+                .payload(Bytes::from(serde_json::to_vec(message).expect("serialize")))
+                .user_headers(BTreeMap::from([(
+                    HeaderKey::try_from(TENANT_HEADER).expect("valid header key"),
+                    HeaderValue::try_from(TENANT).expect("valid header value"),
+                )]))
+                .build()
+                .expect("build message")
+        })
         .collect();
-    send_payloads(harness, payloads).await;
+    send_messages(harness, messages).await;
+    let sent = before * 1_000..=IggyTimestamp::now().as_micros() * 1_000;
 
     let exports = fixture
         .collector()
@@ -379,7 +398,20 @@ async fn plain_json_messages_are_exported_as_log_records(
                     seeds::names::TOPIC.to_owned()
                 ))
             );
-            assert!(record.time_unix_nano > 0);
+            assert!(
+                sent.contains(&record.time_unix_nano),
+                "time_unix_nano {} is outside {sent:?}",
+                record.time_unix_nano
+            );
+            assert!(
+                sent.contains(&record.observed_time_unix_nano),
+                "observed_time_unix_nano {} is outside {sent:?}",
+                record.observed_time_unix_nano
+            );
+            assert_eq!(
+                attribute(&record.attributes, TENANT_HEADER),
+                Some(&any_value::Value::StringValue(TENANT.to_owned()))
+            );
             let Some(any_value::Value::KvlistValue(body)) =
                 record.body.as_ref().and_then(|body| body.value.as_ref())
             else {
@@ -444,10 +476,7 @@ async fn send_payloads_from(
     first_id: u128,
     payloads: impl IntoIterator<Item = Vec<u8>>,
 ) {
-    let client = harness.root_client().await.expect("root client");
-    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("stream id");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic id");
-    let mut messages: Vec<IggyMessage> = payloads
+    let messages = payloads
         .into_iter()
         .enumerate()
         .map(|(i, payload)| {
@@ -458,7 +487,13 @@ async fn send_payloads_from(
                 .expect("build message")
         })
         .collect();
+    send_messages(harness, messages).await;
+}
 
+async fn send_messages(harness: &TestHarness, mut messages: Vec<IggyMessage>) {
+    let client = harness.root_client().await.expect("root client");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("stream id");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic id");
     client
         .send_messages(
             &stream_id,

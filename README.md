@@ -21,9 +21,11 @@ The runtime ships as the Docker image [`apache/iggy-connect`](https://hub.docker
 
 ## Quick start
 
-For Kubernetes, use the [iggy-connectors chart](https://artifacthub.io/packages/helm/apache-iggy/iggy-connectors).
+For Kubernetes, use the [chart in this checkout](helm/charts/iggy-connectors) before the first stable release. The [Helm guide](docs/helm.mdx) explains how to unpack a released chart and prepare the Iggy server, stream and topic. From the checkout or the directory where you unpacked the chart, install the Random source and Stdout sink with temporary checkpoints.
 
-The [Helm guide](https://iggy.apache.org/docs/connectors/helm) shows how to run the Random source and Stdout sink.
+```bash
+helm install iggy-connectors ./helm/charts/iggy-connectors -f helm/charts/iggy-connectors/examples/random-stdout.yaml --wait
+```
 
 To try the **fat image** with Docker and curl, follow [Run the fat image](https://iggy.apache.org/docs/connectors/introduction#run-the-fat-image). The bundled Random source sends messages to Iggy and the bundled Stdout sink prints them.
 

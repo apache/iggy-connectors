@@ -16,8 +16,12 @@
 # under the License.
 
 name: Set up Helm
-description: Install pinned Linux Helm and optional helmfmt binaries for chart tests and packaging
+description: Install pinned Linux Helm and optional kind and helmfmt binaries for chart tests and packaging
 inputs:
+  install-kind:
+    description: "Set up kind and the Iggy server chart at the core pin for smoke tests"
+    required: false
+    default: "false"
   install-helmfmt:
     description: "Whether to install helmfmt for Helm template formatting checks"
     required: false
@@ -25,7 +29,31 @@ inputs:
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Read the Iggy revision
+      if: inputs.install-kind == 'true'
+      id: core
+      shell: bash
+      run: |
+        source scripts/ci/lib/core-pin.sh
+        revision=$(core_rev Cargo.toml)
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    - if: inputs.install-kind == 'true'
+      uses: actions/checkout@v7.0.1
+      with:
+        repository: apache/iggy
+        ref: ${{ steps.core.outputs.revision }}
+        path: core
+        persist-credentials: false
+        sparse-checkout: |
+          core/server
+          helm/charts/iggy
+          scripts/ci
+    - name: Set up Helm and kind
+      if: inputs.install-kind == 'true'
+      shell: bash
+      run: core/scripts/ci/setup-helm-tools.sh --install-kind
+    - if: inputs.install-kind != 'true'
+      shell: bash
       run: |
         set -euo pipefail
         directory=$(mktemp -d)

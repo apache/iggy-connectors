@@ -21,11 +21,12 @@ set -euo pipefail
 work=$(mktemp -d)
 export KUBECONFIG="$work/kubeconfig"
 cluster="iggy-connectors-${RANDOM}-$$"
+runtime=statefulset/iggy-connectors
 cleanup() {
   if [[ "$?" != 0 ]]; then
     kubectl get pods || true
     kubectl describe pods || true
-    kubectl logs deployment/iggy-connectors --tail=80 || true
+    kubectl logs "$runtime" --tail=80 || true
   fi
   kind delete cluster --name "$cluster"
   rm -rf "$work"
@@ -55,23 +56,29 @@ chart=helm/charts/iggy-connectors
 kubectl apply -f "$chart/examples/state.yaml"
 helm package "$chart" --destination "$work"
 helm install iggy-connectors "$work"/iggy-connectors-*.tgz --wait --timeout 5m \
-  -f "$chart/examples/random-stdout.yaml" --set state.existingClaim=connector-state
+  -f "$chart/examples/random-stdout.yaml" --set state.ephemeral=false,state.existingClaim=connector-state \
+  --set-string "image.tag=${1:-}"
 
 check_delivery() {
-  local logs
+  local logs current previous=""
   for _ in {1..60}; do
-    if logs=$(kubectl logs deployment/iggy-connectors) &&
+    if logs=$(kubectl logs "$runtime") &&
       [[ "$logs" == *"Stdout sink"*"received:"*"test_field"*"hello!"* ]] &&
-      kubectl exec deployment/iggy-connectors -- test -s /app/local_state/source_random.state; then
-      return 0
+      kubectl exec "$runtime" -- cat /app/local_state/source_random.state > "$work/checkpoint" &&
+      [[ -s "$work/checkpoint" ]]; then
+      current=$(sha256sum "$work/checkpoint")
+      if [[ -n "$previous" && "$current" != "$previous" ]]; then
+        return 0
+      fi
+      previous=$current
     fi
     sleep 2
   done
-  echo "Timed out waiting for the Stdout sink and the Random source checkpoint" >&2
+  echo "Timed out waiting for Stdout deliveries and a change to the Random source checkpoint" >&2
   return 1
 }
 check_delivery
-kubectl rollout restart deployment/iggy-connectors
-kubectl rollout status deployment/iggy-connectors --timeout=3m
+kubectl rollout restart "$runtime"
+kubectl rollout status "$runtime" --timeout=3m
 check_delivery
-kubectl logs deployment/iggy-connectors | grep -F 'Restored state for Random source'
+kubectl logs "$runtime" | grep -F 'Restored state for Random source'

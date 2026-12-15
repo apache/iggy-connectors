@@ -19,6 +19,8 @@ iggy:
   address: "iggy:8090"
   existingSecret:
     name: iggy-root-credentials
+state:
+  ephemeral: true
 connectors:
   files:
     random.toml: |

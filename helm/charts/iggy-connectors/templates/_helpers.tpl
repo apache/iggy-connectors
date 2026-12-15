@@ -62,7 +62,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 - |
   exec 3<>/dev/tcp/127.0.0.1/8081
   printf 'GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' >&3
-  read -r protocol status reason <&3
+  read -r -t {{ . }} protocol status reason <&3
   test "$status" = 200
 {{- end -}}
 
@@ -90,12 +90,23 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
       {{- fail (printf "%s is empty" $name) -}}
     {{- end -}}
   {{- end -}}
+  {{- $reserved := list "CONFIG_PATH" "ENV_PATH" "CONNECTORS_CONFIG_TYPE" "CONNECTORS_CONFIG_DIR" "STATE_PATH" "IGGY_ADDRESS" "IGGY_USERNAME" "IGGY_PASSWORD" "IGGY_TOKEN" "HTTP_ADDRESS" "HTTP_ENABLED" "HTTP_TLS_ENABLED" -}}
   {{- $seen := dict -}}
   {{- range .Values.env -}}
-    {{- if or (hasKey $seen .name) (regexMatch "^IGGY_CONNECTORS_(IGGY_(ADDRESS|USERNAME|PASSWORD|TOKEN)$|HTTP_|CONNECTORS_|STATE_|CONFIG_PATH$)" .name) -}}
-      {{- fail (printf "Duplicate or chart-managed environment variable %s" .name) -}}
+    {{- if hasKey $seen .name -}}
+      {{- fail (printf "Duplicate environment variable %s" .name) -}}
     {{- end -}}
-    {{- $_ := set $seen .name true -}}
+    {{- if and (hasPrefix "IGGY_CONNECTORS_" .name) (has (trimPrefix "IGGY_CONNECTORS_" .name) $reserved) -}}
+      {{- fail (printf "%s is reserved for the chart configuration or health probes" .name) -}}
+    {{- end -}}
+    {{- $_ := set $seen .name (.value | default "") -}}
+  {{- end -}}
+  {{- if eq (get $seen "IGGY_CONNECTORS_STATE_STORAGE") "http" -}}
+    {{- if or .Values.state.existingClaim .Values.state.ephemeral -}}
+      {{- fail "Leave state.existingClaim empty and state.ephemeral false for HTTP checkpoints" -}}
+    {{- end -}}
+  {{- else if eq (not .Values.state.existingClaim) (not .Values.state.ephemeral) -}}
+    {{- fail "Choose exactly one of state.existingClaim or state.ephemeral=true for file checkpoints" -}}
   {{- end -}}
   {{- $reservedVolumes := dict "connectors" true "state" true "tmp" true -}}
   {{- $seenVolumes := dict -}}

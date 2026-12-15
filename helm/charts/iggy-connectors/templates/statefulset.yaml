@@ -17,22 +17,40 @@
 
 {{- include "iggy-connectors.validate" . }}
 {{- $name := include "iggy-connectors.fullname" . }}
+{{- if gt (len $name) 52 }}
+  {{- fail "Shorten the release name or fullnameOverride to keep the StatefulSet name within 52 characters for the Pod revision label" }}
+{{- end }}
+{{- $serviceName := $name | replace "." "-" }}
+{{- if regexMatch "^[0-9]" $serviceName }}
+  {{- $serviceName = printf "iggy-%s" $serviceName }}
+{{- end }}
 {{- $serviceAccountName := include "iggy-connectors.serviceAccountName" . }}
 {{- $auth := .Values.iggy.existingSecret }}
+{{- $fileState := or .Values.state.existingClaim .Values.state.ephemeral }}
 {{- $annotations := deepCopy .Values.podAnnotations }}
 {{- if .Values.connectors.files }}
   {{- $_ := set $annotations "checksum/connectors" (toJson .Values.connectors.files | sha256sum) }}
 {{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $serviceName | quote }}
+  labels:
+    {{- include "iggy-connectors.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "iggy-connectors.selectorLabels" . | nindent 4 }}
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $name | quote }}
   labels:
     {{- include "iggy-connectors.labels" . | nindent 4 }}
 spec:
   replicas: 1
-  strategy:
-    type: Recreate
+  serviceName: {{ $serviceName | quote }}
   selector:
     matchLabels:
       {{- include "iggy-connectors.selectorLabels" . | nindent 6 }}
@@ -54,13 +72,10 @@ spec:
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+{{- with .Values.podSecurityContext }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml . | nindent 8 }}
+{{- end }}
 {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -69,11 +84,10 @@ spec:
         - name: iggy-connectors
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+{{- with .Values.securityContext }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+            {{- toYaml . | nindent 12 }}
+{{- end }}
           env:
             - name: IGGY_CONNECTORS_IGGY_ADDRESS
               value: {{ .Values.iggy.address | quote }}
@@ -97,36 +111,38 @@ spec:
 {{- end }}
             - name: IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR
               value: /connectors
+{{- if $fileState }}
             - name: IGGY_CONNECTORS_STATE_PATH
               value: /app/local_state
+{{- end }}
 {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
 {{- end }}
           startupProbe:
             exec:
               command:
-                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
-            periodSeconds: 5
-            failureThreshold: 30
-            timeoutSeconds: 3
+                {{- include "iggy-connectors.healthProbeCommand" .Values.startupProbe.timeoutSeconds | nindent 16 }}
+            {{- toYaml .Values.startupProbe | nindent 12 }}
           livenessProbe:
             exec:
               command:
-                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
+                {{- include "iggy-connectors.healthProbeCommand" 3 | nindent 16 }}
             periodSeconds: 10
             failureThreshold: 6
             timeoutSeconds: 3
           readinessProbe:
             exec:
               command:
-                {{- include "iggy-connectors.healthProbeCommand" . | nindent 16 }}
+                {{- include "iggy-connectors.healthProbeCommand" 3 | nindent 16 }}
             timeoutSeconds: 3
           volumeMounts:
             - name: connectors
               mountPath: /connectors
               readOnly: true
+{{- if $fileState }}
             - name: state
               mountPath: /app/local_state
+{{- end }}
             - name: tmp
               mountPath: /tmp
 {{- with .Values.extraVolumeMounts }}
@@ -143,12 +159,14 @@ spec:
           configMap:
             name: {{ $name | quote }}
 {{- end }}
+{{- if $fileState }}
         - name: state
-{{- with .Values.state.existingClaim }}
+  {{- with .Values.state.existingClaim }}
           persistentVolumeClaim:
             claimName: {{ . | quote }}
-{{- else }}
+  {{- else }}
           emptyDir: {}
+  {{- end }}
 {{- end }}
         - name: tmp
           emptyDir: {}

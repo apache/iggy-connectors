@@ -16,6 +16,7 @@
 # under the License.
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -42,34 +43,66 @@ class ConnectorsChart(unittest.TestCase):
             ["helm", "template", "demo", chart, "-f", example, *args]
         )
         docs = {doc["kind"]: doc for doc in yaml.safe_load_all(data) if doc}
-        workload = docs["Deployment"]["spec"]
+        self.assertNotIn("Deployment", docs)
+        workload = docs["StatefulSet"]["spec"]
         self.assertEqual(workload["replicas"], 1)
-        self.assertEqual(workload["strategy"]["type"], "Recreate")
+        service = docs["Service"]
+        self.assertEqual(workload["serviceName"], service["metadata"]["name"])
+        self.assertRegex(workload["serviceName"], r"^[a-z]([-a-z0-9]*[a-z0-9])?$")
+        self.assertLessEqual(len(workload["serviceName"]), 63)
+        self.assertEqual(service["spec"]["clusterIP"], "None")
+        self.assertEqual(
+            service["spec"]["selector"], workload["selector"]["matchLabels"]
+        )
+        self.assertFalse(service["spec"].get("ports"))
         template = workload["template"]
         pod = template["spec"]
         (container,) = pod["containers"]
         self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertNotIn("Service", docs)
         self.assertNotIn("Secret", docs)
         for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
             shell, options, script = container[probe]["exec"]["command"]
             self.assertEqual((shell, options), ("/bin/bash", "-ec"))
-            self.assertIn("/dev/tcp/127.0.0.1/8081", script)
+            self.assertIn(f"read -r -t {container[probe]['timeoutSeconds']} ", script)
             self.assertIn("GET /health ", script)
             subprocess.run(["bash", "-n", "-c", script], check=True)
-        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
         mounts = {v["name"]: v for v in container["volumeMounts"]}
         self.assertTrue(mounts["connectors"]["readOnly"])
         self.assertEqual(mounts["connectors"]["mountPath"], "/connectors")
-        self.assertEqual(mounts["state"]["mountPath"], "/app/local_state")
         self.env = {v["name"]: v for v in container["env"]}
         self.assertEqual(
             self.env["IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR"]["value"], "/connectors"
         )
         self.volumes = {v["name"]: v for v in pod["volumes"]}
+        if self.env.get("IGGY_CONNECTORS_STATE_STORAGE", {}).get("value") == "http":
+            self.assertNotIn("state", mounts)
+            self.assertNotIn("state", self.volumes)
+            self.assertNotIn("IGGY_CONNECTORS_STATE_PATH", self.env)
+        else:
+            self.assertEqual(mounts["state"]["mountPath"], "/app/local_state")
+            self.assertEqual(
+                self.env["IGGY_CONNECTORS_STATE_PATH"]["value"], "/app/local_state"
+            )
         self.image = container["image"]
         self.pull_policy = container["imagePullPolicy"]
         return docs
+
+    def test_runtime_defaults(self):
+        manifest = tomllib.loads(Path("runtime/Cargo.toml").read_text())
+        metadata = yaml.safe_load((CHART / "Chart.yaml").read_text())
+        self.assertEqual(metadata["appVersion"], manifest["package"]["version"])
+        http = tomllib.loads(Path("runtime/config.toml").read_text())["http"]
+        self.assertTrue(http["enabled"])
+        self.assertFalse(http["tls"]["enabled"])
+        self.assertEqual(http["address"], "127.0.0.1:8081")
+        host, port = http["address"].split(":")
+        docs = self.render(DEMO, "--kube-version", "1.19.0")
+        self.assertEqual(self.image, "apache/iggy-connect:" + metadata["appVersion"])
+        (container,) = docs["StatefulSet"]["spec"]["template"]["spec"]["containers"]
+        for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+            self.assertIn(
+                f"/dev/tcp/{host}/{port}\n", container[probe]["exec"]["command"][2]
+            )
 
     def test_examples(self):
         docs = self.render(DEMO)
@@ -110,26 +143,116 @@ class ConnectorsChart(unittest.TestCase):
         token = self.env["IGGY_CONNECTORS_IGGY_TOKEN"]["valueFrom"]["secretKeyRef"]
         self.assertEqual(token, {"name": "iggy-credentials", "key": "token"})
 
+    def test_demo_with_persistent_state(self):
+        self.render(
+            DEMO, "--set", "state.ephemeral=false,state.existingClaim=connector-state"
+        )
+        self.assertNotIn("emptyDir", self.volumes["state"])
+        self.assertEqual(
+            self.volumes["state"]["persistentVolumeClaim"]["claimName"],
+            "connector-state",
+        )
+
+    def test_http_state_and_metrics(self):
+        env = [
+            {"name": "IGGY_CONNECTORS_STATE_STORAGE", "value": "http"},
+            {
+                "name": "IGGY_CONNECTORS_STATE_HTTP_URL",
+                "value": "https://state.example.org",
+            },
+            {"name": "IGGY_CONNECTORS_HTTP_METRICS_ENABLED", "value": "true"},
+            {"name": "IGGY_CONNECTORS_HTTP_METRICS_ENDPOINT", "value": "/metrics"},
+            {
+                "name": "IGGY_CONNECTORS_HTTP_API_KEY",
+                "valueFrom": {"secretKeyRef": {"name": "runtime", "key": "api-key"}},
+            },
+            {"name": "TOKIO_WORKER_THREADS", "value": "2"},
+        ]
+        self.render(
+            DEMO,
+            "--set",
+            "state.ephemeral=false",
+            "--set-json",
+            "env=" + json.dumps(env),
+        )
+        for entry in env:
+            self.assertEqual(self.env[entry["name"]], entry)
+
+    def test_startup_probe_timing(self):
+        def probes(*args):
+            workload = self.render(DEMO, *args)["StatefulSet"]
+            return workload["spec"]["template"]["spec"]["containers"][0]
+
+        original = probes()
+        defaults = original["startupProbe"]
+        self.assertEqual(defaults["periodSeconds"], 5)
+        self.assertEqual(defaults["failureThreshold"], 30)
+        self.assertEqual(defaults["timeoutSeconds"], 3)
+        changed = probes(
+            "--set",
+            "startupProbe.periodSeconds=10,startupProbe.failureThreshold=60,startupProbe.timeoutSeconds=6",
+        )
+        self.assertEqual(changed["startupProbe"]["periodSeconds"], 10)
+        self.assertEqual(changed["startupProbe"]["failureThreshold"], 60)
+        self.assertEqual(changed["startupProbe"]["timeoutSeconds"], 6)
+        for key in ("livenessProbe", "readinessProbe"):
+            self.assertEqual(changed[key], original[key])
+
+    def test_security_contexts(self):
+        workload = self.render(DEMO)["StatefulSet"]
+        pod = workload["spec"]["template"]["spec"]
+        context = pod["securityContext"]
+        self.assertTrue(context["runAsNonRoot"])
+        self.assertEqual(context["seccompProfile"]["type"], "RuntimeDefault")
+        for field in ("runAsUser", "runAsGroup", "fsGroup"):
+            self.assertEqual(context[field], 10001)
+        container = pod["containers"][0]["securityContext"]
+        self.assertTrue(container["readOnlyRootFilesystem"])
+        self.assertFalse(container["allowPrivilegeEscalation"])
+        self.assertEqual(container["capabilities"]["drop"], ["ALL"])
+
+        workload = self.render(
+            DEMO,
+            "--set",
+            "podSecurityContext.runAsUser=null,podSecurityContext.runAsGroup=null,podSecurityContext.fsGroup=null",
+        )["StatefulSet"]
+        context = workload["spec"]["template"]["spec"]["securityContext"]
+        for field in ("runAsUser", "runAsGroup", "fsGroup"):
+            self.assertNotIn(field, context)
+        self.assertTrue(context["runAsNonRoot"])
+
+        workload = self.render(
+            DEMO,
+            "--set",
+            "podSecurityContext.fsGroup=2000,securityContext.runAsUser=2001",
+        )["StatefulSet"]
+        pod = workload["spec"]["template"]["spec"]
+        self.assertEqual(pod["securityContext"]["fsGroup"], 2000)
+        container = pod["containers"][0]["securityContext"]
+        self.assertEqual(container["runAsUser"], 2001)
+        self.assertTrue(container["readOnlyRootFilesystem"])
+
     def test_string_names_and_selectors(self):
+        self.render(DEMO, "--set-string", "fullnameOverride=" + "a" * 52)
         docs = self.render(
             DEMO,
             "--set-string",
             "fullnameOverride=123,nameOverride=true,serviceAccount.name=on",
         )
-        deployment = docs["Deployment"]
-        self.assertEqual(deployment["metadata"]["name"], "123")
+        workload = docs["StatefulSet"]
+        self.assertEqual(workload["metadata"]["name"], "123")
         self.assertEqual(docs["ConfigMap"]["metadata"]["name"], "123")
         self.assertEqual(self.volumes["connectors"]["configMap"]["name"], "123")
-        template = deployment["spec"]["template"]
+        template = workload["spec"]["template"]
         self.assertEqual(template["spec"]["serviceAccountName"], "on")
-        selector = deployment["spec"]["selector"]["matchLabels"]
+        selector = workload["spec"]["selector"]["matchLabels"]
         self.assertEqual(selector["app.kubernetes.io/name"], "true")
         for key, value in selector.items():
             self.assertEqual(template["metadata"]["labels"][key], value)
 
     def test_rollout_on_file_change(self):
         def checksum(docs):
-            return docs["Deployment"]["spec"]["template"]["metadata"]["annotations"][
+            return docs["StatefulSet"]["spec"]["template"]["metadata"]["annotations"][
                 "checksum/connectors"
             ]
 
@@ -175,12 +298,12 @@ class ConnectorsChart(unittest.TestCase):
         self.assertEqual(sa["metadata"]["name"], "custom-connectors")
         self.assertEqual(sa["metadata"]["labels"]["team"], "streaming")
         self.assertTrue(sa["automountServiceAccountToken"])
-        dep = docs["Deployment"]
-        self.assertEqual(dep["metadata"]["name"], "custom-connectors")
+        workload = docs["StatefulSet"]
+        self.assertEqual(workload["metadata"]["name"], "custom-connectors")
         self.assertEqual(
-            dep["spec"]["template"]["metadata"]["labels"]["tier"], "ingestion"
+            workload["spec"]["template"]["metadata"]["labels"]["tier"], "ingestion"
         )
-        pod = dep["spec"]["template"]["spec"]
+        pod = workload["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "custom-connectors")
         self.assertTrue(pod["automountServiceAccountToken"])
         self.assertIn("ca-bundle", {v["name"] for v in pod["volumes"]})
@@ -196,8 +319,40 @@ class ConnectorsChart(unittest.TestCase):
             ["-f", DEMO, "-f", SECRETS],
             ["-f", DEMO, "--set", "iggy.address="],
             ["-f", DEMO, "--set", "replicaCount=2"],
-            ["-f", DEMO, "--set", "env[0].name=IGGY_CONNECTORS_HTTP_ADDRESS"],
-            ["-f", DEMO, "--set", "env[0].name=IGGY_CONNECTORS_IGGY_PASSWORD"],
+            ["-f", DEMO, "--set-string", "fullnameOverride=" + "a" * 53],
+            ["-f", DEMO, "--set-string", "nameOverride=" + "a" * 48],
+            ["-f", DEMO, "--set", "startupProbe.periodSeconds=0"],
+            ["-f", DEMO, "--set", "startupProbe.failureThreshold=-1"],
+            ["-f", DEMO, "--set", "startupProbe.timeoutSeconds=null"],
+            ["-f", DEMO, "--set", "startupProbe.httpGet.path=/health"],
+            ["-f", SECRETS, "--set", "state.existingClaim="],
+            ["-f", SECRETS, "--set", "state.ephemeral=true"],
+            ["-f", DEMO, "--set", "state.ephemeral=false"],
+            ["-f", DEMO, "--set-string", "state.ephemeral=false"],
+            ["-f", DEMO, "--set", "env[0].name=LOG,env[1].name=LOG"],
+            [
+                "-f",
+                DEMO,
+                "--set",
+                "env[0].name=IGGY_CONNECTORS_STATE_STORAGE,env[0].value=http",
+            ],
+            *[
+                ["-f", DEMO, "--set", f"env[0].name=IGGY_CONNECTORS_{key}"]
+                for key in (
+                    "CONFIG_PATH",
+                    "ENV_PATH",
+                    "CONNECTORS_CONFIG_TYPE",
+                    "CONNECTORS_CONFIG_DIR",
+                    "IGGY_ADDRESS",
+                    "IGGY_USERNAME",
+                    "IGGY_PASSWORD",
+                    "IGGY_TOKEN",
+                    "HTTP_ENABLED",
+                    "HTTP_ADDRESS",
+                    "HTTP_TLS_ENABLED",
+                    "STATE_PATH",
+                )
+            ],
             ["-f", DEMO, "--set", r"podLabels.app\.kubernetes\.io/instance=other"],
             ["-f", DEMO, "--set", r"additionalLabels.app\.kubernetes\.io/name=other"],
             ["-f", DEMO, "--set", "additionalLabels.team=a,podLabels.team=b"],

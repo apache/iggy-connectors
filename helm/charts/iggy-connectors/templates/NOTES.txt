@@ -1,12 +1,12 @@
-Apache Iggy Connectors runtime deployed as Deployment/{{ include "iggy-connectors.fullname" . }} in namespace {{ .Release.Namespace }}.
+Apache Iggy Connectors runs as StatefulSet/{{ include "iggy-connectors.fullname" . }} in namespace {{ .Release.Namespace }}.
 
 Check rollout status and connector logs:
-  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "iggy-connectors.fullname" . }}
-  kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "iggy-connectors.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "iggy-connectors.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} logs statefulset/{{ include "iggy-connectors.fullname" . }}
 
-The management HTTP API listens on loopback inside the Pod and has no Service.
+The management HTTP API listens on loopback inside the Pod. The headless Service exposes no ports.
 A ready Pod can still have individual plugins in the Error state. Inspect the logs for deliveries and checkpoint recovery.
-{{- if not .Values.state.existingClaim }}
+{{- if .Values.state.ephemeral }}
 
-Warning: state.existingClaim is unset. Source checkpoints use temporary Pod storage and are lost when the Pod is replaced.
+Warning: replacing the Pod discards temporary source checkpoints, including on changes to connectors.files.
 {{- end }}

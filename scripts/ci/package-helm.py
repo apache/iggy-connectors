@@ -111,12 +111,12 @@ def main():
         manifests = subprocess.check_output(
             ["helm", "template", "demo", archive, "-f", example]
         )
-        deployment = next(
+        workload = next(
             doc
             for doc in yaml.safe_load_all(manifests)
-            if doc and doc["kind"] == "Deployment"
+            if doc and doc["kind"] == "StatefulSet"
         )
-        (container,) = deployment["spec"]["template"]["spec"]["containers"]
+        (container,) = workload["spec"]["template"]["spec"]["containers"]
         if container["image"] != f"apache/iggy-connect:{image}":
             raise ValueError(f"{archive} does not deploy the expected image")
         expected_pull_policy = "Always" if args.edge else "IfNotPresent"

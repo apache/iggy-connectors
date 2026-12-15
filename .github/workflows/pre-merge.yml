@@ -103,27 +103,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Read the Iggy revision
-        id: core
-        run: |
-          source scripts/ci/lib/core-pin.sh
-          revision=$(core_rev Cargo.toml)
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7.0.1
-        with:
-          repository: apache/iggy
-          ref: ${{ steps.core.outputs.revision }}
-          path: core
-          persist-credentials: false
-          sparse-checkout: |
-            core/server
-            helm/charts/iggy
-            scripts/ci
       - name: Set up Helm and kind
-        run: core/scripts/ci/setup-helm-tools.sh --install-kind
-      - name: Set up helmfmt
         uses: ./.github/actions/utils/setup-helm-tools
         with:
+          install-kind: "true"
           install-helmfmt: "true"
       - name: Test chart rendering and packages
         run: |
@@ -131,8 +114,8 @@ jobs:
           python3 -m pip install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/helm-python" "PyYAML==6.0.3"
           export PYTHONPATH="$RUNNER_TEMP/helm-python"
           python3 scripts/ci/test-helm.py
-      - name: Run the Random source and Stdout sink in kind
-        run: bash scripts/ci/test-helm-smoke.sh
+      - name: Run the Random source and Stdout sink with the published edge image
+        run: bash scripts/ci/test-helm-smoke.sh edge
 
   # Final status check
   finalize_pr:

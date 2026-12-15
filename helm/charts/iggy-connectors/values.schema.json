@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "iggy", "connectors", "state", "podAnnotations", "terminationGracePeriodSeconds"],
+  "required": ["image", "iggy", "connectors", "state", "startupProbe", "podAnnotations", "terminationGracePeriodSeconds"],
   "properties": {
     "image": {
       "type": "object",
@@ -30,7 +30,7 @@
     },
     "fullnameOverride": {
       "type": "string",
-      "maxLength": 63,
+      "maxLength": 52,
       "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     },
     "additionalLabels": {
@@ -105,11 +105,22 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "ephemeral": { "type": "boolean" },
         "existingClaim": {
           "type": "string",
           "maxLength": 253,
           "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
         }
+      }
+    },
+    "startupProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["periodSeconds", "failureThreshold", "timeoutSeconds"],
+      "properties": {
+        "periodSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "failureThreshold": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
       }
     },
     "env": {
@@ -155,6 +166,8 @@
         }
       }
     },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
     "resources": { "type": "object" },
     "podAnnotations": {
       "type": "object",

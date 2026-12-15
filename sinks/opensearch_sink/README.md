@@ -642,9 +642,17 @@ itself cannot be collapsed on, and a string field under default mapping is
 `text`, so use its `.keyword` subfield or map it as `keyword` in the
 template. Which field holds the key depends on how the sink sets `_id`:
 
-- With `document_id_field`, collapse on the field it names. That fails for
-  `document_id_field = "_id"`, since the sink removes `_id` from the body
-  and no field keeps the key.
+- With `document_id_field`, collapse on the field it names. Two settings
+  leave no field that holds the key. With `document_id_field = "_id"`, the
+  sink removes `_id` from the indexed body. With one of the sink's own
+  [metadata](#metadata) fields, such as `iggy_offset`, and
+  `include_metadata = true`, the `_id` takes the payload's value, and the
+  sink then replaces that field in the indexed body with its own metadata
+  value, or removes it. In both, the producer has to send the key in a
+  second field whose name does not start with `iggy_`, since no transform
+  copies one field into another. For a metadata field,
+  `include_metadata = false` keeps the payload's value too, but drops
+  `iggy_timestamp`, the sort field suggested above.
 - With generated IDs, no field holds the key. The closest is
   `iggy_message_id.keyword`, written only with `include_metadata = true` and
   unique only if producers keep message IDs unique.

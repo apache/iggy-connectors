@@ -429,7 +429,7 @@ async fn plain_json_messages_are_exported_as_log_records(
     }
     names.sort();
     assert_eq!(names, ["user_0", "user_1", "user_2"]);
-    offsets.sort();
+    offsets.sort_unstable();
     assert_eq!(offsets, [0, 1, 2]);
 }
 

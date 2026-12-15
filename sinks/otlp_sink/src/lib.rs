@@ -186,14 +186,51 @@ impl Settings {
             ));
         }
 
-        let packing = match config.encoding.unwrap_or_default() {
+        let packing = Packing::resolve(id, config, max_request_bytes)?;
+
+        let mut header_names = HashSet::new();
+        for name in config.headers.iter().flatten().map(|(name, _)| name) {
+            if RESERVED_HEADERS
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
+                return Err(Error::InvalidConfigValue(format!(
+                    "header \"{name}\" is set by the sink and cannot be configured: use compression to choose the encoding"
+                )));
+            }
+            if !header_names.insert(name.to_ascii_lowercase()) {
+                return Err(Error::InvalidConfigValue(format!(
+                    "header \"{name}\" is set twice: header names are case-insensitive"
+                )));
+            }
+        }
+
+        Ok(Self {
+            endpoint,
+            gzip: config.compression.unwrap_or_default() == Compression::Gzip,
+            timeout,
+            retry: RetryPolicy {
+                max_attempts: config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+                base_delay: retry_delay,
+                max_delay: max_retry_delay,
+            },
+            max_request_bytes,
+            packing,
+            verbose: config.verbose_logging.unwrap_or(false),
+        })
+    }
+}
+
+impl Packing {
+    fn resolve(id: u32, config: &OtlpSinkConfig, max_request_bytes: usize) -> Result<Self, Error> {
+        match config.encoding.unwrap_or_default() {
             Encoding::OtlpProto => {
                 if config.resource_attributes.is_some() || config.include_metadata.is_some() {
                     warn!(
                         "OTLP sink ID: {id} ignores resource_attributes and include_metadata, which apply to the log_record encoding only"
                     );
                 }
-                Packing::OtlpProto
+                Ok(Self::OtlpProto)
             }
             Encoding::LogRecord => {
                 if config
@@ -227,40 +264,9 @@ impl Settings {
                         template.overhead
                     )));
                 }
-                Packing::LogRecord(template)
-            }
-        };
-
-        let mut header_names = HashSet::new();
-        for name in config.headers.iter().flatten().map(|(name, _)| name) {
-            if RESERVED_HEADERS
-                .iter()
-                .any(|reserved| name.eq_ignore_ascii_case(reserved))
-            {
-                return Err(Error::InvalidConfigValue(format!(
-                    "header \"{name}\" is set by the sink and cannot be configured: use compression to choose the encoding"
-                )));
-            }
-            if !header_names.insert(name.to_ascii_lowercase()) {
-                return Err(Error::InvalidConfigValue(format!(
-                    "header \"{name}\" is set twice: header names are case-insensitive"
-                )));
+                Ok(Self::LogRecord(template))
             }
         }
-
-        Ok(Self {
-            endpoint,
-            gzip: config.compression.unwrap_or_default() == Compression::Gzip,
-            timeout,
-            retry: RetryPolicy {
-                max_attempts: config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
-                base_delay: retry_delay,
-                max_delay: max_retry_delay,
-            },
-            max_request_bytes,
-            packing,
-            verbose: config.verbose_logging.unwrap_or(false),
-        })
     }
 }
 
@@ -688,10 +694,10 @@ mod tests {
 
         let mut config = test_config();
         config.encoding = Some(Encoding::LogRecord);
-        let settings = Settings::resolve(1, &config).expect("valid config");
+        let log_record_settings = Settings::resolve(1, &config).expect("valid config");
 
         assert!(matches!(
-            &settings.packing,
+            &log_record_settings.packing,
             Packing::LogRecord(template) if template.include_metadata
         ));
     }

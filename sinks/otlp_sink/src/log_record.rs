@@ -38,6 +38,7 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use simd_json::prelude::Writable;
 use simd_json::{OwnedValue, StaticNode};
+use std::collections::BTreeMap;
 use tracing::debug;
 
 /// The scope every record is exported under names this connector, which created the record.
@@ -56,7 +57,7 @@ const MAX_BODY_DEPTH: usize = 30;
 
 /// The resource and the scope that the log records of this sink are exported under.
 #[derive(Debug)]
-pub(crate) struct LogRecordTemplate {
+pub struct LogRecordTemplate {
     resource: Resource,
     scope: InstrumentationScope,
     /// Upper bound on the bytes a request takes on top of its log records.
@@ -133,7 +134,7 @@ struct Chunk {
 }
 
 /// Wrap each message in a log record, then pack the records.
-pub(crate) fn pack_log_records(
+pub fn pack_log_records(
     id: u32,
     template: &LogRecordTemplate,
     topic_metadata: &TopicMetadata,
@@ -196,7 +197,7 @@ fn coordinates(
 }
 
 fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMessage) -> LogRecord {
-    let header_count = message.headers.as_ref().map_or(0, |headers| headers.len());
+    let header_count = message.headers.as_ref().map_or(0, BTreeMap::len);
     let mut attributes = Vec::with_capacity(METADATA_ATTRIBUTES + header_count);
     if let Some(coordinates) = coordinates {
         attributes.extend_from_slice(coordinates);
@@ -294,10 +295,10 @@ fn header_value(value: &HeaderValue) -> any_value::Value {
     let typed = match value.kind() {
         HeaderKind::Raw => Some(any_value::Value::BytesValue(value.as_bytes().to_vec())),
         // An OTLP string is UTF-8, which a string header does not have to be.
-        HeaderKind::String => Some(match value.as_str() {
-            Ok(text) => any_value::Value::StringValue(text.to_owned()),
-            Err(_) => any_value::Value::BytesValue(value.as_bytes().to_vec()),
-        }),
+        HeaderKind::String => Some(value.as_str().map_or_else(
+            |_| any_value::Value::BytesValue(value.as_bytes().to_vec()),
+            |text| any_value::Value::StringValue(text.to_owned()),
+        )),
         HeaderKind::Bool => value.as_bool().ok().map(any_value::Value::BoolValue),
         HeaderKind::Int8 => value.as_int8().ok().map(integer),
         HeaderKind::Int16 => value.as_int16().ok().map(integer),
@@ -329,17 +330,14 @@ where
     N: Copy + ToString,
     i64: TryFrom<N>,
 {
-    match i64::try_from(number) {
-        Ok(number) => any_value::Value::IntValue(number),
-        Err(_) => decimal(number),
-    }
+    i64::try_from(number).map_or_else(|_| decimal(number), any_value::Value::IntValue)
 }
 
 fn integer(number: impl Into<i64>) -> any_value::Value {
     any_value::Value::IntValue(number.into())
 }
 
-fn decimal(number: impl ToString) -> any_value::Value {
+fn decimal(number: impl Copy + ToString) -> any_value::Value {
     any_value::Value::StringValue(number.to_string())
 }
 
@@ -352,7 +350,7 @@ fn key_value(key: impl Into<String>, value: any_value::Value) -> KeyValue {
 }
 
 /// Iggy timestamps are microseconds since the Unix epoch.
-fn micros_to_nanos(micros: u64) -> u64 {
+const fn micros_to_nanos(micros: u64) -> u64 {
     micros.saturating_mul(1_000)
 }
 
@@ -368,7 +366,6 @@ mod tests {
     use iggy_common::HeaderKey;
     use iggy_connector_sdk::Schema;
     use iggy_connector_testing::headers::{header_case_map, header_cases};
-    use std::collections::BTreeMap;
 
     const NO_LIMIT: usize = usize::MAX;
     const CONNECTOR_ID: u32 = 1;
@@ -554,10 +551,12 @@ mod tests {
     fn descend(mut value: &any_value::Value) -> (usize, &any_value::Value) {
         let mut levels = 0;
         loop {
-            let inner = match value {
-                any_value::Value::KvlistValue(list) => list.values[0].value.as_ref(),
-                any_value::Value::ArrayValue(array) => array.values.first(),
-                _ => return (levels, value),
+            let inner = if let any_value::Value::KvlistValue(list) = value {
+                list.values[0].value.as_ref()
+            } else if let any_value::Value::ArrayValue(array) = value {
+                array.values.first()
+            } else {
+                return (levels, value);
             };
             levels += 1;
             value = inner
@@ -697,12 +696,12 @@ mod tests {
 
         let record = record_of(&template(), consumed);
 
-        let offsets: Vec<_> = record
+        let offsets = record
             .attributes
             .iter()
             .filter(|kv| kv.key == "iggy.offset")
-            .collect();
-        assert_eq!(offsets.len(), 1, "OTLP forbids a repeated attribute key");
+            .count();
+        assert_eq!(offsets, 1, "OTLP forbids a repeated attribute key");
         assert_eq!(
             attribute(&record, "iggy.offset"),
             Some(&any_value::Value::IntValue(7))

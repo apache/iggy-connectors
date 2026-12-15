@@ -121,8 +121,8 @@ These are limits of this connector, not of the `fluss-rs` client.
 - **The wait before connecting again grows.** It is `poll_interval` or at least `1s` at first and doubles with each further attempt that fails or gets no answer, up to `5m`, or `poll_interval` if that is longer. An answered request for the end offsets starts it over. The buckets of a silent server can lag its return by up to that wait and one more poll.
 - **Reading goes on while the connector waits to connect again.** It keeps polling the client it has, so the buckets whose servers answer keep delivering. The read after an attempt or a check that fails polls that client before anything is tried again, so these buckets are read between attempts even when `poll_interval` is as long as the wait.
   An attempt itself holds every bucket for up to twice `request_timeout` while a server is still silent: once for the connection, and once for the end offsets that the new client is asked for before it is read. A check at the cap below holds every bucket for up to `request_timeout`, or three times that while buckets are set aside. A check that gets only errors back holds them for up to half of `request_timeout` more, while it looks up the bootstrap servers again.
-- **Connecting again keeps what the connector opened with.** The new client reads the same table with the same columns. If the table was dropped and created again, or one of those columns was dropped, renamed or changed type, polls fail without connecting until the connector is restarted.
-- **A table created again is noticed at the next check.** `fluss-rs` 1.0 ignores the error a scanner gets for a dropped table and returns no rows, so with the end offsets the connector also asks which table goes by the name. The check runs once per `request_timeout`, but not while the connector waits to connect again, and the new client is refused then. Once it is another table, polls fail without connecting until the connector is restarted.
+- **Connecting again keeps what the connector opened with.** The new client reads the same table with the same columns. If the table was dropped and created again, or one of those columns was dropped, renamed or changed type, polls fail without connecting, and the status stays `running`. A restart reads the columns as they are now, but it refuses the saved state of a table that was created again until you remove that state.
+- **A table created again is noticed at the next check.** `fluss-rs` 1.0 ignores the error a scanner gets for a dropped table and returns no rows, so with the end offsets the connector also asks which table goes by the name. The check runs once per `request_timeout`, but not while the connector waits to connect again, and the new client is refused then. Once it is another table, polls fail without connecting, as above.
 - **A replaced client is not released while its server stays silent.** `fluss-rs` 1.0 neither cancels the fetch requests of a dropped client nor puts a deadline on them. The client stays in memory with its connections, its buffered fetch responses (up to about 1 MiB per bucket) and its `fluss-remote-logs*` directory, until the server closes them or the runtime stops.
   Once three replaced clients are still waiting, a reconnect that is due checks the client in place instead, and the next attempt follows the next wait, so a long silence holds at most three clients. That check also updates the leaders the client knows, so a bucket whose leader moved to another server is read again. A bucket whose leader stays silent is not read until one of the replaced clients lets go.
   Each check leaves one or two small requests waiting on each server that does not answer, so these requests grow by up to two per silent server for each wait. The wait grows to `5m`, or to `poll_interval` if that is longer. All connectors of the runtime share its file descriptors.
@@ -137,12 +137,12 @@ These are limits of this connector, not of the `fluss-rs` client.
 
 ```bash
 cargo build --release -p iggy_connector_fluss_source
-cargo test -p iggy_connector_fluss_source --lib
+cargo nextest run -p iggy_connector_fluss_source --lib
 ```
 
 The integration tests need Docker. Testcontainers starts Apache Fluss 1.0.0, and each test starts the `iggy-server` that `./scripts/build-test-server.sh` builds.
 
 ```bash
 cargo build -p iggy-connectors -p iggy_connector_fluss_source
-cargo test -p iggy_connector_fluss_source --test fluss
+cargo nextest run -p iggy_connector_fluss_source --test fluss
 ```

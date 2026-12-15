@@ -45,7 +45,7 @@ Set `sasl_username` and `sasl_password` together to use SASL/PLAIN. Set a passwo
 
 ## Polling
 
-`poll_interval` is the delay before each poll, and `poll_timeout` is how long one poll waits on the server for rows. They cannot both be zero. While rows are known to be waiting the next poll starts at once, so a backlog is read without the delay. That is the case after a full `batch_size` read, and after a read that left one of its buckets short of the end offset the cluster reported. The delay also never runs past a planned reconnect.
+`poll_interval` is the delay before each poll, and `poll_timeout` is how long one poll waits on the server for rows. They cannot both be zero. While rows are known to be waiting the next poll starts at once, so a backlog is read without the delay. That is the case after a full `batch_size` read, and after a read that left one of its buckets short of the end offset the cluster reported. The source learns the end offsets once per `request_timeout`, so rows written after that count from the next time on. The delay also never runs past a planned reconnect.
 
 `request_timeout` limits how long the cluster may take to answer. Opening fails after that long without an answer. While it reads, the source asks each bucket leader for its end offset, and the coordinator for the table id, once per `request_timeout`. When no answer comes in time, the source reports an error and connects again from the last acknowledged offsets. It also connects again when the check gets only errors back and the address a bootstrap name would get now, its first IPv4 address or else its first IPv6 one, is not the one the client has, as when the coordinator came back elsewhere. The wait before each attempt doubles while the attempts fail, up to `5m`, or `poll_interval` if that is longer. Meanwhile the source keeps reading the buckets that answer, and after an attempt or a check that fails it reads once before it tries again. An attempt itself can hold every bucket for up to twice `request_timeout`. `poll_timeout` and `request_timeout` must not exceed `1day`.
 
@@ -55,9 +55,9 @@ A poll stages the new offsets with its batch. The runtime sends the batch to Igg
 
 Every message carries an `id` built from its bucket and offset, so a consumer can spot a row that arrives twice. The id is unique within one table only, so deduplicate on it only in a topic that one table feeds. Another table, or the same table created again, produces the same ids. Set `include_metadata = true` to add `_fluss_bucket`, `_fluss_offset` and `_fluss_timestamp` to each JSON object.
 
-Do not set `exactly_once` for this source. After a restart the first poll can return other rows than the batch that was in flight.
+Do not set `exactly_once` for this source. After a restart the first poll can return other rows than the batch that was in flight. A batch with another row count can land twice, and on a table with several buckets one with the same count passes as a duplicate, so its rows are dropped while the offsets move past them.
 
-The saved state names the table it was read from, with its id and creation time. The source refuses to open over a state of another table, of a table that was dropped and created again under the same name, or of a table of that name on another cluster, until that state is removed. A table created again while the source reads is noticed at the next check, once per `request_timeout`, or at the next reconnect, and polls fail from then on.
+The saved state names the table it was read from, with its id and creation time. The source refuses to open over a state of another table, of a table that was dropped and created again under the same name, or of a table of that name on another cluster, until that state is removed. A table created again while the source reads is noticed at the next check, once per `request_timeout`, or at the next reconnect, and polls fail from then on while the status stays `running`.
 
 ## Type mapping
 

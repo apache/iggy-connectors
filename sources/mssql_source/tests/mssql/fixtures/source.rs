@@ -40,7 +40,9 @@ const GATED_ROLE: &str = "cdc_gated";
 const GATED_TABLE: &str = "CREATE TABLE dbo.gated (id INT PRIMARY KEY, qty INT NOT NULL, body NVARCHAR(MAX) NULL); \
     EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'gated', @role_name = N'cdc_gated'";
 const RESTRICTED_PASSWORD: &str = "Iggy_Restricted_Passw0rd!";
-const ALL_TYPES_TABLE: &str = "CREATE TABLE dbo.types ( \
+// The table is created in its own batch, because a batch that uses a type must find it when it is compiled.
+const ALL_TYPES_TABLE: &str = "EXEC('CREATE TYPE dbo.short_code FROM VARCHAR(10)'); \
+    EXEC('CREATE TABLE dbo.types ( \
     id INT PRIMARY KEY, c_tinyint TINYINT, c_smallint SMALLINT, c_bigint BIGINT, c_bit BIT, \
     c_decimal DECIMAL(10, 2), c_numeric NUMERIC(38, 10), c_money MONEY, c_smallmoney SMALLMONEY, \
     c_real REAL, c_float FLOAT, c_char CHAR(5), c_varchar VARCHAR(20), c_nchar NCHAR(4), \
@@ -49,7 +51,8 @@ const ALL_TYPES_TABLE: &str = "CREATE TABLE dbo.types ( \
     c_datetimeoffset DATETIMEOFFSET(3), c_uniqueidentifier UNIQUEIDENTIFIER, c_binary BINARY(4), \
     c_varbinary VARBINARY(MAX), c_image IMAGE, c_rowversion ROWVERSION, c_xml XML, \
     c_geography GEOGRAPHY, c_geometry GEOMETRY, c_hierarchyid HIERARCHYID, \
-    c_computed AS (c_tinyint + 1)); \
+    c_sysname SYSNAME NULL, c_alias dbo.short_code NULL, \
+    c_computed AS (c_tinyint + 1))'); \
     EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'types', @role_name = NULL";
 const DEFAULT_TABLES: &str = "[dbo.orders,dbo.customers,sales.order items]";
 const DATABASE_PREFIX: &str = "iggy_test_";

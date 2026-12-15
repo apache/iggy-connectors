@@ -55,11 +55,13 @@ const NO_USABLE_INSTANCE_MARKER: &str = "no capture instance of";
 // The requirement the zero-minimum hint names, as the README quotes it.
 const CHANGE_DATA_ACCESS_MARKER: &str = "membership in the instance's gating role, if one was set";
 const INSTANCE_MISSING_MARKER: &str = "no longer exists";
+const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
 const NOT_CAPTURED_MARKER: &str = "has no CDC capture instance";
 const DUPLICATE_TABLE_MARKER: &str = "all resolve to";
 const UNSUPPORTED_TYPE_MARKER: &str = "columns of unsupported types";
+const UNSUPPORTED_TYPE_AT_OPEN_MARKER: &str = "Failed to open MSSQL source connector with ID 1: table dbo.types has columns of unsupported types";
 const CDC_NOT_ENABLED_MARKER: &str = "CDC is not enabled";
 const STUCK_MARKER: &str = "is stuck at start_lsn";
 // The SDK logs this for every poll that returns an error.
@@ -295,13 +297,13 @@ async fn every_supported_type_is_persisted_with_its_json_mapping(
             "INSERT INTO dbo.types (id, c_tinyint, c_smallint, c_bigint, c_bit, c_decimal, c_numeric, c_money, \
              c_smallmoney, c_real, c_float, c_char, c_varchar, c_nchar, c_nvarchar, c_text, c_ntext, c_date, \
              c_time, c_datetime, c_datetime2, c_smalldatetime, c_datetimeoffset, c_uniqueidentifier, c_binary, \
-             c_varbinary, c_image, c_xml, c_geography, c_geometry, c_hierarchyid) VALUES ( \
+             c_varbinary, c_image, c_xml, c_geography, c_geometry, c_hierarchyid, c_sysname, c_alias) VALUES ( \
              1, 255, -32768, 9223372036854775807, 1, 10.50, 1234567890123456789012345678.0123456789, 12.3456, \
              214748.3647, 1.5, 2.25, 'ab', 'café', N'ab', N'zoë', 'legacy text', N'legacy ntext', '2026-10-20', \
              '23:59:59.9999999', '2026-10-20T10:00:00.997', '2026-10-20T10:00:00.1234567', '2026-10-20T10:00:00', \
              '2026-10-20T10:00:00.123-07:00', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 0x01020304, 0xABABAB, 0xFFFE, \
              N'<a b=\"1\">text</a>', geography::Point(47.65, -122.35, 4326), geometry::Point(1, 2, 0), \
-             hierarchyid::Parse('/1/'))",
+             hierarchyid::Parse('/1/'), N'system name', 'code')",
         )
         .await;
 
@@ -338,6 +340,9 @@ async fn every_supported_type_is_persisted_with_its_json_mapping(
         "c_varbinary": "q6ur",
         "c_image": "//4=",
         "c_xml": "<a b=\"1\">text</a>",
+        // The change table holds the base types of these: nvarchar(128) and the alias's varchar(10).
+        "c_sysname": "system name",
+        "c_alias": "code",
     });
     assert!(
         after.get("c_computed").is_none(),
@@ -913,6 +918,225 @@ async fn cdc_disabled_while_running_stops_source(
     assert_stops_with(harness, CDC_NOT_ENABLED_MARKER).await;
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+}
+
+// SQL Server gives the change table the new type, where the cast planned for money would round.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn money_column_widened_while_running_stops_source_until_restart(
+    harness: &mut TestHarness,
+    fixture: MssqlAllTypesFixture,
+) {
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
+    let state_file = runtime.state_path().join(STATE_FILE);
+    wait_for_checkpoint_save(harness, None).await;
+    let saved_before = modified(&state_file);
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_money) VALUES (1, 1.2345)")
+        .await;
+    let mut received = receive_from(harness, "mssql_type_change", 1).await;
+    wait_for_checkpoint_save(harness, saved_before).await;
+
+    fixture
+        .execute("ALTER TABLE dbo.types ALTER COLUMN c_money DECIMAL(24, 5)")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_money) VALUES (2, 1.23456)")
+        .await;
+
+    assert_stops_with(harness, COLUMN_CHANGED_MARKER).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_type_change", 1).await);
+
+    let amounts: Vec<&Value> = received
+        .iter()
+        .map(|message| &message.event["after"]["c_money"])
+        .collect();
+    assert_eq!(amounts, [&json!("1.2345"), &json!("1.23456")]);
+}
+
+// The driver reads the sql_variant rows, and the column check after the read stops the source.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn column_altered_to_unsupported_type_stops_source_and_fails_restart(
+    harness: &mut TestHarness,
+    fixture: MssqlAllTypesFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_varchar) VALUES (1, 'one')")
+        .await;
+    receive_from(harness, "mssql_type_unsupported", 1).await;
+
+    fixture
+        .execute("ALTER TABLE dbo.types ALTER COLUMN c_varchar SQL_VARIANT")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_varchar) VALUES (2, 'two')")
+        .await;
+
+    assert_stops_with(harness, UNSUPPORTED_TYPE_MARKER).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    // Only open() logs this, so the line of the first stop cannot satisfy it.
+    assert_stops_with(harness, UNSUPPORTED_TYPE_AT_OPEN_MARKER).await;
+}
+
+// The value fits DECIMAL(24, 5) but not the DECIMAL(19, 4) cast planned for money, so the row query fails.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn value_too_wide_for_planned_money_cast_stops_source(
+    harness: &TestHarness,
+    fixture: MssqlAllTypesFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_money) VALUES (1, 1.2345)")
+        .await;
+    receive_from(harness, "mssql_type_overflow", 1).await;
+
+    fixture
+        .execute("ALTER TABLE dbo.types ALTER COLUMN c_money DECIMAL(24, 5)")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.types (id, c_money) VALUES (2, 1234567890123456789.12345)")
+        .await;
+
+    assert_stops_with(harness, COLUMN_CHANGED_MARKER).await;
+}
+
+// sp_rename keeps each table's object_id and capture instance, so the saved state follows the table.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn swapped_table_names_keep_their_state_after_restart(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
+    let state_file = runtime.state_path().join(STATE_FILE);
+    wait_for_checkpoint_save(harness, None).await;
+    let saved_before = modified(&state_file);
+    fixture
+        .execute(
+            "INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00); \
+             INSERT INTO dbo.customers (id, visits) VALUES (1, 1)",
+        )
+        .await;
+    let mut received = receive_from(harness, "mssql_name_swap", 2).await;
+    wait_for_checkpoint_save(harness, saved_before).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'swap_holder'; \
+             EXEC sp_rename 'dbo.customers', 'orders'; \
+             EXEC sp_rename 'dbo.swap_holder', 'customers'",
+        )
+        .await;
+    fixture
+        .execute(
+            "INSERT INTO dbo.orders (id, visits) VALUES (2, 2); \
+             INSERT INTO dbo.customers (id, amount) VALUES (2, 2.00)",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_name_swap", 2).await);
+
+    assert_unique_ids(&received);
+    let changes: Vec<(&str, &Value, &Value)> = received
+        .iter()
+        .map(|message| {
+            let after = &message.event["after"];
+            (message.table(), &after["amount"], &after["visits"])
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("orders", &json!("1.00"), &Value::Null),
+            ("customers", &Value::Null, &json!(1)),
+            ("orders", &Value::Null, &json!(2)),
+            ("customers", &json!("2.00"), &Value::Null),
+        ]
+    );
+    // Both tables resume at the checkpoint with or without their saved state, so only these lines
+    // show that the state followed each table.
+    let restarted = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(restarted, "dbo.orders is dbo.customers renamed");
+    assert_logs_contain(restarted, "dbo.customers is dbo.orders renamed");
+}
+
+// The change table keeps the column, and its rows read as NULL from then on.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn dropped_lob_column_keeps_running_and_reads_as_null(
+    harness: &TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    deliver_three_orders(harness, &fixture, "mssql_dropped_column").await;
+
+    fixture
+        .execute("ALTER TABLE dbo.orders DROP COLUMN note")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (4, 4.00)")
+        .await;
+
+    let received = receive_from(harness, "mssql_dropped_column", 1).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].event["after"]["id"], json!(4));
+    assert_eq!(
+        received[0].event["after"].get("note"),
+        Some(&Value::Null),
+        "the dropped column stays in the event"
+    );
+
+    fixture
+        .execute("UPDATE dbo.orders SET amount = 5.00 WHERE id = 4")
+        .await;
+
+    let updated = receive_from(harness, "mssql_dropped_column", 1).await;
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].op(), "update");
+    assert_eq!(updated[0].event["unavailable_columns"], json!(["note"]));
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
 }
 
 #[iggy_harness(

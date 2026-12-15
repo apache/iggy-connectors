@@ -24,7 +24,7 @@ mod lsn;
 mod table;
 
 use async_trait::async_trait;
-use client::{CaptureInstance, CdcClient, ChangeKey};
+use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey};
 use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
@@ -238,8 +238,9 @@ impl MssqlSource {
         let configured: HashSet<String> =
             resolved_tables.iter().map(TableName::to_string).collect();
         // A table that is no longer configured may have been renamed. Its state moves to the new
-        // name below, when that table reads the same capture instance.
-        let (kept, mut unconfigured): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        // name below, when a configured table has its `object_id`. State that a name swap pushes
+        // out of `state.tables` waits here for its table as well.
+        let (kept, mut unclaimed): (BTreeMap<_, _>, BTreeMap<_, _>) =
             std::mem::take(&mut state.tables)
                 .into_iter()
                 .partition(|(table, _)| configured.contains(table));
@@ -252,7 +253,7 @@ impl MssqlSource {
         let mut instances = Vec::with_capacity(resolved_tables.len());
         for resolved in resolved_tables {
             let instance = self
-                .select_instance(&mut client, &mut state, &mut unconfigured, resolved)
+                .select_instance(&mut client, &mut state, &mut unclaimed, resolved)
                 .await?;
             instances.push(instance);
         }
@@ -282,7 +283,7 @@ impl MssqlSource {
         &self,
         client: &mut CdcClient,
         state: &mut State,
-        unconfigured: &mut BTreeMap<String, TableState>,
+        unclaimed: &mut BTreeMap<String, TableState>,
         resolved: TableName,
     ) -> Result<CaptureInstance, MssqlError> {
         let key = resolved.to_string();
@@ -302,7 +303,7 @@ impl MssqlSource {
             .zip(&names)
             .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
             .collect();
-        self.reconcile_table_state(state, unconfigured, &key, source_object_id, &names);
+        self.reconcile_table_state(state, unclaimed, &key, source_object_id, &names);
         let recorded = state.tables.get(&key);
         let first_read = recorded.is_none();
         let needed = match recorded {
@@ -348,33 +349,44 @@ impl MssqlSource {
         CaptureInstance::new(chosen, resolved)
     }
 
-    /// Drops the state of a re-created table and moves the state of a renamed one to its new name.
+    /// Gives the table the state saved for its `object_id`, under whatever name that was saved.
+    /// A table re-created under its name starts without state.
     fn reconcile_table_state(
         &self,
         state: &mut State,
-        unconfigured: &mut BTreeMap<String, TableState>,
+        unclaimed: &mut BTreeMap<String, TableState>,
         key: &str,
         source_object_id: i32,
         names: &[&str],
     ) {
-        if let Some(entry) = state.tables.get(key)
-            && let Some(saved_id) = entry.source_object_id
-            && saved_id != source_object_id
+        let replaced_id = state
+            .tables
+            .get(key)
+            .and_then(|entry| entry.source_object_id)
+            .filter(|saved_id| *saved_id != source_object_id);
+        // The state saved under this name belongs to another object. That object may be configured
+        // under a new name, so its state stays where the table of that name finds it.
+        if replaced_id.is_some()
+            && let Some(entry) = state.tables.remove(key)
         {
-            warn!(
-                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, so it was re-created or swapped names and starts as a new table",
-                self.id
-            );
-            let _: Option<TableState> = state.tables.remove(key);
+            let _: Option<TableState> = unclaimed.insert(key.to_string(), entry);
         }
-        if !state.tables.contains_key(key)
-            && let Some((old_key, entry)) = take_renamed(unconfigured, source_object_id, names)
-        {
+        if state.tables.contains_key(key) {
+            return;
+        }
+        let renamed = take_by_object_id(&mut state.tables, source_object_id)
+            .or_else(|| take_renamed(unclaimed, source_object_id, names));
+        if let Some((old_key, entry)) = renamed {
             info!(
                 "{CONNECTOR_NAME} connector with ID {}: {key} is {old_key} renamed (object_id {source_object_id}), so it keeps its state",
                 self.id
             );
             let _: Option<TableState> = state.tables.insert(key.to_string(), entry);
+        } else if let Some(saved_id) = replaced_id {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so it was re-created and starts as a new table",
+                self.id
+            );
         }
     }
 
@@ -464,24 +476,29 @@ impl MssqlSource {
             .read_keys(client, readable, &needed, to, validated.batch_size)
             .await?;
         let batch = cut(key_scan.keys, validated.batch_size);
+        let names: Vec<&str> = self
+            .instances
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
         let row_scan = if key_scan.query_error.is_none() {
-            self.read_rows(client, &batch, &needed).await?
+            match self.read_rows(client, &batch, &needed).await {
+                Ok(row_scan) => row_scan,
+                Err(error) => {
+                    return self
+                        .stop_if_unreadable(client, &names, &needed, error)
+                        .await;
+                }
+            }
         } else {
             RowScan::default()
         };
         let query_error = key_scan.query_error.or(row_scan.query_error);
 
         // Read after the change queries so a cleanup during the scan is caught too.
-        let names: Vec<&str> = self
-            .instances
-            .iter()
-            .map(|instance| instance.name.as_str())
-            .collect();
         let minimums = client.min_lsns(&names).await?;
-        for (index, (instance, min_lsn)) in self.instances.iter().zip(minimums).enumerate() {
-            if let Some(error) = check_minimum(instance, needed[index], min_lsn) {
-                return Ok((Vec::new(), Candidate::Stop(error)));
-            }
+        if let Some(error) = self.first_gap(&minimums, &needed) {
+            return Ok((Vec::new(), Candidate::Stop(error)));
         }
         if let Some(error) = query_error {
             return Err(error);
@@ -490,6 +507,13 @@ impl MssqlSource {
         // would move the checkpoint past rows never read.
         if let Some(error) = row_scan.missing_rows {
             return Err(error);
+        }
+
+        // After the row queries, like the minimums, so a type that changed during the read is caught.
+        if !row_scan.rows.is_empty()
+            && let Some(error) = self.changed_column(client, &names).await?
+        {
+            return Ok((Vec::new(), Candidate::Stop(error)));
         }
 
         let messages = self.encode_rows(client, row_scan.rows, database).await?;
@@ -603,6 +627,69 @@ impl MssqlSource {
             }
         }
         Ok(scan)
+    }
+
+    /// A row query that the server rejects for a lasting reason is rejected again on every poll,
+    /// so the source stops with that reason instead.
+    async fn stop_if_unreadable(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+        needed: &[Position],
+        error: MssqlError,
+    ) -> Result<(Vec<ProducedMessage>, Candidate), MssqlError> {
+        if !matches!(error, MssqlError::Server { .. }) {
+            return Err(error);
+        }
+        let check = self.lasting_cause(client, names, needed).await;
+        if let Err(check_error) = &check
+            && check_error.breaks_connection()
+        {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: a row query was rejected ({error}), and the connection broke while checking why",
+                self.id
+            );
+        }
+        after_stop_check(error, check).map(|candidate| (Vec::new(), candidate))
+    }
+
+    /// Why the row queries can no longer work: a gap, or a column that the planned cast no longer
+    /// fits, such as a value too wide for it. The minimums come first, because a re-created
+    /// instance changes the columns too, and its gap is what a restart would report.
+    async fn lasting_cause(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+        needed: &[Position],
+    ) -> Result<Option<MssqlError>, MssqlError> {
+        let minimums = client.min_lsns(names).await?;
+        if let Some(error) = self.first_gap(&minimums, needed) {
+            return Ok(Some(error));
+        }
+        self.changed_column(client, names).await
+    }
+
+    /// The first instance whose minimum no longer covers what its table needs next.
+    fn first_gap(&self, minimums: &[Lsn], needed: &[Position]) -> Option<MssqlError> {
+        self.instances
+            .iter()
+            .zip(minimums)
+            .zip(needed)
+            .find_map(|((instance, min_lsn), needed)| check_minimum(instance, *needed, *min_lsn))
+    }
+
+    /// The first captured column that the select list built at `open()` no longer reads right.
+    async fn changed_column(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+    ) -> Result<Option<MssqlError>, MssqlError> {
+        let current = client.captured_columns(names).await?;
+        Ok(self
+            .instances
+            .iter()
+            .zip(&current)
+            .find_map(|(instance, columns)| check_columns(instance, columns)))
     }
 
     /// Serializes the rows in commit order. A change that cannot be sent is logged as stuck.
@@ -1076,7 +1163,6 @@ fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Dur
     Ok(duration)
 }
 
-/// Reads the database identity and maximum LSN, and fails when they no longer match `state`.
 /// Resolves every configured table and rejects two names that reach the same table.
 async fn resolve_tables(
     client: &mut CdcClient,
@@ -1101,6 +1187,7 @@ async fn resolve_tables(
     Ok(resolved_tables)
 }
 
+/// Reads the database identity and maximum LSN, and fails when they no longer match `state`.
 async fn read_identity(
     client: &mut CdcClient,
     state: &State,
@@ -1149,15 +1236,28 @@ fn check_checkpoint(checkpoint: Option<Position>, max_lsn: Lsn) -> Result<(), Ms
     }
 }
 
+/// The state of a configured table that is this table under an old name, when two configured
+/// tables swapped names.
+fn take_by_object_id(
+    tables: &mut BTreeMap<String, TableState>,
+    source_object_id: i32,
+) -> Option<(String, TableState)> {
+    let old_key = tables
+        .iter()
+        .find(|(_, entry)| entry.source_object_id == Some(source_object_id))
+        .map(|(key, _)| key.clone())?;
+    tables.remove_entry(&old_key)
+}
+
 /// The state of an unconfigured table that is this table under an old name: the same
 /// `object_id`, which a rename keeps. State saved without the id falls back to the capture
 /// instance, as a rename keeps its name too.
 fn take_renamed(
-    unconfigured: &mut BTreeMap<String, TableState>,
+    unclaimed: &mut BTreeMap<String, TableState>,
     source_object_id: i32,
     names: &[&str],
 ) -> Option<(String, TableState)> {
-    let old_key = unconfigured
+    let old_key = unclaimed
         .iter()
         .find(|(_, entry)| {
             entry.source_object_id.map_or_else(
@@ -1166,7 +1266,7 @@ fn take_renamed(
             )
         })
         .map(|(key, _)| key.clone())?;
-    unconfigured.remove_entry(&old_key)
+    unclaimed.remove_entry(&old_key)
 }
 
 /// The checkpoint when it is at or above the table's floor, else the floor itself.
@@ -1252,6 +1352,49 @@ fn check_minimum(
     })
 }
 
+/// What a rejected row query becomes once its lasting causes were checked: a stop for the cause
+/// that was found, else the rejection itself.
+fn after_stop_check(
+    error: MssqlError,
+    check: Result<Option<MssqlError>, MssqlError>,
+) -> Result<Candidate, MssqlError> {
+    match check {
+        Ok(Some(cause)) => Ok(Candidate::Stop(cause)),
+        // The check found the connection broken, and only this error makes `poll()` drop the client.
+        Err(check_error) if check_error.breaks_connection() => Err(check_error),
+        Ok(None) | Err(_) => Err(error),
+    }
+}
+
+/// A column whose type no longer matches the cast or the LOB handling planned for it. An instance
+/// that is gone reports no columns here, and the minimum check reports it.
+fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Option<MssqlError> {
+    if current.is_empty() {
+        return None;
+    }
+    instance.columns.iter().find_map(|planned| {
+        let now = current.iter().find(|column| column.name == planned.name);
+        if now.is_some_and(|now| planned.reads_like(now)) {
+            return None;
+        }
+        // A restart cannot read this type either, so the stop says what `open()` would say.
+        if let Some(now) = now
+            && now.select_expression().is_none()
+        {
+            return Some(MssqlError::UnsupportedType {
+                table: instance.key.clone(),
+                columns: vec![(now.name.clone(), now.sql_type.clone())],
+            });
+        }
+        Some(MssqlError::ColumnChanged {
+            table: instance.key.clone(),
+            column: planned.name.clone(),
+            was: planned.type_label(),
+            now: now.map(CapturedColumn::type_label),
+        })
+    })
+}
+
 /// No checkpoint yet under `latest`. A NULL maximum means no change exists, so every table reads from its floor.
 fn latest_checkpoint(max_lsn: Option<Lsn>) -> Position {
     max_lsn.map_or_else(|| Position::start_of(Lsn::ZERO), Position::end_of)
@@ -1304,7 +1447,7 @@ fn describe_checkpoint(checkpoint: Option<Position>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client::{CapturedColumn, DiscoveredInstance};
+    use client::DiscoveredInstance;
     use lsn::test_support::{lsn, position};
 
     const CONNECTION_STRING: &str = "Server=tcp:localhost,1433;Database=shop;User Id=sa;Password=Secret_Passw0rd;TrustServerCertificate=true";
@@ -1351,10 +1494,55 @@ mod tests {
                 "id".to_string(),
                 1,
                 "int".to_string(),
-                Some(4),
+                4,
             )],
         };
         CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+    }
+
+    fn reconciled(mut state: State, tables: &[(&str, i32, &str)]) -> BTreeMap<String, TableState> {
+        let source = MssqlSource::new(1, test_config(), None);
+        let mut unclaimed = BTreeMap::new();
+        for (key, source_object_id, capture_instance) in tables {
+            source.reconcile_table_state(
+                &mut state,
+                &mut unclaimed,
+                key,
+                *source_object_id,
+                &[capture_instance],
+            );
+        }
+        state.tables
+    }
+
+    fn state_of(tables: &[(&str, TableState)]) -> State {
+        State {
+            tables: tables
+                .iter()
+                .map(|(key, entry)| ((*key).to_string(), entry.clone()))
+                .collect(),
+            ..State::default()
+        }
+    }
+
+    fn instance_with(sql_type: &str, max_length: i16) -> CaptureInstance {
+        let discovered = DiscoveredInstance {
+            name: "dbo_users".to_string(),
+            source_object_id: 7,
+            columns: vec![balance_column(sql_type, max_length)],
+        };
+        CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+    }
+
+    fn balance_column(sql_type: &str, max_length: i16) -> CapturedColumn {
+        CapturedColumn::new("balance".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    fn rejected_query() -> MssqlError {
+        MssqlError::Server {
+            number: 8115,
+            message: "Arithmetic overflow".to_string(),
+        }
     }
 
     fn instances(minimums: &[(&str, u8)]) -> Vec<(String, Lsn)> {
@@ -1695,7 +1883,7 @@ mod tests {
 
     #[test]
     fn given_unconfigured_table_with_same_object_id_should_take_its_state() {
-        let mut unconfigured = BTreeMap::from([
+        let mut unclaimed = BTreeMap::from([
             (
                 "dbo.accounts".to_string(),
                 table_state("dbo_users", Some(7)),
@@ -1703,7 +1891,7 @@ mod tests {
             ("dbo.orders".to_string(), table_state("dbo_orders", Some(8))),
         ]);
 
-        let taken = take_renamed(&mut unconfigured, 7, &["dbo_users"]);
+        let taken = take_renamed(&mut unclaimed, 7, &["dbo_users"]);
 
         assert_eq!(
             taken,
@@ -1712,34 +1900,285 @@ mod tests {
                 table_state("dbo_users", Some(7))
             ))
         );
-        assert_eq!(unconfigured.len(), 1);
+        assert_eq!(unclaimed.len(), 1);
     }
 
     #[test]
     fn given_unconfigured_table_with_same_instance_name_but_other_object_id_should_take_nothing() {
-        let mut unconfigured = BTreeMap::from([(
+        let mut unclaimed = BTreeMap::from([(
             "dbo.accounts".to_string(),
             table_state("dbo_users", Some(7)),
         )]);
 
-        assert_eq!(take_renamed(&mut unconfigured, 9, &["dbo_users"]), None);
-        assert_eq!(unconfigured.len(), 1);
+        assert_eq!(take_renamed(&mut unclaimed, 9, &["dbo_users"]), None);
+        assert_eq!(unclaimed.len(), 1);
     }
 
     #[test]
     fn given_unconfigured_table_saved_without_object_id_should_match_on_instance_name() {
-        let mut unconfigured = BTreeMap::from([
+        let mut unclaimed = BTreeMap::from([
             ("dbo.accounts".to_string(), table_state("dbo_users", None)),
             ("dbo.orders".to_string(), table_state("dbo_orders", None)),
         ]);
 
-        let taken = take_renamed(&mut unconfigured, 7, &["dbo_users_v2", "dbo_users"]);
+        let taken = take_renamed(&mut unclaimed, 7, &["dbo_users_v2", "dbo_users"]);
 
         assert_eq!(
             taken,
             Some(("dbo.accounts".to_string(), table_state("dbo_users", None)))
         );
-        assert_eq!(take_renamed(&mut unconfigured, 7, &["dbo_users"]), None);
+        assert_eq!(take_renamed(&mut unclaimed, 7, &["dbo_users"]), None);
+    }
+
+    #[test]
+    fn given_two_configured_tables_with_swapped_names_should_swap_their_state() {
+        let users = TableState {
+            floor: lsn(4),
+            ..table_state("dbo_users", Some(7))
+        };
+        let orders = TableState {
+            floor: lsn(6),
+            ..table_state("dbo_orders", Some(8))
+        };
+        let state = state_of(&[("dbo.users", users.clone()), ("dbo.orders", orders.clone())]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 7, "dbo_users"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(tables.get("dbo.orders"), Some(&users));
+        assert_eq!(tables.get("dbo.users"), Some(&orders));
+    }
+
+    #[test]
+    fn given_three_configured_tables_with_rotated_names_should_follow_each_object_id() {
+        let state = state_of(&[
+            ("dbo.items", table_state("dbo_items", Some(9))),
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", Some(7))),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.items", 7, "dbo_users"),
+                ("dbo.orders", 9, "dbo_items"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.items"),
+            Some(&table_state("dbo_users", Some(7)))
+        );
+        assert_eq!(
+            tables.get("dbo.orders"),
+            Some(&table_state("dbo_items", Some(9)))
+        );
+        assert_eq!(
+            tables.get("dbo.users"),
+            Some(&table_state("dbo_orders", Some(8)))
+        );
+    }
+
+    // State saved before the object id was kept matches by name only, so this swap is not followed.
+    #[test]
+    fn given_swapped_names_and_one_entry_saved_without_object_id_should_keep_that_entry_by_name() {
+        let state = state_of(&[
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", None)),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 7, "dbo_users"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(tables.get("dbo.orders"), None);
+        assert_eq!(
+            tables.get("dbo.users"),
+            Some(&table_state("dbo_users", None))
+        );
+    }
+
+    #[test]
+    fn given_recreated_table_should_drop_its_state() {
+        let state = state_of(&[
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", Some(7))),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 8, "dbo_orders"),
+                ("dbo.users", 9, "dbo_users"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders"),
+            Some(&table_state("dbo_orders", Some(8)))
+        );
+        assert_eq!(tables.get("dbo.users"), None);
+    }
+
+    #[test]
+    fn given_money_column_now_decimal_should_report_column_changed() {
+        let instance = instance_with("money", 8);
+
+        let error = check_columns(&instance, &[balance_column("decimal", 13)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { table, column, was, now })
+                if table == "dbo.users"
+                    && column == "balance"
+                    && was == "money"
+                    && now.as_deref() == Some("decimal")
+        ));
+    }
+
+    #[test]
+    fn given_decimal_column_now_money_should_report_column_changed() {
+        let instance = instance_with("decimal", 9);
+
+        let error = check_columns(&instance, &[balance_column("money", 8)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "decimal" && now.as_deref() == Some("money")
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_changed_column_should_stop() {
+        let changed = check_columns(&instance_with("money", 8), &[balance_column("decimal", 13)]);
+
+        let outcome = after_stop_check(rejected_query(), Ok(changed));
+
+        assert!(matches!(
+            outcome,
+            Ok(Candidate::Stop(MssqlError::ColumnChanged { .. }))
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_unchanged_columns_should_return_the_rejection() {
+        let outcome = after_stop_check(rejected_query(), Ok(None));
+
+        assert!(matches!(
+            outcome,
+            Err(MssqlError::Server { number: 8115, .. })
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_check_that_breaks_connection_should_return_the_check_error() {
+        let broken = MssqlError::Connect("reset".to_string());
+
+        let outcome = after_stop_check(rejected_query(), Err(broken));
+
+        assert!(matches!(&outcome, Err(error) if error.breaks_connection()));
+    }
+
+    #[test]
+    fn given_rejected_query_and_check_rejected_too_should_return_the_first_rejection() {
+        let second = MssqlError::Server {
+            number: 229,
+            message: "permission denied".to_string(),
+        };
+
+        let outcome = after_stop_check(rejected_query(), Err(second));
+
+        assert!(matches!(
+            outcome,
+            Err(MssqlError::Server { number: 8115, .. })
+        ));
+    }
+
+    #[test]
+    fn given_varchar_column_now_max_should_report_column_changed() {
+        let instance = instance_with("varchar", 50);
+
+        let error = check_columns(&instance, &[balance_column("varchar", -1)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "varchar" && now.as_deref() == Some("varchar(max)")
+        ));
+    }
+
+    #[test]
+    fn given_varchar_max_column_now_text_should_report_column_changed() {
+        let instance = instance_with("varchar", -1);
+
+        let error = check_columns(&instance, &[balance_column("text", 16)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "varchar(max)" && now.as_deref() == Some("text")
+        ));
+    }
+
+    #[test]
+    fn given_column_now_unsupported_type_should_report_unsupported_type() {
+        let instance = instance_with("int", 4);
+
+        let error = check_columns(&instance, &[balance_column("sql_variant", 8016)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::UnsupportedType { table, columns })
+                if table == "dbo.users"
+                    && columns == [("balance".to_string(), "sql_variant".to_string())]
+        ));
+    }
+
+    #[test]
+    fn given_column_with_new_precision_or_length_should_read_the_same() {
+        let decimal = instance_with("decimal", 9);
+        let varchar = instance_with("varchar", 20);
+
+        assert!(check_columns(&decimal, &[balance_column("decimal", 13)]).is_none());
+        assert!(check_columns(&varchar, &[balance_column("varchar", 50)]).is_none());
+    }
+
+    #[test]
+    fn given_int_column_now_bigint_should_read_the_same() {
+        let instance = instance_with("int", 4);
+
+        assert!(check_columns(&instance, &[balance_column("bigint", 8)]).is_none());
+    }
+
+    #[test]
+    fn given_column_no_longer_captured_should_report_column_changed() {
+        let instance = instance_with("int", 4);
+        let other = CapturedColumn::new("name".to_string(), 2, "int".to_string(), 4);
+
+        let error = check_columns(&instance, &[other]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { now: None, .. })
+        ));
+    }
+
+    #[test]
+    fn given_instance_without_current_columns_should_leave_it_to_the_minimum_check() {
+        let instance = instance_with("money", 8);
+
+        assert!(check_columns(&instance, &[]).is_none());
     }
 
     #[test]

@@ -112,19 +112,32 @@ impl CaptureInstance {
 }
 
 impl CapturedColumn {
-    pub(crate) fn new(
-        name: String,
-        ordinal: u16,
-        sql_type: String,
-        max_length: Option<i16>,
-    ) -> Self {
+    pub(crate) fn new(name: String, ordinal: u16, sql_type: String, max_length: i16) -> Self {
         let is_legacy_lob = matches!(sql_type.as_str(), "text" | "ntext" | "image");
         Self {
-            is_lob: is_legacy_lob || max_length == Some(-1),
+            is_lob: is_legacy_lob || max_length == -1,
             is_legacy_lob,
             name,
             ordinal,
             sql_type,
+        }
+    }
+
+    /// True when rows of `current` can be read with what was planned for this column: the same
+    /// cast and the same LOB handling. A change such as `int` to `bigint` reads the same.
+    pub(crate) fn reads_like(&self, current: &Self) -> bool {
+        self.is_lob == current.is_lob
+            && self.is_legacy_lob == current.is_legacy_lob
+            && self.select_expression() == current.select_expression()
+    }
+
+    /// The type as an error names it, with `(max)` where the length decides how it is read.
+    pub(crate) fn type_label(&self) -> String {
+        let sized = matches!(self.sql_type.as_str(), "varchar" | "nvarchar" | "varbinary");
+        if self.is_lob && sized {
+            format!("{}(max)", self.sql_type)
+        } else {
+            self.sql_type.clone()
         }
     }
 
@@ -145,6 +158,42 @@ impl CapturedColumn {
             _ => return None,
         };
         Some(expression)
+    }
+}
+
+/// From the first four values of a row: name, ordinal, type and `max_length`. The last two come
+/// from the change table's own column, so a row without them is an error, not a guess.
+impl TryFrom<&Row> for CapturedColumn {
+    type Error = MssqlError;
+
+    fn try_from(row: &Row) -> Result<Self, Self::Error> {
+        let name = row
+            .try_get::<&str, _>(0)?
+            .ok_or(MssqlError::MissingMetadata(
+                "cdc.captured_columns.column_name",
+            ))?;
+        let ordinal = row
+            .try_get::<i32, _>(1)?
+            .and_then(|ordinal| u16::try_from(ordinal).ok())
+            .ok_or(MssqlError::MissingMetadata(
+                "cdc.captured_columns.column_ordinal",
+            ))?;
+        let sql_type = row
+            .try_get::<&str, _>(2)?
+            .ok_or(MssqlError::MissingMetadata(
+                "sys.columns.user_type_id of a change table",
+            ))?;
+        let max_length = row
+            .try_get::<i16, _>(3)?
+            .ok_or(MssqlError::MissingMetadata(
+                "sys.columns.max_length of a change table",
+            ))?;
+        Ok(Self::new(
+            name.to_string(),
+            ordinal,
+            sql_type.to_lowercase(),
+            max_length,
+        ))
     }
 }
 
@@ -273,7 +322,7 @@ impl CdcClient {
         let quoted = table.quoted();
         let rows = self
             .rows(
-                "SELECT capture_instance, object_id, source_object_id FROM cdc.change_tables \
+                "SELECT capture_instance, source_object_id FROM cdc.change_tables \
                  WHERE source_object_id = OBJECT_ID(@P1) ORDER BY create_date DESC, object_id DESC",
                 &[&quoted],
             )
@@ -286,27 +335,25 @@ impl CdcClient {
                     "cdc.change_tables.capture_instance",
                 ))?
                 .to_string();
-            let object_id = row
-                .try_get::<i32, _>(1)?
-                .ok_or(MssqlError::MissingMetadata("cdc.change_tables.object_id"))?;
             let source_object_id = row
-                .try_get::<i32, _>(2)?
+                .try_get::<i32, _>(1)?
                 .ok_or(MssqlError::MissingMetadata(
                     "cdc.change_tables.source_object_id",
                 ))?;
-            instances.push((name, object_id, source_object_id));
+            instances.push((name, source_object_id));
         }
 
-        let mut result = Vec::with_capacity(instances.len());
-        for (name, object_id, source_object_id) in instances {
-            let columns = self.captured_columns(object_id).await?;
-            result.push(DiscoveredInstance {
+        let names: Vec<&str> = instances.iter().map(|(name, _)| name.as_str()).collect();
+        let columns = self.captured_columns(&names).await?;
+        Ok(instances
+            .into_iter()
+            .zip(columns)
+            .map(|((name, source_object_id), columns)| DiscoveredInstance {
                 name,
                 source_object_id,
                 columns,
-            });
-        }
-        Ok(result)
+            })
+            .collect())
     }
 
     /// The minimum of each named instance, in the given order, in one query. Zero when the instance
@@ -318,20 +365,13 @@ impl CdcClient {
         if capture_instances.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = (1..=capture_instances.len())
-            .map(|index| format!("@P{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = placeholders(capture_instances.len());
         // fn_cdc_get_min_lsn returns NULL for a new instance with no changes yet. Its start_lsn is the minimum.
         let sql = format!(
             "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn) \
              FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
         );
-        let params: Vec<&dyn ToSql> = capture_instances
-            .iter()
-            .map(|name| name as &dyn ToSql)
-            .collect();
-        let rows = self.rows(&sql, &params).await?;
+        let rows = self.rows(&sql, &name_params(capture_instances)).await?;
         let mut minimums = vec![Lsn::ZERO; capture_instances.len()];
         for row in &rows {
             let name = row
@@ -488,48 +528,41 @@ impl CdcClient {
         self.all_rows(&batch, &params).await
     }
 
-    async fn captured_columns(
+    /// The captured columns of each named instance, in the given order, in one query.
+    ///
+    /// The type and length come from the change table, not the source table. SQL Server gives the
+    /// change table the new type when a source column is altered, and the change table keeps a
+    /// column that the source table dropped.
+    pub(crate) async fn captured_columns(
         &mut self,
-        object_id: i32,
-    ) -> Result<Vec<CapturedColumn>, MssqlError> {
-        let rows = self
-            .rows(
-                "SELECT cc.column_name, cc.column_ordinal, cc.column_type, c.max_length \
-                 FROM cdc.captured_columns cc \
-                 JOIN cdc.change_tables ct ON ct.object_id = cc.object_id \
-                 LEFT JOIN sys.columns c ON c.object_id = ct.source_object_id AND c.column_id = cc.column_id \
-                 WHERE cc.object_id = @P1 AND cc.is_computed = 0 \
-                 ORDER BY cc.column_ordinal",
-                &[&object_id],
-            )
-            .await?;
-        rows.iter()
-            .map(|row| {
-                let name = row
-                    .try_get::<&str, _>(0)?
-                    .ok_or(MssqlError::MissingMetadata(
-                        "cdc.captured_columns.column_name",
-                    ))?;
-                let ordinal = row
-                    .try_get::<i32, _>(1)?
-                    .and_then(|ordinal| u16::try_from(ordinal).ok())
-                    .ok_or(MssqlError::MissingMetadata(
-                        "cdc.captured_columns.column_ordinal",
-                    ))?;
-                let sql_type = row
-                    .try_get::<&str, _>(2)?
-                    .ok_or(MssqlError::MissingMetadata(
-                        "cdc.captured_columns.column_type",
-                    ))?;
-                let max_length = row.try_get::<i16, _>(3)?;
-                Ok(CapturedColumn::new(
-                    name.to_string(),
-                    ordinal,
-                    sql_type.to_lowercase(),
-                    max_length,
-                ))
-            })
-            .collect()
+        capture_instances: &[&str],
+    ) -> Result<Vec<Vec<CapturedColumn>>, MssqlError> {
+        if capture_instances.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = placeholders(capture_instances.len());
+        let sql = format!(
+            "SELECT cc.column_name, cc.column_ordinal, TYPE_NAME(c.user_type_id), \
+             c.max_length, ct.capture_instance \
+             FROM cdc.captured_columns cc \
+             JOIN cdc.change_tables ct ON ct.object_id = cc.object_id \
+             LEFT JOIN sys.columns c ON c.object_id = cc.object_id AND c.name = cc.column_name \
+             WHERE ct.capture_instance IN ({placeholders}) AND cc.is_computed = 0 \
+             ORDER BY cc.column_ordinal"
+        );
+        let rows = self.rows(&sql, &name_params(capture_instances)).await?;
+        let mut columns = vec![Vec::new(); capture_instances.len()];
+        for row in &rows {
+            let name = row
+                .try_get::<&str, _>(4)?
+                .ok_or(MssqlError::MissingMetadata(
+                    "cdc.change_tables.capture_instance",
+                ))?;
+            if let Some(index) = capture_instances.iter().position(|wanted| *wanted == name) {
+                columns[index].push(CapturedColumn::try_from(row)?);
+            }
+        }
+        Ok(columns)
     }
 
     async fn single_lsn(
@@ -575,6 +608,19 @@ impl CdcClient {
             .map_err(|_| MssqlError::Timeout(self.query_timeout))??;
         Ok(results.into_iter().flatten())
     }
+}
+
+/// `@P1, @P2, ...` for `count` parameters.
+fn placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|index| format!("@P{index}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The names as query parameters, in their order.
+fn name_params<'a>(names: &'a [&'a str]) -> Vec<&'a dyn ToSql> {
+    names.iter().map(|name| name as &dyn ToSql).collect()
 }
 
 /// One piece of the positions after `from`, in position order.
@@ -723,8 +769,19 @@ fn read_change_row(
 mod tests {
     use super::*;
 
-    fn column(sql_type: &str, max_length: Option<i16>) -> CapturedColumn {
+    fn column(sql_type: &str, max_length: i16) -> CapturedColumn {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    #[test]
+    fn given_max_length_column_should_be_labelled_with_max() {
+        assert_eq!(column("nvarchar", -1).type_label(), "nvarchar(max)");
+        assert_eq!(column("nvarchar", 100).type_label(), "nvarchar");
+    }
+
+    #[test]
+    fn given_xml_column_should_be_labelled_without_a_length() {
+        assert_eq!(column("xml", -1).type_label(), "xml");
     }
 
     fn ranges(from: Position) -> Vec<AfterRange> {
@@ -789,15 +846,15 @@ mod tests {
 
     #[test]
     fn given_max_length_minus_one_should_be_lob() {
-        assert!(column("nvarchar", Some(-1)).is_lob);
-        assert!(!column("nvarchar", Some(-1)).is_legacy_lob);
-        assert!(!column("nvarchar", Some(200)).is_lob);
+        assert!(column("nvarchar", -1).is_lob);
+        assert!(!column("nvarchar", -1).is_legacy_lob);
+        assert!(!column("nvarchar", 200).is_lob);
     }
 
     #[test]
     fn given_text_ntext_or_image_should_be_legacy_lob() {
         for sql_type in ["text", "ntext", "image"] {
-            let captured = column(sql_type, Some(16));
+            let captured = column(sql_type, 16);
             assert!(captured.is_lob, "{sql_type}");
             assert!(captured.is_legacy_lob, "{sql_type}");
         }
@@ -805,13 +862,13 @@ mod tests {
 
     #[test]
     fn given_hierarchyid_should_not_be_lob() {
-        assert!(!column("hierarchyid", Some(892)).is_lob);
+        assert!(!column("hierarchyid", 892).is_lob);
     }
 
     #[test]
     fn given_money_should_cast_to_decimal() {
         assert_eq!(
-            column("money", Some(8)).select_expression().as_deref(),
+            column("money", 8).select_expression().as_deref(),
             Some("CAST(changes.[c] AS DECIMAL(19, 4)) AS [c]")
         );
     }
@@ -819,7 +876,7 @@ mod tests {
     #[test]
     fn given_clr_type_should_cast_to_varbinary() {
         assert_eq!(
-            column("geography", Some(-1)).select_expression().as_deref(),
+            column("geography", -1).select_expression().as_deref(),
             Some("CAST(changes.[c] AS VARBINARY(MAX)) AS [c]")
         );
     }
@@ -827,14 +884,14 @@ mod tests {
     // A string cast truncates long values and drops float and datetime precision, so it is rejected.
     #[test]
     fn given_sql_variant_should_be_unsupported() {
-        assert_eq!(column("sql_variant", Some(8016)).select_expression(), None);
+        assert_eq!(column("sql_variant", 8016).select_expression(), None);
     }
 
     #[test]
     fn given_unsupported_type_should_be_named() {
         let columns = vec![
-            column("int", Some(4)),
-            CapturedColumn::new("v".to_string(), 2, "vector".to_string(), Some(100)),
+            column("int", 4),
+            CapturedColumn::new("v".to_string(), 2, "vector".to_string(), 100),
         ];
 
         assert_eq!(

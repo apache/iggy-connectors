@@ -432,12 +432,7 @@ mod tests {
     }
 
     fn column(name: &str, ordinal: u16, sql_type: &str, max_length: i16) -> CapturedColumn {
-        CapturedColumn::new(
-            name.to_string(),
-            ordinal,
-            sql_type.to_string(),
-            Some(max_length),
-        )
+        CapturedColumn::new(name.to_string(), ordinal, sql_type.to_string(), max_length)
     }
 
     fn instance(table: &str, columns: Vec<CapturedColumn>) -> CaptureInstance {

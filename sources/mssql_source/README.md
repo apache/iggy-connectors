@@ -107,7 +107,7 @@ ALTER ROLE [<gating_role>] ADD MEMBER [<user>];
 
 | Grant | Needed by | Without it |
 | --- | --- | --- |
-| `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT` and `cdc.lsn_time_mapping` | `server error 229` (permission denied) |
+| `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT`, their column types in `sys.columns`, and `cdc.lsn_time_mapping` | `server error 229` (permission denied) |
 | `SELECT` on the source table, or on every captured column | `OBJECT_ID` when resolving `tables`, and `sys.fn_cdc_get_min_lsn` | `table <table> does not exist, or the login has no permission on it`, or the gating role row below |
 | Gating role membership, when `@role_name` was set | `sys.fn_cdc_get_min_lsn`, which returns zero for a caller it does not authorize | `no capture instance of <table> …`, explained as needing `SELECT on every captured column of the table and membership in the instance's gating role, if one was set` |
 
@@ -284,6 +284,8 @@ drop duplicates after a redelivery.
 | `binary`, `varbinary`, `image`, `rowversion` | base64 string |
 | `geography`, `geometry`, `hierarchyid` | base64 string of the serialized value |
 
+A column of an alias type or of `sysname` maps as its base type, which is the type its change table has.
+
 Computed columns are left out, because CDC always records them as NULL. A captured column of any other type fails
 startup with a message that names it. That includes `sql_variant`, because a string cast truncates long values and
 loses float and datetime precision. Leave such columns out with `@captured_column_list`.
@@ -339,15 +341,22 @@ connector in the `Error` state. The log names the cause.
 | Saved state cannot be decoded | Startup fails |
 | CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
+| Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
+| Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error |
+| Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
+| Capture instance re-created under the same name | A running source stops with the cleanup error, or with `column <column> of <table> is no longer captured`. Startup then fails with the cleanup error until the saved state is reset |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` and the message id use the new name |
+| Two configured tables swap names | A running source keeps reading both under their old names. At the next startup each table takes the saved state of its `object_id`, so both resume from the checkpoint under their new names |
 | CDC disabled on the database | Startup fails, or a running source stops |
 | Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
 | Deadlock, permission error, other server error | Logged. The next poll retries |
 | A value cannot be converted or decoded, for example an unpaired UTF-16 surrogate in an `nvarchar` | Logged with the table and LSN. Progress waits at that change, and the status stays `Running` |
 
 ### Recovering from a stop
+
+A stop for a column altered to another supported type only needs a restart. The saved state stays valid.
 
 A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
 state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =
@@ -388,8 +397,12 @@ dropped and the connector restarts.
 ## Limitations
 
 - Columns outside `@captured_column_list`, and columns added after the capture instance was created, are not
-  captured. A captured column dropped from the table reads as NULL from then on.
-- A column widened to `(max)` after the instance was created can be reported wrongly in `unavailable_columns`.
+  captured. A captured column dropped from the table reads as NULL from then on. A dropped `(max)` column is still
+  listed in `unavailable_columns` of an update.
+- After a captured column is altered, the changes captured before the alter and not yet read are read as the new
+  type. For a column widened to `(max)`, an update from before the alter that left the column unchanged lists it in
+  `unavailable_columns`, although its before image holds the value. For a column narrowed from `(max)`, such an
+  update shows the column as NULL in `before` and does not list it.
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
 - On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST
   difference for a change committed on the other side of a DST switch. SQL Server 2022 applies the offset in effect

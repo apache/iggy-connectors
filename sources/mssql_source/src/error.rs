@@ -77,6 +77,14 @@ pub enum MssqlError {
         instances: Vec<(String, Lsn)>,
         next_needed: Lsn,
     },
+    /// A captured column changed in a way the select list built at `open()` reads wrong.
+    ColumnChanged {
+        table: String,
+        column: String,
+        was: String,
+        /// `None` when the instance no longer captures the column.
+        now: Option<String>,
+    },
     InstanceMissing {
         table: String,
         capture_instance: String,
@@ -130,6 +138,7 @@ impl MssqlError {
             | Self::DuplicateTable { .. }
             | Self::UnsupportedType { .. }
             | Self::NoUsableInstance { .. }
+            | Self::ColumnChanged { .. }
             | Self::InstanceMissing { .. }
             | Self::LsnGap { .. }
             | Self::DatabaseChanged { .. }
@@ -180,6 +189,10 @@ impl fmt::Display for ConversionError {
 }
 
 impl fmt::Display for MssqlError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One arm per variant, each a single message"
+    )]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect(message) => write!(formatter, "connection failed: {message}"),
@@ -245,6 +258,12 @@ impl fmt::Display for MssqlError {
                 instances,
                 next_needed,
             } => write_no_usable_instance(formatter, table, instances, *next_needed),
+            Self::ColumnChanged {
+                table,
+                column,
+                was,
+                now,
+            } => write_column_changed(formatter, table, column, was, now.as_deref()),
             Self::InstanceMissing {
                 table,
                 capture_instance,
@@ -278,6 +297,27 @@ impl fmt::Display for MssqlError {
                 "read {found} of {expected} change rows of {table}. The batch is read again"
             ),
         }
+    }
+}
+
+fn write_column_changed(
+    formatter: &mut fmt::Formatter<'_>,
+    table: &str,
+    column: &str,
+    was: &str,
+    now: Option<&str>,
+) -> fmt::Result {
+    match now {
+        Some(now) => write!(
+            formatter,
+            "column {column} of {table} changed from {was} to {now}, and the running source would read it wrong. \
+             Restart the connector to read it as {now}"
+        ),
+        None => write!(
+            formatter,
+            "column {column} of {table} is no longer captured, which points to a capture instance re-created \
+             under the same name. Restart the connector. If it then reports a gap, reset its saved state"
+        ),
     }
 }
 
@@ -373,6 +413,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::DuplicateTable { .. }
             | MssqlError::UnsupportedType { .. }
             | MssqlError::NoUsableInstance { .. }
+            | MssqlError::ColumnChanged { .. }
             | MssqlError::InstanceMissing { .. }
             | MssqlError::LsnGap { .. }
             | MssqlError::DatabaseChanged { .. }
@@ -391,6 +432,34 @@ mod tests {
             number,
             message: "message".to_string(),
         }
+    }
+
+    fn column_changed(now: Option<&str>) -> String {
+        MssqlError::ColumnChanged {
+            table: "dbo.users".to_string(),
+            column: "balance".to_string(),
+            was: "money".to_string(),
+            now: now.map(str::to_string),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn given_column_with_new_type_should_name_both_types() {
+        assert_eq!(
+            column_changed(Some("decimal")),
+            "column balance of dbo.users changed from money to decimal, and the running source would read it wrong. \
+             Restart the connector to read it as decimal"
+        );
+    }
+
+    #[test]
+    fn given_column_no_longer_captured_should_say_so() {
+        assert_eq!(
+            column_changed(None),
+            "column balance of dbo.users is no longer captured, which points to a capture instance re-created \
+             under the same name. Restart the connector. If it then reports a gap, reset its saved state"
+        );
     }
 
     #[test]

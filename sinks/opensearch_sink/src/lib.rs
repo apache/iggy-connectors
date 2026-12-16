@@ -45,7 +45,7 @@ use opensearch::{
     params::Refresh,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value, json};
 use std::{
     borrow::Cow,
@@ -61,7 +61,22 @@ use url::{Host, Url};
 sink_connector!(OpenSearchSink);
 
 const HEADER_DATA_PATH_MATCH: &str = "iggy_headers.*.data";
+const HEADERS_FIELD: &str = "iggy_headers";
 const HEADERS_PATH_PREFIX: &str = "iggy_headers.";
+/// Every field `DocumentMetadata` writes. A payload field of the same name is
+/// dropped, so the document never holds one name twice.
+const METADATA_FIELDS: [&str; 10] = [
+    "iggy_message_id",
+    "iggy_offset",
+    "iggy_stream",
+    "iggy_topic",
+    "iggy_partition",
+    "iggy_checksum",
+    "iggy_timestamp",
+    "iggy_origin_timestamp",
+    "iggy_ingested_at",
+    HEADERS_FIELD,
+];
 /// Name and `match_mapping_type` of each keyword template for header `data`.
 /// `long` and `double` cover an index with `numeric_detection` enabled.
 const HEADER_DATA_TEMPLATES: [(&str, &str); 4] = [
@@ -776,17 +791,27 @@ impl OpenSearchSink {
             ),
         };
 
-        if self.config.include_metadata {
-            inject_metadata(
-                self.id,
-                &mut document,
+        let metadata = if self.config.include_metadata {
+            remove_reserved_fields(self.id, &mut document);
+            Some(DocumentMetadata {
                 topic_metadata,
                 messages_metadata,
-                &message,
-            );
-        }
+                message: &message,
+                ingested_at: IggyTimestamp::now().as_millis(),
+            })
+        } else {
+            None
+        };
 
-        PreparedDocument::new(&self.config.index, id, message.offset, &document)
+        PreparedDocument::new(
+            &self.config.index,
+            id,
+            message.offset,
+            &IndexedDocument {
+                fields: &document,
+                metadata,
+            },
+        )
     }
 
     fn log_invalid_record(&self, error: &Error) {
@@ -1761,74 +1786,94 @@ impl PayloadDocument {
     }
 }
 
-/// Writes the reserved `iggy_*` provenance fields, overwriting any same-named
-/// payload fields so provenance always reflects the true message coordinates.
-fn inject_metadata(
-    id: u32,
-    document: &mut Map<String, Value>,
-    topic_metadata: &TopicMetadata,
-    messages_metadata: &MessagesMetadata,
-    message: &ConsumedMessage,
-) {
-    let fields = [
-        ("iggy_message_id", Value::String(message.id.to_string())),
-        ("iggy_offset", Value::from(message.offset)),
-        ("iggy_stream", Value::from(topic_metadata.stream.as_str())),
-        ("iggy_topic", Value::from(topic_metadata.topic.as_str())),
-        (
-            "iggy_partition",
-            Value::from(messages_metadata.partition_id),
-        ),
-        // A string: checksums exceed the 2^53 range JSON represents exactly.
-        ("iggy_checksum", Value::String(message.checksum.to_string())),
-        ("iggy_timestamp", Value::from(message.timestamp)),
-        (
-            "iggy_origin_timestamp",
-            Value::from(message.origin_timestamp),
-        ),
-        (
-            "iggy_ingested_at",
-            Value::from(IggyTimestamp::now().as_millis()),
-        ),
-    ];
-
-    for (field, value) in fields {
-        upsert_metadata_field(id, document, field, value);
-    }
-
-    // OpenSearch reads a dotted key as a path, so a payload key such as
-    // `iggy_headers.trace` would map that header's field to the payload
-    // value's type, and later documents with a real `trace` header fail.
-    document.retain(|key, _| {
-        let is_header_path = key.starts_with(HEADERS_PATH_PREFIX);
-        if is_header_path {
+/// Removes the payload fields that the sink's metadata replaces, so provenance
+/// always reflects the true message coordinates. A payload `iggy_headers` goes
+/// even when the message has no headers, or it would pin the field to its own
+/// type and later documents with real headers would fail to index.
+///
+/// A key that starts with `iggy_headers.` goes too. `OpenSearch` reads a dotted
+/// key as a path, so `iggy_headers.trace` would map that header's field to the
+/// payload value's type, and later documents with a real `trace` header fail.
+fn remove_reserved_fields(id: u32, document: &mut Map<String, Value>) {
+    document.retain(|field, _| {
+        let is_reserved = METADATA_FIELDS.contains(&field.as_str())
+            || field.starts_with(HEADERS_PATH_PREFIX);
+        if is_reserved {
             debug!(
-                "OpenSearch sink connector ID: {id}: removing payload field '{key}', a path into iggy_headers"
+                "OpenSearch sink connector ID: {id}: dropping payload field '{field}', which the sink's metadata reserves"
             );
         }
-        !is_header_path
+        !is_reserved
     });
+}
 
-    match message
-        .headers
-        .as_ref()
-        .filter(|headers| !headers.is_empty())
-    {
-        Some(headers) => match serde_json::to_value(JsonHeaders(headers)) {
-            Ok(value) => upsert_metadata_field(id, document, "iggy_headers", value),
-            Err(error) => {
-                let _: Option<Value> = document.remove("iggy_headers");
-                warn!(
-                    "OpenSearch sink connector ID: {id}: indexing the message at offset {} without user headers: {error}",
-                    message.offset
-                );
-            }
-        },
-        // A leftover payload value would pin `iggy_headers` to its own type on
-        // first write, so later documents with real headers fail to index.
-        None => {
-            let _: Option<Value> = document.remove("iggy_headers");
+/// A document as it is indexed: the payload's fields, then the sink's metadata.
+///
+/// The metadata is written straight into the output. Putting it in the
+/// payload's map first would allocate a `String` for each field name and each
+/// string value, one for each number with `arbitrary_precision`, and a `Value`
+/// tree for the headers.
+struct IndexedDocument<'a> {
+    /// When `metadata` is set, `remove_reserved_fields` has taken out every
+    /// field of `METADATA_FIELDS` and every `iggy_headers.` key, so that no
+    /// name is written twice.
+    fields: &'a Map<String, Value>,
+    metadata: Option<DocumentMetadata<'a>>,
+}
+
+impl Serialize for IndexedDocument<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (field, value) in self.fields {
+            map.serialize_entry(field, value)?;
         }
+        if let Some(metadata) = &self.metadata {
+            metadata.serialize_entries(&mut map)?;
+        }
+        map.end()
+    }
+}
+
+/// The `iggy_*` provenance fields of one message.
+struct DocumentMetadata<'a> {
+    topic_metadata: &'a TopicMetadata,
+    messages_metadata: &'a MessagesMetadata,
+    message: &'a ConsumedMessage,
+    ingested_at: u64,
+}
+
+impl DocumentMetadata<'_> {
+    /// Writes the fields that `METADATA_FIELDS` names.
+    fn serialize_entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        let message = self.message;
+        map.serialize_entry("iggy_message_id", &AsText(message.id))?;
+        map.serialize_entry("iggy_offset", &message.offset)?;
+        map.serialize_entry("iggy_stream", &self.topic_metadata.stream)?;
+        map.serialize_entry("iggy_topic", &self.topic_metadata.topic)?;
+        map.serialize_entry("iggy_partition", &self.messages_metadata.partition_id)?;
+        // A string: checksums exceed the 2^53 range JSON represents exactly.
+        map.serialize_entry("iggy_checksum", &AsText(message.checksum))?;
+        map.serialize_entry("iggy_timestamp", &message.timestamp)?;
+        map.serialize_entry("iggy_origin_timestamp", &message.origin_timestamp)?;
+        map.serialize_entry("iggy_ingested_at", &self.ingested_at)?;
+        // Left out without headers, so the field keeps one shape across documents.
+        if let Some(headers) = message
+            .headers
+            .as_ref()
+            .filter(|headers| !headers.is_empty())
+        {
+            map.serialize_entry(HEADERS_FIELD, &JsonHeaders(headers))?;
+        }
+        Ok(())
+    }
+}
+
+/// A number written as a JSON string, without building the string first.
+struct AsText<T>(T);
+
+impl<T: std::fmt::Display> Serialize for AsText<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
     }
 }
 
@@ -1897,14 +1942,6 @@ fn string_metadata_template(name: &str, field: &str) -> Value {
             }
         }
     })
-}
-
-fn upsert_metadata_field(id: u32, document: &mut Map<String, Value>, field: &str, value: Value) {
-    if document.insert(field.to_string(), value).is_some() {
-        debug!(
-            "OpenSearch sink connector ID: {id}: overwriting payload field '{field}' with provenance"
-        );
-    }
 }
 
 /// Stream and topic names can each reach `iggy_common::MAX_NAME_LENGTH`
@@ -3078,6 +3115,66 @@ mod tests {
                 None => assert!(document.get("iggy_headers").is_none(), "{document}"),
             }
         }
+    }
+
+    // A parsed document hides a repeated key, since the last one wins, so this
+    // reads the serialized line itself.
+    #[test]
+    fn given_payload_with_every_metadata_field_should_write_each_name_once() {
+        let sink = sink_with_config(base_config());
+        let spoofed: serde_json::Map<String, Value> = METADATA_FIELDS
+            .iter()
+            .map(|&field| (field.to_string(), json!("spoofed")))
+            .collect();
+        let mut consumed = message(Payload::Raw(
+            serde_json::to_vec(&spoofed).expect("serialize payload"),
+        ));
+        consumed.headers = Some(BTreeMap::from([(
+            HeaderKey::try_from("trace").expect("header key"),
+            HeaderValue::try_from("abc").expect("header value"),
+        )]));
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), consumed)
+            .expect("prepare document");
+
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        for field in METADATA_FIELDS {
+            assert_eq!(
+                lines.matches(&format!("\"{field}\":")).count(),
+                1,
+                "{field} in {lines}"
+            );
+        }
+        assert!(!lines.contains("spoofed"), "{lines}");
+    }
+
+    #[test]
+    fn given_empty_payload_object_should_write_exactly_the_metadata_fields() {
+        let sink = sink_with_config(base_config());
+        let mut consumed = message(Payload::Raw(b"{}".to_vec()));
+        consumed.headers = Some(BTreeMap::from([(
+            HeaderKey::try_from("trace").expect("header key"),
+            HeaderValue::try_from("abc").expect("header value"),
+        )]));
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), consumed)
+            .expect("prepare document");
+
+        let document = prepared.document();
+        // Sorted on both sides: the map's own order depends on whether another
+        // workspace member enables serde_json's `preserve_order`.
+        let mut written: Vec<&str> = document
+            .as_object()
+            .expect("document object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        written.sort_unstable();
+        let mut expected = METADATA_FIELDS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(written, expected);
     }
 
     #[test]

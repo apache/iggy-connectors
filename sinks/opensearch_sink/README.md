@@ -320,16 +320,18 @@ When `include_metadata` is enabled, the connector writes reserved `iggy_*`
 fields after payload parsing, overwriting any same-named payload fields so
 provenance reflects the true stream, topic, partition, offset, checksum, and
 timestamps: `iggy_message_id`, `iggy_offset`, `iggy_stream`, `iggy_topic`,
-`iggy_partition`, `iggy_checksum` (stored as a string, since checksums
-exceed the precision JSON numbers can represent exactly), `iggy_timestamp`,
+`iggy_partition`, `iggy_checksum` (stored as a string, since checksums exceed
+the precision JSON numbers can represent exactly), `iggy_timestamp`,
 `iggy_origin_timestamp`, `iggy_ingested_at`, and `iggy_headers` when the
 message carries headers. A message without headers has any `iggy_headers`
-field of its payload removed, so the field keeps one shape across
-documents. A top-level payload key that starts with `iggy_headers.`, such as
-`iggy_headers.trace`, is removed too, with or without headers: OpenSearch
-reads the dot as a path into `iggy_headers`, so the key would set the type
-of that header's field, and every later document carrying the header could
-be rejected. No transform renames a field, so to keep such a value the
+field of its payload removed, so the field keeps one shape across documents. A
+top-level payload key that continues one of these names with a dot, such as
+`iggy_headers.trace` or `iggy_offset.x`, is removed too, with or without
+headers, since OpenSearch reads the dot as a path into the field. Under
+`iggy_headers` the key would set the type of that header's field, and every
+later document carrying the header could be rejected. Under any other field it
+would make an object of a value the sink writes, and OpenSearch would reject
+the document. No transform renames a field, so to keep such a value the
 producer has to send it under another name.
 
 Each header becomes a field under `iggy_headers`. Every value uses the same

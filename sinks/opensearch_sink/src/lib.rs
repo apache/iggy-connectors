@@ -62,7 +62,6 @@ sink_connector!(OpenSearchSink);
 
 const HEADER_DATA_PATH_MATCH: &str = "iggy_headers.*.data";
 const HEADERS_FIELD: &str = "iggy_headers";
-const HEADERS_PATH_PREFIX: &str = "iggy_headers.";
 /// Every field `DocumentMetadata` writes. A payload field of the same name is
 /// dropped, so the document never holds one name twice.
 const METADATA_FIELDS: [&str; 10] = [
@@ -1791,13 +1790,15 @@ impl PayloadDocument {
 /// even when the message has no headers, or it would pin the field to its own
 /// type and later documents with real headers would fail to index.
 ///
-/// A key that starts with `iggy_headers.` goes too. `OpenSearch` reads a dotted
-/// key as a path, so `iggy_headers.trace` would map that header's field to the
-/// payload value's type, and later documents with a real `trace` header fail.
+/// A key that continues one of these names with a dot goes too, since
+/// `OpenSearch` reads a dotted key as a path. `iggy_headers.trace` would map
+/// that header's field to the payload value's type, and later documents with a
+/// real `trace` header fail. `iggy_offset.x` makes an object of the field the
+/// sink writes a number to, and the document itself is rejected.
 fn remove_reserved_fields(id: u32, document: &mut Map<String, Value>) {
     document.retain(|field, _| {
-        let is_reserved = METADATA_FIELDS.contains(&field.as_str())
-            || field.starts_with(HEADERS_PATH_PREFIX);
+        let name = field.split_once('.').map_or(field.as_str(), |(name, _)| name);
+        let is_reserved = METADATA_FIELDS.contains(&name);
         if is_reserved {
             debug!(
                 "OpenSearch sink connector ID: {id}: dropping payload field '{field}', which the sink's metadata reserves"
@@ -1815,8 +1816,8 @@ fn remove_reserved_fields(id: u32, document: &mut Map<String, Value>) {
 /// tree for the headers.
 struct IndexedDocument<'a> {
     /// When `metadata` is set, `remove_reserved_fields` has taken out every
-    /// field of `METADATA_FIELDS` and every `iggy_headers.` key, so that no
-    /// name is written twice.
+    /// field of `METADATA_FIELDS` and every key that continues one with a dot,
+    /// so that no name is written twice.
     fields: &'a Map<String, Value>,
     metadata: Option<DocumentMetadata<'a>>,
 }
@@ -3088,6 +3089,8 @@ mod tests {
                 "order_id": "D-1",
                 "iggy_headers.trace": 1,
                 "iggy_headers.trace.data": "spoofed",
+                "iggy_offset.x": 1,
+                "iggy_stream.name": "spoofed",
                 "iggy_headers_note": "kept"
             }))
         };
@@ -3109,6 +3112,8 @@ mod tests {
                 document.get("iggy_headers.trace.data").is_none(),
                 "{document}"
             );
+            assert!(document.get("iggy_offset.x").is_none(), "{document}");
+            assert!(document.get("iggy_stream.name").is_none(), "{document}");
             assert_eq!(document["iggy_headers_note"], "kept");
             match expected_trace {
                 Some(data) => assert_eq!(document["iggy_headers"]["trace"]["data"], data),

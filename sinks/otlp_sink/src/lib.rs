@@ -375,7 +375,7 @@ impl OtlpSink {
     async fn send_all(
         &self,
         opened: &Opened,
-        prepared: Prepared,
+        prepared: Prepared<impl IntoIterator<Item = Packed>>,
         received: usize,
         topic_metadata: &TopicMetadata,
         messages_metadata: &MessagesMetadata,
@@ -400,18 +400,15 @@ impl OtlpSink {
                 messages_metadata.schema
             );
         }
-        let oversized = requests.iter().filter(|packed| packed.oversized).count();
-        if oversized > 0 {
-            warn!(
-                "OTLP sink ID: {} sending {oversized} messages alone because each exceeds max_request_bytes ({})",
-                self.id, opened.settings.max_request_bytes
-            );
-        }
-
-        let request_count = requests.len();
+        let mut request_count = 0usize;
+        let mut oversized = 0usize;
         let mut exported = 0u64;
         let mut export_error = None;
+        // A request is sent before the next one is taken, so that a packing which encodes
+        // its requests one at a time holds one of them in memory.
         for packed in requests {
+            request_count += 1;
+            oversized += usize::from(packed.oversized);
             let messages = packed.messages;
             match self
                 .send(
@@ -441,6 +438,12 @@ impl OtlpSink {
             }
         }
 
+        if oversized > 0 {
+            warn!(
+                "OTLP sink ID: {} sent {oversized} messages alone because each exceeds max_request_bytes ({})",
+                self.id, opened.settings.max_request_bytes
+            );
+        }
         if opened.settings.verbose {
             info!(
                 "OTLP sink ID: {} exported {exported} of {received} messages in {request_count} requests. {}",
@@ -549,25 +552,37 @@ impl Sink for OtlpSink {
 
         let received = messages.len();
         let settings = &opened.settings;
-        let prepared = match &settings.packing {
-            Packing::OtlpProto => batch::pack_requests(messages, settings.max_request_bytes),
-            Packing::LogRecord(template) => log_record::pack_log_records(
-                self.id,
-                template,
-                topic_metadata,
-                &messages_metadata,
-                messages,
-                settings.max_request_bytes,
-            ),
-        };
-        self.send_all(
-            opened,
-            prepared,
-            received,
-            topic_metadata,
-            &messages_metadata,
-        )
-        .await
+        match &settings.packing {
+            Packing::OtlpProto => {
+                let prepared = batch::pack_requests(messages, settings.max_request_bytes);
+                self.send_all(
+                    opened,
+                    prepared,
+                    received,
+                    topic_metadata,
+                    &messages_metadata,
+                )
+                .await
+            }
+            Packing::LogRecord(template) => {
+                let prepared = log_record::pack_log_records(
+                    self.id,
+                    template,
+                    topic_metadata,
+                    &messages_metadata,
+                    messages,
+                    settings.max_request_bytes,
+                );
+                self.send_all(
+                    opened,
+                    prepared,
+                    received,
+                    topic_metadata,
+                    &messages_metadata,
+                )
+                .await
+            }
+        }
     }
 
     async fn close(&mut self) -> Result<(), Error> {

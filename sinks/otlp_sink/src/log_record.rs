@@ -133,38 +133,87 @@ struct Chunk {
     last_offset: u64,
 }
 
-/// Wrap each message in a log record, then pack the records.
-pub fn pack_log_records(
+impl Chunk {
+    fn push(&mut self, framed: Framed) {
+        if self.log_records.is_empty() {
+            self.first_offset = framed.offset;
+        }
+        self.last_offset = framed.offset;
+        self.size += framed.size;
+        self.log_records.push(framed.record);
+    }
+}
+
+/// A log record with the offset of its message.
+struct Framed {
+    record: LogRecord,
+    offset: u64,
+    /// The encoded size of the record, with its field tag and length prefix.
+    size: usize,
+}
+
+/// The requests of one `consume` call. A request is encoded only when it is asked for,
+/// because every request repeats the resource. With a large resource and a limit close to
+/// it, each request holds few records, and the requests encoded ahead of their export would
+/// take many times the bytes of the messages.
+pub struct LogRecordRequests<'a> {
     id: u32,
-    template: &LogRecordTemplate,
+    template: &'a LogRecordTemplate,
+    coordinates: Option<[KeyValue; 3]>,
+    messages: std::vec::IntoIter<ConsumedMessage>,
+    /// The record that did not fit in the last request. It opens the next one.
+    carried: Option<Framed>,
+    /// The bytes of a request that are left for its records.
+    budget: usize,
+    max_request_bytes: usize,
+}
+
+impl Iterator for LogRecordRequests<'_> {
+    type Item = Packed;
+
+    fn next(&mut self) -> Option<Packed> {
+        let mut chunk = Chunk::default();
+        if let Some(carried) = self.carried.take() {
+            chunk.push(carried);
+        }
+        for message in self.messages.by_ref() {
+            let offset = message.offset;
+            let record = log_record(self.id, self.coordinates.as_ref(), message);
+            let framed = Framed {
+                size: framed_len(&record),
+                record,
+                offset,
+            };
+            if !chunk.log_records.is_empty() && chunk.size + framed.size > self.budget {
+                self.carried = Some(framed);
+                break;
+            }
+            chunk.push(framed);
+        }
+        (!chunk.log_records.is_empty()).then(|| self.template.pack(chunk, self.max_request_bytes))
+    }
+}
+
+/// Wrap each message in a log record, and pack the records into requests as they are sent.
+pub fn pack_log_records<'a>(
+    id: u32,
+    template: &'a LogRecordTemplate,
     topic_metadata: &TopicMetadata,
     messages_metadata: &MessagesMetadata,
     messages: Vec<ConsumedMessage>,
     max_request_bytes: usize,
-) -> Prepared {
-    let budget = max_request_bytes.saturating_sub(template.overhead);
-    let coordinates = template
-        .include_metadata
-        .then(|| coordinates(topic_metadata, messages_metadata));
-    let mut requests = Vec::new();
-    let mut current = Chunk::default();
-    for message in messages {
-        let offset = message.offset;
-        let record = log_record(id, coordinates.as_ref(), message);
-        let size = framed_len(&record);
-        if !current.log_records.is_empty() && current.size + size > budget {
-            requests.push(template.pack(std::mem::take(&mut current), max_request_bytes));
-        }
-        if current.log_records.is_empty() {
-            current.first_offset = offset;
-        }
-        current.last_offset = offset;
-        current.size += size;
-        current.log_records.push(record);
-    }
-    if !current.log_records.is_empty() {
-        requests.push(template.pack(current, max_request_bytes));
-    }
+) -> Prepared<LogRecordRequests<'a>> {
+    let requests = LogRecordRequests {
+        id,
+        template,
+        coordinates: template
+            .include_metadata
+            .then(|| coordinates(topic_metadata, messages_metadata)),
+        messages: messages.into_iter(),
+        carried: None,
+        budget: max_request_bytes.saturating_sub(template.overhead),
+        max_request_bytes,
+    };
 
     // Every payload has a log record body, so no message is dropped.
     Prepared {
@@ -198,7 +247,8 @@ fn coordinates(
 
 fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMessage) -> LogRecord {
     let header_count = message.headers.as_ref().map_or(0, BTreeMap::len);
-    let mut attributes = Vec::with_capacity(METADATA_ATTRIBUTES + header_count);
+    let metadata_count = coordinates.map_or(0, |_| METADATA_ATTRIBUTES);
+    let mut attributes = Vec::with_capacity(metadata_count + header_count);
     if let Some(coordinates) = coordinates {
         attributes.extend_from_slice(coordinates);
         attributes.push(key_value("iggy.offset", int_or_text(message.offset)));
@@ -439,19 +489,27 @@ mod tests {
             .expect("a packed body is one export request")
     }
 
-    fn first_record(prepared: &Prepared) -> LogRecord {
-        decoded(&prepared.requests[0]).resource_logs[0].scope_logs[0].log_records[0].clone()
-    }
-
-    fn record_of(template: &LogRecordTemplate, consumed: ConsumedMessage) -> LogRecord {
-        first_record(&pack_log_records(
+    /// Every request of the messages, as `consume` would send them.
+    fn packed(
+        template: &LogRecordTemplate,
+        messages: Vec<ConsumedMessage>,
+        max_request_bytes: usize,
+    ) -> Vec<Packed> {
+        pack_log_records(
             CONNECTOR_ID,
             template,
             &topic(),
             &metadata(),
-            vec![consumed],
-            NO_LIMIT,
-        ))
+            messages,
+            max_request_bytes,
+        )
+        .requests
+        .collect()
+    }
+
+    fn record_of(template: &LogRecordTemplate, consumed: ConsumedMessage) -> LogRecord {
+        let requests = packed(template, vec![consumed], NO_LIMIT);
+        decoded(&requests[0]).resource_logs[0].scope_logs[0].log_records[0].clone()
     }
 
     fn body(record: &LogRecord) -> Option<&any_value::Value> {
@@ -812,17 +870,10 @@ mod tests {
             .map(|offset| message_at(offset, Payload::Text("x".repeat(50))))
             .collect();
 
-        let prepared = pack_log_records(
-            CONNECTOR_ID,
-            &template(),
-            &topic(),
-            &metadata(),
-            messages,
-            400,
-        );
+        let requests = packed(&template(), messages, 400);
 
-        assert!(prepared.requests.len() > 1);
-        for packed in &prepared.requests {
+        assert!(requests.len() > 1);
+        for packed in &requests {
             let request = decoded(packed);
             assert_eq!(request.resource_logs.len(), 1);
             let resource_logs = &request.resource_logs[0];
@@ -852,9 +903,10 @@ mod tests {
             .map(|offset| message_at(offset, Payload::Text(format!("record {offset}"))))
             .collect();
 
+        let template = template();
         let prepared = pack_log_records(
             CONNECTOR_ID,
-            &template(),
+            &template,
             &topic(),
             &metadata(),
             messages,
@@ -863,8 +915,9 @@ mod tests {
 
         assert_eq!(prepared.dropped, 0);
         assert!(prepared.first_dropped.is_none());
-        assert_eq!(prepared.requests.len(), 1);
-        let packed = &prepared.requests[0];
+        let requests: Vec<_> = prepared.requests.collect();
+        assert_eq!(requests.len(), 1);
+        let packed = &requests[0];
         assert_eq!((packed.messages, packed.log_records), (3, 3));
         assert_eq!((packed.first_offset, packed.last_offset), (3, 5));
         assert!(!packed.oversized);
@@ -893,19 +946,12 @@ mod tests {
                 .map(|offset| message_at(offset, Payload::Text("x".repeat(50))))
                 .collect();
 
-            let prepared = pack_log_records(
-                CONNECTOR_ID,
-                &template,
-                &topic(),
-                &metadata(),
-                messages,
-                limit,
-            );
+            let requests = packed(&template, messages, limit);
 
-            assert!(prepared.requests[0].messages > 1, "limit {limit}");
-            let total: u64 = prepared.requests.iter().map(|packed| packed.messages).sum();
+            assert!(requests[0].messages > 1, "limit {limit}");
+            let total: u64 = requests.iter().map(|packed| packed.messages).sum();
             assert_eq!(total, 10, "limit {limit}");
-            for packed in &prepared.requests {
+            for packed in &requests {
                 assert!(
                     packed.body.len() <= limit,
                     "{} bytes with limit {limit}",
@@ -928,17 +974,7 @@ mod tests {
             message_at(5, small()),
         ];
 
-        let prepared = pack_log_records(
-            CONNECTOR_ID,
-            &bare_template(),
-            &topic(),
-            &metadata(),
-            messages,
-            200,
-        );
-
-        let requests: Vec<_> = prepared
-            .requests
+        let requests: Vec<_> = packed(&bare_template(), messages, 200)
             .iter()
             .map(|packed| (packed.first_offset, packed.last_offset, packed.oversized))
             .collect();
@@ -946,5 +982,40 @@ mod tests {
             requests,
             [(1, 1, true), (2, 3, false), (4, 4, true), (5, 5, false)]
         );
+    }
+
+    // A request repeats the resource, so the requests of a batch are not encoded ahead of
+    // their export.
+    #[test]
+    fn given_several_requests_should_encode_each_only_when_it_is_taken() {
+        let messages = (0..5)
+            .map(|offset| message_at(offset, Payload::Text("x".repeat(500))))
+            .collect();
+        let template = bare_template();
+        let mut requests = pack_log_records(
+            CONNECTOR_ID,
+            &template,
+            &topic(),
+            &metadata(),
+            messages,
+            200,
+        )
+        .requests;
+        assert_eq!(requests.messages.len(), 5);
+
+        let first = requests.next().expect("the first request");
+
+        assert_eq!((first.first_offset, first.last_offset), (0, 0));
+        // The second message was read to learn that it does not fit.
+        assert_eq!(requests.messages.len(), 3);
+        let rest: Vec<_> = requests.map(|packed| packed.first_offset).collect();
+        assert_eq!(rest, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn given_no_metadata_and_no_headers_should_not_allocate_attributes() {
+        let record = log_record(CONNECTOR_ID, None, message(Payload::Text("x".to_owned())));
+
+        assert_eq!(record.attributes.capacity(), 0);
     }
 }

@@ -1143,13 +1143,10 @@ impl OpenSearchSink {
             .await
     }
 
-    /// Waits out the backoff for an already-incremented `retries`. The first
-    /// retry (`retries == 1`) uses attempt `0` so it sleeps `retry_delay`
-    /// itself rather than `retry_delay * 2`. Jitter can push the raw backoff
-    /// up to 20% above `max_retry_delay`, so the jittered result is clamped
-    /// back down to it. `retry_after` overrides the computed backoff but is
-    /// still clamped to `max_retry_delay` - a hostile or misconfigured
-    /// server naming an hours-long wait can't force an unbounded sleep.
+    /// Waits out the backoff for an already-incremented `retries`.
+    /// `retry_after` overrides the computed backoff but is still capped at
+    /// `max_retry_delay`, so a hostile or misconfigured server naming an
+    /// hours-long wait can't force an unbounded sleep.
     async fn sleep_before_retry(
         &self,
         operation: &str,
@@ -2171,18 +2168,26 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
 
 /// Textual, not `Url::parse`-based: a schemeless URL has no `//` authority for
 /// `Url` to strip credentials from, so it would leave them untouched.
+///
+/// An `@` after the first `/` is either part of the path or the end of a
+/// password that holds an unencoded `/`. The two cannot be told apart, so
+/// everything before that `@` is hidden.
 fn redact_url_credentials(raw: &str) -> String {
     let (scheme, rest) = raw.split_once("://").unwrap_or(("", raw));
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, remainder) = rest.split_at(authority_end);
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let redacted = if let Some((_, tail)) = remainder.rsplit_once('@') {
+        format!("[REDACTED]@{tail}")
+    } else if let Some((_, host)) = authority.rsplit_once('@') {
+        format!("{host}{remainder}")
+    } else {
+        rest.to_string()
+    };
 
     if scheme.is_empty() {
-        format!("{authority}{remainder}")
+        redacted
     } else {
-        format!("{scheme}://{authority}{remainder}")
+        format!("{scheme}://{redacted}")
     }
 }
 
@@ -7116,6 +7121,25 @@ mod tests {
             redact_url_credentials("https://admin:hunter2@opensearch.example.com:9200/path"),
             "https://opensearch.example.com:9200/path"
         );
+    }
+
+    #[test]
+    fn given_password_with_an_unencoded_slash_should_hide_everything_before_the_host() {
+        for (raw, expected) in [
+            (
+                "https://admin:hun/ter2@opensearch.example.com:9200/path",
+                "https://[REDACTED]@opensearch.example.com:9200/path",
+            ),
+            (
+                "admin:hu@n/ter2@opensearch.example.com:9200",
+                "[REDACTED]@opensearch.example.com:9200",
+            ),
+        ] {
+            let redacted = redact_url_credentials(raw);
+
+            assert_eq!(redacted, expected);
+            assert!(!redacted.contains("ter2"), "{redacted}");
+        }
     }
 
     #[test]

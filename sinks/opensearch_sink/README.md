@@ -51,12 +51,13 @@ text option. Set such values in the TOML file as quoted strings instead.
 - `index`: Target index name. It must be one concrete index or alias name
   that follows OpenSearch's naming rules: lowercase, at most 255 bytes, not
   `.` or `..`, no leading `_`, `-` or `+`, and none of
-  `\ / * ? " < > | , # :` or a space. Wildcards, comma lists and date math
-  expressions fail config validation, since `_bulk` rejects every document
-  sent to them. A data stream is not supported: it passes `open()`, but the
-  sink writes with the bulk `index` action, which data streams reject, so
-  every document fails. An alias works when set up as [Aliases and
-  Rollover](#aliases-and-rollover) describes.
+  `\ / * ? " < > | , # :` or a space. Wildcards and comma lists fail config
+  validation, since `_bulk` rejects every document sent to them. A date math
+  expression such as `<logs-{now/d}>` fails it too: `_bulk` would accept one,
+  but the sink does not support them. A data stream is not supported: it
+  passes `open()`, but the sink writes with the bulk `index` action, which
+  data streams reject, so every document fails. An alias works when set up as
+  [Aliases and Rollover](#aliases-and-rollover) describes.
 - `username` / `password`: Optional HTTP Basic authentication. Both must be
   set together, or neither, and setting only one fails config validation.
   `password` is a `SecretString` and is never logged. A number or boolean is

@@ -25,8 +25,8 @@ use iggy_connector_sdk::{
     ConsumedMessage, Error, JsonHeaders, MessagesMetadata, Payload, Sink, TopicMetadata,
     convert::owned_value_into_serde_json,
     retry::{
-        RetryPolicy, is_transient_status, parse_duration, parse_retry_after, retry_async,
-        retry_backoff,
+        RetryPolicy, is_transient_status, parse_duration, requested_retry_after, retry_after_delay,
+        retry_async, retry_backoff,
     },
     sink_connector,
 };
@@ -37,7 +37,7 @@ use opensearch::{
     cluster::ClusterHealthParts,
     http::{
         Method, StatusCode,
-        headers::{HeaderMap, RETRY_AFTER},
+        headers::HeaderMap,
         response::Response,
         transport::{SingleNodeConnectionPool, TransportBuilder},
     },
@@ -1056,11 +1056,7 @@ impl OpenSearchSink {
                         // take `response` by value, so the header is gone once
                         // either is called.
                         if status == StatusCode::TOO_MANY_REQUESTS {
-                            retry_after = response
-                                .headers()
-                                .get(RETRY_AFTER)
-                                .and_then(|value| value.to_str().ok())
-                                .and_then(parse_retry_after);
+                            retry_after = requested_retry_after(response.headers());
                         }
                         let response_body = response.text().await.unwrap_or_default();
                         let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -1146,9 +1142,9 @@ impl OpenSearchSink {
     }
 
     /// Waits out the backoff for an already-incremented `retries`.
-    /// `retry_after` overrides the computed backoff but is still capped at
-    /// `max_retry_delay`, so a hostile or misconfigured server naming an
-    /// hours-long wait can't force an unbounded sleep.
+    /// `retry_after` can lengthen that wait up to `max_retry_delay` but never
+    /// shorten it: a `Retry-After: 0` would otherwise spend every retry at
+    /// once, and an hours-long one would stall the sink.
     async fn sleep_before_retry(
         &self,
         operation: &str,
@@ -1157,19 +1153,21 @@ impl OpenSearchSink {
         failure: &str,
         retry_after: Option<Duration>,
     ) {
-        let delay = retry_after.map_or_else(
-            || {
-                retry_backoff(
-                    self.config.retry_delay,
-                    retries,
-                    self.config.max_retry_delay,
-                )
-            },
-            |wait| wait.min(self.config.max_retry_delay),
-        );
+        let max_delay = self.config.max_retry_delay;
+        let backoff = retry_backoff(self.config.retry_delay, retries, max_delay);
+        let delay = retry_after_delay(retry_after, backoff, max_delay);
         warn!(
-            "OpenSearch sink connector ID: {}: {} failed (retry {}/{}): {}. Retrying in {:?}...",
-            self.id, operation, retries, max_retries, failure, delay
+            "OpenSearch sink connector ID: {}: {} failed (retry {}/{}): {}.{} Retrying in {:?}...",
+            self.id,
+            operation,
+            retries,
+            max_retries,
+            failure,
+            RetryAfterCapNote {
+                requested: retry_after,
+                max_delay,
+            },
+            delay
         );
         sleep(delay).await;
     }
@@ -1488,6 +1486,28 @@ impl BulkAttempt {
                 .first_retryable_failure
                 .or(self.first_permanent_failure),
         }
+    }
+}
+
+/// Log-line tail saying that a `Retry-After` went past `max_retry_delay`, so
+/// the shorter logged delay does not look like a bug. Empty for a header
+/// within the limit or no header at all.
+struct RetryAfterCapNote {
+    requested: Option<Duration>,
+    max_delay: Duration,
+}
+
+impl std::fmt::Display for RetryAfterCapNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.requested
+            .filter(|requested| *requested > self.max_delay)
+            .map_or(Ok(()), |requested| {
+                write!(
+                    f,
+                    " Retry-After asked for {requested:?}, past the {:?} max_retry_delay.",
+                    self.max_delay
+                )
+            })
     }
 }
 
@@ -5526,12 +5546,73 @@ mod tests {
         assert_eq!(outcome.failed_offsets.len(), 0);
     }
 
+    #[test]
+    fn given_retry_after_past_max_retry_delay_should_note_it_in_the_warning() {
+        let note = |requested| {
+            RetryAfterCapNote {
+                requested,
+                max_delay: Duration::from_secs(5),
+            }
+            .to_string()
+        };
+
+        assert_eq!(
+            note(Some(Duration::from_secs(30))),
+            " Retry-After asked for 30s, past the 5s max_retry_delay."
+        );
+        assert_eq!(note(Some(Duration::from_secs(5))), "");
+        assert_eq!(note(None), "");
+    }
+
     #[tokio::test]
-    async fn given_retry_after_header_on_429_should_override_computed_backoff() {
+    async fn given_retry_after_header_on_503_should_be_ignored() {
+        let server = MockServer::start().await;
+        // max_retry_delay above the 5s header value, so honoring it would show.
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.max_retries = Some(1);
+        config.max_retry_delay = Some("10s".to_string());
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = [prepared("a")];
+        let body = build_bulk_body(&[&documents[0]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(body.clone()))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "5"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [{ "index": { "_id": "a", "status": 201, "result": "created" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let start = std::time::Instant::now();
+        let outcome = sink.index_chunk(&client, &documents).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome.indexed, 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected the 1ms backoff, not the 5s Retry-After: waited {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_retry_after_header_on_429_should_lengthen_the_computed_backoff() {
         let server = MockServer::start().await;
         // max_retry_delay raised above the 1s header value used below, so this
-        // test isolates "header overrides the computed backoff" from capping
-        // (covered separately by the test below).
+        // test isolates "header lengthens the computed backoff" from capping,
+        // which a paused-clock test covers.
         let mut config = fast_retry_config(1);
         config.url = server.uri();
         config.max_retries = Some(1);
@@ -5565,8 +5646,8 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert_eq!(outcome.indexed, 1);
-        // fast_retry_config's computed backoff caps at 1ms; honoring a 1s
-        // Retry-After instead means the real wait is orders of magnitude longer.
+        // fast_retry_config's computed backoff is about 1ms, so a wait near
+        // 1s shows the Retry-After header lengthened it.
         assert!(
             elapsed >= Duration::from_millis(900),
             "expected the Retry-After header to be honored, waited only {elapsed:?}"
@@ -6629,7 +6710,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn given_retry_after_should_replace_the_backoff_up_to_max_retry_delay() {
+    async fn given_retry_after_should_lengthen_the_backoff_up_to_max_retry_delay() {
         let sink = paced_sink("100ms", "5s");
 
         let start = tokio::time::Instant::now();
@@ -6647,7 +6728,30 @@ mod tests {
         let capped = start.elapsed().checked_sub(honored).unwrap();
 
         assert_eq!(honored, Duration::from_secs(1));
-        assert_eq!(capped, Duration::from_secs(5));
+        // Past the cap, the wait is drawn from the jitter window below it.
+        // Strictly under 5s: waiting exactly the cap was the old rule.
+        assert!(
+            capped >= Duration::from_secs(4) && capped < Duration::from_secs(5),
+            "{capped:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_retry_after_below_the_backoff_should_wait_the_backoff() {
+        let sink = paced_sink("100ms", "5s");
+
+        for requested in [Duration::ZERO, Duration::from_millis(10)] {
+            let start = tokio::time::Instant::now();
+            sink.sleep_before_retry("bulk request", 1, 3, "busy", Some(requested))
+                .await;
+            let waited = start.elapsed();
+
+            // The 100ms backoff, within its 20% jitter.
+            assert!(
+                waited >= Duration::from_millis(80) && waited <= Duration::from_millis(120),
+                "Retry-After {requested:?} waited {waited:?}"
+            );
+        }
     }
 
     // A refused connection has no HTTP status and must be retried, so a

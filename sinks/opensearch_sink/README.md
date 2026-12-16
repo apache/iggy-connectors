@@ -159,13 +159,15 @@ text option. Set such values in the TOML file as quoted strings instead.
   retries, shared by both bulk requests and `open()`-time requests (see
   `max_open_retries` below). Defaults to `500ms` / `5s`. If configured with
   `retry_delay > max_retry_delay`, the values are swapped and a warning is
-  logged. A `Retry-After` header (in seconds) on a 429 bulk response replaces
-  the computed backoff, but is still capped at `max_retry_delay`, so
-  `Retry-After: 0` retries at once. Other statuses, 503 included, ignore the
-  header. A cluster that asks for a longer wait than `max_retry_delay` is
-  retried early, and with the defaults a `Retry-After: 30` uses up all retries
-  in about 15s. Raise `max_retry_delay`, `max_retries`, or both, to cover the
-  rate-limit windows you expect.
+  logged. A `Retry-After` header (in seconds) on a 429 answer to the whole
+  bulk request can lengthen the computed backoff but never shorten it, so
+  `Retry-After: 0` still waits the backoff. A 429 on one document inside a
+  successful response carries no header, and other statuses, 503 included,
+  ignore it. On a 429 it is honored up to `max_retry_delay`, and a longer
+  value waits a random time between 80% of that limit and the limit. With the
+  defaults, a `Retry-After: 30` uses up all retries in 12 to 15s of backoff.
+  Raise `max_retry_delay`, `max_retries`, or both, to cover the rate-limit
+  windows you expect.
 - `max_open_retries`: Maximum transient retries for each `open()`-time
   request after its first attempt: the cluster health check, the index
   existence check, and index creation. Defaults to `5`. Paced by the same

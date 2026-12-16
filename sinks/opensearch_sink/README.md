@@ -247,6 +247,13 @@ given `document_id_field` value. With `document_id_field`, replaying an older
 message overwrites a newer document that has the same `_id`, and the older
 content stays until the newer message is written again.
 
+The natural-key ID is stable only while the field holds the same value each
+time the message is processed. The runtime runs the sink's transforms again on
+a redelivered or replayed message, so a field that a transform fills with a
+computed value, such as `uuid_v7`, gives a new `_id` each time, and the
+message is indexed again as another document. Name a field the producer sends
+and no transform computes, or leave `document_id_field` unset.
+
 Since the `_id` is the value's text, the integer `17` and the string `"17"`
 are the same `_id`, as are `true` and `"true"`. `-0` becomes `0`.
 
@@ -717,7 +724,8 @@ that call, since the runtime hands the batch over again from its first
 unflushed message. Document IDs are deterministic, so a redelivered document
 overwrites itself instead of duplicating, as long as it lands in the same
 concrete index (see [Duplicate IDs Across Backing
-Indices](#duplicate-ids-across-backing-indices)).
+Indices](#duplicate-ids-across-backing-indices)) and no transform computes
+its `document_id_field` value (see [Document ID](#document-id)).
 
 - A transient failure (HTTP 429 or 5xx, a client-side `timeout`, a refused
   connection, an unreadable response) that outlasts `max_retries` is retried
@@ -777,5 +785,7 @@ sink's own counters, reported in its close-time log line, count documents:
 dropped or failed ones, leaving out those not attempted. `errors` can
 include documents OpenSearch indexed but did not confirm. Both counters
 count bulk operations, not distinct documents, so a redelivered or replayed
-batch is indexed and counted again, and both grow with retries even though
-the document count in one concrete index does not change.
+batch is indexed and counted again, and both grow with retries. A retry by
+the sink resends the same `_id`, so it adds no extra copy within one concrete
+index. A redelivered or replayed batch adds none either, unless a transform
+computes its `document_id_field` value (see [Document ID](#document-id)).

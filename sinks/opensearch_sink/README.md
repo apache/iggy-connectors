@@ -83,24 +83,25 @@ text option. Set such values in the TOML file as quoted strings instead.
   certificate the CA does not cover is retried like a refused connection, up
   to `max_open_retries`, before `open()` fails. A rotated CA takes effect when
   the connector restarts. There is no option to accept any certificate.
-- `document_id_field`: Optional top-level payload field supplying the document
-  `_id`. Only a direct top-level key is looked up, so nested paths (for
-  example `"order.id"`) are not supported. The value must be a string, number,
-  or boolean, not empty or only whitespace, and at most 512 bytes
-  (OpenSearch's `_id` limit). Only a JSON object supplies it: a
+- `document_id_field`: Optional top-level payload field supplying the
+  document `_id`. Only a direct top-level key is looked up, so nested paths
+  (for example `"order.id"`) are not supported. The value must be a string,
+  integer, or boolean, not empty or only whitespace, and at most 512 bytes
+  (OpenSearch's `_id` limit). A number written with a fraction or an exponent,
+  `1.0` included, is not accepted. Only a JSON object supplies the field: a
   `Payload::Json` that is an object, or a `Payload::Raw` or `Payload::Proto`
   that parses to one. The fields the sink wraps other payloads in (`value`,
   `data`, `data_type`, `data_encoding`, `text`) never do, as
   [Behavior](#behavior) describes. When the field is absent from a message,
   the payload is not a JSON object, or the option is unset, the connector
-  falls back to a generated, deterministic `_id`. A field that is present
-  but `null`, an array, an object, empty, only whitespace or too long does
-  not fall back: the record is dropped as described in [Dropped
-  Records](#dropped-records). `"_id"` itself is allowed and is removed from
-  the indexed body. Other OpenSearch metadata fields (`_index`, `_routing`,
-  `_source`, `_seq_no`, `_version`, `_primary_term`, `_ignored`,
-  `_field_names`) fail config validation. See [Document ID](#document-id)
-  below for what each mode buys you.
+  falls back to a generated, deterministic `_id`. A field that is present but
+  `null`, an array, an object, a number with a fraction or an exponent, empty,
+  only whitespace or too long does not fall back: the record is dropped as
+  described in [Dropped Records](#dropped-records). `"_id"` itself is allowed
+  and is removed from the indexed body. Other OpenSearch metadata fields
+  (`_index`, `_routing`, `_source`, `_seq_no`, `_version`, `_primary_term`,
+  `_ignored`, `_field_names`) fail config validation. See [Document
+  ID](#document-id) for the number rules and what each mode buys you.
 - `create_index_if_not_exists`: Create the index during `open()` when
   missing. Defaults to `true`. When `false` and no index or alias of that
   name exists, `open()` fails.
@@ -211,8 +212,8 @@ Two kinds of record cannot be indexed at all and are dropped:
 - a `Payload::FlatBuffer` or `Payload::Avro` record, which the sink does not
   support
 - a JSON object payload whose `document_id_field` value is `null`, an array,
-  an object (such as a MongoDB `{"$oid": "..."}`), empty, only whitespace, or
-  over 512 bytes
+  an object (such as a MongoDB `{"$oid": "..."}`), a number with a fraction
+  or an exponent, empty, only whitespace, or over 512 bytes
 
 The rest of the batch is still indexed, and `consume()` then returns
 `InvalidRecordValue`, or the bulk error when the bulk request of the same
@@ -231,20 +232,41 @@ transform is applied.
 
 ### Document ID
 
-When `document_id_field` names a top-level field of a payload that is, or
-for `Payload::Raw` and `Payload::Proto` parses to, a JSON object, that value
-(stringified) becomes the document `_id`. Otherwise the connector generates
-a deterministic `_id` by hashing the exact Iggy stream, topic, partition,
-offset, and message ID (blake3, hex-encoded), prefixed `iggy_`. Hashing
-keeps the ID a fixed length regardless of how long the stream and topic
-names are, where encoding them verbatim could exceed OpenSearch's 512-byte
-`_id` limit. Because bulk `index` upserts on a repeated `_id`, both modes
-make replaying the same message idempotent rather than duplicating it: the
-generated ID is stable for a given stream, topic, partition, offset, and
-message ID, and the natural-key ID is stable for a given `document_id_field`
-value. With `document_id_field`, replaying an older message overwrites a
-newer document that has the same `_id`, and the older content stays until
-the newer message is written again.
+When `document_id_field` names a top-level field of a payload that is, or for
+`Payload::Raw` and `Payload::Proto` parses to, a JSON object, that value, a
+string, integer or boolean, becomes the document `_id` as its text. Otherwise
+the connector generates a deterministic `_id` by hashing the exact Iggy
+stream, topic, partition, offset, and message ID (blake3, hex-encoded),
+prefixed `iggy_`. Hashing keeps the ID a fixed length regardless of how long
+the stream and topic names are, where encoding them verbatim could exceed
+OpenSearch's 512-byte `_id` limit. Because bulk `index` upserts on a repeated
+`_id`, both modes make replaying the same message idempotent rather than
+duplicating it: the generated ID is stable for a given stream, topic,
+partition, offset, and message ID, and the natural-key ID is stable for a
+given `document_id_field` value. With `document_id_field`, replaying an older
+message overwrites a newer document that has the same `_id`, and the older
+content stays until the newer message is written again.
+
+Since the `_id` is the value's text, the integer `17` and the string `"17"`
+are the same `_id`, as are `true` and `"true"`. `-0` becomes `0`.
+
+A number written with a fraction or an exponent, such as `1.5` or `1e2`, is
+not accepted as an `_id`, and neither is `1.0`, although its value is whole. A
+`json` stream, and Proto text that holds JSON, decode such a number as a
+64-bit float, which rounds distinct numbers to one `_id`. A raw stream keeps
+the number exact but rejects it too, so that one message gets the same `_id`
+whatever the stream's schema. A record with such a key is one the sink cannot
+index (see [Dropped Records](#dropped-records)): at most once it is dropped,
+and at least once it stops the delivery of its topic, which [Delivery
+Semantics](#delivery-semantics) says how to resume. This affects a producer
+that writes whole numbers as floats. Python's `json.dumps` writes a `float` as
+`1.0`, and pandas turns an integer column with missing values into floats.
+Have such a producer send the key as an integer or a string.
+
+An integer below -2^63 or above 2^64 - 1 supplies the `_id` only on a raw
+stream: a `json` stream fails to decode the message, and Proto text that holds
+one does not parse as JSON, so the whole document is indexed as text under a
+generated `_id`.
 
 Either way, an `_id` is unique only within one concrete index, so an alias
 whose write index changes can hold two copies of one `_id` (see [Duplicate
@@ -275,7 +297,7 @@ OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
 MongoDB- or CDC-shaped JSON, can set `document_id_field = "_id"`: the value
 becomes the document `_id` and the key is removed from the indexed body, so
-nothing is lost. A numeric `_id` is stored as its string form. A MongoDB
+nothing is lost. An integer `_id` is stored as its string form. A MongoDB
 extended JSON `_id` such as `{"$oid": "..."}` is an object, so the record is
 dropped (see [Dropped Records](#dropped-records)).
 

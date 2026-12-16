@@ -828,11 +828,23 @@ impl OpenSearchSink {
         // Borrowed until it passes the checks, so a rejected string is never cloned.
         let id: Cow<'_, str> = match value {
             Value::String(text) => Cow::Borrowed(text),
-            Value::Number(number) => Cow::Owned(number.to_string()),
-            Value::Bool(flag) => Cow::Owned(flag.to_string()),
+            // A json stream decodes a number with a fraction or an exponent
+            // through f64, which can round two numbers to one `_id`. Raw rejects
+            // them too, so the `_id` does not depend on the schema.
+            Value::Number(number) => {
+                let text = number.as_str();
+                if !is_integer_text(text) {
+                    return Err(Error::InvalidRecordValue(format!(
+                        "OpenSearch document_id_field '{field}' must be an integer, not a number with a fraction or an exponent"
+                    )));
+                }
+                // The JSON decoder reads `-0` as 0, and a raw payload keeps the sign.
+                Cow::Borrowed(if text == "-0" { "0" } else { text })
+            }
+            Value::Bool(flag) => Cow::Borrowed(if *flag { "true" } else { "false" }),
             Value::Null | Value::Array(_) | Value::Object(_) => {
                 return Err(Error::InvalidRecordValue(format!(
-                    "OpenSearch document_id_field '{field}' must be a string, number, or boolean"
+                    "OpenSearch document_id_field '{field}' must be a string, integer, or boolean"
                 )));
             }
         };
@@ -1910,6 +1922,15 @@ fn generated_document_id(
     format!("{GENERATED_ID_PREFIX}{}", calculate_256(&bytes))
 }
 
+/// Whether a JSON number's text is an integer: digits after an optional minus
+/// sign, with no fraction or exponent. Reads the text, not `is_i64`/`is_u64`,
+/// which would turn away the integers beyond 64 bits that a raw payload
+/// keeps exact.
+fn is_integer_text(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 const fn is_transient_error(error: &Error) -> bool {
     matches!(error, Error::HttpRequestFailed(_))
 }
@@ -2163,8 +2184,9 @@ mod tests {
     use axum::routing::{get, head};
     use axum_server::tls_rustls::RustlsConfig;
     use iggy_common::{HeaderKey, HeaderValue};
-    use iggy_connector_sdk::Schema;
+    use iggy_connector_sdk::decoders::json::JsonStreamDecoder;
     use iggy_connector_sdk::headers::DATA_ENCODING_UTF8;
+    use iggy_connector_sdk::{Schema, StreamDecoder};
     use iggy_connector_testing::headers::{header_case_map, header_cases};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -3125,6 +3147,180 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, "17");
+    }
+
+    fn assert_rejected_as_non_integer(result: &Result<PreparedDocument, Error>, input: &str) {
+        assert!(
+            matches!(result, Err(Error::InvalidRecordValue(reason)) if reason.contains("fraction or an exponent")),
+            "{input} gave {result:?}"
+        );
+    }
+
+    #[test]
+    fn given_float_document_id_when_json_decoded_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        for body in [
+            r#"{"order_id":9007199254740992.0}"#,
+            r#"{"order_id":9007199254740993.0}"#,
+            r#"{"order_id":1.0}"#,
+            r#"{"order_id":1.5}"#,
+            r#"{"order_id":1e2}"#,
+            r#"{"order_id":1E2}"#,
+            r#"{"order_id":-1e-2}"#,
+            r#"{"order_id":-0.0}"#,
+        ] {
+            let payload = JsonStreamDecoder
+                .decode(body.as_bytes().to_vec())
+                .expect("decode JSON payload");
+
+            let result =
+                sink.prepare_document(&topic_metadata(), &messages_metadata(), message(payload));
+
+            assert_rejected_as_non_integer(&result, body);
+        }
+    }
+
+    #[test]
+    fn given_non_integer_raw_document_id_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        for body in [
+            r#"{"order_id":1.5}"#,
+            r#"{"order_id":1.0}"#,
+            r#"{"order_id":1e2}"#,
+            r#"{"order_id":1E2}"#,
+            r#"{"order_id":-1e-2}"#,
+            r#"{"order_id":-0.0}"#,
+            r#"{"order_id":9007199254740993.0}"#,
+        ] {
+            let result = sink.prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(body.as_bytes().to_vec())),
+            );
+
+            assert_rejected_as_non_integer(&result, body);
+        }
+    }
+
+    #[test]
+    fn given_float_document_id_in_proto_text_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let result = sink.prepare_document(
+            &topic_metadata(),
+            &messages_metadata(),
+            message(Payload::Proto(r#"{"order_id": 1.5}"#.to_string())),
+        );
+
+        assert_rejected_as_non_integer(&result, "proto text 1.5");
+    }
+
+    #[test]
+    fn given_proto_text_with_integer_beyond_u64_should_index_it_as_text_under_a_generated_id() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Proto(
+                    r#"{"order_id":18446744073709551616}"#.to_string(),
+                )),
+            )
+            .expect("prepare document");
+
+        assert!(
+            prepared.id.starts_with(GENERATED_ID_PREFIX),
+            "{}",
+            prepared.id
+        );
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        assert!(lines.contains(r#""data_type":"text""#), "{lines}");
+    }
+
+    #[test]
+    fn given_integer_document_id_at_or_beyond_the_64_bit_bounds_should_keep_its_text() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let decoded = JsonStreamDecoder
+            .decode(br#"{"order_id":18446744073709551615}"#.to_vec())
+            .expect("decode JSON payload");
+        let below_i64 = Payload::Raw(br#"{"order_id":-9223372036854775809}"#.to_vec());
+
+        for (payload, expected) in [
+            (decoded, "18446744073709551615"),
+            (below_i64, "-9223372036854775809"),
+        ] {
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+                .expect("prepare document");
+
+            assert_eq!(prepared.id, expected);
+        }
+    }
+
+    // Guards the README's claim that such a message never reaches the sink.
+    #[test]
+    fn given_integer_outside_64_bits_when_json_decoded_should_fail_to_decode() {
+        for body in [
+            r#"{"order_id":18446744073709551616}"#,
+            r#"{"order_id":-9223372036854775809}"#,
+        ] {
+            let result = JsonStreamDecoder.decode(body.as_bytes().to_vec());
+
+            assert!(
+                matches!(result, Err(Error::CannotDecode(_))),
+                "{body} gave {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_negative_zero_document_id_should_be_zero_on_every_payload_path() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let body = br#"{"order_id":-0}"#;
+        let decoded = JsonStreamDecoder
+            .decode(body.to_vec())
+            .expect("decode JSON payload");
+
+        let proto = Payload::Proto(r#"{"order_id":-0}"#.to_string());
+
+        for payload in [decoded, Payload::Raw(body.to_vec()), proto] {
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+                .expect("prepare document");
+
+            assert_eq!(prepared.id, "0");
+        }
+    }
+
+    #[test]
+    fn given_negative_integer_document_id_when_json_decoded_should_keep_its_text() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let payload = JsonStreamDecoder
+            .decode(br#"{"order_id":-17}"#.to_vec())
+            .expect("decode JSON payload");
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "-17");
     }
 
     #[test]

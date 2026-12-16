@@ -45,7 +45,7 @@ use opensearch::{
     params::Refresh,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny, ser::SerializeMap};
 use serde_json::{Map, Value, json};
 use std::{
     borrow::Cow,
@@ -106,6 +106,8 @@ const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
 const ENCODING_BASE64: &str = "base64";
 const GENERATED_ID_PREFIX: &str = "iggy_";
 const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
+const NOOP_ITEM_REASON: &str = "OpenSearch did not index the document (result noop), likely because an ingest \
+     pipeline's drop processor (index.default_pipeline or index.final_pipeline) discarded it";
 
 /// `OpenSearch` rejects `_id` values longer than 512 bytes. Payload-supplied IDs
 /// are checked before the batch is built because that rejection fails the whole
@@ -208,7 +210,7 @@ impl From<PasswordRepr> for SecretString {
 
 fn deserialize_password<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     Ok(Option::<PasswordRepr>::deserialize(deserializer)?.map(SecretString::from))
 }
@@ -1610,7 +1612,41 @@ struct BulkItem {
 #[derive(Debug, Default, Deserialize)]
 struct BulkItemResult {
     status: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_outcome")]
+    result: BulkItemOutcome,
     error: Option<BulkItemErrorDetail>,
+}
+
+/// What `OpenSearch` did with a bulk item, from its `result` field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum BulkItemOutcome {
+    /// The document was not written, although the item has a 2xx status and
+    /// no error. `build_bulk_body` only sends `index` actions, which always
+    /// write, so this is an ingest pipeline dropping the document.
+    Noop,
+    /// `created`, `updated`, any other value, or no `result` at all, as on a
+    /// failed item.
+    #[default]
+    Other,
+}
+
+/// Reads any JSON value, so that a `result` of an unexpected type cannot fail
+/// a whole response whose `status` and `error` fields are sound.
+fn deserialize_outcome<'de, D>(deserializer: D) -> Result<BulkItemOutcome, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr<'a> {
+        Text(#[serde(borrow)] Cow<'a, str>),
+        Other(IgnoredAny),
+    }
+
+    Ok(match Repr::deserialize(deserializer)? {
+        Repr::Text(text) if text == "noop" => BulkItemOutcome::Noop,
+        Repr::Text(_) | Repr::Other(_) => BulkItemOutcome::Other,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1630,8 +1666,8 @@ enum BulkResponseError {
     MalformedItem {
         position: usize,
     },
-    /// `errors: true` with every item successful. `OpenSearch` sets the flag
-    /// only when an item failed, so the items may have lost that failure.
+    /// `errors: true` with no failed item. `OpenSearch` sets the flag only
+    /// when an item failed, so the items may have lost that failure.
     ContradictoryErrorsFlag,
 }
 
@@ -1646,7 +1682,7 @@ impl std::fmt::Display for BulkResponseError {
                 write!(f, "item at position {position} has no recognizable outcome")
             }
             Self::ContradictoryErrorsFlag => {
-                f.write_str("response reports `errors: true` but every item succeeded")
+                f.write_str("response reports `errors: true` but no item failed")
             }
         }
     }
@@ -1672,6 +1708,7 @@ fn parse_bulk_response(
 
     let trusts_clean_flag = !response.errors.unwrap_or(true);
     let mut attempt = BulkAttempt::default();
+    let mut saw_failed_item = false;
     for (position, item) in items.iter().enumerate() {
         let Some(result) = item.index.as_ref() else {
             return Err(BulkResponseError::MalformedItem { position });
@@ -1690,7 +1727,17 @@ fn parse_bulk_response(
             return Err(BulkResponseError::MalformedItem { position });
         };
         if result.error.is_none() && status.is_success() {
-            attempt.indexed += 1;
+            // Permanent: a resend is dropped again, and counting it as indexed
+            // would let the runtime store its offset. OpenSearch leaves
+            // `errors` false for it, so it does not set `saw_failed_item`.
+            if result.result == BulkItemOutcome::Noop {
+                attempt.permanent.push(position);
+                let _: &mut String = attempt.first_permanent_failure.get_or_insert_with(|| {
+                    format!("status {}: {NOOP_ITEM_REASON}", status.as_u16())
+                });
+            } else {
+                attempt.indexed += 1;
+            }
             continue;
         }
 
@@ -1698,6 +1745,7 @@ fn parse_bulk_response(
         if trusts_clean_flag {
             return Err(BulkResponseError::MalformedItem { position });
         }
+        saw_failed_item = true;
 
         let failure = || {
             let reason = result
@@ -1724,8 +1772,7 @@ fn parse_bulk_response(
     }
 
     // Only an explicit `true`: a missing flag claims nothing, so the items decide.
-    if response.errors == Some(true) && attempt.permanent.is_empty() && attempt.retryable.is_empty()
-    {
+    if response.errors == Some(true) && !saw_failed_item {
         return Err(BulkResponseError::ContradictoryErrorsFlag);
     }
 
@@ -4085,6 +4132,111 @@ mod tests {
                 .indexed,
             2
         );
+    }
+
+    // The second item is what OpenSearch 3.8 answered for a document that a
+    // `drop` processor discarded.
+    #[test]
+    fn given_noop_bulk_item_without_error_should_fail_permanently() {
+        let response = json!({
+            "took": 3,
+            "errors": false,
+            "items": [
+                { "index": { "_id": "kept", "_version": 1, "result": "created", "status": 201 } },
+                { "index": {
+                    "_index": "orders",
+                    "_id": "dropped",
+                    "_version": -3,
+                    "result": "noop",
+                    "_shards": { "total": 0, "successful": 0, "failed": 0 },
+                    "status": 200
+                } }
+            ]
+        });
+
+        let attempt = parsed(&response, 2).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 1);
+        assert_eq!(attempt.permanent, [1]);
+        assert_eq!(attempt.retryable, [] as [usize; 0]);
+        let error = attempt
+            .into_outcome_at_offsets()
+            .error("iggy_probe")
+            .expect("a dropped document should produce an error");
+        assert!(
+            matches!(&error, Error::PermanentHttpError(reason) if reason.contains("result noop")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn given_bulk_item_whose_result_is_not_noop_should_count_as_indexed() {
+        let response = json!({
+            "errors": false,
+            "items": [
+                { "index": { "_id": "updated", "_version": 2, "result": "updated", "status": 200 } },
+                { "index": { "_id": "null", "result": null, "status": 201 } },
+                { "index": { "_id": "unknown", "result": "something_else", "status": 200 } },
+                { "index": { "_id": "number", "result": 7, "status": 201 } },
+                { "index": { "_id": "object", "result": { "noop": true }, "status": 201 } },
+                { "index": { "_id": "absent", "status": 201 } }
+            ]
+        });
+
+        let attempt = parsed(&response, 6).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 6);
+        assert_eq!(attempt.permanent, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn given_noop_bulk_item_next_to_a_429_should_stay_permanent_and_not_be_retried() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "dropped", "result": "noop", "status": 200 } },
+                { "index": { "_id": "busy", "status": 429, "error": { "reason": "rejected execution" } } },
+                { "index": { "_id": "kept", "result": "created", "status": 201 } }
+            ]
+        });
+
+        let attempt = parsed(&response, 3).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 1);
+        assert_eq!(attempt.permanent, [0]);
+        assert_eq!(attempt.retryable, [1]);
+    }
+
+    #[test]
+    fn given_errors_true_bulk_response_with_a_noop_but_no_failed_item_should_be_rejected_as_unparsable()
+     {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "dropped", "result": "noop", "status": 200 } },
+                { "index": { "_id": "kept", "result": "created", "status": 201 } }
+            ]
+        });
+
+        assert!(matches!(
+            parsed(&response, 2),
+            Err(BulkResponseError::ContradictoryErrorsFlag)
+        ));
+    }
+
+    // The sink parses the response from bytes, where an escaped string cannot
+    // be borrowed.
+    #[test]
+    fn given_escaped_noop_result_in_response_bytes_should_fail_permanently() {
+        let body: BulkResponseBody = serde_json::from_slice(
+            br#"{"errors":false,"items":[{"index":{"result":"no\u006fp","status":200}}]}"#,
+        )
+        .expect("parse response bytes");
+
+        let attempt = parse_bulk_response(&body, 1).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 0);
+        assert_eq!(attempt.permanent, [0]);
     }
 
     #[test]

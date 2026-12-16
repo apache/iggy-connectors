@@ -56,6 +56,8 @@ const STALE_INDEX_MAX_AGE: Duration = Duration::from_mins(30);
 const FIXTURE_INDEX_NAMESPACE: &str = "iggy_test_";
 // Narrows the listing. `is_fixture_index` decides what is deleted.
 const STALE_INDEX_PATTERN: &str = "iggy_test_*";
+// One pipeline for every test that needs it, so a failed run leaves nothing new.
+const DROP_PIPELINE: &str = "iggy_test_drop_skipped";
 // OpenSearch pads the rollover number of a backing index to six digits, and a
 // number past 999999 grows longer.
 const ROLLOVER_SUFFIX_MIN_DIGITS: usize = 6;
@@ -408,6 +410,53 @@ pub trait OpenSearchOps: Sync {
                         "Failed to update OpenSearch index settings: status={status}, body={body}"
                     ),
                 });
+            }
+            Ok(())
+        }
+    }
+
+    /// Gives `index_name` a default ingest pipeline that drops every document
+    /// whose `skip` field is `true`. Every index shares the one pipeline, which
+    /// is written again on each call and never deleted.
+    fn set_drop_pipeline(
+        &self,
+        index_name: &str,
+    ) -> impl std::future::Future<Output = Result<(), TestBinaryError>> + Send {
+        async move {
+            let base_url = &self.container().base_url;
+            let client = self.http_client();
+            let requests = [
+                (
+                    "create the OpenSearch drop pipeline",
+                    client
+                        .put(format!("{base_url}/_ingest/pipeline/{DROP_PIPELINE}"))
+                        .json(&serde_json::json!({
+                            "processors": [{ "drop": { "if": "ctx.skip == true" } }]
+                        })),
+                ),
+                (
+                    "set the OpenSearch drop pipeline as the index default",
+                    client
+                        .put(format!("{base_url}/{index_name}/_settings"))
+                        .json(&serde_json::json!({ "index.default_pipeline": DROP_PIPELINE })),
+                ),
+            ];
+
+            for (step, request) in requests {
+                let response =
+                    request
+                        .send()
+                        .await
+                        .map_err(|error| TestBinaryError::InvalidState {
+                            message: format!("Failed to {step}: {error}"),
+                        })?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    return Err(TestBinaryError::InvalidState {
+                        message: format!("Failed to {step}: status={status}, body={body}"),
+                    });
+                }
             }
             Ok(())
         }

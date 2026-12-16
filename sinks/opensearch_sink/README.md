@@ -231,6 +231,25 @@ transforms, not on the stream's configured schema. A stream with a `json`
 schema can therefore deliver `Payload::Proto` when a `proto_convert`
 transform is applied.
 
+### Ingest Pipelines
+
+A pipeline on the index, set as `index.default_pipeline` or
+`index.final_pipeline`, runs on every document the sink writes. When its
+`drop` processor discards a document, OpenSearch answers that bulk item with a
+2xx status (200 in practice) and `"result": "noop"`, without an error,
+although the document is not in the index. The sink treats such an item as a
+permanent failure, so it is never counted as indexed.
+
+At most once, the rest of the batch is still indexed and the call fails. That
+counts once in the runtime's `/stats` `errors`, and the sink logs the offset.
+At least once, the delivery of the topic stops at that document (see [Delivery
+Semantics](#delivery-semantics)). A restart does not help, since the pipeline
+discards the document again. Change the pipeline so that it keeps the
+document, or move the consumer offset past it.
+
+A pipeline that discards documents on purpose therefore does not fit this
+sink. Leave those messages out at the producer instead.
+
 ### Document ID
 
 When `document_id_field` names a top-level field of a payload that is, or for
@@ -744,7 +763,8 @@ its `document_id_field` value (see [Document ID](#document-id)).
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the
-  body, a record the sink cannot index at all, or any other whole-request
+  body, a document an [ingest pipeline](#ingest-pipelines) discards, a record
+  the sink cannot index at all, or any other whole-request
   status, such as 401, 403, an HTTP 408 or 413 (see `max_bulk_bytes`). Fix
   the cause and restart the sink, or move the consumer offset past the
   document as the runtime's [sink delivery
@@ -771,10 +791,12 @@ individual documents fail. This connector parses the per-item `items[]`
 results rather than trusting the top-level status, so a batch with one bad
 document among many still indexes the valid ones. Item failures are classified
 as retryable (HTTP 429/5xx, or a 2xx item that carries an error) or permanent
-(any other 4xx, including OpenSearch mapping/parsing errors). Retryable items
-are resent on their own, under the same `max_retries` and backoff bounds that
-govern a whole-request failure, so a `429` from a saturated indexing queue
-does not cost those documents. Permanent item failures are never resent.
+(any other 4xx, including OpenSearch mapping/parsing errors, and a 2xx item
+with `"result": "noop"`, which an [ingest pipeline](#ingest-pipelines)
+discarded). Retryable items are resent on their own, under the same
+`max_retries` and backoff bounds that govern a whole-request failure, so a
+`429` from a saturated indexing queue does not cost those documents.
+Permanent item failures are never resent.
 Anything still failing once retries are exhausted is reported as a failed
 document for the batch, with the consequences described above for each
 delivery guarantee. When retries run out on a failure of the whole request,

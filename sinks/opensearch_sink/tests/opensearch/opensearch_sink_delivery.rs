@@ -109,6 +109,65 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
     );
 }
 
+// A `drop` processor answers the bulk item with a 2xx status, `result: "noop"`
+// and no error. Counting that as indexed would store the offset of a document
+// OpenSearch never wrote.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_at_least_once_when_an_ingest_pipeline_drops_a_document_should_stop_before_its_offset(
+    harness: &TestHarness,
+    fixture: OpenSearchAtLeastOnceSinkFixture,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    wait_for_sink(harness, ConnectorStatus::Running).await;
+    fixture
+        .set_drop_pipeline(fixture.index())
+        .await
+        .expect("drop pipeline should be set");
+
+    send_all(&client, &[(1, json!({ "order_id": "D-1", "skip": false }))]).await;
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the document the pipeline keeps should be indexed");
+    wait_for_stored_offset(&client, 0).await;
+
+    send_all(&client, &[(2, json!({ "order_id": "D-2", "skip": true }))]).await;
+    let stopped = wait_for_sink(harness, ConnectorStatus::Error).await;
+
+    let error = stopped
+        .last_error
+        .expect("a stopped sink reports its error")
+        .message;
+    assert!(
+        error.contains("at offset: 1"),
+        "the delivery should stop at the dropped document: {error}"
+    );
+    assert!(
+        error.contains("with status: 2"),
+        "the dropped document should be classified as permanent: {error}"
+    );
+    assert_eq!(
+        fixture
+            .count_documents(fixture.index())
+            .await
+            .expect("count documents"),
+        1
+    );
+    assert_eq!(
+        stored_offset(&client)
+            .await
+            .unwrap_or_else(|error| panic!("{error}")),
+        Some(0),
+        "the stored offset must not cover the dropped document at offset 1"
+    );
+}
+
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
     seed = seeds::connector_multi_topic_stream

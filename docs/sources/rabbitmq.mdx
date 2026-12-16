@@ -7,7 +7,7 @@ The RabbitMQ source reads messages from one existing queue and writes them to on
 
 ## Configuration
 
-Build `iggy_connector_rabbitmq_source` from the same release source as the runtime. Create the Iggy stream and topic before you start the connector. Add this file to the [local provider](/docs/connectors/runtime#local-file-provider):
+Build `iggy_connector_rabbitmq_source` from the same release source as the runtime. The runtime creates the Iggy stream and topic if they do not exist. If you create the topic before startup, set `durability = "persisted"`; the runtime rejects an existing topic with another durability setting. Add this file to the [local provider](/docs/connectors/runtime#local-file-provider):
 
 ```toml
 type = "source"
@@ -113,6 +113,6 @@ In raw mode, the source rejects deliveries with an empty body. It also rejects a
 
 When `amqp_url` omits `frame_max`, the source leaves it unset and lets Lapin negotiate a limit with RabbitMQ. To request an explicit value, set `frame_max` in the URL. This limit applies to each AMQP frame, not the complete delivery.
 
-When the source rejects a delivery, it attempts to reject it without requeueing. If RabbitMQ accepts the rejection, it dead-letters the message when a dead-letter route exists. Otherwise, RabbitMQ drops it. If the rejection fails or the acker is unusable, the source closes the connection and RabbitMQ requeues the delivery.
+When the source rejects a delivery, it attempts to reject it without requeuing. If RabbitMQ accepts the rejection, it dead-letters the message when a dead-letter route exists. Otherwise, RabbitMQ drops it. If the rejection fails or the acker is unusable, the source closes the connection and RabbitMQ requeues the delivery.
 
 Check the runtime logs for startup, connection, and delivery errors. Check the queue's consumer count and its ready and unacknowledged message counts in RabbitMQ. Publish a message, then read it from the configured Iggy topic to make sure that the full path works.

@@ -256,6 +256,7 @@ pub struct RabbitMQSource {
     deferred_failure: Mutex<Option<Failure>>,
     retry_attempts: AtomicU32,
     consecutive_ack_failures: AtomicU32,
+    ack_retry_deadline: Mutex<Option<Instant>>,
     last_warning: Mutex<BTreeMap<(&'static str, Option<String>), Instant>>,
 }
 
@@ -347,6 +348,7 @@ impl RabbitMQSource {
             deferred_failure: Mutex::new(None),
             retry_attempts: AtomicU32::new(0),
             consecutive_ack_failures: AtomicU32::new(0),
+            ack_retry_deadline: Mutex::new(None),
             last_warning: Mutex::new(BTreeMap::new()),
         }
     }
@@ -387,17 +389,23 @@ impl RabbitMQSource {
 
     async fn wait_before_retry(&self, failure: &Failure) {
         let attempts = self.retry_attempts.fetch_add(1, Ordering::Relaxed);
-        self.back_off(attempts, failure).await;
+        let delay = self.back_off_delay(attempts, failure).await;
+        sleep(delay).await;
     }
 
-    async fn wait_before_ack_retry(&self, failure: &Failure) {
+    async fn schedule_ack_retry(&self, failure: &Failure) {
         let attempts = self
             .consecutive_ack_failures
             .fetch_add(1, Ordering::Relaxed);
-        self.back_off(attempts, failure).await;
+        self.schedule_retry(attempts, failure).await;
     }
 
-    async fn back_off(&self, attempts: u32, failure: &Failure) {
+    async fn schedule_retry(&self, attempts: u32, failure: &Failure) {
+        let delay = self.back_off_delay(attempts, failure).await;
+        *self.ack_retry_deadline.lock().await = Some(Instant::now() + delay);
+    }
+
+    async fn back_off_delay(&self, attempts: u32, failure: &Failure) -> Duration {
         let maximum_ms = (1000u64 << attempts.min(3)).min(5000);
         let delay_ms = maximum_ms + rand::random::<u64>() % 1000;
         let mut last = self.last_warning.lock().await;
@@ -420,7 +428,7 @@ impl RabbitMQSource {
             let _: Option<Instant> = last.insert(key, Instant::now());
         }
         drop(last);
-        sleep(Duration::from_millis(delay_ms)).await;
+        Duration::from_millis(delay_ms)
     }
 
     async fn close_driver(&self, driver: RabbitMqDriver) {
@@ -534,6 +542,13 @@ impl Source for RabbitMQSource {
         reason = "Keep one source poll attempt and its delivery handling together."
     )]
     async fn poll(&self) -> Result<ProducedMessages, Error> {
+        let retry_deadline = *self.ack_retry_deadline.lock().await;
+        if let Some(deadline) = retry_deadline {
+            if deadline > Instant::now() {
+                sleep(deadline - Instant::now()).await;
+            }
+            *self.ack_retry_deadline.lock().await = None;
+        }
         let poisoned_batch = {
             let mut pending = self.pending.lock().await;
             match pending.as_mut() {
@@ -690,17 +705,38 @@ impl Source for RabbitMQSource {
                 }
             }
         }
-        *self.driver.lock().await = Some(driver);
         if deliveries.is_empty() {
+            *self.driver.lock().await = Some(driver);
             return Ok(self.empty_batch());
         }
-        if self.config.verbose_logging.unwrap_or(false) {
-            info!(connector_id = self.id, queue = %self.config.queue, batch_size = deliveries.len(), "Prepared RabbitMQ source batch");
-        } else {
-            debug!(connector_id = self.id, queue = %self.config.queue, batch_size = deliveries.len(), "Prepared RabbitMQ source batch");
-        }
         let batch = PendingBatch::new(self.schema(), deliveries);
+        if !batch.is_usable() {
+            drop(batch);
+            drop(self.overflow.lock().await.take());
+            let failure = self
+                .deferred_failure
+                .lock()
+                .await
+                .take()
+                .unwrap_or_else(|| {
+                    Failure::simple(
+                        "consume",
+                        "RabbitMQ channel closed before sending the batch",
+                    )
+                });
+            self.close_driver(driver).await;
+            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch with a closed channel before sending; deliveries will be requeued");
+            self.wait_before_retry(&failure).await;
+            return Ok(self.empty_batch());
+        }
         let messages = batch.next_attempt();
+        let prepared_message_count = messages.messages.len();
+        if self.config.verbose_logging.unwrap_or(false) {
+            info!(connector_id = self.id, queue = %self.config.queue, batch_size = prepared_message_count, "Prepared RabbitMQ source batch");
+        } else {
+            debug!(connector_id = self.id, queue = %self.config.queue, batch_size = prepared_message_count, "Prepared RabbitMQ source batch");
+        }
+        *self.driver.lock().await = Some(driver);
         *self.pending.lock().await = Some(batch);
         Ok(messages)
     }
@@ -742,7 +778,7 @@ impl Source for RabbitMQSource {
                     "{error}; closing the connection so RabbitMQ can redeliver unsettled messages"
                 )),
             };
-            self.wait_before_ack_retry(&failure).await;
+            self.schedule_ack_retry(&failure).await;
             return Ok(());
         }
 
@@ -754,7 +790,8 @@ impl Source for RabbitMQSource {
             if let Some(driver) = driver {
                 self.close_driver(driver).await;
             }
-            self.wait_before_retry(&failure).await;
+            let attempts = self.retry_attempts.fetch_add(1, Ordering::Relaxed);
+            self.schedule_retry(attempts, &failure).await;
         }
         if ack_failures > 0 || retry_attempts > 0 {
             info!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ source recovered");
@@ -766,6 +803,7 @@ impl Source for RabbitMQSource {
         drop(self.pending.get_mut().take());
         drop(self.overflow.get_mut().take());
         drop(self.deferred_failure.get_mut().take());
+        *self.ack_retry_deadline.get_mut() = None;
         if let Some(driver) = self.driver.get_mut().take() {
             self.close_driver(driver).await;
         }
@@ -1011,7 +1049,6 @@ mod source_tests {
     async fn given_repeated_failed_acknowledgements_should_count_and_back_off() {
         let source = source();
         for attempt in 0u32..2 {
-            let started = tokio::time::Instant::now();
             let delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
             assert!(
                 delivery
@@ -1032,7 +1069,7 @@ mod source_tests {
                 source.consecutive_ack_failures.load(Ordering::Relaxed),
                 attempt + 1
             );
-            assert!(started.elapsed() >= Duration::from_secs(1u64 << attempt));
+            assert!(source.ack_retry_deadline.lock().await.is_some());
         }
     }
 

@@ -41,7 +41,17 @@ static AMQP_MESSAGE_ID_HEADER_KEY: LazyLock<Option<HeaderKey>> =
 // Keep encoded headers well below simd-json's 1,024-container parser limit.
 const MAX_HEADER_NESTING_DEPTH: usize = 400;
 
+#[cfg(test)]
 pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error> {
+    encode_delivery_with_limit(delivery, usize::MAX)?.ok_or_else(|| {
+        serde_json::Error::io(std::io::Error::other("metadata envelope size overflow"))
+    })
+}
+
+fn encode_delivery_with_limit(
+    delivery: &Delivery,
+    max_payload_bytes: usize,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let mut properties = Map::new();
     for (name, value) in [
         ("message_id", delivery.properties.message_id()),
@@ -97,7 +107,17 @@ pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error
 
     let body_base64_len = delivery.data.len().div_ceil(3) * 4;
     let body_prefix = b"{\"body_base64\":\"";
-    let mut output = Vec::with_capacity(body_prefix.len() + body_base64_len + metadata.len());
+    let Some(encoded_len) = body_prefix
+        .len()
+        .checked_add(body_base64_len)
+        .and_then(|len| len.checked_add(metadata.len()))
+    else {
+        return Ok(None);
+    };
+    if encoded_len > max_payload_bytes {
+        return Ok(None);
+    }
+    let mut output = Vec::with_capacity(encoded_len);
     output.extend_from_slice(body_prefix);
     {
         let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
@@ -107,7 +127,7 @@ pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error
         let _finished_encoder = encoder.finish().map_err(serde_json::Error::io)?;
     }
     output.extend_from_slice(&metadata);
-    Ok(output)
+    Ok(Some(output))
 }
 
 fn header_key(key: &LazyLock<Option<HeaderKey>>) -> Result<&HeaderKey, Error> {
@@ -259,13 +279,13 @@ pub fn prepare_delivery(
         return Ok(DeliveryPreparation::Rejected(reason));
     }
     let (payload, headers) = if include_metadata {
-        let payload =
-            encode_delivery(delivery).map_err(|error| Error::Serialization(error.to_string()))?;
-        if payload.len() > MAX_PAYLOAD_BYTES {
+        let Some(payload) = encode_delivery_with_limit(delivery, MAX_PAYLOAD_BYTES)
+            .map_err(|error| Error::Serialization(error.to_string()))?
+        else {
             return Ok(DeliveryPreparation::Rejected(
                 DeliveryRejection::MetadataEnvelopeTooLarge,
             ));
-        }
+        };
         (payload, None)
     } else {
         let headers = raw_headers(delivery, connector_id)?;

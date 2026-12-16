@@ -68,13 +68,15 @@ up to 192,000,000 bytes.
 
 RabbitMQ prefetch counts messages, not bytes, so it cannot enforce the batch byte
 limit before delivery. Before the source acknowledges a batch, the broker can send
-up to `batch_size` deliveries. Each delivery can contain up to 64,000,000 payload
-bytes, so prefetched deliveries can retain up to `batch_size` × 64,000,000 bytes in
-addition to the batch copies above. With the default `batch_size` of 100, that is up
-to 6,400,000,000 bytes, for a worst case of 6,592,000,000 payload bytes together
-with the batch copies. Lower `batch_size` when the queue carries large messages.
-Headers, serialization, and runtime buffers use more memory, so these limits do not
-bound total process memory. In metadata mode, the limit counts the JSON envelope,
+up to `batch_size` deliveries. The source receives each full delivery before it
+checks the batch byte limit, so estimate memory for prefetched deliveries with the
+maximum message size allowed by the broker. Prefetched payload memory can reach
+`batch_size` × that maximum, in addition to the batch copies above. With the default
+`batch_size` of 100, multiply the broker's maximum message size by 100, then add up
+to 192,000,000 bytes for the batch copies and overflow delivery described above.
+Lower `batch_size` when the queue carries large messages. Headers, serialization,
+and runtime buffers use more memory, so this estimate does not bound total process
+memory. In metadata mode, the 64,000,000-byte batch limit counts the JSON envelope,
 including its Base64 body.
 
 Use `amqps://` when the RabbitMQ listener uses TLS. If you add a `[plugin_config.tls]` table, the URL must use `amqps://`. The client certificate and key must appear together.

@@ -61,6 +61,7 @@ use url::{Host, Url};
 sink_connector!(OpenSearchSink);
 
 const HEADER_DATA_PATH_MATCH: &str = "iggy_headers.*.data";
+const HEADERS_PATH_PREFIX: &str = "iggy_headers.";
 /// Name and `match_mapping_type` of each keyword template for header `data`.
 /// `long` and `double` cover an index with `numeric_detection` enabled.
 const HEADER_DATA_TEMPLATES: [(&str, &str); 4] = [
@@ -1795,6 +1796,19 @@ fn inject_metadata(
         upsert_metadata_field(id, document, field, value);
     }
 
+    // OpenSearch reads a dotted key as a path, so a payload key such as
+    // `iggy_headers.trace` would map that header's field to the payload
+    // value's type, and later documents with a real `trace` header fail.
+    document.retain(|key, _| {
+        let is_header_path = key.starts_with(HEADERS_PATH_PREFIX);
+        if is_header_path {
+            debug!(
+                "OpenSearch sink connector ID: {id}: removing payload field '{key}', a path into iggy_headers"
+            );
+        }
+        !is_header_path
+    });
+
     match message
         .headers
         .as_ref()
@@ -3027,6 +3041,60 @@ mod tests {
             .expect("prepare document");
 
         assert!(prepared.document().get("iggy_headers").is_none());
+    }
+
+    #[test]
+    fn given_dotted_iggy_headers_payload_key_should_drop_it_with_or_without_real_headers() {
+        let sink = sink_with_config(base_config());
+        let payload = || {
+            Payload::Json(simd_json::json!({
+                "order_id": "D-1",
+                "iggy_headers.trace": 1,
+                "iggy_headers.trace.data": "spoofed",
+                "iggy_headers_note": "kept"
+            }))
+        };
+        let mut with_headers = message(payload());
+        with_headers.headers = Some(BTreeMap::from([(
+            HeaderKey::try_from("trace").expect("header key"),
+            HeaderValue::try_from("abc").expect("header value"),
+        )]));
+
+        for (consumed, expected_trace) in [(message(payload()), None), (with_headers, Some("abc"))]
+        {
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), consumed)
+                .expect("prepare document");
+
+            let document = prepared.document();
+            assert!(document.get("iggy_headers.trace").is_none(), "{document}");
+            assert!(
+                document.get("iggy_headers.trace.data").is_none(),
+                "{document}"
+            );
+            assert_eq!(document["iggy_headers_note"], "kept");
+            match expected_trace {
+                Some(data) => assert_eq!(document["iggy_headers"]["trace"]["data"], data),
+                None => assert!(document.get("iggy_headers").is_none(), "{document}"),
+            }
+        }
+    }
+
+    #[test]
+    fn given_metadata_disabled_should_keep_a_dotted_iggy_headers_payload_key() {
+        let mut config = base_config();
+        config.include_metadata = Some(false);
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "iggy_headers.trace": 1 }))),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["iggy_headers.trace"], 1);
     }
 
     #[test]

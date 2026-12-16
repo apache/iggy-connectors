@@ -318,7 +318,12 @@ exceed the precision JSON numbers can represent exactly), `iggy_timestamp`,
 `iggy_origin_timestamp`, `iggy_ingested_at`, and `iggy_headers` when the
 message carries headers. A message without headers has any `iggy_headers`
 field of its payload removed, so the field keeps one shape across
-documents.
+documents. A top-level payload key that starts with `iggy_headers.`, such as
+`iggy_headers.trace`, is removed too, with or without headers: OpenSearch
+reads the dot as a path into `iggy_headers`, so the key would set the type
+of that header's field, and every later document carrying the header could
+be rejected. No transform renames a field, so to keep such a value the
+producer has to send it under another name.
 
 Each header becomes a field under `iggy_headers`. Every value uses the same
 shape, `{data: <string>, data_encoding: "utf8" | "base64"}`, so that one header

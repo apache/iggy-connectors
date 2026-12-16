@@ -392,6 +392,77 @@ async fn given_date_like_header_value_when_later_value_is_text_should_index_both
     assert!(observed.contains(&"not a date"));
 }
 
+// OpenSearch reads the payload key `iggy_headers.trace` as a path into
+// `iggy_headers`, so it would map the `trace` header's field as a number and
+// reject the next document, whose real `trace` header is an object there.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_dotted_iggy_headers_payload_key_when_later_message_has_that_header_should_index_both(
+    harness: &TestHarness,
+    fixture: OpenSearchSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+
+    let spoofed = IggyMessage::builder()
+        .id(1)
+        .payload(Bytes::from(
+            serde_json::to_vec(&serde_json::json!({ "order_id": "D-1", "iggy_headers.trace": 1 }))
+                .expect("serialize"),
+        ))
+        .build()
+        .expect("build message");
+    let with_header = IggyMessage::builder()
+        .id(2)
+        .payload(Bytes::from(
+            serde_json::to_vec(&serde_json::json!({ "order_id": "D-2" })).expect("serialize"),
+        ))
+        .user_headers(BTreeMap::from([(
+            HeaderKey::try_from("trace").expect("header key"),
+            HeaderValue::try_from("abc").expect("header value"),
+        )]))
+        .build()
+        .expect("build message");
+
+    for (count, sent) in [(1, spoofed), (2, with_header)] {
+        let mut messages = vec![sent];
+        client
+            .send_messages(
+                &stream_id,
+                &topic_id,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .expect("send message");
+
+        // Sent one at a time so the first document has already set the mapping
+        // by the time the second arrives.
+        fixture
+            .wait_for_document_count(count)
+            .await
+            .expect("every document sent so far should be indexed");
+    }
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let hits = documents["hits"]["hits"].as_array().expect("hits array");
+    let source_of = |order_id: &str| {
+        hits.iter()
+            .map(|hit| &hit["_source"])
+            .find(|source| source["order_id"] == order_id)
+            .unwrap_or_else(|| panic!("no document for {order_id}"))
+    };
+    assert!(source_of("D-1").get("iggy_headers.trace").is_none());
+    assert!(source_of("D-1").get("iggy_headers").is_none());
+    assert_eq!(source_of("D-2")["iggy_headers"]["trace"]["data"], "abc");
+}
+
 // A stream or topic named like a date would map `iggy_stream` or `iggy_topic`
 // as `date` on its first document, and every later document from an ordinary
 // name would be rejected. The harness's names are fixed, so the date-like

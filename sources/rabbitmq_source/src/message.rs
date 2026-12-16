@@ -28,25 +28,18 @@ use lapin::{
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
-static AMQP_EXCHANGE_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("amqp.exchange").expect("AMQP exchange header key is valid")
-});
-static AMQP_ROUTING_KEY_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("amqp.routing_key").expect("AMQP routing key header key is valid")
-});
-static AMQP_REDELIVERED_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("amqp.redelivered").expect("AMQP redelivered header key is valid")
-});
-static AMQP_MESSAGE_ID_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
-    HeaderKey::try_from("amqp.message_id").expect("AMQP message ID header key is valid")
-});
+static AMQP_EXCHANGE_HEADER_KEY: LazyLock<Option<HeaderKey>> =
+    LazyLock::new(|| HeaderKey::try_from("amqp.exchange").ok());
+static AMQP_ROUTING_KEY_HEADER_KEY: LazyLock<Option<HeaderKey>> =
+    LazyLock::new(|| HeaderKey::try_from("amqp.routing_key").ok());
+static AMQP_REDELIVERED_HEADER_KEY: LazyLock<Option<HeaderKey>> =
+    LazyLock::new(|| HeaderKey::try_from("amqp.redelivered").ok());
+static AMQP_MESSAGE_ID_HEADER_KEY: LazyLock<Option<HeaderKey>> =
+    LazyLock::new(|| HeaderKey::try_from("amqp.message_id").ok());
 
 // Each nested AMQP array or table adds two JSON containers to the envelope.
 // Keep encoded headers well below simd-json's 1,024-container parser limit.
 const MAX_HEADER_NESTING_DEPTH: usize = 400;
-
-// 16 + 13 + 11 + 14 + 13 literal JSON bytes around the body and metadata.
-const ENVELOPE_FIXED_BYTES: usize = 67;
 
 pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error> {
     let mut properties = Map::new();
@@ -63,7 +56,8 @@ pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error
         ("cluster_id", delivery.properties.cluster_id()),
     ] {
         if let Some(value) = value {
-            properties.insert(name.to_owned(), Value::String(value.as_str().to_owned()));
+            let _: Option<Value> =
+                properties.insert(name.to_owned(), Value::String(value.as_str().to_owned()));
         }
     }
     for (name, value) in [
@@ -71,11 +65,12 @@ pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error
         ("priority", delivery.properties.priority()),
     ] {
         if let Some(value) = value {
-            properties.insert(name.to_owned(), json!(value));
+            let _: Option<Value> = properties.insert(name.to_owned(), json!(value));
         }
     }
     if let Some(timestamp) = delivery.properties.timestamp() {
-        properties.insert("timestamp".to_owned(), Value::String(timestamp.to_string()));
+        let _: Option<Value> =
+            properties.insert("timestamp".to_owned(), Value::String(timestamp.to_string()));
     }
     let headers = delivery
         .properties
@@ -84,36 +79,46 @@ pub fn encode_delivery(delivery: &Delivery) -> Result<Vec<u8>, serde_json::Error
         .map(|table| encode_table(table, 0))
         .transpose()?
         .unwrap_or_else(|| Value::Object(Map::new()));
-    let mut output = Vec::with_capacity(ENVELOPE_FIXED_BYTES + delivery.data.len().div_ceil(3) * 4);
-    output.extend_from_slice(b"{\"body_base64\":\"");
-    {
-        let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
-        encoder
-            .write_all(&delivery.data)
-            .map_err(serde_json::Error::io)?;
-        encoder.finish().map_err(serde_json::Error::io)?;
-    }
-    output.extend_from_slice(b"\",\"delivery\":");
+    let mut metadata = Vec::new();
+    metadata.extend_from_slice(b"\",\"delivery\":");
     serde_json::to_writer(
-        &mut output,
+        &mut metadata,
         &json!({
             "exchange": delivery.exchange.as_str(),
             "routing_key": delivery.routing_key.as_str(),
             "redelivered": delivery.redelivered,
         }),
     )?;
-    output.extend_from_slice(b",\"headers\":");
-    serde_json::to_writer(&mut output, &headers)?;
-    output.extend_from_slice(b",\"properties\":");
-    serde_json::to_writer(&mut output, &properties)?;
-    output.extend_from_slice(b",\"version\":1}");
+    metadata.extend_from_slice(b",\"headers\":");
+    serde_json::to_writer(&mut metadata, &headers)?;
+    metadata.extend_from_slice(b",\"properties\":");
+    serde_json::to_writer(&mut metadata, &properties)?;
+    metadata.extend_from_slice(b",\"version\":1}");
+
+    let body_base64_len = delivery.data.len().div_ceil(3) * 4;
+    let body_prefix = b"{\"body_base64\":\"";
+    let mut output = Vec::with_capacity(body_prefix.len() + body_base64_len + metadata.len());
+    output.extend_from_slice(body_prefix);
+    {
+        let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
+        encoder
+            .write_all(&delivery.data)
+            .map_err(serde_json::Error::io)?;
+        let _finished_encoder = encoder.finish().map_err(serde_json::Error::io)?;
+    }
+    output.extend_from_slice(&metadata);
     Ok(output)
+}
+
+fn header_key(key: &LazyLock<Option<HeaderKey>>) -> Result<&HeaderKey, Error> {
+    key.as_ref()
+        .ok_or_else(|| Error::Serialization("invalid AMQP header key constant".into()))
 }
 
 fn encode_table(table: &FieldTable, depth: usize) -> Result<Value, serde_json::Error> {
     let mut fields = Map::new();
     for (key, value) in table.inner() {
-        fields.insert(
+        let _: Option<Value> = fields.insert(
             key.as_str().to_owned(),
             encode_value_at_depth(value, depth)?,
         );
@@ -145,7 +150,7 @@ fn encode_value_at_depth(value: &AMQPValue, depth: usize) -> Result<Value, serde
             Ok(json!({"type": "long_long_int", "value": value.to_string()}))
         }
         AMQPValue::Float(value) => Ok(
-            json!({"type": "float", "value": if value.is_finite() { value.to_string() } else { format_float(*value as f64) }}),
+            json!({"type": "float", "value": if value.is_finite() { value.to_string() } else { format_float(f64::from(*value)) }}),
         ),
         AMQPValue::Double(value) => Ok(json!({"type": "double", "value": format_float(*value)})),
         AMQPValue::DecimalValue(value) => Ok(
@@ -154,25 +159,41 @@ fn encode_value_at_depth(value: &AMQPValue, depth: usize) -> Result<Value, serde
         AMQPValue::ShortString(value) => {
             Ok(json!({"type": "short_string", "value": value.as_str()}))
         }
-        AMQPValue::LongString(value) => match std::str::from_utf8(value.as_bytes()) {
-            Ok(text) => Ok(json!({"type": "long_string", "value": text})),
-            Err(_) => Ok(
-                json!({"type": "long_string", "value_base64": STANDARD.encode(value.as_bytes())}),
-            ),
-        },
+        AMQPValue::LongString(value) => std::str::from_utf8(value.as_bytes()).map_or_else(
+            |_| {
+                Ok(json!({
+                    "type": "long_string",
+                    "value_base64": STANDARD.encode(value.as_bytes())
+                }))
+            },
+            |text| Ok(json!({"type": "long_string", "value": text})),
+        ),
         AMQPValue::FieldArray(values) => {
             let next_depth = next_header_depth(depth)?;
             let encoded = values
                 .as_slice()
                 .iter()
-                .map(|value| encode_value_at_depth(value, next_depth))
+                .map(|nested_value| encode_value_at_depth(nested_value, next_depth))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(json!({"type": "field_array", "value": encoded}))
+            let mut wrapper = Map::new();
+            let _: Option<Value> = wrapper.insert(
+                "type".to_owned(),
+                Value::String("field_array".to_owned()),
+            );
+            let _: Option<Value> = wrapper.insert("value".to_owned(), Value::Array(encoded));
+            Ok(Value::Object(wrapper))
         }
         AMQPValue::Timestamp(value) => Ok(json!({"type": "timestamp", "value": value.to_string()})),
         AMQPValue::FieldTable(value) => {
             let next_depth = next_header_depth(depth)?;
-            Ok(json!({"type": "field_table", "value": encode_table(value, next_depth)?}))
+            let encoded = encode_table(value, next_depth)?;
+            let mut wrapper = Map::new();
+            let _: Option<Value> = wrapper.insert(
+                "type".to_owned(),
+                Value::String("field_table".to_owned()),
+            );
+            let _: Option<Value> = wrapper.insert("value".to_owned(), encoded);
+            Ok(Value::Object(wrapper))
         }
         AMQPValue::ByteArray(value) => {
             Ok(json!({"type": "byte_array", "value_base64": STANDARD.encode(value.as_slice())}))
@@ -203,30 +224,54 @@ fn format_float(value: f64) -> String {
     }
 }
 
-pub(crate) const MAX_PAYLOAD_BYTES: usize = iggy_common::MAX_PAYLOAD_SIZE as usize;
+pub const MAX_PAYLOAD_BYTES: usize = iggy_common::MAX_PAYLOAD_SIZE as usize;
 // The envelope needs space beyond the padded Base64 body.
 const MAX_METADATA_BODY_BYTES: usize = (MAX_PAYLOAD_BYTES / 4 - 1) * 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryRejection {
+    EmptyRawBody,
+    PayloadTooLarge,
+    MetadataEnvelopeTooLarge,
+}
+
+impl DeliveryRejection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyRawBody => "empty body in raw mode",
+            Self::PayloadTooLarge => "payload exceeds 64,000,000 bytes",
+            Self::MetadataEnvelopeTooLarge => "metadata envelope exceeds 64,000,000 bytes",
+        }
+    }
+}
+
+pub enum DeliveryPreparation {
+    Prepared(ProducedMessage),
+    Rejected(DeliveryRejection),
+}
 
 pub fn prepare_delivery(
     delivery: &mut Delivery,
     include_metadata: bool,
     connector_id: u32,
-) -> Result<Option<ProducedMessage>, Error> {
-    if unsupported_body(delivery.data.len(), include_metadata) {
-        return Ok(None);
+) -> Result<DeliveryPreparation, Error> {
+    if let Some(reason) = unsupported_body(delivery.data.len(), include_metadata) {
+        return Ok(DeliveryPreparation::Rejected(reason));
     }
     let (payload, headers) = if include_metadata {
         let payload =
             encode_delivery(delivery).map_err(|error| Error::Serialization(error.to_string()))?;
         if payload.len() > MAX_PAYLOAD_BYTES {
-            return Ok(None);
+            return Ok(DeliveryPreparation::Rejected(
+                DeliveryRejection::MetadataEnvelopeTooLarge,
+            ));
         }
         (payload, None)
     } else {
         let headers = raw_headers(delivery, connector_id)?;
         (std::mem::take(&mut delivery.data), Some(headers))
     };
-    Ok(Some(ProducedMessage {
+    Ok(DeliveryPreparation::Prepared(ProducedMessage {
         id: None,
         checksum: None,
         timestamp: None,
@@ -236,11 +281,22 @@ pub fn prepare_delivery(
     }))
 }
 
-fn unsupported_body(size: usize, include_metadata: bool) -> bool {
+const fn unsupported_body(
+    size: usize,
+    include_metadata: bool,
+) -> Option<DeliveryRejection> {
     if include_metadata {
-        size > MAX_METADATA_BODY_BYTES
+        if size > MAX_METADATA_BODY_BYTES {
+            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
+        } else {
+            None
+        }
+    } else if size == 0 {
+        Some(DeliveryRejection::EmptyRawBody)
+    } else if size > MAX_PAYLOAD_BYTES {
+        Some(DeliveryRejection::PayloadTooLarge)
     } else {
-        size == 0 || size > MAX_PAYLOAD_BYTES
+        None
     }
 }
 
@@ -249,16 +305,19 @@ fn raw_headers(
     connector_id: u32,
 ) -> Result<BTreeMap<HeaderKey, HeaderValue>, Error> {
     let mut headers = BTreeMap::new();
+    let exchange_key = header_key(&AMQP_EXCHANGE_HEADER_KEY)?;
+    let routing_key = header_key(&AMQP_ROUTING_KEY_HEADER_KEY)?;
     for (key, value) in [
-        (&AMQP_EXCHANGE_HEADER_KEY, delivery.exchange.as_str()),
-        (&AMQP_ROUTING_KEY_HEADER_KEY, delivery.routing_key.as_str()),
+        (exchange_key, delivery.exchange.as_str()),
+        (routing_key, delivery.routing_key.as_str()),
     ] {
         if !value.is_empty() {
             insert_string(&mut headers, key, value)?;
         }
     }
-    headers.insert(
-        AMQP_REDELIVERED_HEADER_KEY.clone(),
+    let redelivered_key = header_key(&AMQP_REDELIVERED_HEADER_KEY)?;
+    let _: Option<HeaderValue> = headers.insert(
+        redelivered_key.clone(),
         HeaderValue::from(delivery.redelivered),
     );
     if let Some(value) = delivery.properties.message_id() {
@@ -271,7 +330,11 @@ fn raw_headers(
                 "RabbitMQ source omitted property {name} from Iggy headers"
             );
         } else {
-            insert_string(&mut headers, &AMQP_MESSAGE_ID_HEADER_KEY, value)?;
+            insert_string(
+                &mut headers,
+                header_key(&AMQP_MESSAGE_ID_HEADER_KEY)?,
+                value,
+            )?;
         }
     }
     Ok(headers)
@@ -284,13 +347,16 @@ fn insert_string(
 ) -> Result<(), Error> {
     let header_value =
         HeaderValue::try_from(value).map_err(|error| Error::Serialization(error.to_string()))?;
-    headers.insert(key.clone(), header_value);
+    let _: Option<HeaderValue> = headers.insert(key.clone(), header_value);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PAYLOAD_BYTES, prepare_delivery, unsupported_body};
+    use super::{
+        DeliveryPreparation, DeliveryRejection, MAX_PAYLOAD_BYTES, prepare_delivery,
+        unsupported_body,
+    };
     use iggy_common::HeaderKey;
     use lapin::{BasicProperties, message::Delivery};
 
@@ -305,12 +371,14 @@ mod tests {
             .with_correlation_id("correlation-1".into())
             .with_reply_to("reply-queue".into());
         let body_ptr = delivery.data.as_ptr();
-        let message = prepare_delivery(&mut delivery, false, 1)
-            .expect("conversion must succeed")
-            .expect("delivery must be supported");
+        let DeliveryPreparation::Prepared(message) =
+            prepare_delivery(&mut delivery, false, 1).expect("conversion must succeed")
+        else {
+            panic!("delivery must be supported");
+        };
         assert_eq!(message.payload, vec![0, 255]);
         assert_eq!(message.payload.as_ptr(), body_ptr);
-        assert!(delivery.data.is_empty());
+        assert_eq!(delivery.data, Vec::<u8>::new());
         assert!(message.id.is_none());
         let headers = message.headers.expect("raw headers must exist");
         let key = HeaderKey::try_from("amqp.exchange").expect("key must be valid");
@@ -353,27 +421,43 @@ mod tests {
         let mut delivery = Delivery::mock(1, "".into(), "".into(), false, Vec::new());
         delivery.properties = BasicProperties::default()
             .with_message_id("00000000-0000-0000-0000-000000000000".into());
-        assert!(
-            prepare_delivery(&mut delivery, false, 1)
-                .expect("conversion must succeed")
-                .is_none()
-        );
-        let message = prepare_delivery(&mut delivery, true, 1)
-            .expect("conversion must succeed")
-            .expect("envelope must be supported");
+        assert!(matches!(
+            prepare_delivery(&mut delivery, false, 1).expect("conversion must succeed"),
+            DeliveryPreparation::Rejected(DeliveryRejection::EmptyRawBody)
+        ));
+        let DeliveryPreparation::Prepared(message) =
+            prepare_delivery(&mut delivery, true, 1).expect("conversion must succeed")
+        else {
+            panic!("envelope must be supported");
+        };
         assert!(message.id.is_none());
     }
 
     #[test]
     fn given_body_size_boundaries_should_apply_the_payload_limit() {
-        assert!(!unsupported_body(MAX_PAYLOAD_BYTES, false));
-        assert!(!unsupported_body(47_999_997, true));
-        assert!(unsupported_body(47_999_998, true));
-        assert!(unsupported_body(48_000_000, true));
-        assert!(unsupported_body(MAX_PAYLOAD_BYTES + 1, false));
-        assert!(unsupported_body(MAX_PAYLOAD_BYTES + 1, true));
-        assert!(unsupported_body(0, false));
-        assert!(!unsupported_body(0, true));
+        assert_eq!(unsupported_body(MAX_PAYLOAD_BYTES, false), None);
+        assert_eq!(unsupported_body(47_999_997, true), None);
+        assert_eq!(
+            unsupported_body(47_999_998, true),
+            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
+        );
+        assert_eq!(
+            unsupported_body(48_000_000, true),
+            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
+        );
+        assert_eq!(
+            unsupported_body(MAX_PAYLOAD_BYTES + 1, false),
+            Some(DeliveryRejection::PayloadTooLarge)
+        );
+        assert_eq!(
+            unsupported_body(MAX_PAYLOAD_BYTES + 1, true),
+            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
+        );
+        assert_eq!(
+            unsupported_body(0, false),
+            Some(DeliveryRejection::EmptyRawBody)
+        );
+        assert_eq!(unsupported_body(0, true), None);
     }
 
     #[test]
@@ -390,9 +474,12 @@ mod tests {
                 if let Some(id) = id {
                     delivery.properties = BasicProperties::default().with_message_id(id.into());
                 }
-                let message = prepare_delivery(&mut delivery, include_metadata, 1)
-                    .expect("conversion must succeed")
-                    .expect("delivery must be supported");
+                let DeliveryPreparation::Prepared(message) =
+                    prepare_delivery(&mut delivery, include_metadata, 1)
+                        .expect("conversion must succeed")
+                else {
+                    panic!("delivery must be supported");
+                };
                 assert!(message.id.is_none());
                 if include_metadata {
                     let envelope: serde_json::Value = serde_json::from_slice(&message.payload)
@@ -432,7 +519,7 @@ mod envelope_tests {
     #[test]
     fn given_binary_delivery_should_encode_the_envelope() {
         let mut headers = FieldTable::default();
-        headers.insert(
+        let _: &mut FieldTable = headers.insert(
             "amqp.exchange".into(),
             AMQPValue::LongString(vec![255].into()),
         );
@@ -486,16 +573,16 @@ mod envelope_tests {
             })
         );
         delivery.properties = BasicProperties::default();
-        let encoded = encode_delivery(&delivery).expect("envelope must serialize");
-        let actual: serde_json::Value =
-            serde_json::from_slice(&encoded).expect("envelope must be JSON");
-        assert_eq!(actual["properties"], json!({}));
+        let empty_encoded = encode_delivery(&delivery).expect("envelope must serialize");
+        let empty_actual: serde_json::Value =
+            serde_json::from_slice(&empty_encoded).expect("envelope must be JSON");
+        assert_eq!(empty_actual["properties"], json!({}));
     }
 
     #[test]
     fn given_header_depth_400_and_401_should_apply_the_encoder_cap() {
         let mut table = FieldTable::default();
-        table.insert("leaf".into(), AMQPValue::Boolean(true));
+        let _: &mut FieldTable = table.insert("leaf".into(), AMQPValue::Boolean(true));
         let value = AMQPValue::FieldTable(table);
         assert!(encode_value_at_depth(&value, 399).is_ok());
         assert!(encode_value_at_depth(&value, 400).is_err());
@@ -504,7 +591,7 @@ mod envelope_tests {
     #[test]
     fn given_amqp_values_should_match_version_one_vectors() {
         let mut table = FieldTable::default();
-        table.insert("enabled".into(), AMQPValue::Boolean(true));
+        let _: &mut FieldTable = table.insert("enabled".into(), AMQPValue::Boolean(true));
         let vectors = vec![
             (
                 AMQPValue::Boolean(true),
@@ -567,7 +654,7 @@ mod envelope_tests {
                 json!({"type":"field_array","value":[{"type":"boolean","value":true}]}),
             ),
             (
-                AMQPValue::Timestamp(1234567890),
+                AMQPValue::Timestamp(1_234_567_890),
                 json!({"type":"timestamp","value":"1234567890"}),
             ),
             (

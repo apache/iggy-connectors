@@ -109,6 +109,10 @@ The broker must trust the client certificate and require client certificates. Ra
 
 The source limits each prepared payload and the total payloads in a batch to 64,000,000 bytes. This limit applies to the JSON envelope in metadata mode. The source can also hold prefetched deliveries. RabbitMQ counts prefetch by messages, not bytes, so a large `batch_size` can use substantial memory. Lower `batch_size` when the queue carries large messages.
 
-The source adds `frame_max=4096` to the AMQP URL when it has no `frame_max` value. Set this URL parameter to negotiate a different frame size supported by RabbitMQ and the client. This limit applies to each AMQP frame, not the complete delivery.
+In raw mode, the source rejects deliveries with an empty body. It also rejects a delivery if the payload, Iggy message header, and any AMQP Iggy headers together exceed 64,000,000 bytes.
+
+When `amqp_url` omits `frame_max`, the source leaves it unset and lets Lapin negotiate a limit with RabbitMQ. To request an explicit value, set `frame_max` in the URL. This limit applies to each AMQP frame, not the complete delivery.
+
+When the source rejects a delivery, it attempts to reject it without requeueing. If RabbitMQ accepts the rejection, it dead-letters the message when a dead-letter route exists. Otherwise, RabbitMQ drops it. If the rejection fails or the acker is unusable, the source closes the connection and RabbitMQ requeues the delivery.
 
 Check the runtime logs for startup, connection, and delivery errors. Check the queue's consumer count and its ready and unacknowledged message counts in RabbitMQ. Publish a message, then read it from the configured Iggy topic to make sure that the full path works.

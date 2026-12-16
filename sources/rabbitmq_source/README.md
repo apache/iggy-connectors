@@ -1,6 +1,6 @@
 # Apache Iggy RabbitMQ Source Connector (`iggy_connector_rabbitmq_source`)
 
-The RabbitMQ source connector reads messages from one existing RabbitMQ queue and writes them to one Apache Iggy stream and topic. It uses AMQP 0-9-1 and manual acknowledgements.
+The RabbitMQ source connector reads messages from one existing classic or quorum queue and writes them to one Apache Iggy stream and topic. It uses AMQP 0-9-1 and manual acknowledgements.
 
 ## Architecture Overview
 
@@ -157,18 +157,20 @@ The default virtual host is `/`. Encode it as `%2f` in the URL path. Encode rese
 
 ### AMQP frame size
 
-When `amqp_url` does not specify `frame_max`, the source adds `frame_max=4096`. To negotiate
-larger AMQP frames, such as to reduce fragmentation for workloads with large deliveries, set
-the value in the URL:
+When `amqp_url` omits `frame_max`, the source leaves it unset and lets Lapin negotiate a limit
+with RabbitMQ. Lapin caps its default request at 16 MiB, and the negotiated value also depends on
+the broker. To request an explicit value, set it in the URL:
 
 ```text
 amqp://user:password@broker.example:5672/%2f?frame_max=131072
 ```
 
-The source preserves an explicitly supplied `frame_max`. This value limits an individual AMQP
-frame, not the total delivery size: AMQP can split a delivery across multiple frames, so larger
-deliveries do not by themselves require a higher value. Choose a value supported by the broker
-and client.
+`frame_max` limits an individual AMQP frame, not the total delivery size. RabbitMQ can split a
+message body across frames, but its properties and headers are carried together in one content
+header frame. If that frame exceeds the negotiated limit, Lapin closes the connection before the
+source receives a delivery, so the source cannot reject it. RabbitMQ can requeue the unacknowledged
+message and the source may encounter it repeatedly. Set an explicit `frame_max` high enough for
+the largest properties and headers your producers send.
 
 ## TLS and Mutual TLS
 
@@ -216,7 +218,7 @@ Metadata mode sets the `json` schema and wraps the body as Base64. The envelope 
 
 The `properties` object contains each AMQP basic property that the publisher set, except `headers`, which has its own envelope field. String properties retain their values. `delivery_mode` and `priority` are JSON numbers. `timestamp` is a decimal string representing seconds since the Unix epoch. The AMQP message type uses the `type` key. Properties that the publisher did not set are omitted.
 
-When `include_metadata` is enabled, the metadata encoder rejects nested AMQP tables or arrays after 400 levels. The source adds `frame_max=4096` to an AMQP URL only when that parameter is absent, which reduces the maximum frame size accepted by the connection negotiation and lowers the parser risk. This is a parser hardening measure, not a guarantee that every deeply nested frame is rejected. RabbitMQ forwarding of such a frame to this source has not been proven by an integration test.
+When `include_metadata` is enabled, the metadata encoder rejects nested AMQP tables or arrays after 400 levels. This check runs after Lapin has parsed the frame, so it does not bound parser recursion or prevent an oversized content-header frame. Leave `frame_max` unset unless you need an explicit limit; if set, it must accommodate the largest properties and headers frame.
 
 ```json
 {
@@ -269,6 +271,7 @@ in Iggy. The source resets its retry counters only after a clean acknowledgement
 | :--- | :--- |
 | RabbitMQ is unavailable at startup | Source initialization fails. Start RabbitMQ, then restart the connectors runtime. |
 | RabbitMQ disconnects after startup | The source waits before each retry with jittered exponential backoff: 1 to 2 seconds, then 2 to 3 seconds, 4 to 5 seconds, and 5 to 6 seconds for every attempt after that. It then retries the connection and consume operations. |
+| AMQP frame error while consuming | The source logs a `frame_max` error and recommends raising the URL parameter. RabbitMQ can requeue the unacknowledged delivery, so an undersized explicit limit can cause repeated delivery failures. |
 | Iggy rejects a batch | The source retains and retries the batch. RabbitMQ deliveries remain unacknowledged. |
 | A broker acknowledgement fails | The source attempts to close its RabbitMQ connection, waits with jittered exponential backoff (1 to 2 seconds, up to 5 to 6 seconds), and attempts to reconnect on the next poll. RabbitMQ can redeliver unacknowledged messages, which can create duplicates in Iggy. |
 | Empty body in raw mode | The connector logs and attempts to reject the delivery without requeuing it. If `basic.reject` succeeds, RabbitMQ dead-letters the delivery when a route exists, or drops it. If the reject fails or the acker is already unusable, the source closes the connection and RabbitMQ requeues the delivery. |

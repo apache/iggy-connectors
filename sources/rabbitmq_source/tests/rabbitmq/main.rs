@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `RabbitMQ` source connector integration tests.
+
 mod fixtures;
 mod rabbitmq_source;
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `RabbitMQ` source connector implementation.
+
 mod config;
 mod driver;
 mod message;
@@ -29,7 +31,7 @@ mod batch {
     }
 
     impl PendingBatch {
-        pub fn new(schema: Schema, deliveries: Vec<(ProducedMessage, Acker)>) -> Self {
+        pub const fn new(schema: Schema, deliveries: Vec<(ProducedMessage, Acker)>) -> Self {
             Self { schema, deliveries }
         }
 
@@ -133,18 +135,18 @@ mod tls {
                     Error::InvalidConfigValue("client key file contains no private key".into())
                 })?;
             // Validate that the client certificate matches its private key.
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|error| {
-                    Error::InvalidConfigValue(format!("invalid TLS versions: {error}"))
-                })?
-                .with_root_certificates(RootCertStore::empty())
-                .with_client_auth_cert(certificates, private_key)
-                .map_err(|error| {
-                    Error::InvalidConfigValue(format!(
-                        "client certificate and key do not match: {error}"
-                    ))
-                })?;
+            let _: ClientConfig = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::InvalidConfigValue(format!("invalid TLS versions: {error}")))?
+            .with_root_certificates(RootCertStore::empty())
+            .with_client_auth_cert(certificates, private_key)
+            .map_err(|error| {
+                Error::InvalidConfigValue(format!(
+                    "client certificate and key do not match: {error}"
+                ))
+            })?;
             tls.identity = Some(OwnedIdentity::PKCS8 { pem, key });
         }
         Ok(tls)
@@ -216,6 +218,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use iggy_common::IGGY_MESSAGE_HEADER_SIZE;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::{BatchPolicy, SourceBatchResult},
@@ -236,12 +239,13 @@ use crate::{
     batch::PendingBatch,
     config::RabbitMqSourceConfig,
     driver::RabbitMqDriver,
-    message::{MAX_PAYLOAD_BYTES, prepare_delivery},
+    message::{DeliveryPreparation, MAX_PAYLOAD_BYTES, prepare_delivery},
 };
 
-source_connector!(RabbitMqSource);
+source_connector!(RabbitMQSource);
 
-pub struct RabbitMqSource {
+/// Source connector that forwards `RabbitMQ` deliveries into Iggy.
+pub struct RabbitMQSource {
     id: u32,
     config: RabbitMqSourceConfig,
     batch_timeout: Duration,
@@ -276,15 +280,39 @@ impl Failure {
         }
     }
 
-    fn lapin(operation: &'static str, error: lapin::Error) -> Self {
+    fn lapin(operation: &'static str, error: &lapin::Error) -> Self {
         // Lapin errors can contain connection details or credentials, so retain only safe details.
+        if operation == "consume"
+            && let lapin::ErrorKind::ProtocolError(protocol_error) = error.kind()
+            && protocol_error.get_id() == 501
+        {
+            return Self {
+                operation: "frame_max",
+                reply_code: Some("501".into()),
+                error: Error::Connection(
+                    "Lapin rejected an oversized delivery frame; raise the frame_max URL parameter to fit the largest properties and headers".into(),
+                ),
+            };
+        }
         let (reply_code, detail) = match error.kind() {
             lapin::ErrorKind::ProtocolError(error) => (
                 Some(error.get_id().to_string()),
                 format!("{} (reply code {})", error.kind(), error.get_id()),
             ),
             lapin::ErrorKind::IOError(error) => (None, format!("I/O error: {:?}", error.kind())),
-            _ => (None, "client error".to_string()),
+            lapin::ErrorKind::ChannelsLimitReached
+            | lapin::ErrorKind::InvalidProtocolVersion(_)
+            | lapin::ErrorKind::InvalidChannel(_)
+            | lapin::ErrorKind::InvalidChannelState(..)
+            | lapin::ErrorKind::InvalidConnectionState(_)
+            | lapin::ErrorKind::RuntimeShutdownError(_)
+            | lapin::ErrorKind::ParsingError(_)
+            | lapin::ErrorKind::SerialisationError(_)
+            | lapin::ErrorKind::AuthProviderError(_)
+            | lapin::ErrorKind::FutureCompleted
+            | lapin::ErrorKind::NoDefaultRuntime
+            | lapin::ErrorKind::MissingHeartbeatError
+            | _ => (None, "client error".to_string()),
         };
         Self {
             operation,
@@ -294,37 +322,19 @@ impl Failure {
     }
 }
 
-impl std::fmt::Debug for RabbitMqSource {
+impl std::fmt::Debug for RabbitMQSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("RabbitMqSource")
+            .debug_struct("RabbitMQSource")
             .field("id", &self.id)
             .field("queue", &self.config.queue)
             .finish_non_exhaustive()
     }
 }
 
-const AMQP_FRAME_MAX: u32 = 4096;
-
-/// Adds a bounded frame_max wish only when the user did not set frame_max explicitly.
-fn merge_frame_max(amqp_url: &str) -> String {
-    let mut url = match url::Url::parse(amqp_url) {
-        Ok(url) => url,
-        Err(_) => return amqp_url.to_owned(),
-    };
-    if url
-        .query_pairs()
-        .any(|(name, _)| name.eq_ignore_ascii_case("frame_max"))
-    {
-        return url.to_string();
-    }
-
-    url.query_pairs_mut()
-        .append_pair("frame_max", &AMQP_FRAME_MAX.to_string());
-    url.to_string()
-}
-
-impl RabbitMqSource {
+impl RabbitMQSource {
+    /// Creates a `RabbitMQ` source connector instance.
+    #[must_use]
     pub fn new(id: u32, config: RabbitMqSourceConfig, _state: Option<ConnectorState>) -> Self {
         Self {
             id,
@@ -341,7 +351,7 @@ impl RabbitMqSource {
         }
     }
 
-    fn schema(&self) -> Schema {
+    const fn schema(&self) -> Schema {
         if self.config.include_metadata {
             Schema::Json
         } else {
@@ -352,12 +362,11 @@ impl RabbitMqSource {
     async fn connect(&self) -> Result<RabbitMqDriver, Failure> {
         let duration = Duration::from_secs(self.config.timeout_secs);
         let runtime =
-            lapin::runtime::default_runtime().map_err(|error| Failure::lapin("runtime", error))?;
-        let amqp_url = merge_frame_max(self.config.amqp_url.expose_secret());
+            lapin::runtime::default_runtime().map_err(|error| Failure::lapin("runtime", &error))?;
         let connection = timeout(
             duration,
             Connection::connect_with_config(
-                &amqp_url,
+                self.config.amqp_url.expose_secret(),
                 ConnectionProperties::default(),
                 self.tls.clone(),
                 runtime,
@@ -365,15 +374,14 @@ impl RabbitMqSource {
         )
         .await
         .map_err(|_| Failure::simple("connect", "RabbitMQ connection timed out"))?
-        .map_err(|error| Failure::lapin("connect", error))?;
+        .map_err(|error| Failure::lapin("connect", &error))?;
         let driver = timeout(
             duration,
             RabbitMqDriver::consume(connection, &self.config.queue, self.config.batch_size),
         )
         .await
         .map_err(|_| Failure::simple("consumer_setup", "RabbitMQ consumer setup timed out"))?
-        .map_err(|error| Failure::lapin(error.operation, error.error))?;
-        self.retry_attempts.store(0, Ordering::Relaxed);
+        .map_err(|error| Failure::lapin(error.operation, &error.error))?;
         Ok(driver)
     }
 
@@ -409,7 +417,7 @@ impl RabbitMqSource {
                 failure.reply_code.as_deref().unwrap_or("none"),
                 failure.error
             );
-            last.insert(key, Instant::now());
+            let _: Option<Instant> = last.insert(key, Instant::now());
         }
         drop(last);
         sleep(Duration::from_millis(delay_ms)).await;
@@ -424,10 +432,10 @@ impl RabbitMqSource {
         {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
-                warn!(connector_id = self.id, queue = %self.config.queue, "Failed to close RabbitMQ connection")
+                warn!(connector_id = self.id, queue = %self.config.queue, "Failed to close RabbitMQ connection");
             }
             Err(_) => {
-                warn!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ connection close timed out")
+                warn!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ connection close timed out");
             }
         }
     }
@@ -437,7 +445,7 @@ impl RabbitMqSource {
         reason: &str,
         delivery: Delivery,
         driver: RabbitMqDriver,
-        deliveries: &mut [(ProducedMessage, Acker)],
+        deliveries: &[(ProducedMessage, Acker)],
     ) -> RejectOutcome {
         warn!(connector_id = self.id, queue = %self.config.queue, reason, "Rejecting RabbitMQ delivery: {reason}");
         let result = timeout(
@@ -447,7 +455,7 @@ impl RabbitMqSource {
         .await;
         let failure = match result {
             Ok(Ok(true)) => return RejectOutcome::Continue(driver),
-            Ok(Err(error)) => Failure::lapin("poison_reject", error),
+            Ok(Err(error)) => Failure::lapin("poison_reject", &error),
             _ => Failure::simple("poison_reject", "RabbitMQ poison rejection failed"),
         };
         if !deliveries.is_empty() {
@@ -460,7 +468,7 @@ impl RabbitMqSource {
         RejectOutcome::Failed(failure.error)
     }
 
-    fn empty_batch(&self) -> ProducedMessages {
+    const fn empty_batch(&self) -> ProducedMessages {
         ProducedMessages {
             schema: self.schema(),
             messages: Vec::new(),
@@ -470,7 +478,7 @@ impl RabbitMqSource {
 }
 
 #[async_trait]
-impl Source for RabbitMqSource {
+impl Source for RabbitMQSource {
     async fn open(&mut self) -> Result<(), Error> {
         self.batch_timeout = match self.config.validate() {
             Ok(batch_timeout) => batch_timeout,
@@ -521,6 +529,10 @@ impl Source for RabbitMqSource {
             .with_max_consecutive_nacks(self.config.max_consecutive_nacks.and_then(NonZeroU32::new))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep one source poll attempt and its delivery handling together."
+    )]
     async fn poll(&self) -> Result<ProducedMessages, Error> {
         let poisoned_batch = {
             let mut pending = self.pending.lock().await;
@@ -529,19 +541,40 @@ impl Source for RabbitMqSource {
                     return Ok(batch.next_attempt());
                 }
                 Some(_) => {
-                    pending.take();
+                    drop(pending.take());
                     true
                 }
                 None => false,
             }
         };
         if poisoned_batch {
-            self.overflow.lock().await.take();
-            self.deferred_failure.lock().await.take();
-            if let Some(driver) = self.driver.lock().await.take() {
+            drop(self.overflow.lock().await.take());
+            drop(self.deferred_failure.lock().await.take());
+            let driver = self.driver.lock().await.take();
+            if let Some(driver) = driver {
                 self.close_driver(driver).await;
             }
             warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch with a closed channel; deliveries will be requeued");
+        }
+        let poisoned_overflow = {
+            let mut overflow = self.overflow.lock().await;
+            if overflow
+                .as_ref()
+                .is_some_and(|(_, acker, _)| !acker.usable())
+            {
+                drop(overflow.take());
+                true
+            } else {
+                false
+            }
+        };
+        if poisoned_overflow {
+            drop(self.deferred_failure.lock().await.take());
+            let driver = self.driver.lock().await.take();
+            if let Some(driver) = driver {
+                self.close_driver(driver).await;
+            }
+            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ overflow delivery with a closed channel; delivery will be requeued");
         }
         let current_driver = self.driver.lock().await.take();
         let mut driver = match current_driver {
@@ -559,15 +592,15 @@ impl Source for RabbitMqSource {
         };
         let batch_size = usize::from(self.config.batch_size);
         let mut deliveries = Vec::with_capacity(batch_size);
-        let mut payload_bytes = 0;
-        let mut deadline = None;
-        if let Some((message, acker, received_at)) = self.overflow.lock().await.take() {
-            payload_bytes = message.payload.len();
+        let mut batch_bytes = 0;
+        let overflow = self.overflow.lock().await.take();
+        let mut deadline = overflow.map(|(message, acker, received_at)| {
+            batch_bytes = encoded_message_size(&message);
             deliveries.push((message, acker));
-            deadline = Some(received_at + self.batch_timeout);
-        }
+            received_at + self.batch_timeout
+        });
         loop {
-            if deliveries.len() >= batch_size || payload_bytes == MAX_PAYLOAD_BYTES {
+            if deliveries.len() >= batch_size || batch_bytes == MAX_PAYLOAD_BYTES {
                 break;
             }
             let wait = deadline.map_or(Duration::from_secs(1), |deadline: Instant| {
@@ -580,7 +613,7 @@ impl Source for RabbitMqSource {
                 Err(_) => break,
                 Ok(Some(Ok(delivery))) => delivery,
                 Ok(Some(Err(error))) => {
-                    let failure = Failure::lapin("consume", error);
+                    let failure = Failure::lapin("consume", &error);
                     self.close_driver(driver).await;
                     self.wait_before_retry(&failure).await;
                     return Err(failure.error);
@@ -593,14 +626,13 @@ impl Source for RabbitMqSource {
                 }
             };
             let received_at = Instant::now();
-            deadline.get_or_insert(received_at + self.batch_timeout);
+            let _: &mut Instant = deadline.get_or_insert(received_at + self.batch_timeout);
             let (message, rejection_reason) =
                 match prepare_delivery(&mut delivery, self.config.include_metadata, self.id) {
-                    Ok(Some(message)) => (Some(message), None),
-                    Ok(None) => (
-                        None,
-                        Some(std::borrow::Cow::Borrowed("unsupported delivery")),
-                    ),
+                    Ok(DeliveryPreparation::Prepared(message)) => (Some(message), None),
+                    Ok(DeliveryPreparation::Rejected(reason)) => {
+                        (None, Some(std::borrow::Cow::Borrowed(reason.as_str())))
+                    }
                     Err(error) => (
                         None,
                         Some(std::borrow::Cow::Owned(format!(
@@ -610,7 +642,7 @@ impl Source for RabbitMqSource {
                 };
             if let Some(reason) = rejection_reason {
                 match self
-                    .reject_unsupported(&reason, delivery, driver, &mut deliveries)
+                    .reject_unsupported(&reason, delivery, driver, &deliveries)
                     .await
                 {
                     RejectOutcome::Continue(next_driver) => {
@@ -625,11 +657,33 @@ impl Source for RabbitMqSource {
                 }
             }
             if let Some(message) = message {
-                if message.payload.len() > MAX_PAYLOAD_BYTES - payload_bytes {
+                let message_bytes = encoded_message_size(&message);
+                if message_bytes > MAX_PAYLOAD_BYTES {
+                    match self
+                        .reject_unsupported(
+                            "encoded message exceeds the 64 MB batch payload budget",
+                            delivery,
+                            driver,
+                            &deliveries,
+                        )
+                        .await
+                    {
+                        RejectOutcome::Continue(next_driver) => {
+                            driver = next_driver;
+                            continue;
+                        }
+                        RejectOutcome::FinishBatch(next_driver) => {
+                            driver = next_driver;
+                            break;
+                        }
+                        RejectOutcome::Failed(error) => return Err(error),
+                    }
+                }
+                if message_bytes > MAX_PAYLOAD_BYTES - batch_bytes {
                     *self.overflow.lock().await = Some((message, delivery.acker, received_at));
                     break;
                 }
-                payload_bytes += message.payload.len();
+                batch_bytes += message_bytes;
                 deliveries.push((message, delivery.acker));
                 if deliveries.len() >= batch_size {
                     break;
@@ -660,7 +714,7 @@ impl Source for RabbitMqSource {
             return Ok(());
         };
         drop(pending);
-        let result = timeout(
+        let acknowledgement_result = timeout(
             Duration::from_secs(self.config.timeout_secs),
             batch.acknowledge(),
         )
@@ -670,13 +724,13 @@ impl Source for RabbitMqSource {
                 "RabbitMQ acknowledgement timed out".into(),
             ))
         });
-        if let Err(error) = result {
+        if let Err(error) = acknowledgement_result {
             /* An acker is single-use and the broker outcome is uncertain. Closing the
              * connection lets RabbitMQ requeue unsettled deliveries, possibly causing duplicates.
              * Back off per failure so a broker that keeps rejecting acknowledgements cannot turn
              * the redelivery into an unthrottled duplicate loop. */
-            self.overflow.lock().await.take();
-            self.deferred_failure.lock().await.take();
+            drop(self.overflow.lock().await.take());
+            drop(self.deferred_failure.lock().await.take());
             let driver = self.driver.lock().await.take();
             if let Some(driver) = driver {
                 self.close_driver(driver).await;
@@ -693,6 +747,7 @@ impl Source for RabbitMqSource {
         }
 
         let ack_failures = self.consecutive_ack_failures.swap(0, Ordering::Relaxed);
+        let retry_attempts = self.retry_attempts.swap(0, Ordering::Relaxed);
         let failure = self.deferred_failure.lock().await.take();
         if let Some(failure) = failure {
             let driver = self.driver.lock().await.take();
@@ -700,19 +755,17 @@ impl Source for RabbitMqSource {
                 self.close_driver(driver).await;
             }
             self.wait_before_retry(&failure).await;
-        } else {
-            let retry_attempts = self.retry_attempts.swap(0, Ordering::Relaxed);
-            if ack_failures > 0 || retry_attempts > 0 {
-                info!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ source recovered");
-            }
+        }
+        if ack_failures > 0 || retry_attempts > 0 {
+            info!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ source recovered");
         }
         Ok(())
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        self.pending.get_mut().take();
-        self.overflow.get_mut().take();
-        self.deferred_failure.get_mut().take();
+        drop(self.pending.get_mut().take());
+        drop(self.overflow.get_mut().take());
+        drop(self.deferred_failure.get_mut().take());
         if let Some(driver) = self.driver.get_mut().take() {
             self.close_driver(driver).await;
         }
@@ -720,20 +773,35 @@ impl Source for RabbitMqSource {
     }
 }
 
+fn encoded_message_size(message: &ProducedMessage) -> usize {
+    let headers_size = message.headers.as_ref().map_or(0, |headers| {
+        headers.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(10)
+                .saturating_add(key.as_bytes().len())
+                .saturating_add(value.as_bytes().len())
+        })
+    });
+    IGGY_MESSAGE_HEADER_SIZE
+        .saturating_add(message.payload.len())
+        .saturating_add(headers_size)
+}
+
 #[cfg(test)]
 mod source_tests {
-    use super::{AMQP_FRAME_MAX, Failure, RabbitMqSource, merge_frame_max};
+    use super::{Failure, RabbitMQSource};
     use crate::{batch::PendingBatch, config::RabbitMqSourceConfig};
-    use iggy_connector_sdk::{ProducedMessage, Schema, Source, source::SourceBatchResult};
+    use iggy_connector_sdk::{
+        ProducedMessage, ProducedMessages, Schema, Source, source::SourceBatchResult,
+    };
     use lapin::message::Delivery;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    fn source() -> RabbitMqSource {
+    fn source() -> RabbitMQSource {
         let config: RabbitMqSourceConfig =
             serde_json::from_str(r#"{"amqp_url":"amqp://localhost","queue":"events"}"#)
                 .expect("configuration must deserialize");
-        RabbitMqSource::new(1, config, None)
+        RabbitMQSource::new(1, config, None)
     }
 
     fn message(payload: Vec<u8>) -> ProducedMessage {
@@ -748,30 +816,11 @@ mod source_tests {
     }
 
     #[test]
-    fn given_frame_max_should_be_added_but_never_overridden() {
-        let adjusted = merge_frame_max("amqp://localhost/%2f?heartbeat=30");
-        let url = url::Url::parse(&adjusted).expect("adjusted URL must be valid");
-        assert_eq!(
-            url.query_pairs()
-                .find(|(name, _)| name == "frame_max")
-                .map(|(_, value)| value.into_owned()),
-            Some(AMQP_FRAME_MAX.to_string())
-        );
-        assert!(adjusted.contains("heartbeat=30"));
-
-        for input in [
-            "amqp://localhost/%2f?frame_max=65536",
-            "amqp://localhost/%2f?frame_max=4096&heartbeat=30",
-        ] {
-            assert_eq!(merge_frame_max(input), input);
-        }
-    }
-
-    #[test]
     fn given_lapin_error_with_url_secrets_should_not_expose_error_details() {
         let secret_url = "amqp://user:password@broker.example/private?token=secret";
         let error = std::io::Error::other(secret_url);
-        let failure = Failure::lapin("consumer_setup", error.into());
+        let error: lapin::Error = error.into();
+        let failure = Failure::lapin("consumer_setup", &error);
 
         assert_eq!(failure.operation, "consumer_setup");
         let message = failure.error.to_string();
@@ -789,6 +838,24 @@ mod source_tests {
     }
 
     #[test]
+    fn given_frame_error_when_consuming_should_recommend_larger_frame_max() {
+        let broker_error =
+            lapin::protocol::AMQPError::from_id(501, "oversized delivery frame".into())
+                .expect("frame error must be valid");
+        let error = lapin::ErrorKind::ProtocolError(broker_error).into();
+        let failure = Failure::lapin("consume", &error);
+
+        assert_eq!(failure.operation, "frame_max");
+        assert_eq!(failure.reply_code.as_deref(), Some("501"));
+        assert!(
+            failure
+                .error
+                .to_string()
+                .contains("raise the frame_max URL parameter")
+        );
+    }
+
+    #[test]
     fn given_broker_protocol_error_should_preserve_safe_details() {
         for (code, description) in [(403, "ACCESS-REFUSED"), (404, "NOT-FOUND")] {
             let broker_error = lapin::protocol::AMQPError::from_id(
@@ -797,7 +864,7 @@ mod source_tests {
             )
             .unwrap();
             let error = lapin::ErrorKind::ProtocolError(broker_error).into();
-            let failure = Failure::lapin("basic_consume", error);
+            let failure = Failure::lapin("basic_consume", &error);
             let message = failure.error.to_string();
 
             assert_eq!(failure.reply_code, Some(code.to_string()));
@@ -838,12 +905,45 @@ mod source_tests {
                 .on_batch_result(SourceBatchResult::Nack)
                 .await
                 .expect("Nack must succeed");
-            let mut pending = source.pending.lock().await;
-            let replay = pending
-                .as_mut()
-                .expect("batch must remain pending")
-                .next_attempt();
+            let replay = {
+                let mut pending = source.pending.lock().await;
+                pending
+                    .as_mut()
+                    .expect("batch must remain pending")
+                    .next_attempt()
+            };
             assert_eq!(replay.messages[0].payload, first.messages[0].payload);
+        });
+    }
+
+    #[test]
+    fn given_pending_batch_when_nacked_then_polled_should_return_same_messages() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
+        runtime.block_on(async {
+            let source = source();
+            let first_delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
+            let second_delivery = Delivery::mock(2, "".into(), "events".into(), false, vec![2]);
+            let batch = PendingBatch::new(
+                Schema::Raw,
+                vec![
+                    (message(first_delivery.data), first_delivery.acker),
+                    (message(second_delivery.data), second_delivery.acker),
+                ],
+            );
+            let expected = batch.next_attempt();
+            *source.pending.lock().await = Some(batch);
+
+            source
+                .on_batch_result(SourceBatchResult::Nack)
+                .await
+                .expect("Nack must leave the batch pending");
+            let replay = source.poll().await.expect("pending batch must be replayed");
+
+            assert_eq!(replay.schema, expected.schema);
+            assert_eq!(replay.messages.len(), expected.messages.len());
+            for (replayed, original) in replay.messages.iter().zip(&expected.messages) {
+                assert_eq!(replayed.payload, original.payload);
+            }
         });
     }
 
@@ -852,7 +952,7 @@ mod source_tests {
         let config: RabbitMqSourceConfig =
             serde_json::from_str(r#"{"amqp_url":"amqp://localhost","queue":"events"}"#)
                 .expect("configuration must deserialize");
-        let source = RabbitMqSource::new(
+        let source = RabbitMQSource::new(
             1,
             config,
             Some(iggy_connector_sdk::ConnectorState(b"unused".to_vec())),
@@ -876,7 +976,7 @@ mod source_tests {
             assert!(source.pending.lock().await.is_none());
             assert!(
                 acker
-                    .ack(Default::default())
+                    .ack(lapin::options::BasicAckOptions::default())
                     .await
                     .expect("acknowledgement must succeed")
             );
@@ -890,7 +990,7 @@ mod source_tests {
         assert!(
             delivery
                 .acker
-                .ack(Default::default())
+                .ack(lapin::options::BasicAckOptions::default())
                 .await
                 .expect("first acknowledgement must succeed")
         );
@@ -916,7 +1016,7 @@ mod source_tests {
             assert!(
                 delivery
                     .acker
-                    .ack(Default::default())
+                    .ack(lapin::options::BasicAckOptions::default())
                     .await
                     .expect("first acknowledgement must succeed")
             );
@@ -932,6 +1032,19 @@ mod source_tests {
                 source.consecutive_ack_failures.load(Ordering::Relaxed),
                 attempt + 1
             );
+            assert!(started.elapsed() >= Duration::from_secs(1u64 << attempt));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_repeated_retry_failures_when_waiting_should_increase_backoff() {
+        let source = source();
+        let failure = Failure::simple("consume", "consumer stopped");
+
+        for attempt in 0u32..2 {
+            let started = tokio::time::Instant::now();
+            source.wait_before_retry(&failure).await;
+            assert_eq!(source.retry_attempts.load(Ordering::Relaxed), attempt + 1);
             assert!(started.elapsed() >= Duration::from_secs(1u64 << attempt));
         }
     }
@@ -963,14 +1076,14 @@ mod source_tests {
             let acker = delivery.acker.clone();
             let batch =
                 PendingBatch::new(Schema::Raw, vec![(message(delivery.data), delivery.acker)]);
-            batch.next_attempt();
+            let _: ProducedMessages = batch.next_attempt();
             *source.pending.lock().await = Some(batch);
             source
                 .on_batch_result(SourceBatchResult::Nack)
                 .await
                 .expect("Nack must succeed");
             assert!(acker.usable());
-            source
+            let _: ProducedMessages = source
                 .pending
                 .lock()
                 .await
@@ -995,7 +1108,7 @@ mod source_tests {
             let acker = delivery.acker.clone();
             let batch =
                 PendingBatch::new(Schema::Raw, vec![(message(delivery.data), delivery.acker)]);
-            batch.next_attempt();
+            let _: ProducedMessages = batch.next_attempt();
             *source.pending.lock().await = Some(batch);
             *source.deferred_failure.lock().await = Some(Failure::simple("prepare", "failed"));
 
@@ -1005,26 +1118,28 @@ mod source_tests {
                 .expect("Nack must succeed");
             assert!(source.deferred_failure.lock().await.is_some());
             assert!(acker.usable());
-            source
+            let _: ProducedMessages = source
                 .pending
                 .lock()
                 .await
                 .as_mut()
                 .expect("batch must remain pending")
                 .next_attempt();
+            source.retry_attempts.store(3, Ordering::Relaxed);
             source
                 .on_batch_result(SourceBatchResult::Ack)
                 .await
                 .expect("Ack must succeed");
             assert!(!acker.usable());
             assert!(source.deferred_failure.lock().await.is_none());
+            assert_eq!(source.retry_attempts.load(Ordering::Relaxed), 1);
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RabbitMqSource;
+    use super::RabbitMQSource;
     use super::batch::PendingBatch;
     use super::config::RabbitMqSourceConfig;
     use iggy_connector_sdk::{ProducedMessage, Schema, Source};
@@ -1053,7 +1168,7 @@ mod tests {
         let config: RabbitMqSourceConfig =
             serde_json::from_str(r#"{"amqp_url":"amqp://localhost","queue":"events"}"#)
                 .expect("configuration must deserialize");
-        let source = RabbitMqSource::new(1, config, None);
+        let source = RabbitMQSource::new(1, config, None);
         assert_eq!(source.batch_policy().max_consecutive_nacks(), None);
     }
 
@@ -1063,7 +1178,7 @@ mod tests {
             r#"{"amqp_url":"amqp://localhost","queue":"events","max_consecutive_nacks":12}"#,
         )
         .expect("configuration must deserialize");
-        let source = RabbitMqSource::new(1, config, None);
+        let source = RabbitMQSource::new(1, config, None);
         assert_eq!(
             source.batch_policy().max_consecutive_nacks(),
             NonZeroU32::new(12)
@@ -1156,7 +1271,7 @@ mod tests {
             assert!(
                 delivery
                     .acker
-                    .ack(Default::default())
+                    .ack(lapin::options::BasicAckOptions::default())
                     .await
                     .expect("first acknowledgement must succeed")
             );

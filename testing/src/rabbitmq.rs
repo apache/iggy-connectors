@@ -44,53 +44,88 @@ const RABBITMQ_READY_MSG: &str = "Time to start RabbitMQ:";
 const RABBITMQ_BOOT_ATTEMPTS: usize = 60;
 const RABBITMQ_BOOT_INTERVAL_MS: u64 = 1000;
 
+/// Default Iggy stream name used by `RabbitMQ` tests.
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
+/// Default Iggy topic name used by `RabbitMQ` tests.
 pub const DEFAULT_TEST_TOPIC: &str = "test_topic";
+/// Default `RabbitMQ` exchange name used by tests.
 pub const DEFAULT_EXCHANGE: &str = "iggy_events";
+/// Default `RabbitMQ` exchange type used by tests.
 pub const DEFAULT_EXCHANGE_TYPE: &str = "topic";
+/// Default `RabbitMQ` routing key used by tests.
 pub const DEFAULT_ROUTING_KEY: &str = "iggy.messages";
+/// Default consumer group used by `RabbitMQ` sink tests.
 pub const DEFAULT_CONSUMER_GROUP: &str = "rabbitmq_sink_test_cg";
 
+/// Environment variable for the `RabbitMQ` sink URL.
 pub const ENV_SINK_AMQP_URL: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_PLUGIN_CONFIG_AMQP_URL";
+/// Environment variable for the `RabbitMQ` sink exchange.
 pub const ENV_SINK_EXCHANGE: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_PLUGIN_CONFIG_EXCHANGE";
+/// Environment variable for the `RabbitMQ` sink exchange type.
 pub const ENV_SINK_EXCHANGE_TYPE: &str =
     "IGGY_CONNECTORS_SINK_RABBITMQ_PLUGIN_CONFIG_EXCHANGE_TYPE";
+/// Environment variable for the `RabbitMQ` sink routing key.
 pub const ENV_SINK_ROUTING_KEY: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_PLUGIN_CONFIG_ROUTING_KEY";
+/// Environment variable for the `RabbitMQ` sink Iggy stream.
 pub const ENV_SINK_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_STREAMS_0_STREAM";
+/// Environment variable for the `RabbitMQ` sink Iggy topics.
 pub const ENV_SINK_STREAMS_0_TOPICS: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_STREAMS_0_TOPICS";
+/// Environment variable for the `RabbitMQ` sink message schema.
 pub const ENV_SINK_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_STREAMS_0_SCHEMA";
+/// Environment variable for the `RabbitMQ` sink consumer group.
 pub const ENV_SINK_STREAMS_0_CONSUMER_GROUP: &str =
     "IGGY_CONNECTORS_SINK_RABBITMQ_STREAMS_0_CONSUMER_GROUP";
+/// Environment variable for the `RabbitMQ` sink plugin path.
 pub const ENV_SINK_PATH: &str = "IGGY_CONNECTORS_SINK_RABBITMQ_PATH";
+/// Environment variable for `RabbitMQ` sink metadata inclusion.
 pub const ENV_SINK_INCLUDE_METADATA: &str =
     "IGGY_CONNECTORS_SINK_RABBITMQ_PLUGIN_CONFIG_INCLUDE_METADATA";
 
+/// Environment variable for the `RabbitMQ` source URL.
 pub const ENV_SOURCE_AMQP_URL: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_PLUGIN_CONFIG_AMQP_URL";
+/// Environment variable for the `RabbitMQ` source queue.
 pub const ENV_SOURCE_QUEUE: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_PLUGIN_CONFIG_QUEUE";
+/// Environment variable for `RabbitMQ` source metadata inclusion.
 pub const ENV_SOURCE_INCLUDE_METADATA: &str =
     "IGGY_CONNECTORS_SOURCE_RABBITMQ_PLUGIN_CONFIG_INCLUDE_METADATA";
+/// Environment variable for the `RabbitMQ` source batch size.
 pub const ENV_SOURCE_BATCH_SIZE: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_PLUGIN_CONFIG_BATCH_SIZE";
+/// Environment variable for the `RabbitMQ` source batch timeout.
 pub const ENV_SOURCE_BATCH_TIMEOUT: &str =
     "IGGY_CONNECTORS_SOURCE_RABBITMQ_PLUGIN_CONFIG_BATCH_TIMEOUT";
+/// Environment variable for the `RabbitMQ` source Iggy stream.
 pub const ENV_SOURCE_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_STREAMS_0_STREAM";
+/// Environment variable for the `RabbitMQ` source Iggy topic.
 pub const ENV_SOURCE_STREAMS_0_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_STREAMS_0_TOPIC";
+/// Environment variable for the `RabbitMQ` source message schema.
 pub const ENV_SOURCE_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_STREAMS_0_SCHEMA";
+/// Environment variable for the `RabbitMQ` source plugin path.
 pub const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_RABBITMQ_PATH";
 
-#[derive(PartialEq)]
+/// Exchange type and queue count for a `RabbitMQ` test fixture.
+#[derive(PartialEq, Eq)]
 pub enum RabbitMqExchangeSetup {
+    /// Uses a topic exchange and one queue.
     Topic,
+    /// Uses a fanout exchange and two queues.
     Fanout,
+    /// Uses a direct exchange and one queue.
     Direct,
+    /// Uses a headers exchange and one queue.
     Headers,
 }
+
+/// `RabbitMQ` container, connection URLs, and test queues.
 pub struct RabbitMqContainer {
-    #[allow(dead_code)]
     container: ContainerAsync<GenericImage>,
+    /// AMQP connection URL for the broker.
     pub amqp_url: String,
     amqp_port: u16,
+    /// Management API URL for the broker.
     pub management_url: String,
+    /// Queue names created for this fixture.
     pub queue_names: Vec<String>,
+    /// Exchange configuration used by this fixture.
     pub exchange_setup: RabbitMqExchangeSetup,
 }
 
@@ -168,14 +203,29 @@ impl RabbitMqContainer {
         Ok(instance)
     }
 
+    /// Starts `RabbitMQ` with a topic exchange and one queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker container cannot start or its topology cannot be created.
     pub async fn start() -> Result<Self, TestBinaryError> {
         Self::start_with(RabbitMqExchangeSetup::Topic, 1).await
     }
 
+    /// Stops the `RabbitMQ` application inside the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rabbitmqctl` cannot stop the broker.
     pub async fn stop_broker(&self) -> Result<(), String> {
         self.rabbitmqctl("stop_app").await
     }
 
+    /// Starts the `RabbitMQ` application inside the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rabbitmqctl` cannot start the broker.
     pub async fn start_broker(&self) -> Result<(), String> {
         self.rabbitmqctl("start_app").await
     }
@@ -191,14 +241,29 @@ impl RabbitMqContainer {
             .map_err(|error| error.to_string())
     }
 
+    /// Starts `RabbitMQ` with a fanout exchange and two queues.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker container cannot start or its topology cannot be created.
     pub async fn start_fanout() -> Result<Self, TestBinaryError> {
         Self::start_with(RabbitMqExchangeSetup::Fanout, 2).await
     }
 
+    /// Starts `RabbitMQ` with a direct exchange and one queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker container cannot start or its topology cannot be created.
     pub async fn start_direct() -> Result<Self, TestBinaryError> {
         Self::start_with(RabbitMqExchangeSetup::Direct, 1).await
     }
 
+    /// Starts `RabbitMQ` with a headers exchange and one queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker container cannot start or its topology cannot be created.
     pub async fn start_headers() -> Result<Self, TestBinaryError> {
         Self::start_with(RabbitMqExchangeSetup::Headers, 1).await
     }
@@ -261,7 +326,7 @@ impl RabbitMqContainer {
             })?;
 
         for queue_name in &self.queue_names {
-            channel
+            let _queue = channel
                 .queue_declare(
                     queue_name.as_str().into(),
                     QueueDeclareOptions {
@@ -279,8 +344,10 @@ impl RabbitMqContainer {
 
             let mut bind_arguments = FieldTable::default();
             if self.exchange_setup == RabbitMqExchangeSetup::Headers {
-                bind_arguments.insert("x-match".into(), AMQPValue::LongString("all".into()));
-                bind_arguments.insert("x-user".into(), AMQPValue::LongString("alice".into()));
+                let _: &mut FieldTable =
+                    bind_arguments.insert("x-match".into(), AMQPValue::LongString("all".into()));
+                let _: &mut FieldTable =
+                    bind_arguments.insert("x-user".into(), AMQPValue::LongString("alice".into()));
             }
             channel
                 .queue_bind(
@@ -301,18 +368,25 @@ impl RabbitMqContainer {
     }
 }
 
+/// Delivery data and AMQP headers read by a `RabbitMQ` test consumer.
 pub struct ConsumedDelivery {
+    /// Message body bytes.
     pub data: Vec<u8>,
+    /// Message headers.
     pub headers: lapin::types::FieldTable,
 }
 
+/// Operations that `RabbitMQ` source and sink fixtures share.
 pub trait RabbitMqOps: Sync {
+    /// Returns the `RabbitMQ` container used by this fixture.
     fn container(&self) -> &RabbitMqContainer;
 
+    /// Returns the queue names created for this fixture.
     fn queue_names(&self) -> &[String] {
         &self.container().queue_names
     }
 
+    /// Reads and acknowledges messages from the first fixture queue.
     fn consume_messages(
         &self,
         count: usize,
@@ -324,6 +398,7 @@ pub trait RabbitMqOps: Sync {
         }
     }
 
+    /// Reads and acknowledges messages from the selected queue.
     fn consume_messages_from(
         &self,
         queue_name: &str,
@@ -336,6 +411,7 @@ pub trait RabbitMqOps: Sync {
         }
     }
 
+    /// Reads and acknowledges messages before the timeout expires.
     fn consume_messages_from_with_timeout(
         &self,
         queue_name: &str,
@@ -379,7 +455,7 @@ pub trait RabbitMqOps: Sync {
                         })?;
                         let data = delivery.data.clone();
                         let headers = delivery.properties.headers().clone().unwrap_or_default();
-                        delivery
+                        let _acknowledged = delivery
                             .ack(BasicAckOptions::default())
                             .await
                             .map_err(|e| TestBinaryError::InvalidState {
@@ -388,7 +464,7 @@ pub trait RabbitMqOps: Sync {
                         messages.push(ConsumedDelivery { data, headers });
                     }
                     Ok(None) => break,
-                    Err(_) => continue,
+                    Err(_) => {}
                 }
             }
 

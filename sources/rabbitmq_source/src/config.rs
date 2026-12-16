@@ -27,7 +27,7 @@ pub struct RabbitMqSourceConfig {
     pub queue: String,
     #[serde(default = "default_batch_size")]
     pub batch_size: u16,
-    /// Omitted to keep retrying NACKed batches; a nonzero value enables the SDK breaker.
+    /// Omitted to retry rejected batches without a limit; a positive value enables the SDK breaker.
     #[serde(default)]
     pub max_consecutive_nacks: Option<u32>,
     #[serde(default = "default_batch_timeout")]
@@ -42,6 +42,10 @@ pub struct RabbitMqSourceConfig {
     pub tls: Option<RabbitMqTlsConfig>,
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "These fields match the public TLS configuration keys."
+)]
 #[derive(Debug, Deserialize)]
 pub struct RabbitMqTlsConfig {
     pub ca_file: Option<String>,
@@ -119,7 +123,7 @@ impl RabbitMqSourceConfig {
     }
 }
 
-fn default_batch_size() -> u16 {
+const fn default_batch_size() -> u16 {
     100
 }
 
@@ -127,6 +131,6 @@ fn default_batch_timeout() -> String {
     "10ms".to_owned()
 }
 
-fn default_timeout_secs() -> u64 {
+const fn default_timeout_secs() -> u64 {
     30
 }

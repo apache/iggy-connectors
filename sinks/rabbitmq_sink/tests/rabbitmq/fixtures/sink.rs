@@ -16,6 +16,7 @@
 // under the License.
 
 use async_trait::async_trait;
+use iggy_connector_rabbitmq_sink::RabbitMQSink;
 use iggy_connector_sdk::Schema;
 use iggy_connector_testing::rabbitmq::{
     DEFAULT_CONSUMER_GROUP, DEFAULT_EXCHANGE, DEFAULT_EXCHANGE_TYPE, DEFAULT_ROUTING_KEY,
@@ -24,7 +25,6 @@ use iggy_connector_testing::rabbitmq::{
     ENV_SINK_STREAMS_0_CONSUMER_GROUP, ENV_SINK_STREAMS_0_SCHEMA, ENV_SINK_STREAMS_0_STREAM,
     ENV_SINK_STREAMS_0_TOPICS, RabbitMqContainer, RabbitMqOps,
 };
-use iggy_connector_rabbitmq_sink::RabbitMQSink;
 use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
 

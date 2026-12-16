@@ -77,7 +77,7 @@ impl RabbitMqDriver {
             Ok(value) => value,
             Err(error) => {
                 if connection.status().connected() {
-                    let _ = connection.close(200, "OK".into()).await;
+                    let _close_result = connection.close(200, "OK".into()).await;
                 }
                 return Err(error);
             }

@@ -22,7 +22,8 @@ use crate::fixtures::{
 };
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
-    CommitPolicy, Consumer, Identifier, IggyMessage, MessageClient, PollOptions, PollingStrategy,
+    CommitPolicy, Consumer, HeaderKey, Identifier, IggyMessage, MessageClient, PollOptions,
+    PollingStrategy,
 };
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
@@ -49,6 +50,32 @@ async fn given_supported_delivery_when_iggy_accepts_batch_should_preserve_raw_pa
         .expect("RabbitMQ publish must succeed");
     let message = next_message(harness).await;
     assert_eq!(message.payload.as_ref(), &[0, 255, 1]);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/rabbitmq/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_large_headers_when_frame_max_is_unset_should_consume_delivery(
+    harness: &TestHarness,
+    fixture: RabbitMqSourceFixture,
+) {
+    wait_for_running(harness).await;
+    let mut headers = FieldTable::default();
+    let _: &mut FieldTable = headers.insert(
+        "large-header".into(),
+        AMQPValue::LongString(vec![b'x'; 12 * 1024].into()),
+    );
+    fixture
+        .publish(
+            b"large-headers-frame-max",
+            BasicProperties::default().with_headers(headers),
+        )
+        .await
+        .expect("RabbitMQ publish with large headers must succeed");
+
+    let message = next_message(harness).await;
+    assert_eq!(message.payload.as_ref(), b"large-headers-frame-max");
 }
 
 #[iggy_harness(
@@ -377,21 +404,23 @@ async fn given_iggy_is_unavailable_when_delivery_arrives_should_redeliver_after_
         }
     })
     .await
-    .expect("RabbitMQ should retain the failed delivery as unacknowledged");
+    .unwrap_or_else(|error| {
+        panic!("RabbitMQ should retain the failed delivery as unacknowledged: {error:?}")
+    });
 
     wait_for_source_error(harness).await;
 
     harness
+        .server_mut()
+        .stop_dependents()
+        .expect("connectors runtime should stop while Iggy is unavailable");
+    harness
         .restart_node(0)
         .expect("Iggy server should restart after failure injection");
-    harness
+    let _client = harness
         .root_client()
         .await
         .expect("Iggy should accept connections after restart");
-    harness
-        .server_mut()
-        .stop_dependents()
-        .expect("connectors runtime should stop after source error");
     harness
         .server_mut()
         .start_dependents()
@@ -402,8 +431,26 @@ async fn given_iggy_is_unavailable_when_delivery_arrives_should_redeliver_after_
         message.payload.as_ref(),
         b"rabbitmq-iggy-failure-redelivery"
     );
+    let redelivered_key: HeaderKey = "amqp.redelivered"
+        .try_into()
+        .expect("RabbitMQ redelivery header key should be valid");
+    let user_headers = message
+        .user_headers_map()
+        .expect("Iggy message headers should decode")
+        .expect("RabbitMQ source should set delivery metadata headers");
+    assert!(
+        user_headers
+            .get(&redelivered_key)
+            .expect("RabbitMQ should mark the recovered delivery as redelivered")
+            .as_bool()
+            .expect("RabbitMQ redelivery metadata should be boolean")
+    );
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The test should stop with context if source setup fails."
+)]
 async fn wait_for_source_error(harness: &TestHarness) {
     let runtime = harness
         .connectors_runtime()
@@ -437,7 +484,7 @@ async fn given_metadata_delivery_when_published_should_preserve_json_envelope(
 ) {
     wait_for_running(harness).await;
     let mut headers = FieldTable::default();
-    headers.insert(
+    let _: &mut FieldTable = headers.insert(
         "amqp.exchange".into(),
         AMQPValue::LongString(vec![255].into()),
     );
@@ -496,21 +543,25 @@ async fn given_empty_body_in_raw_mode_when_followed_by_valid_message_should_skip
     let message = next_message(harness).await;
     assert_eq!(message.payload.as_ref(), b"after-empty");
 
-    timeout(Duration::from_secs(30), async {
+    let acknowledged_messages = timeout(Duration::from_secs(30), async {
         loop {
-            if fixture
+            if let Some(count) = fixture
                 .acknowledged_messages()
                 .await
                 .expect("RabbitMQ queue inspection must succeed")
-                .is_some_and(|count| count >= 1)
+                && count >= 1
             {
-                break;
+                break count;
             }
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("RabbitMQ must acknowledge the valid delivery");
+    assert_eq!(
+        acknowledged_messages, 1,
+        "RabbitMQ must acknowledge only the valid delivery"
+    );
 
     harness
         .server_mut()
@@ -549,6 +600,10 @@ async fn given_empty_body_in_raw_mode_when_followed_by_valid_message_should_skip
     );
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The test should stop with context if source setup fails."
+)]
 async fn wait_for_running(harness: &TestHarness) {
     let runtime = harness
         .connectors_runtime()
@@ -576,6 +631,10 @@ async fn next_message(harness: &TestHarness) -> IggyMessage {
     next_messages(harness, 1).await.remove(0)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The test should stop with context if Iggy setup fails."
+)]
 async fn next_messages(harness: &TestHarness, count: u32) -> Vec<IggyMessage> {
     let client = harness
         .root_client()
@@ -601,7 +660,7 @@ async fn next_messages(harness: &TestHarness, count: u32) -> Vec<IggyMessage> {
                     &Consumer::new(consumer.clone()),
                     &PollingStrategy::next(),
                     PollOptions {
-                        count: count - messages.len() as u32,
+                        count: count.saturating_sub(u32::try_from(messages.len()).unwrap_or(count)),
                         commit: CommitPolicy::OnRead,
                         ..PollOptions::default()
                     },

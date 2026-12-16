@@ -56,12 +56,13 @@ impl RabbitMqSourceFixture {
                 "RabbitMQ returned unexpected queue data: {response}"
             ));
         }
-        match response.pointer("/message_stats/ack") {
-            Some(value) => value.as_u64().map(Some).ok_or_else(|| {
-                format!("RabbitMQ returned an invalid acknowledgement count: {value}")
-            }),
-            None => Ok(None),
-        }
+        response
+            .pointer("/message_stats/ack")
+            .map_or(Ok(None), |value| {
+                value.as_u64().map(Some).ok_or_else(|| {
+                    format!("RabbitMQ returned an invalid acknowledgement count: {value}")
+                })
+            })
     }
 
     pub async fn consumer_connections(&self) -> Result<Vec<String>, String> {
@@ -87,10 +88,14 @@ impl RabbitMqSourceFixture {
     pub async fn close_connection(&self, connection: &str) -> Result<(), String> {
         let mut url = reqwest::Url::parse(&self.container.management_url)
             .map_err(|error| error.to_string())?;
-        url.path_segments_mut()
-            .map_err(|()| "RabbitMQ management URL cannot be a base URL".to_string())?
-            .extend(["api", "connections", connection]);
-        self.http
+        {
+            let mut path_segments = url
+                .path_segments_mut()
+                .map_err(|()| "RabbitMQ management URL cannot be a base URL".to_string())?;
+            let _extended_path_segments = path_segments.extend(["api", "connections", connection]);
+        }
+        let _response = self
+            .http
             .delete(url)
             .basic_auth("iggy_test", Some("iggy_test_password"))
             .send()
@@ -126,7 +131,7 @@ impl RabbitMqSourceFixture {
         queue
             .get("messages_unacknowledged")
             .and_then(serde_json::Value::as_u64)
-            .map(|count| count as u32)
+            .and_then(|count| u32::try_from(count).ok())
             .or_else(|| queue.as_object().map(|_| 0))
             .ok_or_else(|| format!("RabbitMQ returned unexpected queue data: {queue}"))
     }
@@ -164,6 +169,10 @@ impl RabbitMqSourceFixture {
             .await
             .map_err(|error| error.to_string())?;
         channel
+            .confirm_select(ConfirmSelectOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let confirmation = channel
             .basic_publish(
                 "".into(),
                 self.container.queue_names[0].as_str().into(),
@@ -175,6 +184,9 @@ impl RabbitMqSourceFixture {
             .map_err(|error| error.to_string())?
             .await
             .map_err(|error| error.to_string())?;
+        if !confirmation.is_ack() {
+            return Err("RabbitMQ did not confirm the publication".into());
+        }
         connection
             .close(200, "OK".into())
             .await
@@ -292,8 +304,8 @@ impl TestFixture for RabbitMqSourceBatchFixture {
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let mut envs = self.0.envs();
-        envs.insert(ENV_SOURCE_BATCH_SIZE.into(), "3".into());
-        envs.insert(ENV_SOURCE_BATCH_TIMEOUT.into(), "5s".into());
+        let _: Option<String> = envs.insert(ENV_SOURCE_BATCH_SIZE.into(), "3".into());
+        let _: Option<String> = envs.insert(ENV_SOURCE_BATCH_TIMEOUT.into(), "5s".into());
         envs
     }
 }

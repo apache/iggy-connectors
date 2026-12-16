@@ -779,13 +779,20 @@ such as a timeout, a 5xx or a malformed response, every document of that
 request is reported as failed, including any that OpenSearch may already have
 indexed.
 
-**Counters.** The runtime's `/stats` `errors` rises once per failed call. The
-sink's own counters, reported in its close-time log line, count documents:
+**Counters.** In the runtime's `/stats` `errors`, each failed `consume()` call
+adds one. The sink's own retries, up to `max_retries` for each bulk request,
+run inside one call, so a call that fails after them counts once. At least
+once, each redelivery by the runtime is a new call and counts again if it
+fails. When the delivery stops, for example on a permanent failure or once
+`retry_max_attempts` runs out, the runtime counts the stop as well, so the
+last failed call and the stop together add two.
+
+The sink's own counters, reported in its close-time log line, count documents:
 `documents_indexed` the successful bulk index operations and `errors` the
-dropped or failed ones, leaving out those not attempted. `errors` can
-include documents OpenSearch indexed but did not confirm. Both counters
-count bulk operations, not distinct documents, so a redelivered or replayed
-batch is indexed and counted again, and both grow with retries. A retry by
-the sink resends the same `_id`, so it adds no extra copy within one concrete
-index. A redelivered or replayed batch adds none either, unless a transform
-computes its `document_id_field` value (see [Document ID](#document-id)).
+dropped or failed ones, leaving out those not attempted. `errors` can include
+documents OpenSearch indexed but did not confirm. Both counters count bulk
+operations, not distinct documents, so a redelivered or replayed batch is
+indexed and counted again. A retry by the sink resends the same `_id`, so it
+adds no extra copy within one concrete index. A redelivered or replayed batch
+adds none either, unless a transform computes its `document_id_field` value
+(see [Document ID](#document-id)).

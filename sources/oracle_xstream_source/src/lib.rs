@@ -364,7 +364,14 @@ impl OracleSource {
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
-        let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        let receiving = timeout(self.close_wait, Arc::clone(&self.receiving).lock_owned())
+            .await
+            .map_err(|_| {
+                Error::InitError(format!(
+                    "the worker of an earlier open still holds the connection after {:?}",
+                    self.close_wait
+                ))
+            })?;
         drop(
             self.connect(receiving)
                 .await

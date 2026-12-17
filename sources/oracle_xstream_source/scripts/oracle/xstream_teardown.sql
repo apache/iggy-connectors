@@ -25,7 +25,7 @@
 -- because a name does not prove who owns an object. A suite refuses to start while such objects exist and asks for this
 -- script, so run it on an idle database after a run died.
 -- Outbound servers that you made for real use are not touched, but the administrator cannot be dropped while they exist.
--- The administrator is dropped only when xstream_setup_19c.sql created it, which the table IGGYT_ADMIN_CREATED in the
+-- The administrator is dropped only when xstream_setup_19c.sql created it, which the table XSTREAM_ADMIN_CREATED in the
 -- account proves. An account that existed before the setup, or that a version of the setup without that table made, stays.
 -- An account that holds any object besides that table stays untouched, and the script says so. The account is dropped
 -- without CASCADE as a second guard.
@@ -64,10 +64,10 @@ BEGIN
   IF found = 0 THEN
     RETURN;
   END IF;
-  SELECT (SELECT COUNT(*) FROM dba_objects WHERE owner = UPPER('&admin_name') AND object_type NOT IN ('INDEX', 'LOB') AND object_name <> 'IGGYT_ADMIN_CREATED')
-       + (SELECT COUNT(*) FROM dba_indexes WHERE owner = UPPER('&admin_name') AND table_name <> 'IGGYT_ADMIN_CREATED')
+  SELECT (SELECT COUNT(*) FROM dba_objects WHERE owner = UPPER('&admin_name') AND object_type NOT IN ('INDEX', 'LOB') AND object_name <> 'XSTREAM_ADMIN_CREATED')
+       + (SELECT COUNT(*) FROM dba_indexes WHERE owner = UPPER('&admin_name') AND table_name <> 'XSTREAM_ADMIN_CREATED')
     INTO others FROM dual;
-  SELECT COUNT(*) INTO found FROM dba_tables WHERE owner = UPPER('&admin_name') AND table_name = 'IGGYT_ADMIN_CREATED';
+  SELECT COUNT(*) INTO found FROM dba_tables WHERE owner = UPPER('&admin_name') AND table_name = 'XSTREAM_ADMIN_CREATED';
   IF found = 0 THEN
     DBMS_OUTPUT.PUT_LINE('The account &admin_name was not created by xstream_setup_19c.sql, so it stays. Drop it by hand if it is yours.');
   ELSIF others > 0 THEN
@@ -75,13 +75,13 @@ BEGIN
   ELSE
     -- The account is dropped without CASCADE as a second guard, so an object that appears after the check above still
     -- keeps the account (ORA-01922).
-    EXECUTE IMMEDIATE 'DROP TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.IGGYT_ADMIN_CREATED PURGE';
+    EXECUTE IMMEDIATE 'DROP TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.XSTREAM_ADMIN_CREATED PURGE';
     BEGIN
       EXECUTE IMMEDIATE 'DROP USER ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name'));
     EXCEPTION
       WHEN OTHERS THEN
         -- The marker comes back so that a second run still knows that the setup created the account.
-        EXECUTE IMMEDIATE 'CREATE TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.IGGYT_ADMIN_CREATED (created_by_setup NUMBER)';
+        EXECUTE IMMEDIATE 'CREATE TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&admin_name')) || '.XSTREAM_ADMIN_CREATED (created_by_setup NUMBER)';
         IF SQLCODE != -1922 THEN
           RAISE;
         END IF;

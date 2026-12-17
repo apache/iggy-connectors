@@ -1,0 +1,120 @@
+---
+title: MQTT Sink
+description: "Publish messages from Iggy streams to MQTT 3.1.1 or MQTT 5 brokers."
+---
+
+The MQTT sink publishes messages from Iggy streams to an MQTT broker. It supports MQTT 3.1.1 and MQTT 5, QoS 0, 1 and 2, TLS, and mutual TLS. It can send messages to one configured topic, build topics from Iggy stream and topic names, or select a topic for each message.
+
+## Configuration
+
+Use the [sink runtime setup](/docs/connectors/sinks/sink). Build the plugin from the repository root:
+
+```bash
+cargo build --release -p iggy_connector_mqtt_sink
+```
+
+Save a connector file in the runtime's configured connector directory. This example uses static topic routing and raw payloads:
+
+```toml
+type = "sink"
+key = "mqtt"
+enabled = true
+version = 0
+name = "MQTT sink"
+path = "target/release/libiggy_connector_mqtt_sink"
+plugin_config_format = "json"
+
+[[streams]]
+stream = "telemetry"
+topics = ["events"]
+schema = "raw"
+batch_length = 100
+max_wait = "1s"
+min_count = 1
+consumer_group = "mqtt_sink"
+
+[plugin_config]
+broker_url = "mqtt://127.0.0.1:1883"
+protocol = "mqtt5"
+topic_mode = "static"
+topic = "iggy.messages"
+qos = 1
+skip_undeliverable_records = false
+retain = false
+```
+
+Create the Iggy stream and topic before the runtime reads this connector file. Set `broker_url` to `mqtt://`, `mqtts://` or `ssl://`. Put credentials and MQTT options in separate fields, not in the URL. If the broker requires authentication, set both `username` and `password`.
+
+## Topic routing
+
+The default `topic_mode` is `static`. In this mode, `topic` selects the output topic for every message. Static and template modes treat the Iggy payload as opaque. They do not forward Iggy headers to MQTT.
+
+Use template mode to build the MQTT topic from the Iggy stream and topic names:
+
+```toml
+topic_mode = "template"
+topic_template = "iggy/{stream}/{topic}"
+```
+
+Templates accept only `{stream}` and `{topic}`. The rendered topic cannot begin with `$` or contain `+` or `#`.
+
+Use dynamic mode to select the topic for each message:
+
+```toml
+topic_mode = "dynamic"
+fallback_topic = "{stream}/{topic}"
+```
+
+Dynamic mode reads `mqtt.topic` from Iggy message headers. With MQTT 5 and `schema = "json"`, a supported JSON envelope topic takes precedence. If no topic is present, or its value is blank, `fallback_topic` selects the topic.
+
+For an MQTT 5 envelope, set `topic_mode = "dynamic"`, `protocol = "mqtt5"` and `schema = "json"` on each stream that carries envelopes. The sink decodes `payload_base64` and publishes the decoded payload. If an object has both `version` and `payload_base64` keys but does not match the envelope format, the sink treats it as a malformed envelope.
+
+## Connection and security
+
+The default protocol is MQTT 5. Set `protocol = "mqtt311"` to use MQTT 3.1.1. Set `qos` to `0`, `1` or `2`. `retain` controls the MQTT retained-message flag.
+
+For a clean session, the sink generates a client ID when `client_id` is omitted. For a persistent session, set a stable, non-empty `client_id`. On MQTT 5, a new driver starts a clean session even if `clean_start = false`. The same driver can resume its session after a connection loss. A new driver cannot resume the old session. On MQTT 3.1.1, a new driver clears the old broker session before it creates a persistent session.
+
+For TLS, use an `mqtts://` or `ssl://` broker URL. The client validates the broker certificate and host name. Set `tls.ca_file` to use a custom CA bundle. For mutual TLS, also set `tls.client_cert_file` and `tls.client_key_file`. The certificate and key must be supplied together. The TLS table must stay in the connector file because environment overrides cannot update nested fields.
+
+## Delivery behavior
+
+For QoS 0, the sink confirms a message after it queues the local MQTT request. For QoS 1, it waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`.
+
+By default, the runtime uses at-most-once delivery and saves Iggy offsets when it polls. To save offsets after MQTT acknowledges publication, set `guarantee = "at_least_once"` in the connector's `[delivery]` table and use QoS 1 or 2. A retry can publish a message again if the broker accepted it before Iggy saved the offset.
+
+In at-least-once mode, a permanent broker rejection, malformed or expired envelope, invalid topic, or oversized packet fails the batch. If you want to skip these records, set `skip_undeliverable_records = true` in `[plugin_config]`. The sink logs each skipped offset so the runtime can advance past it without delivering that record.
+
+`max_retries` sets the retry limit for initial connection and publication recovery. The first wait uses `retry_delay`. Later waits use backoff up to `max_retry_delay`. While the sink is idle, it keeps trying to reconnect with capped backoff until the broker accepts the connection. A successful CONNACK resets that backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. These retries can duplicate messages whose delivery result was uncertain.
+
+## Configuration reference
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `broker_url` | Required | MQTT broker URL. Accepts `mqtt://`, `mqtts://` or `ssl://`. Do not add credentials or MQTT options to the URL. |
+| `protocol` | `"mqtt5"` | Selects `"mqtt5"` or `"mqtt311"`. |
+| `client_id` | Generated for clean sessions | MQTT client identifier. Persistent sessions need a stable, non-empty value. |
+| `username`, `password` | None | Broker credentials. Supply both values or omit both. |
+| `clean_start` | `true` | Controls session reuse by the same driver. A new driver resets the broker session. |
+| `session_expiry_interval` | `3600` | MQTT 5 session expiry time in seconds. |
+| `topic_mode` | `"static"` | Selects `"static"`, `"template"` or `"dynamic"` routing. |
+| `topic` | `"iggy.messages"` | Output topic for static routing. |
+| `topic_template` | `"{stream}/{topic}"` | Topic template for template routing. Accepts only `{stream}` and `{topic}`. |
+| `fallback_topic` | `"{stream}/{topic}"` | Output topic when dynamic routing has no topic or a blank topic. |
+| `qos` | `1` | Publication quality of service. Use `0`, `1` or `2`. |
+| `retain` | `false` | Sets the MQTT retained-message flag. |
+| `keep_alive` | `"30s"` | MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or at least `"1s"`. MQTT 5 needs at least `"5s"`. Maximum: `"65535s"`. |
+| `request_capacity` | `32` | Maximum number of queued MQTT client requests. Must be greater than zero. |
+| `publish_timeout` | `"30s"` | Maximum wait for broker connection and publication acknowledgments. Maximum: `"1h"`. |
+| `shutdown_timeout` | `"30s"` | Maximum wait for active publication work and MQTT disconnect cleanup during close. |
+| `max_retries` | `3` | Retry limit after the initial connection attempt. Publish windows share one retry budget for the batch. |
+| `retry_delay` | `"1s"` | Initial retry delay. |
+| `max_retry_delay` | `"30s"` | Maximum retry delay. |
+| `max_in_flight` | `10` | Maximum number of publications waiting for acknowledgment. Must be greater than zero and no greater than `request_capacity`. |
+| `max_packet_size` | `1048576` | Maximum encoded MQTT PUBLISH packet size in bytes. The broker can set a lower limit for MQTT 5. |
+| `verbose_logging` | `false` | Enables extra plugin log records. |
+| `tls.ca_file` | None | PEM file with custom CA certificates. The system trust store is used when omitted. |
+| `tls.client_cert_file` | None | PEM client certificate for mutual TLS. Set it with `tls.client_key_file`. |
+| `tls.client_key_file` | None | PEM client key for mutual TLS. Set it with `tls.client_cert_file`. |
+
+See the [MQTT sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/mqtt_sink) for the full configuration sample, MQTT 5 envelope format and failure-mode table.

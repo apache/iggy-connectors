@@ -27,6 +27,10 @@ use crate::{DEFAULT_TOPIC, MqttProtocol, TopicMode, driver};
 
 /// Header used by the MQTT source to preserve the original broker topic.
 const MQTT_TOPIC_HEADER: &str = "mqtt.topic";
+#[expect(
+    clippy::expect_used,
+    reason = "The MQTT topic header is a fixed valid key"
+)]
 static MQTT_TOPIC_HEADER_KEY: LazyLock<HeaderKey> = LazyLock::new(|| {
     HeaderKey::try_from(MQTT_TOPIC_HEADER).expect("MQTT topic header key is valid")
 });
@@ -45,21 +49,21 @@ pub struct PreparedPublication {
     pub(crate) expiry_deadline: Option<u128>,
 }
 
-pub(crate) enum ExpiryStatus {
+pub enum ExpiryStatus {
     NoExpiry,
     ExpiresIn(u32),
     Expired,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PublicationOptions {
+pub struct PublicationOptions {
     pub(crate) protocol: MqttProtocol,
     pub(crate) qos: u8,
 }
 
 #[derive(Debug)]
 pub enum PublicationTopic {
-    Shared(Arc<String>),
+    Shared(Arc<str>),
     Owned(String),
 }
 
@@ -72,7 +76,7 @@ impl PublicationTopic {
     }
 
     #[cfg(test)]
-    pub fn as_shared(&self) -> Option<&Arc<String>> {
+    pub const fn as_shared(&self) -> Option<&Arc<str>> {
         match self {
             Self::Shared(topic) => Some(topic),
             Self::Owned(_) => None,
@@ -203,7 +207,7 @@ fn validate_mqtt_string(value: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_mqtt_noncharacter(character: char) -> bool {
+const fn is_mqtt_noncharacter(character: char) -> bool {
     matches!(character as u32, 0xfdd0..=0xfdef)
         || matches!(character as u32, value if value & 0xffff == 0xfffe || value & 0xffff == 0xffff)
 }
@@ -214,17 +218,17 @@ pub fn prepare_batch_topic(
     configured_topic: Option<&str>,
     topic_template: Option<&str>,
     fallback_topic: Option<&str>,
-) -> Result<Option<Arc<String>>, Error> {
+) -> Result<Option<Arc<str>>, Error> {
     let template = topic_template.unwrap_or(DEFAULT_TOPIC_TEMPLATE);
     let fallback = fallback_topic.unwrap_or(template);
     let topic = match mode {
         TopicMode::Static => configured_topic.unwrap_or(DEFAULT_TOPIC).to_string(),
         TopicMode::Template => render_template(template, metadata),
-        TopicMode::Dynamic => return Ok(Some(Arc::new(render_template(fallback, metadata)))),
+        TopicMode::Dynamic => return Ok(Some(Arc::from(render_template(fallback, metadata)))),
     };
     validate_topic(&topic, "resolved topic")
         .map_err(|error| Error::InvalidRecordValue(error.to_string()))?;
-    Ok(Some(Arc::new(topic)))
+    Ok(Some(Arc::from(topic)))
 }
 
 #[cfg(test)]
@@ -257,7 +261,7 @@ pub fn prepare_publication(
 pub fn prepare_publication_with_batch_topic(
     message: ConsumedMessage,
     mode: TopicMode,
-    batch_topic: Option<&Arc<String>>,
+    batch_topic: Option<&Arc<str>>,
     topic_template: Option<&str>,
     fallback_topic: Option<&str>,
     options: PublicationOptions,
@@ -305,9 +309,13 @@ pub fn prepare_publication_with_batch_topic(
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Other payload formats use the normal byte conversion"
+)]
 fn prepare_dynamic(
     message: ConsumedMessage,
-    batch_topic: Option<&Arc<String>>,
+    batch_topic: Option<&Arc<str>>,
     fallback: &str,
     protocol: MqttProtocol,
 ) -> Result<
@@ -330,15 +338,14 @@ fn prepare_dynamic(
     let header_topic = headers
         .as_ref()
         .and_then(|headers| headers.get(&MQTT_TOPIC_HEADER_KEY))
-        .map(|value| value.to_string_value())
+        .map(iggy_common::HeaderField::to_string_value)
         .filter(|topic| !topic.trim().is_empty());
     match payload {
         payload @ Payload::Raw(_) => {
-            let topic = header_topic
-                .map(PublicationTopic::Owned)
-                .unwrap_or_else(|| {
-                    PublicationTopic::Shared(shared_fallback(batch_topic, fallback))
-                });
+            let topic = header_topic.map_or_else(
+                || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
+                PublicationTopic::Owned,
+            );
             Ok((topic, payload.try_into_vec()?.into(), None, None))
         }
         Payload::Json(value)
@@ -369,11 +376,11 @@ fn prepare_dynamic(
                 .topic
                 .filter(|topic| !topic.trim().is_empty())
                 .or(header_topic)
-                .map(PublicationTopic::Owned)
-                .unwrap_or_else(|| {
-                    PublicationTopic::Shared(shared_fallback(batch_topic, fallback))
-                });
-            let payload =
+                .map_or_else(
+                    || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
+                    PublicationTopic::Owned,
+                );
+            let decoded_payload =
                 Bytes::from(STANDARD.decode(envelope.payload_base64).map_err(|error| {
                     Error::InvalidRecordValue(format!(
                         "invalid MQTT envelope payload_base64: {error}"
@@ -388,14 +395,13 @@ fn prepare_dynamic(
                 .properties
                 .map(prepare_publish_properties)
                 .transpose()?;
-            Ok((topic, payload, properties, expiry_deadline))
+            Ok((topic, decoded_payload, properties, expiry_deadline))
         }
         payload => Ok((
-            header_topic
-                .map(PublicationTopic::Owned)
-                .unwrap_or_else(|| {
-                    PublicationTopic::Shared(shared_fallback(batch_topic, fallback))
-                }),
+            header_topic.map_or_else(
+                || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
+                PublicationTopic::Owned,
+            ),
             payload.try_into_vec()?.into(),
             None,
             None,
@@ -403,8 +409,8 @@ fn prepare_dynamic(
     }
 }
 
-fn shared_fallback(batch_topic: Option<&Arc<String>>, fallback: &str) -> Arc<String> {
-    batch_topic.map_or_else(|| Arc::new(fallback.to_owned()), Arc::clone)
+fn shared_fallback(batch_topic: Option<&Arc<str>>, fallback: &str) -> Arc<str> {
+    batch_topic.map_or_else(|| Arc::from(fallback), Arc::clone)
 }
 
 impl PreparedPublication {
@@ -418,7 +424,7 @@ impl PreparedPublication {
             return ExpiryStatus::Expired;
         }
         let seconds = remaining.div_ceil(u128::from(MICROS_PER_SECOND));
-        ExpiryStatus::ExpiresIn(seconds.min(u128::from(u32::MAX)) as u32)
+        ExpiryStatus::ExpiresIn(u32::try_from(seconds).unwrap_or(u32::MAX))
     }
 }
 
@@ -589,7 +595,7 @@ mod tests {
     fn message_with_topic_header(payload: Payload, topic: &str) -> ConsumedMessage {
         let key = HeaderKey::try_from(MQTT_TOPIC_HEADER).unwrap();
         let mut headers = BTreeMap::new();
-        headers.insert(key, HeaderValue::try_from(topic).unwrap());
+        let _: Option<HeaderValue> = headers.insert(key, HeaderValue::try_from(topic).unwrap());
         let mut message = message(payload);
         message.headers = Some(headers);
         message
@@ -615,7 +621,7 @@ mod tests {
     fn dynamic_json_without_envelope_uses_header() {
         let payload = serde_json::json!({"value": 1});
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message_with_topic_header(Payload::Json(json), "devices/json"),
@@ -635,7 +641,8 @@ mod tests {
     fn given_reserved_dynamic_header_when_preparing_should_return_record_error() {
         let key = HeaderKey::try_from(MQTT_TOPIC_HEADER).unwrap();
         let mut headers = BTreeMap::new();
-        headers.insert(key, HeaderValue::try_from("$SYS/broker/uptime").unwrap());
+        let _: Option<HeaderValue> =
+            headers.insert(key, HeaderValue::try_from("$SYS/broker/uptime").unwrap());
         let mut message = message(Payload::Raw(vec![1]));
         message.headers = Some(headers);
 
@@ -688,7 +695,7 @@ mod tests {
             "payload_base64": "AQID"
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
         let publication = prepare_publication(
             message_with_topic_header(Payload::Json(json), "devices/header-topic"),
             &metadata(),
@@ -706,7 +713,7 @@ mod tests {
             properties.user_properties[0],
             ("device-type".into(), "sensor".into())
         );
-        assert!(properties.subscription_identifiers.is_empty());
+        assert_eq!(properties.subscription_identifiers, [] as [usize; 0]);
     }
 
     #[test]
@@ -717,7 +724,7 @@ mod tests {
             "properties": {"topic_alias": 7}
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message(Payload::Json(json)),
@@ -741,14 +748,14 @@ mod tests {
             "payload_base64": "AQID"
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
-        let topic_ptr = match &json {
-            simd_json::OwnedValue::Object(object) => match object.get("topic") {
-                Some(simd_json::OwnedValue::String(topic)) => topic.as_ptr(),
-                _ => panic!("envelope topic must be a string"),
-            },
-            _ => panic!("envelope must be an object"),
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
+        let simd_json::OwnedValue::Object(object) = &json else {
+            panic!("envelope must be an object");
         };
+        let Some(simd_json::OwnedValue::String(topic)) = object.get("topic") else {
+            panic!("envelope topic must be a string");
+        };
+        let topic_ptr = topic.as_ptr();
 
         let publication = prepare_publication(
             message(Payload::Json(json)),
@@ -772,7 +779,7 @@ mod tests {
             "payload_base64": "not base64"
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let error = prepare_publication(
             message(Payload::Json(json)),
@@ -795,7 +802,7 @@ mod tests {
             "payload_base64": "AQID"
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let error = prepare_publication(
             message(Payload::Json(json)),
@@ -817,7 +824,7 @@ mod tests {
     fn dynamic_json_without_envelope_markers_should_use_fallback_topic() {
         let payload = serde_json::json!({"topic": "ordinary-json", "value": 1});
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message(Payload::Json(json)),
@@ -839,7 +846,7 @@ mod tests {
         let payload = serde_json::json!({"version": 1, "value": "ordinary-json"});
         let payload_bytes = serde_json::to_vec(&payload).unwrap();
         let mut bytes = payload_bytes.clone();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message(Payload::Json(json)),
@@ -862,7 +869,7 @@ mod tests {
         let payload = serde_json::json!({"payload_base64": "AQID", "value": "ordinary-json"});
         let payload_bytes = serde_json::to_vec(&payload).unwrap();
         let mut bytes = payload_bytes.clone();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message(Payload::Json(json)),
@@ -925,7 +932,7 @@ mod tests {
                 "properties": properties,
             });
             let mut bytes = serde_json::to_vec(&payload).unwrap();
-            let json = simd_json::to_owned_value(&mut bytes).unwrap();
+            let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
             let error = prepare_publication(
                 message(Payload::Json(json)),
@@ -950,7 +957,7 @@ mod tests {
             "properties": {"response_topic": "$reply/device-42"},
         });
         let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = simd_json::to_owned_value(&mut bytes).unwrap();
+        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
         let publication = prepare_publication(
             message_with_topic_header(Payload::Json(json), "devices/header-topic"),

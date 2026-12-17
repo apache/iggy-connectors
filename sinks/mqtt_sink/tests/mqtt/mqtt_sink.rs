@@ -18,8 +18,9 @@
 use crate::fixtures::{
     Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture, Mqtt311SinkQosZeroFixture,
     MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture, MqttSinkFixture, MqttSinkIdleFixture,
-    MqttSinkInvalidCredentialsFixture, MqttSinkPipelinedFixture, MqttSinkQosTwoFixture,
-    MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture, MqttSinkRetainedSessionFixture,
+    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkPipelinedFixture,
+    MqttSinkQosTwoFixture, MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture,
+    MqttSinkRestartFixture, MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture,
     MqttSinkTemplateTopicFixture,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -45,7 +46,7 @@ async fn mqtt5_fresh_sink_publishes_after_retained_session(
     harness: &TestHarness,
     fixture: MqttSinkRetainedSessionFixture,
 ) {
-    wait_for_sink_status(harness, "running").await;
+    let _: Value = wait_for_sink_status(harness, "running").await;
     publish_json_message_and_assert_delivery(harness, &fixture, "retained-session").await;
 }
 
@@ -83,7 +84,7 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
     harness: &TestHarness,
     fixture: MqttSinkFixture,
 ) {
-    wait_for_sink_status(harness, "running").await;
+    let _: Value = wait_for_sink_status(harness, "running").await;
     let messages_consumed_before_rejection = sink_messages_consumed(harness).await;
     let errors_before_rejection = sink_errors(harness).await;
     fixture
@@ -100,7 +101,7 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
             .is_err(),
         "a broker-rejected publication must not reach MQTT subscribers"
     );
-    wait_for_sink_status(harness, "running").await;
+    let _: Value = wait_for_sink_status(harness, "running").await;
     assert_eq!(
         sink_errors(harness).await,
         errors_before_rejection,
@@ -143,7 +144,7 @@ async fn mqtt5_qos1_messages_are_published_to_mqtt(
         })
         .collect::<Vec<_>>();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -174,7 +175,7 @@ async fn mqtt5_sink_keeps_idle_connection_alive(
     harness: &TestHarness,
     fixture: MqttSinkIdleFixture,
 ) {
-    wait_for_sink_status(harness, "running").await;
+    let _: Value = wait_for_sink_status(harness, "running").await;
     sleep(Duration::from_secs(8)).await;
 
     let payload = serde_json::json!({"after_idle": true});
@@ -224,7 +225,7 @@ async fn raw_schema_messages_including_payload_larger_than_ten_kib_preserve_payl
         })
         .collect::<Vec<_>>();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -275,7 +276,7 @@ async fn mqtt5_qos2_pipelined_messages_are_published_to_mqtt(
         })
         .collect::<Vec<_>>();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -325,7 +326,7 @@ async fn mqtt5_qos0_messages_are_published_to_mqtt(
             .expect("test message must build"),
     ];
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -411,7 +412,7 @@ async fn mqtt5_pipelined_messages_are_published_to_mqtt(
         })
         .collect::<Vec<_>>();
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -440,12 +441,19 @@ async fn mqtt5_pipelined_messages_are_published_to_mqtt(
 )]
 async fn mqtt5_sink_restart_publishes_pipelined_messages(
     harness: &TestHarness,
-    fixture: MqttSinkPipelinedFixture,
+    fixture: MqttSinkRestartFixture,
 ) {
-    let payloads = (0..10)
-        .map(|sequence| serde_json::json!({"sequence": sequence}))
-        .collect::<Vec<_>>();
-    send_json_messages(harness, payloads.clone()).await;
+    let baseline = br#"{"sequence":"before-restart"}"#.to_vec();
+    let message = IggyMessage::builder()
+        .id(100)
+        .payload(Bytes::copy_from_slice(&baseline))
+        .build()
+        .expect("baseline message must build");
+    send_messages(harness, vec![message]).await;
+    fixture.receive_baseline(baseline).await;
+
+    let payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
 
     let runtime = harness
         .connectors_runtime()
@@ -456,86 +464,46 @@ async fn mqtt5_sink_restart_publishes_pipelined_messages(
         .await
         .expect("sink restart request must complete");
     assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-    wait_for_sink_status(harness, "running").await;
-
-    let received = fixture
-        .receive_publications(payloads.len())
-        .await
-        .expect("all publications must survive sink restart");
-    let received = received
-        .iter()
-        .map(|publication| {
-            serde_json::from_slice::<serde_json::Value>(&publication.payload)
-                .expect("MQTT payload must be valid JSON")
-        })
-        .collect::<Vec<_>>();
-    for payload in payloads {
-        assert!(
-            received.contains(&payload),
-            "publication was lost: {payload}"
-        );
-    }
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    fixture.assert_recovery(&payloads).await;
 }
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
     seed = seeds::connector_stream
 )]
-async fn mqtt5_sink_publishes_new_message_after_reconnect(
+async fn mqtt5_sink_replays_interrupted_batch_after_session_resume(
     harness: &TestHarness,
-    fixture: MqttSinkPipelinedFixture,
+    fixture: MqttSinkResumedSessionFixture,
 ) {
-    fixture
-        .wait_for_sink_reconnect()
-        .await
-        .expect("sink must connect before the test starts");
+    let payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
+    fixture.assert_recovery(&payloads).await;
+}
 
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_sink_requeues_interrupted_batch_after_new_session(
+    harness: &TestHarness,
+    fixture: MqttSinkNewSessionFixture,
+) {
+    let payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
+    fixture.assert_recovery(&payloads).await;
+}
+
+async fn send_interrupted_batch(harness: &TestHarness) -> Vec<Vec<u8>> {
     let payloads = (0..10)
         .map(|sequence| serde_json::json!({"sequence": sequence}))
         .collect::<Vec<_>>();
-    send_json_messages(harness, payloads.clone()).await;
-
-    let first_publication = fixture
-        .receive_publications(1)
-        .await
-        .expect("a publication must reach MQTT before disconnect")
-        .pop()
-        .expect("one requested MQTT publication must be returned");
-    fixture
-        .disconnect_sink()
-        .await
-        .expect("EMQX must disconnect the sink client");
-    fixture
-        .wait_for_sink_reconnect()
-        .await
-        .expect("the sink must reconnect after the blocked publications");
-
-    let recovery_payload = serde_json::json!({"sequence": "after-reconnect"});
-    let recovery_message = IggyMessage::builder()
-        .id(11)
-        .payload(Bytes::from(
-            serde_json::to_vec(&recovery_payload).expect("recovery payload must serialize"),
-        ))
-        .build()
-        .expect("recovery message must build");
-    send_messages(harness, vec![recovery_message]).await;
-
-    let original_payloads = payloads
+    let expected = payloads
         .iter()
         .map(|payload| serde_json::to_vec(payload).expect("test payload must serialize"))
-        .collect::<Vec<_>>();
-    assert!(
-        original_payloads
-            .iter()
-            .any(|payload| payload == &first_publication.payload),
-        "the publication received before disconnect must be part of the original batch"
-    );
-    fixture
-        .receive_until_payloads(&[
-            serde_json::to_vec(&recovery_payload).expect("recovery payload must serialize")
-        ])
-        .await
-        .expect("a publication sent after reconnect must reach MQTT");
+        .collect();
+    send_json_messages(harness, payloads).await;
+    expected
 }
 
 #[iggy_harness(
@@ -674,7 +642,7 @@ async fn mqtt_sink_mqtt5_envelope_preserves_supported_properties(
         properties
             .correlation_data
             .as_ref()
-            .map(|value| value.as_ref()),
+            .map(std::convert::AsRef::as_ref),
         Some(b"correlation-id".as_slice())
     );
     assert_eq!(
@@ -748,7 +716,7 @@ async fn send_messages(harness: &TestHarness, mut messages: Vec<IggyMessage>) {
         .expect("stream ID must parse");
     let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,
@@ -783,7 +751,7 @@ async fn publish_json_message_and_assert_delivery(
             .expect("test message must build"),
     ];
 
-    client
+    let _: iggy_common::SendMessagesResponse = client
         .send_messages(
             &stream_id,
             &topic_id,

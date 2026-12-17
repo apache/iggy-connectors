@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Integration tests for the MQTT sink.
+
+#![allow(
+    clippy::expect_used,
+    reason = "Report test and fixture failures at the assertion site"
+)]
+
 mod fixtures;
 mod mqtt_sink;
 

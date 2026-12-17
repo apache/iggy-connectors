@@ -4,6 +4,9 @@ The **MQTT Sink Connector** is a dynamically loaded shared library plugin
 (`.so` / `.dylib` / `.dll`) for Apache Iggy. It reads Iggy messages and
 publishes them to MQTT brokers such as **EMQX** or Mosquitto.
 
+See the [MQTT sink documentation](/docs/connectors/sinks/mqtt) for setup,
+routing, security, and delivery behavior.
+
 ---
 
 ## Features
@@ -14,7 +17,7 @@ publishes them to MQTT brokers such as **EMQX** or Mosquitto.
 * **Bounded Pipelining**: Limits outstanding publications with `max_in_flight`.
 * **Reconnect Recovery**: rumqttc retransmits after session resumption. The sink recreates its driver and requeues after a session reset.
 * **Idle Connection Keep-Alive**: A managed MQTT task polls the event loop between batches, so it sends and receives keep-alive packets.
-* **Malformed Record Reporting**: Logs and skips malformed marked envelopes while it publishes valid records in the batch.
+* **Malformed Record Reporting**: Detects malformed MQTT envelopes and applies the configured delivery policy.
 * **MQTT 5 Properties**: Publishes supported envelope properties with the decoded payload.
 * **TLS and Mutual TLS**: Supports system roots, custom CA files, client certificates, and client private keys through Rustls.
 * **Session Control**: Supports `clean_start` and MQTT 5 `session_expiry_interval`.
@@ -131,7 +134,7 @@ topic_template = "iggy/{stream}/{topic}"
 Dynamic mode reads `mqtt.topic` from Iggy message headers for every payload.
 With MQTT 5, a topic in a versioned JSON envelope takes precedence.
 If neither source provides a topic, or the topic is blank, `fallback_topic`
-selects the output topic. The sink skips records with invalid MQTT topics.
+selects the output topic.
 
 ```toml
 topic_mode = "dynamic"
@@ -144,7 +147,7 @@ Dynamic mode accepts this MQTT 5 envelope. The connector decodes
 In dynamic mode, the sink treats any JSON object with both top-level `version`
 and `payload_base64` keys as an MQTT 5 envelope. These keys are envelope
 markers. If a document contains both keys but does not follow the envelope
-format, the sink treats it as a malformed envelope and skips the record.
+format, the sink treats it as a malformed envelope.
 
 MQTT 5 envelope routing has three required rules:
 
@@ -161,7 +164,7 @@ Static and template routing treat the Iggy payload as opaque. They do not
 forward Iggy headers to MQTT, including `mqtt.topic`.
 
 For `message_expiry_interval`, the connector subtracts the time that the
-record spent in Iggy. It skips the record when the remaining lifetime is zero.
+record spent in Iggy. The record expires when the remaining lifetime is zero.
 The connector ignores `topic_alias` because an alias belongs to the MQTT
 connection that created it.
 
@@ -192,7 +195,8 @@ connection that created it.
 | `topic_mode` | All modes | `"static"` | Selects `"static"`, `"template"`, or `"dynamic"`. |
 | `topic` | Static mode | `"iggy.messages"` | Sets the MQTT output topic for static routing. It must not begin with `$` or contain `+` or `#`. |
 | `topic_template` | Template mode | `"{stream}/{topic}"` | Sets the template for template routing. It accepts only `{stream}` and `{topic}`. The rendered topic must not begin with `$` or contain `+` or `#`. |
-| `fallback_topic` | Dynamic mode | `"{stream}/{topic}"` | Sets the MQTT output topic when the dynamic topic is absent or blank. The sink skips records with invalid MQTT topics. The rendered topic must not begin with `$` or contain `+` or `#`. |
+| `fallback_topic` | Dynamic mode | `"{stream}/{topic}"` | Sets the MQTT output topic when the dynamic topic is absent or blank. The rendered topic must not begin with `$` or contain `+` or `#`. |
+| `skip_undeliverable_records` | At-least-once delivery | `false` | Allows skips and logs each skipped Iggy offset. |
 | `qos` | All modes | `1` | Sets MQTT publication QoS. Use `0`, `1`, or `2`. |
 | `retain` | All modes | `false` | Sets the MQTT retained-message flag. |
 | `keep_alive` | All modes | `"30s"` | Sets the MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or at least `"1s"`. MQTT 5 needs at least `"5s"`. The maximum is `"65535s"`. |
@@ -203,7 +207,7 @@ connection that created it.
 | `retry_delay` | All modes | `"1s"` | Sets the first retry delay. |
 | `max_retry_delay` | All modes | `"30s"` | Limits the retry delay. |
 | `max_in_flight` | All modes | `10` | Limits publications that wait for acknowledgment. It must be greater than zero and must not exceed `request_capacity`. |
-| `max_packet_size` | All modes | `1048576` | Limits an encoded MQTT PUBLISH packet in bytes. Oversized records are logged and skipped. MQTT 5 also uses a lower limit sent by the broker. |
+| `max_packet_size` | All modes | `1048576` | Limits an encoded MQTT PUBLISH packet in bytes. MQTT 5 also uses a lower limit sent by the broker. |
 | `verbose_logging` | All modes | `false` | Enables extra plugin log records. |
 | `tls.ca_file` | TLS brokers | None | Sets a PEM file that contains custom CA certificates. The system trust store is used when it is omitted. |
 | `tls.client_cert_file` | Mutual TLS | None | Sets the PEM client certificate for mutual TLS. Set `tls.client_key_file` with this field. |
@@ -232,7 +236,7 @@ each connector TOML file from its configured `config_dir`.
 For QoS 0, the sink confirms a publication after it queues the request. For
 QoS 1, it waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`. If the result
 is uncertain, the sink reconnects and retries. This can publish duplicates.
-An MQTT 5 permanent broker rejection skips and counts only that record. The sink
+In at-most-once mode, an MQTT 5 permanent broker rejection skips and counts only that record. The sink
 continues with later records. Retries preserve order within one Iggy partition
 and MQTT topic, but not across partitions or topics.
 
@@ -244,14 +248,15 @@ driver connects, even when `clean_start = false`. The same driver can resume
 its session after a connection loss, but a new driver cannot resume the old
 session.
 
-Iggy offset durability depends on the connectors runtime. The current runtime
-commits offsets when it polls messages, before MQTT publication completes.
-The sink therefore provides at-most-once delivery from Iggy after a terminal
-failure. If retries end or the broker returns a non-retryable rejection, Iggy
-does not deliver the batch to this sink again. The MQTT broker delivery level
-depends on `qos`. The runtime delivery guarantee remains at-most-once. The
-runtime rejects `guarantee = "at_least_once"` in the `[delivery]` table for
-this sink.
+The runtime saves Iggy offsets when it polls by default. To save offsets after
+the MQTT broker acknowledges publication, set `guarantee = "at_least_once"` in
+the connector's `[delivery]` table and use QoS 1 or 2. A retry can publish a
+message again if the broker accepted it before Iggy saved the offset.
+
+At least once, a permanent broker rejection, malformed or expired envelope,
+invalid topic, or oversized packet fails the batch. Set
+`skip_undeliverable_records = true` in `[plugin_config]` to skip those records.
+The sink logs each skipped offset so the runtime can advance past it.
 
 ---
 
@@ -267,7 +272,7 @@ this sink.
 | Expired MQTT 5 envelope | The connector logs and skips the expired record. | The skipped record is lost from this sink. Other valid records in the batch are published. |
 | Invalid dynamic topic | The connector logs and skips the record when the resolved topic begins with `$` or contains `+` or `#`. | The skipped record is lost from this sink. Other valid records in the batch are published. |
 | Raw MQTT 5 envelope | The sink treats the JSON envelope as ordinary bytes. | The broker receives the envelope JSON, not the original MQTT payload. |
-| Transient connection failure | The event loop reconnects. rumqttc retransmits after session resumption. The sink recreates its driver and requeues after a session reset. | Uncertain publications can duplicate while retries remain. |
+| Transient connection failure | The event loop reconnects with capped backoff while idle. rumqttc retransmits after session resumption. The sink recreates its driver and requeues after a session reset. | Uncertain publications can duplicate while retries remain. |
 | Publication timeout or exhausted retries | The connector cleans and reconnects. It retransmits after session resumption or requeues after a session reset, up to `max_retries`. | After retries end, unconfirmed records are lost from this sink because Iggy already committed the offset. |
 | MQTT 5 non-retryable broker rejection | The connector returns the rejection without retrying. | Unconfirmed records are lost from this sink because Iggy already committed the offset. |
 | Authentication failure | Connection initialization fails | The sink does not publish records. |

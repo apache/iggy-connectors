@@ -35,9 +35,16 @@ use rumqttc_v5::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    io,
     time::Duration,
 };
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 use url::Url;
 
 const DEFAULT_SINK_TOPIC: &str = "iggy.messages";
@@ -105,7 +112,7 @@ struct MqttRoutingConfig {
 }
 
 impl MqttTopicMode {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Static => "static",
             Self::Template => "template",
@@ -221,14 +228,6 @@ impl MqttSinkFixture {
             .await
             .receive_until_payloads(expected_payloads)
             .await
-    }
-
-    pub async fn disconnect_sink(&self) -> Result<(), TestBinaryError> {
-        self.broker.disconnect_client(SINK_CLIENT_ID).await
-    }
-
-    pub async fn wait_for_sink_reconnect(&self) -> Result<(), TestBinaryError> {
-        self.broker.wait_for_client(SINK_CLIENT_ID).await
     }
 
     pub async fn deny_sink_publications(&self) -> Result<(), TestBinaryError> {
@@ -425,6 +424,196 @@ mqtt_sink_fixture!(MqttSinkQosZeroFixture, MqttProtocol::Mqtt5, 0, 1);
 mqtt_sink_fixture!(MqttSinkQosTwoFixture, MqttProtocol::Mqtt5, 2, 3);
 mqtt_sink_fixture!(MqttSinkPipelinedFixture, MqttProtocol::Mqtt5, 1, 3);
 
+pub type MqttSinkRestartFixture = MqttSinkInterruptedFixture<true, false>;
+pub type MqttSinkResumedSessionFixture = MqttSinkInterruptedFixture<false, true>;
+pub type MqttSinkNewSessionFixture = MqttSinkInterruptedFixture<false, false>;
+
+pub struct MqttSinkInterruptedFixture<const RESTART: bool, const RESUME: bool> {
+    inner: MqttSinkFixture,
+    proxy_url: String,
+    interrupted: Mutex<Option<oneshot::Receiver<()>>>,
+    session_present: Mutex<Option<oneshot::Receiver<bool>>>,
+    proxy_task: JoinHandle<io::Result<()>>,
+}
+
+impl<const RESTART: bool, const RESUME: bool> MqttSinkInterruptedFixture<RESTART, RESUME> {
+    pub async fn receive_baseline(&self, payload: Vec<u8>) {
+        self.inner
+            .receive_until_payloads(&[payload])
+            .await
+            .expect("the broker must receive the baseline publication before interruption");
+    }
+
+    pub async fn wait_for_interruption(&self) {
+        let interrupted = self
+            .interrupted
+            .lock()
+            .await
+            .take()
+            .expect("fixture signal must be available");
+        timeout(RECEIVE_TIMEOUT, interrupted)
+            .await
+            .expect("the sink must send a PUBLISH")
+            .expect("the proxy must intercept the PUBLISH before it reaches the broker");
+    }
+
+    pub async fn assert_recovery(&self, payloads: &[Vec<u8>]) {
+        let session_present = self
+            .session_present
+            .lock()
+            .await
+            .take()
+            .expect("fixture signal must be available");
+        assert_eq!(
+            timeout(RECEIVE_TIMEOUT, session_present)
+                .await
+                .expect("the sink must reconnect")
+                .expect("the broker must send CONNACK on the next connection"),
+            RESUME
+        );
+        self.inner
+            .receive_until_payloads(payloads)
+            .await
+            .expect("every original publication must reach the broker after interruption");
+    }
+}
+
+impl<const RESTART: bool, const RESUME: bool> Drop for MqttSinkInterruptedFixture<RESTART, RESUME> {
+    fn drop(&mut self) {
+        self.proxy_task.abort();
+    }
+}
+
+#[async_trait]
+impl<const RESTART: bool, const RESUME: bool> TestFixture
+    for MqttSinkInterruptedFixture<RESTART, RESUME>
+{
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let inner = MqttSinkFixture::start(MqttProtocol::Mqtt5, 1, Schema::Json, 3).await?;
+        let broker_url = Url::parse(&inner.broker.broker_url).expect("broker URL must parse");
+        let broker_address = (
+            broker_url
+                .host_str()
+                .expect("broker URL must have a host")
+                .to_owned(),
+            broker_url.port().expect("broker URL must have a port"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("MQTT test proxy must bind");
+        let proxy_url = format!(
+            "mqtt://{}",
+            listener
+                .local_addr()
+                .expect("proxy listener must have a local address")
+        );
+        let (interrupted_tx, interrupted_rx) = oneshot::channel();
+        let (session_tx, session_rx) = oneshot::channel();
+        let proxy_task = tokio::spawn(async move {
+            let mut interrupted_tx = Some(interrupted_tx);
+            let mut session_tx = Some(session_tx);
+            loop {
+                let (mut sink, _) = listener.accept().await?;
+                let mut broker_stream =
+                    TcpStream::connect((broker_address.0.as_str(), broker_address.1)).await?;
+                let (connect, _) = read_mqtt_packet(&mut sink).await?;
+                assert_eq!(connect[0], 0x10, "the first MQTT packet must be CONNECT");
+                broker_stream.write_all(&connect).await?;
+                let (connack, body) = read_mqtt_packet(&mut broker_stream).await?;
+                assert_eq!(connack[0], 0x20, "the broker must send CONNACK");
+                assert_eq!(
+                    connack[body + 1],
+                    0,
+                    "the broker must accept the connection"
+                );
+                sink.write_all(&connack).await?;
+                if let Some(interrupted_tx) = interrupted_tx.take() {
+                    if RESTART {
+                        // Let the runtime save an offset before interrupting the next batch.
+                        let (baseline, _) = read_mqtt_packet(&mut sink).await?;
+                        assert_eq!(baseline[0] >> 4, 3, "the sink must publish the baseline");
+                        broker_stream.write_all(&baseline).await?;
+                        let (ack, _) = read_mqtt_packet(&mut broker_stream).await?;
+                        assert_eq!(ack[0], 0x40, "the broker must acknowledge the baseline");
+                        sink.write_all(&ack).await?;
+                    }
+                    let (packet, _) = read_mqtt_packet(&mut sink).await?;
+                    assert_eq!(packet[0] >> 4, 3, "the sink must send a PUBLISH");
+                    let _: Option<()> = interrupted_tx.send(()).ok();
+                    if RESTART {
+                        // Keep the connection open without forwarding any PUBLISH until
+                        // the sink closes it. The restart must recover from Iggy's offset.
+                        let _: u64 = tokio::io::copy(&mut sink, &mut tokio::io::sink()).await?;
+                    }
+                } else {
+                    if let Some(session_tx) = session_tx.take() {
+                        let _: Option<()> = session_tx.send(connack[body] & 1 != 0).ok();
+                    }
+                    let _: (u64, u64) =
+                        tokio::io::copy_bidirectional(&mut sink, &mut broker_stream).await?;
+                }
+            }
+        });
+
+        Ok(Self {
+            inner,
+            proxy_url,
+            interrupted: Mutex::new(Some(interrupted_rx)),
+            session_present: Mutex::new(Some(session_rx)),
+            proxy_task,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.extend([
+            (ENV_SINK_BROKER_URL.to_owned(), self.proxy_url.clone()),
+            (ENV_SINK_CLEAN_START.to_owned(), "false".to_owned()),
+            (
+                "IGGY_CONNECTORS_SINK_MQTT_PLUGIN_CONFIG_SESSION_EXPIRY_INTERVAL".to_owned(),
+                if RESUME { "3600" } else { "0" }.to_owned(),
+            ),
+        ]);
+        if RESTART {
+            envs.extend([
+                (
+                    "IGGY_CONNECTORS_SINK_MQTT_DELIVERY_GUARANTEE".to_owned(),
+                    "at_least_once".to_owned(),
+                ),
+                (
+                    "IGGY_CONNECTORS_SINK_MQTT_PLUGIN_CONFIG_PUBLISH_TIMEOUT".to_owned(),
+                    "3s".to_owned(),
+                ),
+                (ENV_SINK_MAX_RETRIES.to_owned(), "0".to_owned()),
+            ]);
+        }
+        envs
+    }
+}
+
+async fn read_mqtt_packet(stream: &mut TcpStream) -> io::Result<(Vec<u8>, usize)> {
+    let mut packet = vec![stream.read_u8().await?];
+    let mut length = 0;
+    for shift in [0, 7, 14, 21] {
+        let byte = stream.read_u8().await?;
+        packet.push(byte);
+        length |= usize::from(byte & 0x7f) << shift;
+        if length > MAXIMUM_TEST_PACKET_SIZE {
+            break;
+        }
+        if byte & 0x80 == 0 {
+            let body = packet.len();
+            packet.resize(body + length, 0);
+            let _: usize = stream.read_exact(&mut packet[body..]).await?;
+            return Ok((packet, body));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid MQTT packet length",
+    ))
+}
+
 pub struct MqttSinkRetainedSessionFixture {
     inner: MqttSinkFixture,
 }
@@ -449,7 +638,7 @@ impl TestFixture for MqttSinkRetainedSessionFixture {
                 url.port().expect("broker URL must have a port"),
             ),
         );
-        options
+        let _: &mut Mqtt5Options = options
             .set_credentials(MQTT_USERNAME, MQTT_PASSWORD)
             .set_clean_start(false)
             .set_session_expiry_interval(Some(3600))
@@ -461,11 +650,10 @@ impl TestFixture for MqttSinkRetainedSessionFixture {
                 .expect("session setup client must build");
             let session_present = timeout(RECEIVE_TIMEOUT, async {
                 loop {
-                    match event_loop.poll().await.expect("session setup must connect") {
-                        Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) => {
-                            break connack.session_present;
-                        }
-                        _ => continue,
+                    if let Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) =
+                        event_loop.poll().await.expect("session setup must connect")
+                    {
+                        break connack.session_present;
                     }
                 }
             })
@@ -475,8 +663,8 @@ impl TestFixture for MqttSinkRetainedSessionFixture {
             client.disconnect().await.expect("disconnect must enqueue");
             timeout(RECEIVE_TIMEOUT, async {
                 loop {
-                    if let Mqtt5Event::Outgoing(Mqtt5Outgoing::Disconnect) =
-                        event_loop.poll().await.expect("disconnect must flush")
+                    if event_loop.poll().await.expect("disconnect must flush")
+                        == Mqtt5Event::Outgoing(Mqtt5Outgoing::Disconnect)
                     {
                         break;
                     }
@@ -490,7 +678,7 @@ impl TestFixture for MqttSinkRetainedSessionFixture {
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let mut envs = self.inner.connectors_runtime_envs();
-        envs.insert(ENV_SINK_CLEAN_START.to_string(), "false".to_string());
+        let _: Option<String> = envs.insert(ENV_SINK_CLEAN_START.to_string(), "false".to_string());
         envs
     }
 }
@@ -732,7 +920,7 @@ impl MqttSubscriber {
                     .await?
                     .pop()
                     .expect("one requested MQTT publication must be returned");
-                remaining.remove(&publication.payload);
+                let _: bool = remaining.remove(&publication.payload);
             }
             Ok(())
         })
@@ -764,8 +952,9 @@ impl MqttSubscriber {
                 message: "MQTT broker URL has no port".to_string(),
             })?;
         let mut options = Mqtt311Options::new(SUBSCRIBER_CLIENT_ID, Mqtt311Broker::tcp(host, port));
-        options.set_credentials(MQTT_USERNAME, MQTT_PASSWORD);
-        options.set_max_packet_size(MAXIMUM_TEST_PACKET_SIZE, MAXIMUM_TEST_PACKET_SIZE);
+        let _: &mut _ = options
+            .set_credentials(MQTT_USERNAME, MQTT_PASSWORD)
+            .set_max_packet_size(MAXIMUM_TEST_PACKET_SIZE, MAXIMUM_TEST_PACKET_SIZE);
         let (client, mut event_loop) = Mqtt311Client::builder(options)
             .capacity(16)
             .try_build()
@@ -832,8 +1021,11 @@ impl MqttSubscriber {
                 message: "MQTT broker URL has no port".to_string(),
             })?;
         let mut options = Mqtt5Options::new(SUBSCRIBER_CLIENT_ID, Mqtt5Broker::tcp(host, port));
-        options.set_credentials(MQTT_USERNAME, MQTT_PASSWORD);
-        options.set_max_packet_size(Some(MAXIMUM_TEST_PACKET_SIZE as u32));
+        let _: &mut _ = options
+            .set_credentials(MQTT_USERNAME, MQTT_PASSWORD)
+            .set_max_packet_size(Some(
+                u32::try_from(MAXIMUM_TEST_PACKET_SIZE).expect("test packet size fits in u32"),
+            ));
         let (client, mut event_loop) = Mqtt5Client::builder(options)
             .capacity(16)
             .try_build()

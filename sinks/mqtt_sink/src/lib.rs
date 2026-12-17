@@ -60,9 +60,11 @@ use routing::{
 #[serde(rename_all = "lowercase")]
 pub enum MqttProtocol {
     #[serde(rename = "mqtt311")]
+    /// MQTT 3.1.1.
     Mqtt311,
     #[default]
     #[serde(rename = "mqtt5")]
+    /// MQTT 5.
     Mqtt5,
 }
 
@@ -80,16 +82,19 @@ impl std::fmt::Display for MqttProtocol {
 #[serde(rename_all = "lowercase")]
 pub enum TopicMode {
     #[default]
+    /// Use one configured topic.
     Static,
+    /// Build the topic from a template.
     Template,
+    /// Select a topic for each publication.
     Dynamic,
 }
 
 sink_connector!(MqttSink);
 
 const CONNECTOR_NAME: &str = "MQTT sink";
-const DEFAULT_KEEP_ALIVE: &str = "30s";
-const DEFAULT_PUBLISH_TIMEOUT: &str = "30s";
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(30);
+const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 struct ValidatedConfig {
     keep_alive: Duration,
     publish_timeout: Duration,
@@ -99,26 +104,30 @@ struct ValidatedConfig {
     max_in_flight: usize,
     qos: MqttQos,
 }
-const DEFAULT_SHUTDOWN_TIMEOUT: &str = "30s";
-const DEFAULT_RETRY_DELAY: &str = "1s";
-const DEFAULT_MAX_RETRY_DELAY: &str = "30s";
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_TOPIC: &str = "iggy.messages";
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_REQUEST_CAPACITY: usize = 32;
 const DEFAULT_MAX_IN_FLIGHT: usize = 10;
 const DEFAULT_SESSION_EXPIRY_INTERVAL: u32 = 3600;
 const DEFAULT_MAX_PACKET_SIZE: usize = 1024 * 1024;
-const MAX_PUBLISH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const MAX_PUBLISH_TIMEOUT: Duration = Duration::from_hours(1);
 
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(u16::MAX as u64);
 const GENERATED_CLIENT_ID_PREFIX: &str = "iggymqttsink";
 const GENERATED_CLIENT_ID_LENGTH: usize = 23;
 
+/// Configuration for the MQTT sink.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSinkConfig {
     /// MQTT broker URL, using `mqtt://`, `mqtts://`, or `ssl://`.
     pub broker_url: String,
+    /// Allow at-least-once delivery to skip and log records that MQTT cannot accept.
+    #[serde(default)]
+    pub skip_undeliverable_records: bool,
     /// MQTT protocol version used for the connection.
     #[serde(default)]
     pub protocol: MqttProtocol,
@@ -175,6 +184,7 @@ pub struct MqttSinkConfig {
     pub verbose_logging: Option<bool>,
 }
 
+/// Certificate and key paths for TLS connections.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MqttTlsConfig {
@@ -186,19 +196,27 @@ pub struct MqttTlsConfig {
     pub client_key_file: Option<String>,
 }
 
-fn default_session_expiry_interval() -> Option<u32> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde defaults must return the field type"
+)]
+const fn default_session_expiry_interval() -> Option<u32> {
     Some(DEFAULT_SESSION_EXPIRY_INTERVAL)
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde defaults must return the field type"
+)]
 fn default_topic() -> Option<String> {
     Some(DEFAULT_TOPIC.to_string())
 }
 
-fn default_qos() -> u8 {
+const fn default_qos() -> u8 {
     1
 }
 
-fn default_clean_start() -> bool {
+const fn default_clean_start() -> bool {
     true
 }
 
@@ -233,11 +251,13 @@ fn validate_broker_url(config: &MqttSinkConfig) -> Result<(), Error> {
     Ok(())
 }
 
+/// Publishes Iggy messages to an MQTT broker.
 #[derive(Debug)]
 pub struct MqttSink {
     id: u32,
     config: MqttSinkConfig,
     validated_qos: Option<MqttQos>,
+    at_least_once: bool,
     client_id: String,
     keep_alive: Duration,
     publish_timeout: Duration,
@@ -272,7 +292,7 @@ struct WindowOutcomeAccounting<'a> {
 }
 
 impl PublicationAccounting<'_> {
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -286,6 +306,7 @@ impl Drop for PublicationAccounting<'_> {
 }
 
 impl MqttSink {
+    /// Construct a sink with the given connector ID and configuration.
     pub fn new(id: u32, config: MqttSinkConfig) -> Self {
         let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
         let max_in_flight = config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT);
@@ -303,15 +324,13 @@ impl MqttSink {
             verbose: config.verbose_logging.unwrap_or(false),
             config,
             validated_qos,
+            at_least_once: false,
             client_id,
-            keep_alive: *HumanDuration::from_str(DEFAULT_KEEP_ALIVE)
-                .expect("default keep_alive must be a valid duration"),
-            publish_timeout: Duration::from_secs(30),
-            shutdown_timeout: Duration::from_secs(30),
-            retry_delay: *HumanDuration::from_str(DEFAULT_RETRY_DELAY)
-                .expect("default retry_delay must be a valid duration"),
-            max_retry_delay: *HumanDuration::from_str(DEFAULT_MAX_RETRY_DELAY)
-                .expect("default max_retry_delay must be a valid duration"),
+            keep_alive: DEFAULT_KEEP_ALIVE,
+            publish_timeout: DEFAULT_PUBLISH_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            retry_delay: DEFAULT_RETRY_DELAY,
+            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
             max_retries,
             max_in_flight,
             max_packet_size,
@@ -333,6 +352,10 @@ impl MqttSink {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep related configuration checks together"
+    )]
     fn validate_config(&self) -> Result<ValidatedConfig, Error> {
         if self.config.broker_url.trim().is_empty() {
             return Err(Error::InvalidConfigValue(
@@ -440,11 +463,11 @@ impl MqttSink {
             ));
         }
         if !self.config.clean_start
-            && !self
+            && self
                 .config
                 .client_id
                 .as_deref()
-                .is_some_and(|client_id| !client_id.trim().is_empty())
+                .is_none_or(|client_id| client_id.trim().is_empty())
         {
             return Err(Error::InvalidConfigValue(
                 "client_id must be present and non-empty when clean_start is false".to_string(),
@@ -467,9 +490,10 @@ impl MqttSink {
 
     fn finish_unconfirmed_publications(&self, confirmed: &[bool]) {
         let unfinished = confirmed.iter().filter(|confirmed| !**confirmed).count() as u64;
-        self.in_flight_publications
+        let _: u64 = self
+            .in_flight_publications
             .fetch_sub(unfinished, Ordering::Relaxed);
-        self.publish_errors.fetch_add(unfinished, Ordering::Relaxed);
+        let _: u64 = self.publish_errors.fetch_add(unfinished, Ordering::Relaxed);
     }
 
     async fn connect_driver(&self) -> Result<MqttDriver, Error> {
@@ -482,6 +506,7 @@ impl MqttSink {
             publish_timeout: self.publish_timeout,
             max_in_flight: self.max_in_flight,
             retry_delay: self.retry_delay,
+            max_retry_delay: self.max_retry_delay,
         })
         .await
     }
@@ -527,13 +552,14 @@ impl MqttSink {
         &self,
         accounting: &mut WindowOutcomeAccounting<'_>,
         window_state: &PublishWindowState,
-    ) {
+    ) -> Result<(), Error> {
         let newly_confirmed = Self::mark_window_confirmed(
             accounting.confirmed,
             accounting.window_indices,
             &window_state.confirmed_indexes(),
         );
-        self.in_flight_publications
+        let _: u64 = self
+            .in_flight_publications
             .fetch_sub(newly_confirmed as u64, Ordering::Relaxed);
 
         for (local_index, rejection) in window_state.rejected_publications() {
@@ -542,20 +568,37 @@ impl MqttSink {
                 continue;
             }
 
-            warn!(
-                "Skipping MQTT record rejected by broker for connector with ID {}: stream: {}, topic: {}, offset: {}: {}",
-                self.id,
-                accounting.topic_metadata.stream,
-                accounting.topic_metadata.topic,
+            self.handle_undeliverable_record(
+                accounting.topic_metadata,
                 accounting.publications[index].offset,
-                rejection
-            );
+                format_args!("broker rejection: {rejection}"),
+            )?;
             accounting.confirmed[index] = true;
             accounting.skipped_publications[index] = true;
             *accounting.skipped += 1;
-            self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
-            self.publish_errors.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    fn handle_undeliverable_record(
+        &self,
+        topic_metadata: &TopicMetadata,
+        offset: u64,
+        reason: std::fmt::Arguments<'_>,
+    ) -> Result<(), Error> {
+        let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
+        if self.at_least_once && !self.config.skip_undeliverable_records {
+            return Err(Error::InvalidRecordValue(format!(
+                "Cannot publish MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
+                self.id, topic_metadata.stream, topic_metadata.topic
+            )));
+        }
+        warn!(
+            "Skipping MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
+            self.id, topic_metadata.stream, topic_metadata.topic
+        );
+        Ok(())
     }
 
     fn publish_window_deadline(&self) -> Result<Instant, Error> {
@@ -569,21 +612,33 @@ impl MqttSink {
         topic_metadata: &TopicMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<Vec<PreparedPublication>, Error> {
-        let batch_topic = prepare_batch_topic(
+        let batch_topic = match prepare_batch_topic(
             topic_metadata,
             self.config.topic_mode,
             self.config.topic.as_deref(),
             self.config.topic_template.as_deref(),
             self.config.fallback_topic.as_deref(),
-        )
-        .map_err(|error| {
-            warn!(
-                "Rejecting MQTT batch for connector with ID {} because batch topic is invalid, stream: {}, topic: {}: {error}",
-                self.id, topic_metadata.stream, topic_metadata.topic
-            );
-            self.publish_errors.fetch_add(1, Ordering::Relaxed);
-            error
-        })?;
+        ) {
+            Ok(topic) => topic,
+            Err(error) if self.at_least_once && self.config.skip_undeliverable_records => {
+                for message in messages {
+                    self.handle_undeliverable_record(
+                        topic_metadata,
+                        message.offset,
+                        format_args!("invalid batch topic: {error}"),
+                    )?;
+                }
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                warn!(
+                    "Rejecting MQTT batch for connector with ID {} because batch topic is invalid, stream: {}, topic: {}: {error}",
+                    self.id, topic_metadata.stream, topic_metadata.topic
+                );
+                let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
         let mut publications = Vec::with_capacity(messages.len());
         for message in messages {
             let offset = message.offset;
@@ -600,32 +655,34 @@ impl MqttSink {
             ) {
                 Ok(publication) => {
                     if publication.packet_size > self.max_packet_size {
-                        warn!(
-                            "Skipping oversized MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {}, packet_size: {}, max_packet_size: {}",
-                            self.id,
-                            topic_metadata.stream,
-                            topic_metadata.topic,
+                        self.handle_undeliverable_record(
+                            topic_metadata,
                             offset,
-                            publication.packet_size,
-                            self.max_packet_size
-                        );
-                        self.publish_errors.fetch_add(1, Ordering::Relaxed);
+                            format_args!(
+                                "oversized packet: packet_size: {}, max_packet_size: {}",
+                                publication.packet_size, self.max_packet_size
+                            ),
+                        )?;
                     } else {
                         publications.push(publication);
                     }
                 }
                 Err(error) => {
-                    warn!(
-                        "Skipping invalid MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {}: {error}",
-                        self.id, topic_metadata.stream, topic_metadata.topic, offset
-                    );
-                    self.publish_errors.fetch_add(1, Ordering::Relaxed);
+                    self.handle_undeliverable_record(
+                        topic_metadata,
+                        offset,
+                        format_args!("invalid record: {error}"),
+                    )?;
                 }
             }
         }
         Ok(publications)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The batch loop shares publication and retry state across outcomes"
+    )]
     async fn publish_messages(
         &self,
         topic_metadata: &TopicMetadata,
@@ -643,7 +700,8 @@ impl MqttSink {
         let confirmed = vec![false; publications.len()];
         let mut skipped_publications = vec![false; publications.len()];
         let mut skipped = 0_u64;
-        self.in_flight_publications
+        let _: u64 = self
+            .in_flight_publications
             .fetch_add(publications.len() as u64, Ordering::Relaxed);
         let mut accounting = PublicationAccounting {
             sink: self,
@@ -688,20 +746,18 @@ impl MqttSink {
                     if accounting.confirmed[index] || publication.packet_size <= max_packet_size {
                         continue;
                     }
-                    warn!(
-                        "Skipping oversized MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {}, packet_size: {}, max_packet_size: {}",
-                        self.id,
-                        topic_metadata.stream,
-                        topic_metadata.topic,
+                    self.handle_undeliverable_record(
+                        topic_metadata,
                         publication.offset,
-                        publication.packet_size,
-                        max_packet_size
-                    );
+                        format_args!(
+                            "oversized packet: packet_size: {}, max_packet_size: {max_packet_size}",
+                            publication.packet_size
+                        ),
+                    )?;
                     accounting.confirmed[index] = true;
                     skipped_publications[index] = true;
                     skipped += 1;
-                    self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
-                    self.publish_errors.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
                 }
             }
             let pending_indices = unconfirmed_publication_indexes(&accounting.confirmed);
@@ -723,18 +779,15 @@ impl MqttSink {
                 };
                 for index in expired_indexes {
                     let publication_index = window_indices[index];
-                    warn!(
-                        "Skipping expired MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {}",
-                        self.id,
-                        topic_metadata.stream,
-                        topic_metadata.topic,
-                        publications[publication_index].offset
-                    );
+                    self.handle_undeliverable_record(
+                        topic_metadata,
+                        publications[publication_index].offset,
+                        format_args!("expired envelope"),
+                    )?;
                     accounting.confirmed[publication_index] = true;
                     skipped_publications[publication_index] = true;
                     skipped += 1;
-                    self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
-                    self.publish_errors.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
                 }
                 loop {
                     let window_deadline = match self.publish_window_deadline() {
@@ -758,7 +811,7 @@ impl MqttSink {
                                     window_indices,
                                 },
                                 &window_state,
-                            );
+                            )?;
                             break;
                         }
                         // rumqttc retains unacknowledged requests only when the broker resumes
@@ -789,7 +842,7 @@ impl MqttSink {
                                     window_indices,
                                 },
                                 &window_state,
-                            );
+                            )?;
                             if !retry_in_progress {
                                 if batch_retries >= self.max_retries {
                                     return Err(Error::Connection(
@@ -803,7 +856,8 @@ impl MqttSink {
                                 &skipped_publications,
                                 window_indices,
                             );
-                            self.in_flight_publications
+                            let _: u64 = self
+                                .in_flight_publications
                                 .fetch_add(requeued_confirmed as u64, Ordering::Relaxed);
                             let requeued = window_indices
                                 .iter()
@@ -833,7 +887,7 @@ impl MqttSink {
                                     window_indices,
                                 },
                                 &window_state,
-                            );
+                            )?;
                             if !window_error.retryable || batch_retries >= self.max_retries {
                                 return Err(window_error.error);
                             }
@@ -843,7 +897,8 @@ impl MqttSink {
                                     &skipped_publications,
                                     window_indices,
                                 );
-                                self.in_flight_publications
+                                let _: u64 = self
+                                    .in_flight_publications
                                     .fetch_add(requeued_confirmed as u64, Ordering::Relaxed);
                                 // Recreate the driver before requeuing because the failed window
                                 // leaves packet mappings and acknowledgement events uncertain. A
@@ -901,7 +956,7 @@ impl MqttSink {
             return Ok(accounting
                 .confirmed
                 .iter()
-                .filter(|confirmed| **confirmed)
+                .filter(|is_confirmed| **is_confirmed)
                 .count() as u64
                 - skipped);
         }
@@ -910,6 +965,16 @@ impl MqttSink {
 
 #[async_trait]
 impl Sink for MqttSink {
+    fn enable_at_least_once(&mut self) -> Result<(), Error> {
+        if self.qos()? == MqttQos::AtMostOnce {
+            return Err(Error::Unsupported(
+                "MQTT at-least-once delivery requires qos = 1 or qos = 2".to_owned(),
+            ));
+        }
+        self.at_least_once = true;
+        Ok(())
+    }
+
     async fn open(&mut self) -> Result<(), Error> {
         let validated_config = match self.validate_config() {
             Ok(validated_config) => validated_config,
@@ -984,7 +1049,8 @@ impl Sink for MqttSink {
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
         let published = self.publish_messages(topic_metadata, messages).await?;
-        self.messages_published
+        let _: u64 = self
+            .messages_published
             .fetch_add(published, Ordering::Relaxed);
         if self.verbose {
             info!(
@@ -1060,8 +1126,10 @@ fn unconfirmed_publication_indexes(confirmed: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Duration, Error> {
-    let value = value.unwrap_or(default);
+fn parse_duration(value: Option<&str>, default: Duration, field: &str) -> Result<Duration, Error> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
     HumanDuration::from_str(value)
         .map(|duration| *duration)
         .map_err(|error| Error::InvalidConfigValue(format!("{field}: {error}")))
@@ -1098,8 +1166,7 @@ fn validate_keep_alive(
     };
     if invalid {
         return Err(Error::InvalidConfigValue(format!(
-            "{field} must be at least {:?} for {protocol}",
-            minimum_keep_alive
+            "{field} must be at least {minimum_keep_alive:?} for {protocol}"
         )));
     }
     Ok(())
@@ -1110,9 +1177,10 @@ mod tests {
     use super::*;
     use iggy_connector_sdk::Payload;
 
-    fn test_config() -> MqttSinkConfig {
+    pub fn test_config() -> MqttSinkConfig {
         MqttSinkConfig {
             broker_url: "mqtt://localhost:1883".to_string(),
+            skip_undeliverable_records: false,
             protocol: MqttProtocol::Mqtt5,
             client_id: Some("test-client".to_string()),
             username: None,
@@ -1139,7 +1207,7 @@ mod tests {
         }
     }
 
-    fn test_messages() -> Vec<ConsumedMessage> {
+    pub fn test_messages() -> Vec<ConsumedMessage> {
         vec![
             ConsumedMessage {
                 id: 1,
@@ -1642,7 +1710,8 @@ mod tests {
             "payload_base64": "not base64"
         }"#;
         let mut malformed = malformed.to_vec();
-        let malformed = simd_json::to_owned_value(&mut malformed).expect("JSON must parse");
+        let malformed =
+            iggy_connector_sdk::json::to_owned_value(&mut malformed).expect("JSON must parse");
         let messages = vec![
             ConsumedMessage {
                 id: 1,
@@ -1720,6 +1789,50 @@ mod tests {
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].payload.as_ref(), b"valid");
         assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn given_qos_zero_when_enabling_at_least_once_should_refuse() {
+        let mut config = test_config();
+        config.qos = 0;
+        let mut sink = MqttSink::new(1, config);
+
+        assert!(matches!(
+            sink.enable_at_least_once(),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn given_at_least_once_when_preparing_oversized_record_should_require_skip_opt_in() {
+        let metadata = TopicMetadata {
+            stream: "devices".to_string(),
+            topic: "telemetry".to_string(),
+        };
+
+        for skip_undeliverable_records in [false, true] {
+            let mut config = test_config();
+            config.max_packet_size = Some(32);
+            config.skip_undeliverable_records = skip_undeliverable_records;
+            let mut sink = MqttSink::new(1, config);
+            sink.enable_at_least_once().unwrap();
+
+            let mut messages = test_messages();
+            messages[1].payload = Payload::Raw(vec![b'x'; 64]);
+            let result = sink.prepare_publications(&metadata, messages);
+
+            if skip_undeliverable_records {
+                let publications = result.unwrap();
+                assert_eq!(publications.len(), 1);
+                assert_eq!(publications[0].offset, 10);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidRecordValue(message)) if message.contains("offset: 11")
+                ));
+            }
+            assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

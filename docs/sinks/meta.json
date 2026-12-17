@@ -11,6 +11,7 @@
     "influxdb",
     "meilisearch",
     "mongodb",
+    "mqtt",
     "opensearch",
     "postgres",
     "questdb",

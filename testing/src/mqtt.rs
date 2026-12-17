@@ -39,37 +39,63 @@ const EMQX_DASHBOARD_PORT: u16 = 18083;
 const EMQX_START_ATTEMPTS: u32 = 240;
 const EMQX_START_INTERVAL: Duration = Duration::from_millis(250);
 const EMQX_RESPONSE_BODY_LIMIT: usize = 1024;
+/// Username for the test broker.
 pub const MQTT_USERNAME: &str = "iggy-mqtt-user";
+/// Password for the test broker.
 pub const MQTT_PASSWORD: &str = "iggy-mqtt-password";
+/// Password used to test authentication failures.
 pub const INVALID_MQTT_PASSWORD: &str = "invalid-mqtt-password";
 
+/// Default MQTT topic for tests.
 pub const DEFAULT_TEST_TOPIC: &str = "devices/test/telemetry";
+/// Default Iggy stream for tests.
 pub const DEFAULT_TEST_STREAM: &str = "test_stream";
+/// Default Iggy topic for tests.
 pub const DEFAULT_IGGY_TOPIC: &str = "test_topic";
 
+/// Environment variable for the MQTT source broker URL.
 pub const ENV_SOURCE_BROKER_URL: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_BROKER_URL";
+/// Environment variable for the MQTT source username.
 pub const ENV_SOURCE_USERNAME: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_USERNAME";
+/// Environment variable for the MQTT source password.
 pub const ENV_SOURCE_PASSWORD: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_PASSWORD";
+/// Environment variable for the MQTT source protocol version.
 pub const ENV_SOURCE_PROTOCOL: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_PROTOCOL";
+/// Environment variable for the MQTT source quality of service.
 pub const ENV_SOURCE_QOS: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_QOS";
+/// Environment variable for the MQTT source client ID.
 pub const ENV_SOURCE_CLIENT_ID: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_CLIENT_ID";
+/// Environment variable for the MQTT source batch size.
 pub const ENV_SOURCE_BATCH_SIZE: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_BATCH_SIZE";
+/// Environment variable for the MQTT source batch timeout.
 pub const ENV_SOURCE_BATCH_TIMEOUT: &str =
     "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_BATCH_TIMEOUT";
+/// Environment variable for the MQTT source Iggy stream.
 pub const ENV_SOURCE_STREAM: &str = "IGGY_CONNECTORS_SOURCE_MQTT_STREAMS_0_STREAM";
+/// Environment variable for the MQTT source Iggy topic.
 pub const ENV_SOURCE_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_MQTT_STREAMS_0_TOPIC";
+/// Environment variable for the MQTT source payload schema.
 pub const ENV_SOURCE_SCHEMA: &str = "IGGY_CONNECTORS_SOURCE_MQTT_STREAMS_0_SCHEMA";
+/// Environment variable for the MQTT source metadata inclusion flag.
 pub const ENV_SOURCE_INCLUDE_METADATA: &str =
     "IGGY_CONNECTORS_SOURCE_MQTT_PLUGIN_CONFIG_INCLUDE_METADATA";
+/// Environment variable for the MQTT source connector configuration path.
 pub const ENV_SOURCE_PATH: &str = "IGGY_CONNECTORS_SOURCE_MQTT_PATH";
 
+/// An EMQX container with a test user and dashboard access.
 pub struct MqttBrokerContainer {
     _container: ContainerAsync<GenericImage>,
+    /// Address that test clients use to reach the broker.
     pub broker_url: String,
     dashboard_url: String,
 }
 
 impl MqttBrokerContainer {
+    /// Start the broker and create its MQTT test user.
+    ///
+    /// # Errors
+    ///
+    /// If the container fails to start or the broker or dashboard fails to become ready.
     pub async fn start() -> Result<Self, TestBinaryError> {
         // EMQX is configured through its environment so the fixture exercises
         // the same password-based authentication used by both MQTT connectors.
@@ -124,6 +150,11 @@ impl MqttBrokerContainer {
         })
     }
 
+    /// Disconnect a client through the EMQX dashboard API.
+    ///
+    /// # Errors
+    ///
+    /// If dashboard authentication or the disconnect request fails.
     pub async fn disconnect_client(&self, client_id: &str) -> Result<(), TestBinaryError> {
         let token = wait_for_dashboard_token(&self.dashboard_url).await?;
         let client_url = format!("{}/api/v5/clients/{client_id}", self.dashboard_url);
@@ -150,6 +181,11 @@ impl MqttBrokerContainer {
         }
     }
 
+    /// Wait for a client to appear in the EMQX dashboard API.
+    ///
+    /// # Errors
+    ///
+    /// If dashboard authentication fails or the client does not appear before the deadline.
     pub async fn wait_for_client(&self, client_id: &str) -> Result<(), TestBinaryError> {
         let token = wait_for_dashboard_token(&self.dashboard_url).await?;
         let client_url = format!("{}/api/v5/clients/{client_id}", self.dashboard_url);
@@ -176,6 +212,11 @@ impl MqttBrokerContainer {
         })?
     }
 
+    /// Add a rule that denies publication to a topic for a user.
+    ///
+    /// # Errors
+    ///
+    /// If dashboard authentication fails or EMQX rejects the authorization configuration.
     pub async fn deny_publish(&self, username: &str, topic: &str) -> Result<(), TestBinaryError> {
         let token = wait_for_dashboard_token(&self.dashboard_url).await?;
         let client = reqwest::Client::new();
@@ -279,62 +320,59 @@ async fn create_mqtt_user(dashboard_url: &str, token: &str) -> Result<(), TestBi
     let user_url =
         format!("{dashboard_url}/api/v5/authentication/password_based%3Abuilt_in_database/users");
 
-    timeout(
-        EMQX_START_INTERVAL * (EMQX_START_ATTEMPTS as u32 + 1),
-        async {
-            let mut last_failure = "EMQX did not return a response".to_string();
-            for _ in 0..EMQX_START_ATTEMPTS {
-                match client
-                    .post(&user_url)
-                    .bearer_auth(token)
-                    .json(&json!({
-                        "user_id": MQTT_USERNAME,
-                        "password": MQTT_PASSWORD,
-                    }))
-                    .send()
-                    .await
+    timeout(EMQX_START_INTERVAL * (EMQX_START_ATTEMPTS + 1), async {
+        let mut last_failure = "EMQX did not return a response".to_string();
+        for _ in 0..EMQX_START_ATTEMPTS {
+            match client
+                .post(&user_url)
+                .bearer_auth(token)
+                .json(&json!({
+                    "user_id": MQTT_USERNAME,
+                    "password": MQTT_PASSWORD,
+                }))
+                .send()
+                .await
+            {
+                Ok(response)
+                    if response.status().is_success()
+                        || response.status() == StatusCode::CONFLICT =>
                 {
-                    Ok(response)
-                        if response.status().is_success()
-                            || response.status() == StatusCode::CONFLICT =>
-                    {
-                        return Ok(());
-                    }
-                    Ok(response) => {
-                        let status = response.status();
-                        let body = response.text().await.unwrap_or_else(|error| {
-                            format!("failed to read EMQX response body: {error}")
-                        });
-                        let message = format!(
-                            "EMQX did not accept the MQTT test user: HTTP {status}: {}",
-                            truncate_response_body(&body)
-                        );
-
-                        let authenticator_is_initializing =
-                            status == StatusCode::BAD_REQUEST && body.contains("not_initialized");
-                        if status.is_client_error() && !authenticator_is_initializing {
-                            return Err(TestBinaryError::FixtureSetup {
-                                fixture_type: "MqttBrokerContainer".to_string(),
-                                message,
-                            });
-                        }
-
-                        last_failure = message;
-                    }
-                    Err(error) => {
-                        last_failure = format!("EMQX did not accept the MQTT test user: {error}");
-                    }
+                    return Ok(());
                 }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_else(|error| {
+                        format!("failed to read EMQX response body: {error}")
+                    });
+                    let message = format!(
+                        "EMQX did not accept the MQTT test user: HTTP {status}: {}",
+                        truncate_response_body(&body)
+                    );
 
-                sleep(EMQX_START_INTERVAL).await;
+                    let authenticator_is_initializing =
+                        status == StatusCode::BAD_REQUEST && body.contains("not_initialized");
+                    if status.is_client_error() && !authenticator_is_initializing {
+                        return Err(TestBinaryError::FixtureSetup {
+                            fixture_type: "MqttBrokerContainer".to_string(),
+                            message,
+                        });
+                    }
+
+                    last_failure = message;
+                }
+                Err(error) => {
+                    last_failure = format!("EMQX did not accept the MQTT test user: {error}");
+                }
             }
 
-            Err(TestBinaryError::FixtureSetup {
-                fixture_type: "MqttBrokerContainer".to_string(),
-                message: last_failure,
-            })
-        },
-    )
+            sleep(EMQX_START_INTERVAL).await;
+        }
+
+        Err(TestBinaryError::FixtureSetup {
+            fixture_type: "MqttBrokerContainer".to_string(),
+            message: last_failure,
+        })
+    })
     .await
     .map_err(|_| TestBinaryError::FixtureSetup {
         fixture_type: "MqttBrokerContainer".to_string(),
@@ -396,8 +434,9 @@ async fn can_connect(broker_url: &str, username: &str, password: &str) -> bool {
         format!("iggy-mqtt-readiness-{}", Uuid::new_v4().simple()),
         Mqtt5Broker::tcp(host, port),
     );
-    options.set_credentials(username, password.to_owned());
-    options.set_keep_alive(5);
+    let _: &mut Mqtt5Options = options
+        .set_credentials(username, password.to_owned())
+        .set_keep_alive(5);
     let Ok((client, mut event_loop)) = Mqtt5Client::builder(options).capacity(10).try_build()
     else {
         return false;

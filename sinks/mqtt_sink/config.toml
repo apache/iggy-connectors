@@ -23,6 +23,10 @@ name = "MQTT sink"
 path = "target/release/libiggy_connector_mqtt_sink"
 plugin_config_format = "json"
 
+# To save offsets after MQTT acknowledges delivery, use QoS 1 or 2 and enable this table.
+# [delivery]
+# guarantee = "at_least_once"
+
 [[streams]]
 stream = "telemetry"
 topics = ["events"]
@@ -57,6 +61,8 @@ topic_mode = "static"
 # fallback_topic = "{stream}/{topic}"
 
 qos = 1
+# At least once, allow undeliverable records to be skipped with their offsets in the log.
+skip_undeliverable_records = false
 retain = false
 
 # Connection, publication, and retry settings.

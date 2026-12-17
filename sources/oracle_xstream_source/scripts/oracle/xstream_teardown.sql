@@ -16,14 +16,14 @@
 -- under the License.
 
 -- Removes what the Oracle source tests and the setup left behind: the test outbound servers and schemas, and then the
--- administrator when the setup created it. A test object is one whose name matches IGGYT_<8 hex digits>_<4 hex digits>_<number>.
+-- administrator when the setup created it. A test object is one whose name matches IGGYT_<number>.
 -- Other objects stay, also when they start with IGGYT. Run as SYSDBA in the CDB root, and name the administrator and the
 -- PDBs that hold test schemas, one or two:
 --   sqlplus / as sysdba @xstream_teardown.sql c##xstrmadmin ORCLPDB1 [ORCLPDB2]
 -- It needs a CDB. On a non-CDB, drop the test servers, the test users and the administrator by hand.
--- It drops every test object regardless of age, so do not run it while a suite runs. The tests remove the leftovers of a
--- dead run themselves, but only after 6 hours (STALE_AFTER_SECONDS in tests/oracle/fixture.rs). Use this script to remove
--- them sooner.
+-- It drops every test object, so do not run it while a suite runs. The tests never remove the leftovers of a dead run,
+-- because a name does not prove who owns an object. A suite refuses to start while such objects exist and asks for this
+-- script, so run it on an idle database after a run died.
 -- Outbound servers that you made for real use are not touched, but the administrator cannot be dropped while they exist.
 -- The administrator is dropped only when xstream_setup_19c.sql created it, which the table IGGYT_ADMIN_CREATED in the
 -- account proves. An account that existed before the setup, or that a version of the setup without that table made, stays.
@@ -46,7 +46,7 @@ SELECT NVL('&3', '&2') AS second_pdb FROM dual;
 DECLARE
   names SYS.ODCIVARCHAR2LIST;
 BEGIN
-  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '^IGGYT_[0-9A-F]{8}_[0-9A-F]{4}_[0-9]+$');
+  SELECT server_name BULK COLLECT INTO names FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '^IGGYT_[0-9]+$');
   FOR i IN 1 .. names.COUNT LOOP
     DBMS_XSTREAM_ADM.DROP_OUTBOUND(names(i));
   END LOOP;

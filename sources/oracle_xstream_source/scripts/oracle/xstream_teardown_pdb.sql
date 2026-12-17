@@ -24,7 +24,7 @@ SET VERIFY OFF
 DECLARE
   names SYS.ODCIVARCHAR2LIST;
 BEGIN
-  SELECT u.username BULK COLLECT INTO names FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE p.pdb_name = UPPER('&1') AND REGEXP_LIKE(u.username, '^IGGYT_[0-9A-F]{8}_[0-9A-F]{4}_[0-9]+$');
+  SELECT u.username BULK COLLECT INTO names FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE p.pdb_name = UPPER('&1') AND REGEXP_LIKE(u.username, '^IGGYT_[0-9]+$');
   IF names.COUNT > 0 THEN
     EXECUTE IMMEDIATE 'ALTER SESSION SET CONTAINER = ' || DBMS_ASSERT.SIMPLE_SQL_NAME(UPPER('&1'));
     FOR i IN 1 .. names.COUNT LOOP

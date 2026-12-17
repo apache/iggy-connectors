@@ -169,8 +169,8 @@ This project publishes no performance figures. The notes below describe how the 
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. The name holds the start time of the run, so the first test of a later run also removes the objects of a run that died more than 6 hours ago.
-A test removes only what it created itself. A run also removes objects with a test name whose schema was created more than 6 hours ago, so it never drops an object with another name and never touches a run that is still active. The age comes from the creation time of the schema in the database, not from the name.
+The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
+The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and asks for `xstream_teardown.sql`. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
 Objects left by an earlier version of the tests have another name form, so drop them by hand.
 
 ```bash
@@ -212,7 +212,7 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
 [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects, and the administrator when `xstream_setup_19c.sql` created it. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`.
-It removes every object whose name has the form `IGGYT_<8 hex digits>_<4 hex digits>_<number>`, whatever its age, so do not run it while a suite runs. It stops at the first error. It drops the administrator only when the table `IGGYT_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
+It removes every object whose name has the form `IGGYT_<number>`, so do not run it while a suite runs. It stops at the first error. It drops the administrator only when the table `IGGYT_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 

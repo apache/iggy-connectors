@@ -475,98 +475,34 @@ fn wait_for_attached(fixture: &OracleFixture, expected: bool) {
     }
 }
 
-/// Drops the users that a test planted when the test ends, also when an assertion fails, because no sweep removes a name
-/// of another form or a young schema. A user is registered only after its `CREATE USER` succeeded, so the guard never
-/// drops an account that the test did not create.
-struct PlantedUsers<'a> {
-    fixture: &'a OracleFixture,
-    names: Vec<String>,
-}
-
-impl PlantedUsers<'_> {
-    fn create(&mut self, name: &str) {
-        self.fixture.sql(&format!(
-            "CREATE USER {name} IDENTIFIED BY \"Iggy_test_1\";\n"
-        ));
-        self.names.push(name.to_owned());
-    }
-}
-
-impl Drop for PlantedUsers<'_> {
-    fn drop(&mut self) {
-        if self.names.is_empty() {
-            return;
-        }
-        let drops: Vec<String> = self
-            .names
-            .iter()
-            .map(|name| format!("DROP USER {name} CASCADE;"))
-            .collect();
-        let script = format!("{}\n", drops.join("\n"));
-        if let Err(error) = self.fixture.try_sql(&script) {
-            eprintln!("cannot drop the planted users {:?}: {error}", self.names);
-        }
-    }
-}
-
-/// The sweep drops the schema and the server of a dead run, which it finds by the age of the schema, and nothing else:
-/// not a name of another form, not a young schema with a made-up old start time in its name, and not an object of this
-/// fixture.
+/// A run that died leaves its objects behind. The suite does not delete them, because a name does not prove who owns an
+/// object. It stops and names them, and it counts neither the objects of the fixture nor its own.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_objects_of_a_dead_run_when_sweeping_should_drop_only_the_stale_test_objects() {
-    const DEAD: &str = "IGGYT_00000001_0001_0";
-    const YOUNG_WITH_OLD_NAME: &str = "IGGYT_00000001_0001_1";
-    const AGE_OF_DEAD_RUN: Duration = Duration::from_secs(20);
-    const STALE_AFTER: Duration = Duration::from_secs(12);
+async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and_ask_for_the_teardown()
+ {
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let pdb = env.pdb.clone();
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
-    let other_form = format!("{}_DECOY", fixture.server());
-    let mut planted = PlantedUsers {
-        fixture: &fixture,
-        names: Vec::new(),
-    };
+    let leftover = format!("{}9", fixture.server());
     fixture.sql(&format!(
-        "CREATE USER {DEAD} IDENTIFIED BY \"Iggy_test_1\";\n"
+        "CREATE USER {leftover} IDENTIFIED BY \"Iggy_test_1\";\n"
     ));
-    fixture.sql_admin(&format!(
-        "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{DEAD}', source_database => '{pdb}', schema_names => '{DEAD}');\nEND;\n/\n"
-    ));
-    tokio::time::sleep(AGE_OF_DEAD_RUN).await;
-    planted.create(YOUNG_WITH_OLD_NAME);
-    planted.create(&other_form);
+    let found = fixture.find_leftovers();
+    fixture.sql(&format!("DROP USER {leftover} CASCADE;\n"));
 
+    let message = found.expect_err("the leftover was not found");
+    assert!(
+        message.contains(&leftover) && message.contains("xstream_teardown.sql"),
+        "{message}"
+    );
+    assert!(
+        message.contains("(1)"),
+        "the objects of the fixture were counted: {message}"
+    );
     fixture
-        .drop_leftovers(STALE_AFTER.as_secs())
-        .expect("the sweep");
-
-    let users =
-        fixture.query_root("SELECT username FROM cdb_users WHERE username LIKE 'IGGYT%';\n");
-    let servers = fixture.query_root("SELECT server_name FROM dba_xstream_outbound;\n");
-    drop(planted);
-    let listed = |output: &str, name: &str| output.lines().any(|line| line.trim() == name);
-    assert!(
-        !listed(&users, DEAD),
-        "the schema of the dead run stayed: {users}"
-    );
-    assert!(
-        !listed(&servers, DEAD),
-        "the server of the dead run stayed: {servers}"
-    );
-    assert!(
-        listed(&users, &other_form),
-        "a name of another form was dropped: {users}"
-    );
-    assert!(
-        listed(&users, YOUNG_WITH_OLD_NAME),
-        "a young schema with an old start time in its name was dropped: {users}"
-    );
-    assert!(
-        listed(&users, fixture.server()) && listed(&servers, fixture.server()),
-        "the objects of this fixture were dropped: {users} {servers}"
-    );
+        .find_leftovers()
+        .expect("nothing is left after the drop");
 }

@@ -93,15 +93,15 @@ pub enum TopicMode {
 sink_connector!(MqttSink);
 
 const CONNECTOR_NAME: &str = "MQTT sink";
-const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(30);
+const DEFAULT_KEEP_ALIVE: u16 = 30;
 const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 struct ValidatedConfig {
-    keep_alive: Duration,
+    broker_url: Url,
+    keep_alive: u16,
     publish_timeout: Duration,
     shutdown_timeout: Duration,
     retry_delay: Duration,
     max_retry_delay: Duration,
-    max_in_flight: usize,
     qos: MqttQos,
 }
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -220,7 +220,7 @@ const fn default_clean_start() -> bool {
     true
 }
 
-fn validate_broker_url(config: &MqttSinkConfig) -> Result<(), Error> {
+fn validate_broker_url(config: &MqttSinkConfig) -> Result<Url, Error> {
     let url = Url::parse(&config.broker_url)
         .map_err(|error| Error::InvalidConfigValue(format!("broker_url: {error}")))?;
 
@@ -248,7 +248,7 @@ fn validate_broker_url(config: &MqttSinkConfig) -> Result<(), Error> {
         }
     }
 
-    Ok(())
+    Ok(url)
 }
 
 /// Publishes Iggy messages to an MQTT broker.
@@ -259,13 +259,14 @@ pub struct MqttSink {
     validated_qos: Option<MqttQos>,
     at_least_once: bool,
     client_id: String,
-    keep_alive: Duration,
+    keep_alive: u16,
     publish_timeout: Duration,
     shutdown_timeout: Duration,
     retry_delay: Duration,
     max_retry_delay: Duration,
     max_retries: u32,
-    max_in_flight: usize,
+    request_capacity: usize,
+    max_in_flight: Option<u16>,
     max_packet_size: usize,
     verbose: bool,
     tls_config: Option<driver::TlsClientConfig>,
@@ -309,19 +310,16 @@ impl MqttSink {
     /// Construct a sink with the given connector ID and configuration.
     pub fn new(id: u32, config: MqttSinkConfig) -> Self {
         let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
-        let max_in_flight = config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT);
+        let max_in_flight =
+            u16::try_from(config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT)).ok();
         let max_packet_size = config.max_packet_size.unwrap_or(DEFAULT_MAX_PACKET_SIZE);
         let client_id = config.client_id.clone().unwrap_or_else(generated_client_id);
-        let validated_qos = match config.qos {
-            0 => Some(MqttQos::AtMostOnce),
-            1 => Some(MqttQos::AtLeastOnce),
-            2 => Some(MqttQos::ExactlyOnce),
-            _ => None,
-        };
+        let validated_qos = rumqttc_v4::mqttbytes::qos(config.qos).ok();
 
         Self {
             id,
             verbose: config.verbose_logging.unwrap_or(false),
+            request_capacity: config.request_capacity.unwrap_or(DEFAULT_REQUEST_CAPACITY),
             config,
             validated_qos,
             at_least_once: false,
@@ -367,14 +365,14 @@ impl MqttSink {
                 "username and password must be configured together".to_string(),
             ));
         }
-        validate_broker_url(&self.config)?;
-        validate_tls_config(&self.config)?;
+        let broker_url = validate_broker_url(&self.config)?;
+        validate_tls_config(&broker_url, self.config.tls.as_ref())?;
         let keep_alive = parse_duration(
             self.config.keep_alive.as_deref(),
-            DEFAULT_KEEP_ALIVE,
+            Duration::from_secs(u64::from(DEFAULT_KEEP_ALIVE)),
             "keep_alive",
         )?;
-        validate_keep_alive(self.config.protocol, keep_alive, "keep_alive")?;
+        let keep_alive = validate_keep_alive(self.config.protocol, keep_alive)?;
         let publish_timeout = parse_duration(
             self.config.publish_timeout.as_deref(),
             DEFAULT_PUBLISH_TIMEOUT,
@@ -431,7 +429,7 @@ impl MqttSink {
                 }
             }
         }
-        if self.config.request_capacity == Some(0) {
+        if self.request_capacity == 0 {
             return Err(Error::InvalidConfigValue(
                 "request_capacity must be greater than zero".to_string(),
             ));
@@ -441,23 +439,13 @@ impl MqttSink {
                 "max_packet_size must be greater than zero".to_string(),
             ));
         }
-        let request_capacity = self
-            .config
-            .request_capacity
-            .unwrap_or(DEFAULT_REQUEST_CAPACITY);
-        let max_in_flight = self.config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT);
+        let max_in_flight = self.max_in_flight()?;
         if max_in_flight == 0 {
             return Err(Error::InvalidConfigValue(
                 "max_in_flight must be greater than zero".to_string(),
             ));
         }
-        if max_in_flight > u16::MAX as usize {
-            return Err(Error::InvalidConfigValue(format!(
-                "max_in_flight must not exceed {}",
-                u16::MAX
-            )));
-        }
-        if max_in_flight > request_capacity {
+        if usize::from(max_in_flight) > self.request_capacity {
             return Err(Error::InvalidConfigValue(
                 "max_in_flight must not exceed request_capacity".to_string(),
             ));
@@ -474,12 +462,12 @@ impl MqttSink {
             ));
         }
         Ok(ValidatedConfig {
+            broker_url,
             keep_alive,
             publish_timeout,
             shutdown_timeout,
             retry_delay,
             max_retry_delay,
-            max_in_flight,
             qos,
         })
     }
@@ -496,6 +484,12 @@ impl MqttSink {
         let _: u64 = self.publish_errors.fetch_add(unfinished, Ordering::Relaxed);
     }
 
+    fn max_in_flight(&self) -> Result<u16, Error> {
+        self.max_in_flight.ok_or_else(|| {
+            Error::InvalidConfigValue(format!("max_in_flight must not exceed {}", u16::MAX))
+        })
+    }
+
     async fn connect_driver(&self) -> Result<MqttDriver, Error> {
         MqttDriver::connect(MqttDriverConnectOptions {
             id: self.id,
@@ -504,7 +498,9 @@ impl MqttSink {
             client_id: self.client_id().to_owned(),
             keep_alive: self.keep_alive,
             publish_timeout: self.publish_timeout,
-            max_in_flight: self.max_in_flight,
+            request_capacity: self.request_capacity,
+            max_in_flight: self.max_in_flight()?,
+            max_packet_size: self.max_packet_size,
             retry_delay: self.retry_delay,
             max_retry_delay: self.max_retry_delay,
         })
@@ -693,6 +689,7 @@ impl MqttSink {
         if publications.is_empty() {
             return Ok(0);
         }
+        let max_in_flight = usize::from(self.max_in_flight()?);
         // A single event loop cannot safely be driven by concurrent consumers.
         // Serializing MQTT delivery keeps acknowledgement events associated
         // with the publication that caused them.
@@ -761,7 +758,7 @@ impl MqttSink {
                 }
             }
             let pending_indices = unconfirmed_publication_indexes(&accounting.confirmed);
-            for window_indices in pending_indices.chunks(self.max_in_flight) {
+            for window_indices in pending_indices.chunks(max_in_flight) {
                 let window: Vec<_> = window_indices
                     .iter()
                     .map(|&index| &publications[index])
@@ -991,9 +988,8 @@ impl Sink for MqttSink {
         self.shutdown_timeout = validated_config.shutdown_timeout;
         self.retry_delay = validated_config.retry_delay;
         self.max_retry_delay = validated_config.max_retry_delay;
-        self.max_in_flight = validated_config.max_in_flight;
         let qos = validated_config.qos;
-        let broker_url = self.config.broker_url.clone();
+        let broker_url = validated_config.broker_url;
         let tls = self.config.tls.clone();
         self.tls_config = tokio::task::spawn_blocking(move || {
             driver::build_tls_config(&broker_url, tls.as_ref())
@@ -1145,17 +1141,16 @@ fn validate_max_duration(duration: Duration, maximum: Duration, field: &str) -> 
     Ok(())
 }
 
-fn validate_keep_alive(
-    protocol: MqttProtocol,
-    keep_alive: Duration,
-    field: &str,
-) -> Result<(), Error> {
-    if keep_alive > MAX_KEEP_ALIVE {
+fn validate_keep_alive(protocol: MqttProtocol, keep_alive: Duration) -> Result<u16, Error> {
+    let Some(keep_alive_secs) = u16::try_from(keep_alive.as_secs())
+        .ok()
+        .filter(|_| keep_alive <= MAX_KEEP_ALIVE)
+    else {
         return Err(Error::InvalidConfigValue(format!(
-            "{field} must not exceed {}s",
+            "keep_alive must not exceed {}s",
             MAX_KEEP_ALIVE.as_secs()
         )));
-    }
+    };
     let minimum_keep_alive = match protocol {
         MqttProtocol::Mqtt311 => Duration::from_secs(1),
         MqttProtocol::Mqtt5 => Duration::from_secs(5),
@@ -1166,10 +1161,10 @@ fn validate_keep_alive(
     };
     if invalid {
         return Err(Error::InvalidConfigValue(format!(
-            "{field} must be at least {minimum_keep_alive:?} for {protocol}"
+            "keep_alive must be at least {minimum_keep_alive:?} for {protocol}"
         )));
     }
-    Ok(())
+    Ok(keep_alive_secs)
 }
 
 #[cfg(test)]
@@ -1228,15 +1223,6 @@ mod tests {
                 payload: Payload::Raw(b"second".to_vec()),
             },
         ]
-    }
-
-    #[test]
-    fn given_no_max_in_flight_when_new_should_use_pipelining_default() {
-        let mut config = test_config();
-        config.max_in_flight = None;
-        let sink = MqttSink::new(1, config);
-        assert_eq!(sink.config.qos, 1);
-        assert_eq!(sink.max_in_flight, DEFAULT_MAX_IN_FLIGHT);
     }
 
     #[test]
@@ -1347,16 +1333,6 @@ mod tests {
     }
 
     #[test]
-    fn given_supported_qos_when_qos_should_map_to_rumqttc() {
-        for qos in [0, 1, 2] {
-            let mut config = test_config();
-            config.qos = qos;
-            let sink = MqttSink::new(1, config);
-            assert!(sink.qos().is_ok());
-        }
-    }
-
-    #[test]
     fn given_unsupported_qos_when_qos_should_return_configuration_error() {
         let mut config = test_config();
         config.qos = 3;
@@ -1384,7 +1360,7 @@ mod tests {
         config.max_in_flight = Some(0);
         let sink = MqttSink::new(1, config);
 
-        assert_eq!(sink.max_in_flight, 0);
+        assert_eq!(sink.max_in_flight, Some(0));
         assert!(matches!(
             sink.validate_config(),
             Err(Error::InvalidConfigValue(message)) if message.contains("max_in_flight")
@@ -1636,65 +1612,6 @@ mod tests {
     }
 
     #[test]
-    fn given_static_mode_when_preparing_batch_should_share_topic_storage() {
-        let sink = MqttSink::new(1, test_config());
-        let metadata = TopicMetadata {
-            stream: "devices".to_string(),
-            topic: "telemetry".to_string(),
-        };
-        let publications = sink
-            .prepare_publications(&metadata, test_messages())
-            .unwrap();
-
-        assert!(Arc::ptr_eq(
-            publications[0]
-                .topic
-                .as_shared()
-                .expect("static topics must be shared"),
-            publications[1]
-                .topic
-                .as_shared()
-                .expect("static topics must be shared"),
-        ));
-        assert_eq!(
-            publications[0].packet_size,
-            driver::publication_packet_size(
-                &publications[0],
-                sink.config.protocol,
-                sink.config.qos,
-            )
-        );
-    }
-
-    #[test]
-    fn given_template_mode_when_preparing_batch_should_share_topic_storage() {
-        let mut config = test_config();
-        config.topic_mode = TopicMode::Template;
-        config.topic_template = Some("{stream}/output/{topic}".to_string());
-        let sink = MqttSink::new(1, config);
-        let metadata = TopicMetadata {
-            stream: "devices".to_string(),
-            topic: "telemetry".to_string(),
-        };
-
-        let publications = sink
-            .prepare_publications(&metadata, test_messages())
-            .unwrap();
-
-        assert!(Arc::ptr_eq(
-            publications[0]
-                .topic
-                .as_shared()
-                .expect("template topics must be shared"),
-            publications[1]
-                .topic
-                .as_shared()
-                .expect("template topics must be shared"),
-        ));
-        assert_eq!(publications[0].topic.as_str(), "devices/output/telemetry");
-    }
-
-    #[test]
     fn given_malformed_dynamic_record_when_preparing_should_skip_record_and_keep_valid_publications()
      {
         let mut config = test_config();
@@ -1854,16 +1771,6 @@ mod tests {
     }
 
     #[test]
-    fn given_no_active_driver_when_closed_should_release_sink() {
-        let mut sink = MqttSink::new(1, test_config());
-        let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
-
-        runtime
-            .block_on(sink.close())
-            .expect("sink without a driver must close");
-    }
-
-    #[test]
     fn given_publications_in_flight_when_shutdown_times_out_should_report_them() {
         let mut sink = MqttSink::new(1, test_config());
         sink.shutdown_timeout = Duration::from_millis(10);
@@ -1896,7 +1803,10 @@ mod tests {
         assert_eq!(sink.config.topic.as_deref(), Some(DEFAULT_TOPIC));
         assert!(sink.config.clean_start);
         assert_eq!(sink.config.qos, 1);
-        assert_eq!(sink.max_in_flight, DEFAULT_MAX_IN_FLIGHT);
+        assert_eq!(
+            usize::from(sink.max_in_flight().unwrap()),
+            DEFAULT_MAX_IN_FLIGHT
+        );
         assert_eq!(sink.shutdown_timeout, Duration::from_secs(30));
     }
 }

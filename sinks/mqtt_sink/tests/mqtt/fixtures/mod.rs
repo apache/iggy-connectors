@@ -20,8 +20,7 @@ mod sink;
 pub use sink::{
     Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture, Mqtt311SinkQosZeroFixture,
     MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture, MqttSinkFixture, MqttSinkIdleFixture,
-    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkPipelinedFixture,
-    MqttSinkQosTwoFixture, MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture,
-    MqttSinkRestartFixture, MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture,
-    MqttSinkTemplateTopicFixture,
+    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkQosTwoFixture,
+    MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture, MqttSinkRestartFixture,
+    MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture, MqttSinkTemplateTopicFixture,
 };

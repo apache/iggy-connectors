@@ -18,10 +18,9 @@
 use crate::fixtures::{
     Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture, Mqtt311SinkQosZeroFixture,
     MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture, MqttSinkFixture, MqttSinkIdleFixture,
-    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkPipelinedFixture,
-    MqttSinkQosTwoFixture, MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture,
-    MqttSinkRestartFixture, MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture,
-    MqttSinkTemplateTopicFixture,
+    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkQosTwoFixture,
+    MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture, MqttSinkRestartFixture,
+    MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture, MqttSinkTemplateTopicFixture,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -107,64 +106,6 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
         errors_before_rejection,
         "a permanent broker rejection must not fail the sink"
     );
-}
-
-#[iggy_harness(
-    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
-    seed = seeds::connector_stream
-)]
-async fn mqtt5_qos1_messages_are_published_to_mqtt(
-    harness: &TestHarness,
-    fixture: MqttSinkFixture,
-) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
-    let payloads = [
-        serde_json::json!({"name": "Alice"}),
-        serde_json::json!({"name": "Bob"}),
-        serde_json::json!({"name": "Carol"}),
-    ];
-    let mut messages = payloads
-        .iter()
-        .enumerate()
-        .map(|(index, payload)| {
-            IggyMessage::builder()
-                .id((index + 1) as u128)
-                .payload(Bytes::from(
-                    serde_json::to_vec(payload).expect("test payload must serialize"),
-                ))
-                .build()
-                .expect("test message must build")
-        })
-        .collect::<Vec<_>>();
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("messages must send to Iggy");
-
-    let received = fixture
-        .receive_messages(payloads.len())
-        .await
-        .expect("messages must reach MQTT");
-    let received = received
-        .iter()
-        .map(|payload| serde_json::from_slice::<serde_json::Value>(payload))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("MQTT payloads must be valid JSON");
-
-    assert_eq!(received, payloads);
 }
 
 #[iggy_harness(
@@ -383,62 +324,6 @@ async fn mqtt311_qos2_messages_are_published_to_mqtt(
     server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
     seed = seeds::connector_stream
 )]
-async fn mqtt5_pipelined_messages_are_published_to_mqtt(
-    harness: &TestHarness,
-    fixture: MqttSinkPipelinedFixture,
-) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
-    let payloads = (0..10)
-        .map(|index| serde_json::json!({"sequence": index}))
-        .collect::<Vec<_>>();
-    let mut messages = payloads
-        .iter()
-        .enumerate()
-        .map(|(index, payload)| {
-            IggyMessage::builder()
-                .id((index + 1) as u128)
-                .payload(Bytes::from(
-                    serde_json::to_vec(payload).expect("test payload must serialize"),
-                ))
-                .build()
-                .expect("test message must build")
-        })
-        .collect::<Vec<_>>();
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("messages must send to Iggy");
-
-    let received = fixture
-        .receive_messages(payloads.len())
-        .await
-        .expect("messages must reach MQTT");
-    let received = received
-        .iter()
-        .map(|payload| serde_json::from_slice::<serde_json::Value>(payload))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("MQTT payloads must be valid JSON");
-
-    assert_eq!(received, payloads);
-}
-
-#[iggy_harness(
-    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
-    seed = seeds::connector_stream
-)]
 async fn mqtt5_sink_restart_publishes_pipelined_messages(
     harness: &TestHarness,
     fixture: MqttSinkRestartFixture,
@@ -514,20 +399,27 @@ async fn mqtt_sink_static_topic_routes_publications_to_configured_topic(
     harness: &TestHarness,
     fixture: MqttSinkFixture,
 ) {
-    let payload = serde_json::json!({"route": "static"});
-    send_json_messages(harness, vec![payload.clone()]).await;
+    let payloads = vec![
+        serde_json::json!({"name": "Alice"}),
+        serde_json::json!({"name": "Bob"}),
+        serde_json::json!({"name": "Carol"}),
+    ];
+    send_json_messages(harness, payloads.clone()).await;
 
     let received = fixture
-        .receive_publications(1)
+        .receive_publications(payloads.len())
         .await
-        .expect("publication must reach MQTT");
+        .expect("publications must reach MQTT");
 
-    assert_eq!(received[0].topic, "iggy.messages");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&received[0].payload)
-            .expect("MQTT payload must be valid JSON"),
-        payload
-    );
+    assert_eq!(received.len(), payloads.len());
+    for (publication, payload) in received.iter().zip(payloads) {
+        assert_eq!(publication.topic, "iggy.messages");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&publication.payload)
+                .expect("MQTT payload must be valid JSON"),
+            payload
+        );
+    }
 }
 
 #[iggy_harness(

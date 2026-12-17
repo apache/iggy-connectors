@@ -59,7 +59,7 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
-    DEFAULT_REQUEST_CAPACITY, MqttProtocol, MqttSinkConfig, MqttTlsConfig,
+    MqttProtocol, MqttSinkConfig, MqttTlsConfig,
     routing::{ExpiryStatus, PreparedPublication},
 };
 
@@ -298,9 +298,11 @@ pub struct MqttDriverConnectOptions<'a> {
     pub(crate) config: &'a MqttSinkConfig,
     pub(crate) tls_config: Option<TlsClientConfig>,
     pub(crate) client_id: String,
-    pub(crate) keep_alive: Duration,
+    pub(crate) keep_alive: u16,
     pub(crate) publish_timeout: Duration,
-    pub(crate) max_in_flight: usize,
+    pub(crate) request_capacity: usize,
+    pub(crate) max_in_flight: u16,
+    pub(crate) max_packet_size: usize,
     pub(crate) retry_delay: Duration,
     pub(crate) max_retry_delay: Duration,
 }
@@ -378,22 +380,53 @@ impl MqttConnection {
         disconnect_timeout: Duration,
     ) -> Result<(), iggy_connector_sdk::Error> {
         match self {
-            Self::Mqtt311 { client, event_loop } => {
-                client
-                    .disconnect()
-                    .await
-                    .map_err(|error| iggy_connector_sdk::Error::Connection(error.to_string()))?;
-                wait_for_mqtt311_disconnect(event_loop, disconnect_timeout).await?;
-            }
-            Self::Mqtt5 { client, event_loop } => {
-                client
-                    .disconnect()
-                    .await
-                    .map_err(|error| iggy_connector_sdk::Error::Connection(error.to_string()))?;
-                wait_for_mqtt5_disconnect(event_loop, disconnect_timeout).await?;
-            }
+            Self::Mqtt311 { client, .. } => client
+                .disconnect()
+                .await
+                .map_err(|error| iggy_connector_sdk::Error::Connection(error.to_string()))?,
+            Self::Mqtt5 { client, .. } => client
+                .disconnect()
+                .await
+                .map_err(|error| iggy_connector_sdk::Error::Connection(error.to_string()))?,
         }
-        Ok(())
+
+        let protocol = match self {
+            Self::Mqtt311 { .. } => "MQTT 3.1.1",
+            Self::Mqtt5 { .. } => "MQTT 5",
+        };
+        timeout(disconnect_timeout, async {
+            loop {
+                let sent = match self {
+                    Self::Mqtt311 { event_loop, .. } => event_loop
+                        .poll()
+                        .await
+                        .map(|event| {
+                            matches!(event, Mqtt311Event::Outgoing(Mqtt311Outgoing::Disconnect))
+                        })
+                        .map_err(|error| {
+                            iggy_connector_sdk::Error::Connection(error.to_string())
+                        })?,
+                    Self::Mqtt5 { event_loop, .. } => event_loop
+                        .poll()
+                        .await
+                        .map(|event| {
+                            matches!(event, Mqtt5Event::Outgoing(Mqtt5Outgoing::Disconnect))
+                        })
+                        .map_err(|error| {
+                            iggy_connector_sdk::Error::Connection(error.to_string())
+                        })?,
+                };
+                if sent {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            iggy_connector_sdk::Error::Connection(format!(
+                "timed out waiting for {protocol} DISCONNECT to flush"
+            ))
+        })?
     }
 }
 
@@ -438,37 +471,19 @@ impl MqttDriver {
             client_id,
             keep_alive,
             publish_timeout,
+            request_capacity,
             max_in_flight,
+            max_packet_size,
             retry_delay,
             max_retry_delay,
         } = connect_options;
         install_rustls_provider();
-        let request_capacity = config.request_capacity.unwrap_or(DEFAULT_REQUEST_CAPACITY);
-        if request_capacity == 0 {
-            return Err(iggy_connector_sdk::Error::InvalidConfigValue(
-                "request_capacity must be greater than zero".to_string(),
-            ));
-        }
-
-        let max_in_flight = u16::try_from(max_in_flight).map_err(|_| {
-            iggy_connector_sdk::Error::InvalidConfigValue(
-                "max_in_flight must fit into an MQTT packet identifier window".to_string(),
-            )
-        })?;
-        let keep_alive = u16::try_from(keep_alive.as_secs()).map_err(|_| {
-            iggy_connector_sdk::Error::InvalidConfigValue(
-                "keep_alive must be at most 65535s".to_string(),
-            )
-        })?;
-        let max_packet_size = config
-            .max_packet_size
-            .unwrap_or(crate::DEFAULT_MAX_PACKET_SIZE);
         let configured_max_packet_size = max_packet_size;
 
         // Each publish is queued separately, so avoid Nagle delaying the rest of a window.
+        let options_url = broker_url_with_client_id(&config.broker_url, &client_id)?;
         let (connection, broker_max_packet_size) = match config.protocol {
             MqttProtocol::Mqtt311 => {
-                let options_url = broker_url_with_client_id(&config.broker_url, &client_id)?;
                 let mut options = Mqtt311Options::parse_url(options_url).map_err(|error| {
                     iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
                 })?;
@@ -490,38 +505,36 @@ impl MqttDriver {
                 if let Some(transport) = tls_config.as_ref().map(tls_transport_v4) {
                     let _: &mut _ = options.set_transport(transport);
                 }
-                let (mut client, mut event_loop) = Mqtt311Client::builder(options.clone())
+                let (client, mut event_loop) = Mqtt311Client::builder(options.clone())
                     .try_build()
                     .map_err(|error| {
                         iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
                     })?;
                 let _: &mut _ = event_loop.set_network_options(network_options.clone());
-                wait_for_connack(&mut event_loop, id, publish_timeout).await?;
+                wait_for_connack_mqtt311(&mut event_loop, id, publish_timeout).await?;
+                let mut connection = MqttConnection::Mqtt311 {
+                    client,
+                    event_loop: Box::new(event_loop),
+                };
                 if !config.clean_start {
-                    client.disconnect().await.map_err(|error| {
-                        iggy_connector_sdk::Error::Connection(error.to_string())
-                    })?;
-                    wait_for_mqtt311_disconnect(&mut event_loop, publish_timeout).await?;
+                    connection.disconnect(publish_timeout).await?;
+                    drop(connection);
                     let _: &mut _ = options.set_clean_session(false);
-                    (client, event_loop) =
-                        Mqtt311Client::builder(options)
-                            .try_build()
-                            .map_err(|error| {
-                                iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
-                            })?;
-                    let _: &mut _ = event_loop.set_network_options(network_options);
-                    wait_for_connack(&mut event_loop, id, publish_timeout).await?;
+                    let (session_client, mut session_event_loop) = Mqtt311Client::builder(options)
+                        .try_build()
+                        .map_err(|error| {
+                            iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
+                        })?;
+                    let _: &mut _ = session_event_loop.set_network_options(network_options);
+                    wait_for_connack_mqtt311(&mut session_event_loop, id, publish_timeout).await?;
+                    connection = MqttConnection::Mqtt311 {
+                        client: session_client,
+                        event_loop: Box::new(session_event_loop),
+                    };
                 }
-                (
-                    MqttConnection::Mqtt311 {
-                        client,
-                        event_loop: Box::new(event_loop),
-                    },
-                    None,
-                )
+                (connection, None)
             }
             MqttProtocol::Mqtt5 => {
-                let options_url = broker_url_with_client_id(&config.broker_url, &client_id)?;
                 let mut options = Mqtt5Options::parse_url(options_url).map_err(|error| {
                     iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
                 })?;
@@ -553,12 +566,14 @@ impl MqttDriver {
                     Mqtt5Client::builder(options).try_build().map_err(|error| {
                         iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
                     })?;
-                let broker_max_packet_size = wait_for_connack_v5(
-                    &mut event_loop,
+                let broker_max_packet_size = wait_for_connack(
+                    ConnAckEventLoop::Mqtt5 {
+                        event_loop: &mut event_loop,
+                        qos: config.qos,
+                        retain: config.retain,
+                    },
                     id,
                     publish_timeout,
-                    config.qos,
-                    config.retain,
                 )
                 .await?;
                 let _: &mut _ = event_loop.options.set_clean_start(config.clean_start);
@@ -1102,13 +1117,13 @@ const fn variable_integer_size(value: usize) -> usize {
     }
 }
 
-pub fn validate_tls_config(config: &MqttSinkConfig) -> Result<(), iggy_connector_sdk::Error> {
-    let Some(tls) = &config.tls else {
+pub fn validate_tls_config(
+    broker_url: &url::Url,
+    tls: Option<&MqttTlsConfig>,
+) -> Result<(), iggy_connector_sdk::Error> {
+    let Some(tls) = tls else {
         return Ok(());
     };
-    let broker_url = url::Url::parse(&config.broker_url).map_err(|error| {
-        iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
-    })?;
     if !matches!(broker_url.scheme(), "mqtts" | "ssl") {
         return Err(iggy_connector_sdk::Error::InvalidConfigValue(
             "tls requires an mqtts:// or ssl:// broker_url".to_string(),
@@ -1123,13 +1138,10 @@ pub fn validate_tls_config(config: &MqttSinkConfig) -> Result<(), iggy_connector
 }
 
 pub fn build_tls_config(
-    broker_url: &str,
+    broker_url: &url::Url,
     tls: Option<&MqttTlsConfig>,
 ) -> Result<Option<TlsClientConfig>, iggy_connector_sdk::Error> {
     install_rustls_provider();
-    let broker_url = url::Url::parse(broker_url).map_err(|error| {
-        iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
-    })?;
     if !matches!(broker_url.scheme(), "mqtts" | "ssl") {
         return Ok(None);
     }
@@ -1338,106 +1350,68 @@ fn mqtt5_pubrec_rejection(packet_id: u16, reason: PubRecReason) -> PublishWindow
     }
 }
 
-async fn wait_for_mqtt311_disconnect(
-    event_loop: &mut Mqtt311EventLoop,
-    disconnect_timeout: Duration,
-) -> Result<(), iggy_connector_sdk::Error> {
-    timeout(disconnect_timeout, async {
-        loop {
-            match event_loop.poll().await {
-                Ok(Mqtt311Event::Outgoing(Mqtt311Outgoing::Disconnect)) => return Ok(()),
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(iggy_connector_sdk::Error::Connection(error.to_string()));
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        iggy_connector_sdk::Error::Connection(
-            "timed out waiting for MQTT 3.1.1 DISCONNECT to flush".to_string(),
-        )
-    })?
+enum ConnAckEventLoop<'a> {
+    Mqtt311(&'a mut Mqtt311EventLoop),
+    Mqtt5 {
+        event_loop: &'a mut Mqtt5EventLoop,
+        qos: u8,
+        retain: bool,
+    },
 }
 
-async fn wait_for_mqtt5_disconnect(
-    event_loop: &mut Mqtt5EventLoop,
-    disconnect_timeout: Duration,
+async fn wait_for_connack_mqtt311(
+    event_loop: &mut Mqtt311EventLoop,
+    id: u32,
+    connect_timeout: Duration,
 ) -> Result<(), iggy_connector_sdk::Error> {
-    timeout(disconnect_timeout, async {
-        loop {
-            match event_loop.poll().await {
-                Ok(Mqtt5Event::Outgoing(Mqtt5Outgoing::Disconnect)) => return Ok(()),
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(iggy_connector_sdk::Error::Connection(error.to_string()));
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        iggy_connector_sdk::Error::Connection(
-            "timed out waiting for MQTT 5 DISCONNECT to flush".to_string(),
-        )
-    })?
+    wait_for_connack(ConnAckEventLoop::Mqtt311(event_loop), id, connect_timeout)
+        .await
+        .map(|_| ())
 }
 
 async fn wait_for_connack(
-    event_loop: &mut Mqtt311EventLoop,
+    mut connection: ConnAckEventLoop<'_>,
     id: u32,
     connect_timeout: Duration,
-) -> Result<(), iggy_connector_sdk::Error> {
-    // Ignore unrelated packets while establishing the session; the first
-    // CONNACK is the broker's definitive connection result.
-    timeout(connect_timeout, async {
-        loop {
-            match event_loop.poll().await {
-                Ok(Mqtt311Event::Incoming(Mqtt311Incoming::ConnAck(connack))) => {
-                    return mqtt311_connack_result(connack.code, id);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(mqtt311_connection_error(error, id));
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| {
-        iggy_connector_sdk::Error::Connection(format!(
-            "timed out waiting for MQTT 3.1.1 CONNACK for connector ID {id}"
-        ))
-    })?
-}
-
-async fn wait_for_connack_v5(
-    event_loop: &mut Mqtt5EventLoop,
-    id: u32,
-    connect_timeout: Duration,
-    qos: u8,
-    retain: bool,
 ) -> Result<Option<u32>, iggy_connector_sdk::Error> {
+    let protocol = match connection {
+        ConnAckEventLoop::Mqtt311(_) => "MQTT 3.1.1",
+        ConnAckEventLoop::Mqtt5 { .. } => "MQTT 5",
+    };
     timeout(connect_timeout, async {
         loop {
-            match event_loop.poll().await {
-                Ok(Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack))) => {
-                    mqtt5_connack_result(connack.code, id)?;
-                    validate_mqtt5_connack_capabilities(
-                        connack.properties.as_ref(),
-                        qos,
-                        retain,
-                        id,
-                    )?;
-                    return Ok(connack
-                        .properties
-                        .as_ref()
-                        .and_then(|properties| properties.max_packet_size));
+            match &mut connection {
+                ConnAckEventLoop::Mqtt311(event_loop) => {
+                    let event = event_loop
+                        .poll()
+                        .await
+                        .map_err(|error| mqtt311_connection_error(error, id))?;
+                    if let Mqtt311Event::Incoming(Mqtt311Incoming::ConnAck(connack)) = event {
+                        mqtt311_connack_result(connack.code, id)?;
+                        return Ok(None);
+                    }
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(mqtt5_connection_error(error, id));
+                ConnAckEventLoop::Mqtt5 {
+                    event_loop,
+                    qos,
+                    retain,
+                } => {
+                    let event = event_loop
+                        .poll()
+                        .await
+                        .map_err(|error| mqtt5_connection_error(error, id))?;
+                    if let Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) = event {
+                        mqtt5_connack_result(connack.code, id)?;
+                        validate_mqtt5_connack_capabilities(
+                            connack.properties.as_ref(),
+                            *qos,
+                            *retain,
+                            id,
+                        )?;
+                        return Ok(connack
+                            .properties
+                            .and_then(|properties| properties.max_packet_size));
+                    }
                 }
             }
         }
@@ -1445,7 +1419,7 @@ async fn wait_for_connack_v5(
     .await
     .map_err(|_| {
         iggy_connector_sdk::Error::Connection(format!(
-            "timed out waiting for MQTT 5 CONNACK for connector ID {id}"
+            "timed out waiting for {protocol} CONNACK for connector ID {id}"
         ))
     })?
 }

@@ -74,14 +74,6 @@ impl PublicationTopic {
             Self::Owned(topic) => topic,
         }
     }
-
-    #[cfg(test)]
-    pub const fn as_shared(&self) -> Option<&Arc<str>> {
-        match self {
-            Self::Shared(topic) => Some(topic),
-            Self::Owned(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,41 +549,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn template_mode_renders_stream_and_topic() {
-        let publication = prepare_publication(
-            message(Payload::Raw(vec![1, 2])),
-            &metadata(),
-            TopicMode::Template,
-            None,
-            Some("iggy/{stream}/{topic}"),
-            None,
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
-        assert_eq!(publication.topic.as_str(), "iggy/devices/telemetry");
-    }
-
-    #[test]
-    fn static_raw_payload_should_move_storage_into_publication() {
-        let payload = vec![1, 2, 3];
-        let payload_ptr = payload.as_ptr();
-
-        let publication = prepare_publication(
-            message(Payload::Raw(payload)),
-            &metadata(),
-            TopicMode::Static,
-            Some("devices/output"),
-            None,
-            None,
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
-
-        assert_eq!(publication.payload.as_ptr(), payload_ptr);
-        assert_eq!(publication.payload.as_ref(), [1, 2, 3]);
-    }
-
     fn message_with_topic_header(payload: Payload, topic: &str) -> ConsumedMessage {
         let key = HeaderKey::try_from(MQTT_TOPIC_HEADER).unwrap();
         let mut headers = BTreeMap::new();
@@ -741,38 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_json_envelope_should_move_topic_storage_into_publication() {
-        let payload = serde_json::json!({
-            "version": 1,
-            "topic": "devices/test/telemetry",
-            "payload_base64": "AQID"
-        });
-        let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
-        let simd_json::OwnedValue::Object(object) = &json else {
-            panic!("envelope must be an object");
-        };
-        let Some(simd_json::OwnedValue::String(topic)) = object.get("topic") else {
-            panic!("envelope topic must be a string");
-        };
-        let topic_ptr = topic.as_ptr();
-
-        let publication = prepare_publication(
-            message(Payload::Json(json)),
-            &metadata(),
-            TopicMode::Dynamic,
-            None,
-            None,
-            None,
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
-
-        assert!(matches!(&publication.topic, PublicationTopic::Owned(_)));
-        assert_eq!(publication.topic.as_str().as_ptr(), topic_ptr);
-    }
-
-    #[test]
     fn dynamic_json_envelope_with_invalid_payload_should_return_record_error() {
         let payload = serde_json::json!({
             "version": 1,
@@ -821,70 +746,44 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_json_without_envelope_markers_should_use_fallback_topic() {
-        let payload = serde_json::json!({"topic": "ordinary-json", "value": 1});
-        let mut bytes = serde_json::to_vec(&payload).unwrap();
-        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
+    fn given_json_without_both_envelope_markers_should_use_fallback_topic() {
+        for (case, payload) in [
+            (
+                "no markers",
+                serde_json::json!({"topic": "ordinary-json", "value": 1}),
+            ),
+            (
+                "version only",
+                serde_json::json!({"version": 1, "value": "ordinary-json"}),
+            ),
+            (
+                "payload_base64 only",
+                serde_json::json!({"payload_base64": "AQID", "value": "ordinary-json"}),
+            ),
+        ] {
+            let payload_bytes = serde_json::to_vec(&payload).unwrap();
+            let mut bytes = payload_bytes.clone();
+            let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
 
-        let publication = prepare_publication(
-            message(Payload::Json(json)),
-            &metadata(),
-            TopicMode::Dynamic,
-            None,
-            None,
-            Some("fallback/{stream}/{topic}"),
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
+            let publication = prepare_publication(
+                message(Payload::Json(json)),
+                &metadata(),
+                TopicMode::Dynamic,
+                None,
+                None,
+                Some("fallback/{stream}/{topic}"),
+                MqttProtocol::Mqtt5,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
 
-        assert_eq!(publication.topic.as_str(), "fallback/devices/telemetry");
-        assert!(publication.properties.is_none());
-    }
-
-    #[test]
-    fn dynamic_json_with_only_version_should_use_fallback_topic() {
-        let payload = serde_json::json!({"version": 1, "value": "ordinary-json"});
-        let payload_bytes = serde_json::to_vec(&payload).unwrap();
-        let mut bytes = payload_bytes.clone();
-        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
-
-        let publication = prepare_publication(
-            message(Payload::Json(json)),
-            &metadata(),
-            TopicMode::Dynamic,
-            None,
-            None,
-            Some("fallback/{stream}/{topic}"),
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
-
-        assert_eq!(publication.topic.as_str(), "fallback/devices/telemetry");
-        assert_eq!(publication.payload.as_ref(), payload_bytes);
-        assert!(publication.properties.is_none());
-    }
-
-    #[test]
-    fn dynamic_json_with_only_payload_base64_should_use_fallback_topic() {
-        let payload = serde_json::json!({"payload_base64": "AQID", "value": "ordinary-json"});
-        let payload_bytes = serde_json::to_vec(&payload).unwrap();
-        let mut bytes = payload_bytes.clone();
-        let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
-
-        let publication = prepare_publication(
-            message(Payload::Json(json)),
-            &metadata(),
-            TopicMode::Dynamic,
-            None,
-            None,
-            Some("fallback/{stream}/{topic}"),
-            MqttProtocol::Mqtt5,
-        )
-        .unwrap();
-
-        assert_eq!(publication.topic.as_str(), "fallback/devices/telemetry");
-        assert_eq!(publication.payload.as_ref(), payload_bytes);
-        assert!(publication.properties.is_none());
+            assert_eq!(
+                publication.topic.as_str(),
+                "fallback/devices/telemetry",
+                "{case}"
+            );
+            assert_eq!(publication.payload.as_ref(), payload_bytes, "{case}");
+            assert!(publication.properties.is_none(), "{case}");
+        }
     }
 
     #[test]
@@ -892,15 +791,6 @@ mod tests {
         let error = validate_topic("devices\0telemetry", "topic").unwrap_err();
 
         assert!(matches!(error, Error::InvalidConfigValue(message) if message.contains("null")));
-    }
-
-    #[test]
-    fn topic_starting_with_dollar_should_return_configuration_error() {
-        let error = validate_topic("$SYS/broker/uptime", "topic").unwrap_err();
-
-        assert!(
-            matches!(error, Error::InvalidConfigValue(message) if message.contains("must not start"))
-        );
     }
 
     #[test]

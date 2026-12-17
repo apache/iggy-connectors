@@ -422,7 +422,6 @@ mqtt_sink_fixture!(Mqtt311SinkQosOneFixture, MqttProtocol::Mqtt311, 1, 1);
 mqtt_sink_fixture!(Mqtt311SinkQosTwoFixture, MqttProtocol::Mqtt311, 2, 1);
 mqtt_sink_fixture!(MqttSinkQosZeroFixture, MqttProtocol::Mqtt5, 0, 1);
 mqtt_sink_fixture!(MqttSinkQosTwoFixture, MqttProtocol::Mqtt5, 2, 3);
-mqtt_sink_fixture!(MqttSinkPipelinedFixture, MqttProtocol::Mqtt5, 1, 3);
 
 pub type MqttSinkRestartFixture = MqttSinkInterruptedFixture<true, false>;
 pub type MqttSinkResumedSessionFixture = MqttSinkInterruptedFixture<false, true>;
@@ -831,11 +830,11 @@ impl TestFixture for MqttSinkEnvelopeFixture {
 
 enum MqttSubscriber {
     Mqtt311 {
-        _client: Mqtt311Client,
+        client: Mqtt311Client,
         event_loop: Box<Mqtt311EventLoop>,
     },
     Mqtt5 {
-        _client: Mqtt5Client,
+        client: Mqtt5Client,
         event_loop: Box<Mqtt5EventLoop>,
     },
 }
@@ -846,10 +845,77 @@ impl MqttSubscriber {
         protocol: MqttProtocol,
         subscription_filters: &[String],
     ) -> Result<Self, TestBinaryError> {
-        match protocol {
-            MqttProtocol::Mqtt311 => Self::connect_mqtt311(broker_url, subscription_filters).await,
-            MqttProtocol::Mqtt5 => Self::connect_mqtt5(broker_url, subscription_filters).await,
+        let url = Url::parse(broker_url).map_err(|error| TestBinaryError::FixtureSetup {
+            fixture_type: "MqttSubscriber".to_string(),
+            message: format!("Failed to parse MQTT broker URL: {error}"),
+        })?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| TestBinaryError::FixtureSetup {
+                fixture_type: "MqttSubscriber".to_string(),
+                message: "MQTT broker URL has no host".to_string(),
+            })?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| TestBinaryError::FixtureSetup {
+                fixture_type: "MqttSubscriber".to_string(),
+                message: "MQTT broker URL has no port".to_string(),
+            })?;
+        let mut subscriber = match protocol {
+            MqttProtocol::Mqtt311 => Self::connect_mqtt311(host, port)?,
+            MqttProtocol::Mqtt5 => Self::connect_mqtt5(host, port)?,
+        };
+        for filter in subscription_filters {
+            match &subscriber {
+                Self::Mqtt311 { client, .. } => client
+                    .subscribe(filter, Mqtt311Qos::AtLeastOnce)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Self::Mqtt5 { client, .. } => client
+                    .subscribe(filter, Mqtt5Qos::AtLeastOnce)
+                    .await
+                    .map_err(|error| error.to_string()),
+            }
+            .map_err(|error| TestBinaryError::FixtureSetup {
+                fixture_type: "MqttSubscriber".to_string(),
+                message: format!("Failed to subscribe to MQTT topic: {error}"),
+            })?;
         }
+
+        timeout(RECEIVE_TIMEOUT, async {
+            let mut acknowledgements = 0;
+            while acknowledgements < subscription_filters.len() {
+                let acknowledged = match &mut subscriber {
+                    Self::Mqtt311 { event_loop, .. } => event_loop
+                        .poll()
+                        .await
+                        .map(|event| {
+                            matches!(event, Mqtt311Event::Incoming(Mqtt311Incoming::SubAck(_)))
+                        })
+                        .map_err(|error| error.to_string()),
+                    Self::Mqtt5 { event_loop, .. } => event_loop
+                        .poll()
+                        .await
+                        .map(|event| {
+                            matches!(event, Mqtt5Event::Incoming(Mqtt5Incoming::SubAck(_)))
+                        })
+                        .map_err(|error| error.to_string()),
+                }
+                .map_err(|error| TestBinaryError::FixtureSetup {
+                    fixture_type: "MqttSubscriber".to_string(),
+                    message: format!("Failed to establish MQTT subscription: {error}"),
+                })?;
+                acknowledgements += usize::from(acknowledged);
+            }
+            Ok::<(), TestBinaryError>(())
+        })
+        .await
+        .map_err(|_| TestBinaryError::FixtureSetup {
+            fixture_type: "MqttSubscriber".to_string(),
+            message: "Timed out waiting for MQTT subscription acknowledgement".to_string(),
+        })??;
+
+        Ok(subscriber)
     }
 
     async fn receive_publications(
@@ -931,142 +997,40 @@ impl MqttSubscriber {
         })?
     }
 
-    async fn connect_mqtt311(
-        broker_url: &str,
-        subscription_filters: &[String],
-    ) -> Result<Self, TestBinaryError> {
-        let url = Url::parse(broker_url).map_err(|error| TestBinaryError::FixtureSetup {
-            fixture_type: "MqttSubscriber".to_string(),
-            message: format!("Failed to parse MQTT broker URL: {error}"),
-        })?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| TestBinaryError::FixtureSetup {
-                fixture_type: "MqttSubscriber".to_string(),
-                message: "MQTT broker URL has no host".to_string(),
-            })?;
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| TestBinaryError::FixtureSetup {
-                fixture_type: "MqttSubscriber".to_string(),
-                message: "MQTT broker URL has no port".to_string(),
-            })?;
+    fn connect_mqtt311(host: &str, port: u16) -> Result<Self, TestBinaryError> {
         let mut options = Mqtt311Options::new(SUBSCRIBER_CLIENT_ID, Mqtt311Broker::tcp(host, port));
         let _: &mut _ = options
             .set_credentials(MQTT_USERNAME, MQTT_PASSWORD)
             .set_max_packet_size(MAXIMUM_TEST_PACKET_SIZE, MAXIMUM_TEST_PACKET_SIZE);
-        let (client, mut event_loop) = Mqtt311Client::builder(options)
+        let (client, event_loop) = Mqtt311Client::builder(options)
             .capacity(16)
             .try_build()
             .map_err(|error| TestBinaryError::FixtureSetup {
                 fixture_type: "MqttSubscriber".to_string(),
                 message: format!("Failed to build MQTT client: {error}"),
             })?;
-        for subscription_filter in subscription_filters {
-            client
-                .subscribe(subscription_filter, Mqtt311Qos::AtLeastOnce)
-                .await
-                .map_err(|error| TestBinaryError::FixtureSetup {
-                    fixture_type: "MqttSubscriber".to_string(),
-                    message: format!("Failed to subscribe to MQTT topic: {error}"),
-                })?;
-        }
-
-        timeout(RECEIVE_TIMEOUT, async {
-            let mut acknowledgements = 0;
-            while acknowledgements < subscription_filters.len() {
-                match event_loop.poll().await {
-                    Ok(Mqtt311Event::Incoming(Mqtt311Incoming::SubAck(_))) => acknowledgements += 1,
-                    Ok(_) => {}
-                    Err(error) => {
-                        return Err(TestBinaryError::FixtureSetup {
-                            fixture_type: "MqttSubscriber".to_string(),
-                            message: format!("Failed to establish MQTT subscription: {error}"),
-                        });
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| TestBinaryError::FixtureSetup {
-            fixture_type: "MqttSubscriber".to_string(),
-            message: "Timed out waiting for MQTT subscription acknowledgement".to_string(),
-        })??;
-
         Ok(Self::Mqtt311 {
-            _client: client,
+            client,
             event_loop: Box::new(event_loop),
         })
     }
 
-    async fn connect_mqtt5(
-        broker_url: &str,
-        subscription_filters: &[String],
-    ) -> Result<Self, TestBinaryError> {
-        let url = Url::parse(broker_url).map_err(|error| TestBinaryError::FixtureSetup {
-            fixture_type: "MqttSubscriber".to_string(),
-            message: format!("Failed to parse MQTT broker URL: {error}"),
-        })?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| TestBinaryError::FixtureSetup {
-                fixture_type: "MqttSubscriber".to_string(),
-                message: "MQTT broker URL has no host".to_string(),
-            })?;
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| TestBinaryError::FixtureSetup {
-                fixture_type: "MqttSubscriber".to_string(),
-                message: "MQTT broker URL has no port".to_string(),
-            })?;
+    fn connect_mqtt5(host: &str, port: u16) -> Result<Self, TestBinaryError> {
         let mut options = Mqtt5Options::new(SUBSCRIBER_CLIENT_ID, Mqtt5Broker::tcp(host, port));
         let _: &mut _ = options
             .set_credentials(MQTT_USERNAME, MQTT_PASSWORD)
             .set_max_packet_size(Some(
                 u32::try_from(MAXIMUM_TEST_PACKET_SIZE).expect("test packet size fits in u32"),
             ));
-        let (client, mut event_loop) = Mqtt5Client::builder(options)
+        let (client, event_loop) = Mqtt5Client::builder(options)
             .capacity(16)
             .try_build()
             .map_err(|error| TestBinaryError::FixtureSetup {
                 fixture_type: "MqttSubscriber".to_string(),
                 message: format!("Failed to build MQTT client: {error}"),
             })?;
-        for subscription_filter in subscription_filters {
-            client
-                .subscribe(subscription_filter, Mqtt5Qos::AtLeastOnce)
-                .await
-                .map_err(|error| TestBinaryError::FixtureSetup {
-                    fixture_type: "MqttSubscriber".to_string(),
-                    message: format!("Failed to subscribe to MQTT topic: {error}"),
-                })?;
-        }
-
-        timeout(RECEIVE_TIMEOUT, async {
-            let mut acknowledgements = 0;
-            while acknowledgements < subscription_filters.len() {
-                match event_loop.poll().await {
-                    Ok(Mqtt5Event::Incoming(Mqtt5Incoming::SubAck(_))) => acknowledgements += 1,
-                    Ok(_) => {}
-                    Err(error) => {
-                        return Err(TestBinaryError::FixtureSetup {
-                            fixture_type: "MqttSubscriber".to_string(),
-                            message: format!("Failed to establish MQTT subscription: {error}"),
-                        });
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| TestBinaryError::FixtureSetup {
-            fixture_type: "MqttSubscriber".to_string(),
-            message: "Timed out waiting for MQTT subscription acknowledgement".to_string(),
-        })??;
-
         Ok(Self::Mqtt5 {
-            _client: client,
+            client,
             event_loop: Box::new(event_loop),
         })
     }

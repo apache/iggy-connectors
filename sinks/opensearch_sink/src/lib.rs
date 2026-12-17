@@ -45,11 +45,11 @@ use opensearch::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny, ser::SerializeMap};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use simd_json::{OwnedValue, StaticNode, owned::Object as DecodedObject};
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     future::Future,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -114,6 +114,10 @@ const NOOP_ITEM_REASON: &str = "OpenSearch did not index the document (result no
 /// `_bulk` call with an `action_request_validation_exception` rather than the
 /// one item: a single oversized ID would cost every document in its chunk.
 const MAX_DOCUMENT_ID_BYTES: usize = 512;
+/// Levels of objects and arrays `RawJsonReader` reads. It recurses for each
+/// level, so the limit bounds its stack. A deeper raw payload is indexed as
+/// base64.
+const MAX_RAW_JSON_DEPTH: usize = 127;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const MAX_INDEX_NAME_BYTES: usize = 255;
 const FORBIDDEN_INDEX_NAME_CHARS: [char; 12] =
@@ -752,12 +756,17 @@ impl OpenSearchSink {
         let payload =
             std::mem::replace(&mut message.payload, Payload::Raw(Vec::new())).into_json_document();
 
+        // Outlives the document, which borrows a raw payload's values from it.
+        let raw_bytes;
         let PayloadDocument {
             fields: mut document,
             is_object,
         } = match payload {
             Payload::Json(value) => PayloadDocument::from_decoded(value),
-            Payload::Raw(bytes) => PayloadDocument::from_raw(&bytes),
+            Payload::Raw(bytes) => {
+                raw_bytes = bytes;
+                PayloadDocument::from_raw(&raw_bytes)
+            }
             Payload::Text(text) | Payload::Proto(text) => PayloadDocument::from_text(text),
             // The payload's own type, since a transform can change it from
             // the stream schema. Not its `Display`, which prints the content.
@@ -828,7 +837,7 @@ impl OpenSearchSink {
     /// which are not fields of the message and must not supply its `_id`.
     fn document_id_from_field(
         &self,
-        object: Option<&DocumentFields>,
+        object: Option<&DocumentFields<'_>>,
     ) -> Result<Option<String>, Error> {
         let Some(field) = self.config.document_id_field.as_deref() else {
             return Ok(None);
@@ -1785,13 +1794,13 @@ fn parse_bulk_response(
 
 /// A payload as the fields of an `OpenSearch` document. A document must be an
 /// object, so a payload that is not one is wrapped in fields of the sink's own.
-struct PayloadDocument {
-    fields: DocumentFields,
+struct PayloadDocument<'a> {
+    fields: DocumentFields<'a>,
     /// Whether the payload was itself a JSON object rather than wrapped in one.
     is_object: bool,
 }
 
-impl PayloadDocument {
+impl<'a> PayloadDocument<'a> {
     /// Keeps the decoded value as it is. Converting it to `serde_json` would
     /// rebuild every object and array and, with `arbitrary_precision`, store
     /// every number as its own `String`.
@@ -1812,24 +1821,24 @@ impl PayloadDocument {
         }
     }
 
-    // `serde_json::from_slice` parses without mutating `bytes` (unlike
-    // `simd_json`, which parses in place), so the base64 fallback can reuse the
-    // original buffer instead of cloning the whole payload up front. It also
-    // keeps every number exact, which the decoder's f64 would not.
-    fn from_raw(bytes: &[u8]) -> Self {
-        match serde_json::from_slice::<Value>(bytes) {
-            Ok(Value::Object(fields)) => Self {
-                fields: DocumentFields::Exact(fields),
+    /// Reads the payload as a `RawJson`, not a `serde_json::Value`. With
+    /// `arbitrary_precision` or `raw_value`, a `Value` reads an object keyed
+    /// by one of `serde_json`'s private tokens as a number or as the JSON
+    /// inside a string, and such an object could then supply an `_id`.
+    ///
+    /// The parse borrows `bytes` and leaves them as they are, so the base64
+    /// fallback encodes the original payload.
+    fn from_raw(bytes: &'a [u8]) -> Self {
+        match RawJson::parse(bytes) {
+            Some(RawJson::Object(fields)) => Self {
+                fields: DocumentFields::Raw(fields),
                 is_object: true,
             },
-            Ok(
-                other @ (Value::Null
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::String(_)
-                | Value::Array(_)),
-            ) => Self::wrapped([("value", other)]),
-            Err(_) => Self::wrapped([
+            Some(other @ (RawJson::Array(_) | RawJson::Scalar(_))) => Self {
+                fields: DocumentFields::Raw(BTreeMap::from([(Cow::Borrowed("value"), other)])),
+                is_object: false,
+            },
+            None => Self::wrapped([
                 (
                     "data",
                     Value::String(general_purpose::STANDARD.encode(bytes)),
@@ -1849,7 +1858,7 @@ impl PayloadDocument {
 
     fn wrapped<const N: usize>(fields: [(&str, Value); N]) -> Self {
         Self {
-            fields: DocumentFields::Exact(
+            fields: DocumentFields::Wrapped(
                 fields
                     .into_iter()
                     .map(|(field, value)| (field.to_string(), value))
@@ -1862,7 +1871,7 @@ impl PayloadDocument {
 
 /// The fields of a document, in the form its payload arrived in, so that they
 /// are written without being rebuilt.
-enum DocumentFields {
+enum DocumentFields<'a> {
     /// A `Payload::Json`, or Proto text holding a JSON document. A value that
     /// is not an object is wrapped under `value`.
     ///
@@ -1870,16 +1879,20 @@ enum DocumentFields {
     /// `Payload::Json` keeping one copy of a repeated key: a second copy
     /// would reach `OpenSearch`.
     Decoded(DecodedObject),
-    /// A raw payload parsed by the sink, with every number exact, or the
-    /// sink's wrapper around raw bytes that are not JSON, or text.
-    Exact(Map<String, Value>),
+    /// A raw payload that is JSON: the fields of an object, or any other
+    /// value under `value`.
+    Raw(BTreeMap<Cow<'a, str>, RawJson<'a>>),
+    /// The sink's wrapper around text, or around raw bytes that are not JSON.
+    /// None of its fields is a field of the message.
+    Wrapped(Map<String, Value>),
 }
 
-impl DocumentFields {
+impl DocumentFields<'_> {
     fn id_candidate(&self, field: &str) -> Option<IdCandidate<'_>> {
         match self {
             Self::Decoded(fields) => fields.get(field).map(IdCandidate::from),
-            Self::Exact(fields) => fields.get(field).map(IdCandidate::from),
+            Self::Raw(fields) => fields.get(field).map(IdCandidate::from),
+            Self::Wrapped(_) => None,
         }
     }
 
@@ -1888,7 +1901,10 @@ impl DocumentFields {
             Self::Decoded(fields) => {
                 let _: Option<OwnedValue> = fields.remove(field);
             }
-            Self::Exact(fields) => {
+            Self::Raw(fields) => {
+                let _: Option<RawJson<'_>> = fields.remove(field);
+            }
+            Self::Wrapped(fields) => {
                 let _: Option<Value> = fields.remove(field);
             }
         }
@@ -1897,7 +1913,8 @@ impl DocumentFields {
     fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         match self {
             Self::Decoded(fields) => fields.retain(|field, _| keep(field)),
-            Self::Exact(fields) => fields.retain(|field, _| keep(field)),
+            Self::Raw(fields) => fields.retain(|field, _| keep(field)),
+            Self::Wrapped(fields) => fields.retain(|field, _| keep(field)),
         }
     }
 
@@ -1908,7 +1925,12 @@ impl DocumentFields {
                     map.serialize_entry(field, value)?;
                 }
             }
-            Self::Exact(fields) => {
+            Self::Raw(fields) => {
+                for (field, value) in fields {
+                    map.serialize_entry(field, value)?;
+                }
+            }
+            Self::Wrapped(fields) => {
                 for (field, value) in fields {
                     map.serialize_entry(field, value)?;
                 }
@@ -1917,6 +1939,183 @@ impl DocumentFields {
         Ok(())
     }
 }
+
+/// A raw payload's JSON with each object and array read and each scalar kept
+/// as the text the producer wrote, so every number stays exact. An object
+/// keeps the last copy of a repeated key, as the JSON decoder does: `OpenSearch`
+/// rejects a document that holds a key twice. Its keys are sorted. Written
+/// back without the payload's whitespace, so a line break in it cannot end
+/// the document's line of the `_bulk` body early.
+enum RawJson<'a> {
+    Object(BTreeMap<Cow<'a, str>, Self>),
+    Array(Vec<Self>),
+    Scalar(&'a RawValue),
+}
+
+impl Serialize for RawJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Object(fields) => serializer.collect_map(fields),
+            Self::Array(values) => serializer.collect_seq(values),
+            Self::Scalar(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'a> RawJson<'a> {
+    /// `None` for bytes that are not one JSON value, or for a value with more
+    /// than `MAX_RAW_JSON_DEPTH` levels of objects and arrays.
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let mut reader = RawJsonReader {
+            json: std::str::from_utf8(bytes).ok()?,
+            position: 0,
+        };
+        let value = reader.value(MAX_RAW_JSON_DEPTH)?;
+        reader.skip_whitespace();
+        (reader.position == reader.json.len()).then_some(value)
+    }
+}
+
+/// Reads a `RawJson` in one pass over the text.
+///
+/// `serde_json` alone would be less code, but neither way to use it fits:
+///
+/// - A map or a list of `RawValue`s gives one level, and reading each member
+///   the same way gives the next. A `RawValue` is read as a whole, though, so
+///   every level reads its own text again, and 127 levels cost 127 passes.
+/// - A custom visitor reads in one pass. When a workspace member enables
+///   `arbitrary_precision`, it gets a number as a map keyed by `serde_json`'s
+///   private number token, the same as an object that holds that key, so it
+///   cannot tell the two apart.
+///
+/// This type only finds where each key and scalar starts and ends, and the
+/// punctuation between them. `serde_json` then checks each key and scalar.
+struct RawJsonReader<'a> {
+    json: &'a str,
+    position: usize,
+}
+
+impl<'a> RawJsonReader<'a> {
+    fn value(&mut self, depth: usize) -> Option<RawJson<'a>> {
+        self.skip_whitespace();
+        match self.peek()? {
+            b'{' => self.object(depth.checked_sub(1)?),
+            b'[' => self.array(depth.checked_sub(1)?),
+            b'"' => {
+                let text = self.string()?;
+                // A `RawValue` accepts a lone surrogate escape, half of a
+                // surrogate pair. `OpenSearch` stores such a
+                // string and returns it in search results, which a strict
+                // JSON client then fails to read.
+                if text.contains("\\u") {
+                    let _: Unescaped<'_> = serde_json::from_str(text).ok()?;
+                }
+                serde_json::from_str(text).ok().map(RawJson::Scalar)
+            }
+            _ => serde_json::from_str(self.literal()?)
+                .ok()
+                .map(RawJson::Scalar),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Option<RawJson<'a>> {
+        self.position += 1;
+        let mut fields = BTreeMap::new();
+        self.skip_whitespace();
+        if self.peek()? == b'}' {
+            self.position += 1;
+            return Some(RawJson::Object(fields));
+        }
+        loop {
+            self.skip_whitespace();
+            let Unescaped(field) = serde_json::from_str(self.string()?).ok()?;
+            self.skip_whitespace();
+            if self.next()? != b':' {
+                return None;
+            }
+            let value = self.value(depth)?;
+            let _: Option<RawJson<'_>> = fields.insert(field, value);
+            self.skip_whitespace();
+            match self.next()? {
+                b',' => {}
+                b'}' => return Some(RawJson::Object(fields)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<RawJson<'a>> {
+        self.position += 1;
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.peek()? == b']' {
+            self.position += 1;
+            return Some(RawJson::Array(values));
+        }
+        loop {
+            values.push(self.value(depth)?);
+            self.skip_whitespace();
+            match self.next()? {
+                b',' => {}
+                b']' => return Some(RawJson::Array(values)),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The text of a string, quotes included. `None` unless one starts here
+    /// and is closed.
+    fn string(&mut self) -> Option<&'a str> {
+        let start = self.position;
+        if self.next()? != b'"' {
+            return None;
+        }
+        loop {
+            match self.next()? {
+                b'"' => return self.json.get(start..self.position),
+                b'\\' => self.position += 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// The text of a number, `true`, `false` or `null`, up to the next
+    /// punctuation or whitespace.
+    fn literal(&mut self) -> Option<&'a str> {
+        let start = self.position;
+        while self
+            .peek()
+            .is_some_and(|byte| !matches!(byte, b',' | b']' | b'}') && !is_json_whitespace(byte))
+        {
+            self.position += 1;
+        }
+        self.json.get(start..self.position)
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(is_json_whitespace) {
+            self.position += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.json.as_bytes().get(self.position).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.position += 1;
+        Some(byte)
+    }
+}
+
+const fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// A JSON string's text, borrowed unless it holds an escape.
+#[derive(Deserialize)]
+struct Unescaped<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// A payload value as a candidate document `_id`.
 enum IdCandidate<'a> {
@@ -1950,18 +2149,25 @@ impl<'a> From<&'a OwnedValue> for IdCandidate<'a> {
     }
 }
 
-impl<'a> From<&'a Value> for IdCandidate<'a> {
-    fn from(value: &'a Value) -> Self {
-        match value {
-            Value::String(text) => Self::Text(Cow::Borrowed(text)),
-            Value::Number(number) => match number.as_str() {
-                // The JSON decoder reads `-0` as 0, and a raw payload keeps the sign.
-                "-0" => Self::Text(Cow::Borrowed("0")),
-                text if is_integer_text(text) => Self::Text(Cow::Borrowed(text)),
-                _ => Self::NonInteger,
-            },
-            Value::Bool(flag) => Self::from(*flag),
-            Value::Null | Value::Array(_) | Value::Object(_) => Self::Unsupported,
+/// Reads the kind of a scalar from the first byte of its text. The text is
+/// never parsed into a `Value`, so only a number the payload wrote as a
+/// number can be a numeric `_id`.
+impl<'a> From<&RawJson<'a>> for IdCandidate<'a> {
+    fn from(value: &RawJson<'a>) -> Self {
+        let RawJson::Scalar(scalar) = value else {
+            return Self::Unsupported;
+        };
+        let text: &'a str = scalar.get();
+        match text.as_bytes().first() {
+            Some(b'"') => serde_json::from_str::<Unescaped<'a>>(text)
+                .map_or(Self::Unsupported, |Unescaped(id)| Self::Text(id)),
+            Some(b't') => Self::from(true),
+            Some(b'f') => Self::from(false),
+            Some(b'n') | None => Self::Unsupported,
+            // The JSON decoder reads `-0` as 0, and a raw payload keeps the sign.
+            Some(_) if text == "-0" => Self::Text(Cow::Borrowed("0")),
+            Some(_) if is_integer_text(text) => Self::Text(Cow::Borrowed(text)),
+            Some(_) => Self::NonInteger,
         }
     }
 }
@@ -1982,7 +2188,7 @@ impl From<bool> for IdCandidate<'_> {
 /// that header's field to the payload value's type, and later documents with a
 /// real `trace` header fail. `iggy_offset.x` makes an object of the field the
 /// sink writes a number to, and the document itself is rejected.
-fn remove_reserved_fields(id: u32, document: &mut DocumentFields) {
+fn remove_reserved_fields(id: u32, document: &mut DocumentFields<'_>) {
     document.retain(|field| {
         let name = field.split_once('.').map_or(field, |(name, _)| name);
         let is_reserved = METADATA_FIELDS.contains(&name);
@@ -2005,7 +2211,7 @@ struct IndexedDocument<'a> {
     /// When `metadata` is set, `remove_reserved_fields` has taken out every
     /// field of `METADATA_FIELDS` and every key that continues one with a dot,
     /// so that no name is written twice.
-    fields: &'a DocumentFields,
+    fields: &'a DocumentFields<'a>,
     metadata: Option<DocumentMetadata<'a>>,
 }
 
@@ -3646,7 +3852,7 @@ mod tests {
     }
 
     // Each number must not get its own allocation. `serde_json` would give it
-    // one, since the sink's `Cargo.toml` enables `arbitrary_precision`.
+    // one whenever a workspace member enables `arbitrary_precision`.
     #[test]
     fn given_many_integers_when_json_decoded_should_not_allocate_per_integer() {
         // The output buffer still grows a few times for the longer line.
@@ -3906,6 +4112,397 @@ mod tests {
         assert!(lines.contains(r#""total":18446744073709551617"#), "{lines}");
     }
 
+    /// The bulk lines of a raw payload prepared with `document_id_field` unset.
+    fn raw_payload_lines(body: &str) -> String {
+        let prepared = sink_with_config(base_config())
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(body.as_bytes().to_vec())),
+            )
+            .expect("prepare document");
+        String::from_utf8(prepared.lines.to_vec()).expect("bulk lines are UTF-8")
+    }
+
+    // `serde_json` reads an object keyed by this token as a number when a
+    // workspace member enables `arbitrary_precision`, and unescapes the key
+    // first, so a search of the payload bytes would miss the second body.
+    #[test]
+    fn given_raw_document_id_keyed_by_the_private_number_token_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some(ID_METADATA_FIELD.to_string());
+        let sink = sink_with_config(config);
+
+        for body in [
+            r#"{"_id":{"$serde_json::private::Number":"42"},"a":1}"#,
+            r#"{"_id":{"\u0024serde_json::private::Number":"42"},"a":1}"#,
+            r#"{"_id":{"$serde_json::private::RawValue":"\"abc\""}}"#,
+        ] {
+            let result = sink.prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(body.as_bytes().to_vec())),
+            );
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::InvalidRecordValue(reason))
+                        if reason.contains("must be a string, integer, or boolean")
+                ),
+                "{body} gave {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_raw_payload_keyed_by_a_private_token_should_write_the_object_unchanged() {
+        for body in [
+            r#"{"$serde_json::private::Number":"42"}"#,
+            r#"{"$serde_json::private::RawValue":"\"abc\""}"#,
+            r#"{"x":{"$serde_json::private::Number":"42"}}"#,
+            r#"{"x":{"$serde_json::private::Number":"abc"}}"#,
+            r#"{"x":{"$serde_json::private::Number":42}}"#,
+            r#"{"x":{"$serde_json::private::Number":"42","b":1}}"#,
+            r#"{"x":{"$serde_json::private::RawValue":"\"abc\""}}"#,
+        ] {
+            let lines = raw_payload_lines(body);
+
+            // Each body lists its keys in sorted order, as the sink writes them.
+            let fields = &body[..body.len() - 1];
+            assert!(lines.contains(&format!("\n{fields},")), "{body} in {lines}");
+            assert!(!lines.contains("data_encoding"), "{body} in {lines}");
+        }
+    }
+
+    #[test]
+    fn given_raw_array_holding_a_private_token_object_should_wrap_it_unchanged() {
+        let lines = raw_payload_lines(r#"[{"$serde_json::private::Number":"42"}]"#);
+
+        assert!(
+            lines.contains(r#""value":[{"$serde_json::private::Number":"42"}]"#),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn given_raw_payload_with_line_breaks_should_write_one_document_line() {
+        let lines = raw_payload_lines(
+            "{\n  \"name\": \"multi\\nline\",\r\n  \"nested\": {\n    \"values\": [1,\r\n 2]\n  }\n}\n",
+        );
+
+        assert_eq!(lines.matches('\n').count(), 2, "{lines:?}");
+        assert!(
+            lines.contains(r#""name":"multi\nline","nested":{"values":[1,2]}"#),
+            "{lines:?}"
+        );
+    }
+
+    // OpenSearch rejects a document that holds a key twice, at any depth.
+    #[test]
+    fn given_raw_payload_with_repeated_keys_should_write_the_last_value_once() {
+        let lines = raw_payload_lines(
+            r#"{"total":1,"total":2,"nested":{"x":1,"x":2},"list":[{"y":1,"y":2}]}"#,
+        );
+
+        assert!(
+            lines.contains(r#""list":[{"y":2}],"nested":{"x":2},"total":2"#),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn given_raw_keys_equal_once_unescaped_should_write_the_last_value_once() {
+        let lines = raw_payload_lines(r#"{"total":1,"\u0074otal":2}"#);
+
+        assert_eq!(lines.matches("total").count(), 1, "{lines}");
+        assert!(lines.contains(r#""total":2"#), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_reserved_key_written_with_an_escape_should_drop_it() {
+        let lines = raw_payload_lines(
+            r#"{"iggy\u005foffset":"spoofed","iggy_headers\u002etrace":"spoofed"}"#,
+        );
+
+        assert!(!lines.contains("spoofed"), "{lines}");
+        assert_eq!(lines.matches(r#""iggy_offset":"#).count(), 1, "{lines}");
+    }
+
+    // OpenSearch can still reject such a number for the type of its field.
+    #[test]
+    fn given_raw_numbers_should_write_each_as_the_payload_spelled_it() {
+        let body = r#"{"a":1e400,"b":-0.0,"c":1.50,"d":1E+2,"e":-0}"#;
+
+        let lines = raw_payload_lines(body);
+
+        let fields = &body[..body.len() - 1];
+        assert!(lines.contains(&format!("\n{fields},")), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_json_shaped_bytes_that_are_not_utf8_should_base64_encode_them() {
+        let bytes = b"{\"name\":\"\xff\"}".to_vec();
+        let expected = general_purpose::STANDARD.encode(&bytes);
+
+        let prepared = sink_with_config(base_config())
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(bytes)),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.document()["data"], expected);
+    }
+
+    #[test]
+    fn given_raw_payload_nested_past_the_depth_limit_should_base64_encode_it() {
+        let arrays = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        let objects =
+            |levels: usize| format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
+
+        for nested in [arrays, objects] {
+            let within = raw_payload_lines(&nested(MAX_RAW_JSON_DEPTH));
+            let past = raw_payload_lines(&nested(MAX_RAW_JSON_DEPTH + 1));
+
+            assert!(!within.contains("data_encoding"), "{within}");
+            assert!(past.contains(r#""data_encoding":"base64""#), "{past}");
+        }
+    }
+
+    // The reader must stop at the depth limit: recursing for each level here
+    // would overflow the stack.
+    #[test]
+    fn given_raw_payload_nested_a_million_levels_should_base64_encode_it() {
+        const LEVELS: usize = 1_000_000;
+        let body = format!("{}{}", "[".repeat(LEVELS), "]".repeat(LEVELS));
+
+        let lines = raw_payload_lines(&body);
+
+        assert!(lines.contains(r#""data_encoding":"base64""#));
+    }
+
+    /// Allocations made preparing a raw payload whose `values` field holds
+    /// `integers` integers.
+    fn allocations_preparing_raw_integers(integers: usize) -> usize {
+        let sink = sink_with_config(base_config());
+        let values: Vec<String> = (0..integers).map(|value| value.to_string()).collect();
+        let body = format!(r#"{{"order_id":"A-1","values":[{}]}}"#, values.join(","));
+        let consumed = message(Payload::Raw(body.into_bytes()));
+        let (topic, messages) = (topic_metadata(), messages_metadata());
+
+        let (prepared, allocations) =
+            count_allocations(|| sink.prepare_document(&topic, &messages, consumed));
+
+        assert!(prepared.is_ok(), "{prepared:?}");
+        allocations
+    }
+
+    #[test]
+    fn given_many_integers_in_a_raw_payload_should_not_allocate_per_integer() {
+        // The array and the output buffer each grow a few more times.
+        const GROWTH_ALLOWANCE: usize = 32;
+
+        let few = allocations_preparing_raw_integers(10);
+        let many = allocations_preparing_raw_integers(1000);
+
+        assert!(
+            many <= few + GROWTH_ALLOWANCE,
+            "10 integers took {few} allocations and 1000 took {many}"
+        );
+    }
+
+    #[test]
+    fn given_raw_json_with_surrounding_whitespace_should_index_the_object() {
+        let lines = raw_payload_lines(" \r\n\t{\"name\" : [1,\r 2]} \n");
+
+        assert!(lines.contains(r#"{"name":[1,2],"#), "{lines:?}");
+        assert_eq!(lines.matches('\n').count(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn given_raw_payload_that_is_not_whole_json_should_base64_encode_it() {
+        for body in [
+            "{",
+            r#"{"a":1"#,
+            r#"{"a":1} x"#,
+            "\u{feff}{}",
+            "",
+            "[1,]",
+            "[1 2]",
+            r#"{"a":1,}"#,
+            r#"{"a" 1}"#,
+            "{key:1}",
+            r#"{"a":01}"#,
+            r#"{"a":nul}"#,
+            r#"{"a":"unclosed}"#,
+            "{\"a\":\"line\nbreak\"}",
+            "{\"tab\tkey\":1}",
+            r#"{"a\ud800":1}"#,
+            "1 2",
+        ] {
+            let lines = raw_payload_lines(body);
+
+            assert!(
+                lines.contains(r#""data_encoding":"base64""#),
+                "{body:?} in {lines}"
+            );
+        }
+    }
+
+    // The last copy is also the one written, so the `_id` matches the document.
+    #[test]
+    fn given_raw_payload_repeating_the_document_id_key_should_use_the_last_value() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(br#"{"order_id":"A","order_id":"B"}"#.to_vec())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "B");
+        assert_eq!(prepared.document()["order_id"], "B");
+    }
+
+    #[test]
+    fn given_raw_scalar_document_ids_should_supply_their_text() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        for (body, expected) in [
+            (r#"{"order_id":true}"#, "true"),
+            (r#"{"order_id":false}"#, "false"),
+            (r#"{"order_id":-17}"#, "-17"),
+            (r#"{"order_id" : 17 }"#, "17"),
+        ] {
+            let prepared = sink
+                .prepare_document(
+                    &topic_metadata(),
+                    &messages_metadata(),
+                    message(Payload::Raw(body.as_bytes().to_vec())),
+                )
+                .expect("prepare document");
+
+            assert_eq!(prepared.id, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn given_raw_null_document_id_should_return_invalid_record() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let result = sink.prepare_document(
+            &topic_metadata(),
+            &messages_metadata(),
+            message(Payload::Raw(br#"{"order_id":null}"#.to_vec())),
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::InvalidRecordValue(reason))
+                    if reason.contains("must be a string, integer, or boolean")
+            ),
+            "{result:?}"
+        );
+    }
+
+    // OpenSearch stores such a string and returns it in search results, which
+    // a strict JSON client then fails to read.
+    #[test]
+    fn given_raw_string_with_a_lone_surrogate_escape_should_base64_encode_the_payload() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        for body in [
+            r#"{"order_id":"\ud800x"}"#,
+            r#"{"order_id":"R-1","note":"\ud800x"}"#,
+            r#"{"order_id":"R-1","notes":[{"text":"x\udc00"}]}"#,
+        ] {
+            let message = message(Payload::Raw(body.as_bytes().to_vec()));
+            let expected_id = expected_generated_id(&message);
+
+            let prepared = sink
+                .prepare_document(&topic_metadata(), &messages_metadata(), message)
+                .expect("prepare document");
+
+            assert_eq!(prepared.id, expected_id, "{body}");
+            assert_eq!(
+                prepared.document()["data_encoding"],
+                ENCODING_BASE64,
+                "{body}"
+            );
+        }
+    }
+
+    // Both halves name one character, so this is not a lone surrogate.
+    #[test]
+    fn given_raw_string_with_a_surrogate_pair_should_write_it_unchanged() {
+        let lines = raw_payload_lines(r#"{"note":"\ud83d\ude00"}"#);
+
+        assert!(lines.contains(r#"{"note":"\ud83d\ude00","#), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_string_with_a_reversed_surrogate_pair_should_base64_encode_the_payload() {
+        let lines = raw_payload_lines(r#"{"note":"\ude00\ud83d"}"#);
+
+        assert!(lines.contains(r#""data_encoding":"base64""#), "{lines}");
+    }
+
+    // An escaped backslash before the closing quote, and an escaped quote in a
+    // key, must not move where the reader ends a string.
+    #[test]
+    fn given_raw_strings_with_escaped_quotes_and_backslashes_should_write_them_unchanged() {
+        let body = r#"{"path":"C:\\","say \"hi\"":"x\\\"y"}"#;
+
+        let lines = raw_payload_lines(body);
+
+        let fields = &body[..body.len() - 1];
+        assert!(lines.contains(&format!("\n{fields},")), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_object_keys_should_write_them_sorted() {
+        let lines = raw_payload_lines(r#"{"b":1,"a":{"d":2,"c":3}}"#);
+
+        assert!(lines.contains(r#"{"a":{"c":3,"d":2},"b":1,"#), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_json_string_should_wrap_it_in_value_field() {
+        let lines = raw_payload_lines(r#""hello""#);
+
+        assert!(lines.contains(r#"{"value":"hello","#), "{lines}");
+    }
+
+    #[test]
+    fn given_raw_document_id_with_an_escape_should_supply_the_unescaped_text() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(br#"{"order_id":"R\u002d7"}"#.to_vec())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "R-7");
+    }
+
     #[test]
     fn given_boolean_document_id_field_should_stringify_it() {
         let mut config = base_config();
@@ -3962,6 +4559,7 @@ mod tests {
             ("value", Payload::Json(simd_json::json!(null))),
             ("value", Payload::Json(simd_json::json!([1, 2]))),
             ("value", Payload::Raw(b"[1, 2]".to_vec())),
+            ("value", Payload::Raw(b"42".to_vec())),
         ];
         for (row, (field, payload)) in cases.into_iter().enumerate() {
             let mut config = base_config();

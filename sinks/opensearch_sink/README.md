@@ -208,6 +208,24 @@ data_encoding: "base64"}`. `Payload::Text` is indexed as `{text, data_type:
 transform on a stream. If the text is a JSON document it is indexed like
 `Payload::Json`, otherwise like `Payload::Text`.
 
+The sink writes a raw JSON payload compactly, with each number, string value
+and other scalar as the text the producer sent, so numbers of any size stay
+exact.
+The keys of each object are written in sorted order. When an object repeats a
+key, at any depth, the last value is written, as on a `json` stream. A raw
+payload nested deeper than 127 levels of objects and arrays is indexed as
+base64, although it is valid JSON. OpenSearch has a lower limit of its own:
+with the default `index.mapping.depth.limit` of 20, it rejects a document
+nested from 21 to 127 levels, and that document fails permanently.
+
+A raw payload with a lone surrogate escape such as `\ud800` in any string is
+indexed as base64 too. OpenSearch would store that string as sent, and a
+strict JSON client then fails to read any search result that returns it.
+
+Exact text does not make OpenSearch accept every number: it rejects one that
+the type of its field cannot hold, such as `1e400` or a 30-digit integer in a
+field it mapped as `float` or `long`, and that document fails permanently.
+
 ### Dropped Records
 
 Two kinds of record cannot be indexed at all and are dropped:

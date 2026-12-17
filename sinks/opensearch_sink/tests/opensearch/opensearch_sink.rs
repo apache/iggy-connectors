@@ -207,14 +207,13 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
     assert_eq!(headers["x-raw"]["data_encoding"], "base64");
 
     // Payload::Raw coverage: stream 1 subscribes to TOPIC_2 under the `raw`
-    // schema, proving `PayloadDocument::from_raw`'s two branches against a live
-    // server instead of only the hand-built bytes the unit tests use.
+    // schema, proving `PayloadDocument::from_raw` against a live server
+    // instead of only the hand-built bytes the unit tests use.
     let topic_2_id: Identifier = seeds::names::TOPIC_2.try_into().unwrap();
 
-    // Raw bytes that happen to parse as JSON: `PayloadDocument::from_raw`
-    // hands the parsed object to `from_json` exactly like the Payload::Json
-    // path, so the natural-key document ID must still resolve from
-    // `order_id` even though the message arrived through the raw decoder.
+    // Raw bytes that happen to parse as JSON: the natural-key document ID
+    // must still resolve from `order_id` even though the message arrived
+    // through the raw decoder.
     let mut raw_json_message = vec![
         IggyMessage::builder()
             .id(5)
@@ -300,6 +299,97 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
             .unwrap_or_default()
             .is_empty(),
         "fallback document must still get a generated ID"
+    );
+
+    // `serde_json` can read an object keyed by its private number token as a
+    // number, and would then take 42 or 43 as the `_id`. The key is escaped
+    // in the second payload. The third spreads over several lines, which
+    // must not split its line of the `_bulk` body, and repeats a nested key,
+    // which OpenSearch rejects unless the sink keeps one copy. The fourth
+    // holds half of a surrogate pair. OpenSearch would store it and return
+    // it in search results, which `search_all` below could then not parse,
+    // so the sink indexes that payload as base64.
+    let mut token_messages: Vec<IggyMessage> = [
+        r#"{"order_id":{"$serde_json::private::Number":"42"},"name":"token-id"}"#,
+        r#"{"order_id":{"\u0024serde_json::private::Number":"43"},"name":"escaped-token-id"}"#,
+        "{\n  \"order_id\": \"R-2\",\r\n  \"amount\": {\n    \"$serde_json::private::Number\": \"42\"\n  },\n  \"repeated\": {\"x\": 1, \"x\": 2}\n}\n",
+        r#"{"order_id":"R-3","note":"\ud800x"}"#,
+    ]
+    .into_iter()
+    .zip(7u128..)
+    .map(|(body, message_id)| {
+        IggyMessage::builder()
+            .id(message_id)
+            .payload(Bytes::from_static(body.as_bytes()))
+            .build()
+            .expect("build message")
+    })
+    .collect();
+    client
+        .send_messages(
+            &stream_id,
+            &topic_2_id,
+            &Partitioning::partition_id(0),
+            &mut token_messages,
+        )
+        .await
+        .expect("send raw token messages");
+
+    let count_after_tokens = fixture
+        .wait_for_document_count(7)
+        .await
+        .expect("wait for the documents after the token sends");
+    assert_eq!(
+        count_after_tokens, 7,
+        "an object is not a document ID, so only order R-2 and the base64 document are indexed"
+    );
+
+    let documents = fixture
+        .search_all(fixture.index())
+        .await
+        .expect("search index");
+    let ids: Vec<&str> = documents["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .filter_map(|hit| hit["_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"R-2") && !ids.contains(&"R-3"), "{ids:?}");
+    let base64_documents = documents["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .filter(|hit| hit["_source"]["data_encoding"] == "base64")
+        .count();
+    assert_eq!(
+        base64_documents, 2,
+        "the binary payload and the lone surrogate payload are indexed as base64"
+    );
+    assert!(!ids.contains(&"42") && !ids.contains(&"43"), "{ids:?}");
+
+    // Read as text: parsing the response could itself turn the object into
+    // a number.
+    let source_url = format!(
+        "{}/{}/_source/R-2",
+        fixture.container().base_url,
+        fixture.index()
+    );
+    let source = fixture
+        .http_client()
+        .get(&source_url)
+        .send()
+        .await
+        .expect("get the source of order R-2")
+        .text()
+        .await
+        .expect("read the source of order R-2");
+    assert!(
+        source.contains("$serde_json::private::Number"),
+        "the amount must stay an object: {source}"
+    );
+    assert!(
+        source.contains(r#""x":2"#) && !source.contains(r#""x":1"#),
+        "the repeated key must keep its last value: {source}"
     );
 }
 

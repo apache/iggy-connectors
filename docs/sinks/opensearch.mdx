@@ -94,10 +94,12 @@ With the security plugin enabled, the user needs `cluster_composite_ops` at clus
 | ------- | -------- |
 | JSON object | The object itself |
 | JSON array or scalar | `{"value": ...}` |
-| Raw bytes that parse as JSON | As for JSON |
+| Raw bytes that parse as JSON | As for JSON, with the exceptions below |
 | Other raw bytes | `{"data": "<base64>", "data_type": "raw", "data_encoding": "base64"}` |
 | Proto text holding a JSON document | As for JSON |
 | Text, or other Proto text | `{"text": "...", "data_type": "text"}` |
+
+A raw JSON payload is written with each number as the producer sent it and the keys of each object sorted, and a repeated key keeps its last value. OpenSearch still rejects a number that the type of its field cannot hold, such as `1e400`, and with its default `index.mapping.depth.limit` a document nested deeper than 20 levels. Raw JSON nested deeper than 127 levels, or holding a lone surrogate escape such as `\ud800`, is indexed as base64.
 
 FlatBuffer and Avro payloads are dropped and counted as errors, as is a JSON object payload whose `document_id_field` value is `null`, an array, an object, a number with a fraction or an exponent (such as `1.5`, `1e2` or `1.0`), empty, only whitespace or over 512 bytes. The rest of the batch is still indexed.
 

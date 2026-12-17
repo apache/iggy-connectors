@@ -44,9 +44,10 @@ iggy_connector_sdk = { workspace = true }
 opensearch = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
-# Without `arbitrary_precision` a raw payload's numbers go through f64, and
-# another workspace member enables the feature in some builds and not others.
-serde_json = { workspace = true, features = ["arbitrary_precision"] }
+# `raw_value` keeps a raw payload's scalars as the text the producer wrote.
+# Other workspace members turn `arbitrary_precision` on in a shared build,
+# which is why the raw payload path never builds a `serde_json::Value`.
+serde_json = { workspace = true, features = ["raw_value"] }
 simd-json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

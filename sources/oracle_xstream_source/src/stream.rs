@@ -191,10 +191,15 @@ pub enum Unsupported {
     #[error("unsupported column type in {table}.{column}")]
     Column { table: String, column: String },
     #[error(
-        "invalid UTF-8 in {table}.{column}: the value cannot be decoded as text and the connector stops at this row. \
-         Fix the data or the character set conversion of the client"
+        "invalid UTF-8 in {table}.{column} of transaction {transaction_id}: the value cannot be decoded as text and the \
+         connector stops at this row. Fix the value in the database, or capture only the other tables with the `tables` \
+         setting"
     )]
-    InvalidText { table: String, column: String },
+    InvalidText {
+        table: String,
+        column: String,
+        transaction_id: String,
+    },
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },
     #[error(
@@ -322,6 +327,7 @@ fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
             Value::InvalidText => Some(Unsupported::InvalidText {
                 table: row.table.clone(),
                 column: column.name.clone(),
+                transaction_id: row.transaction_id.clone(),
             }),
             Value::Null
             | Value::Text(_)
@@ -652,9 +658,16 @@ mod tests {
             Unsupported::InvalidText {
                 table: "APP.DOCS".to_owned(),
                 column: "TITLE".to_owned(),
+                transaction_id: "1.1.1".to_owned(),
             }
         );
-        assert!(blocked.to_string().contains("invalid UTF-8"), "{blocked}");
+        let message = blocked.to_string();
+        assert!(
+            message.contains("invalid UTF-8")
+                && message.contains("1.1.1")
+                && message.contains("`tables`"),
+            "{message}"
+        );
     }
 
     #[test]

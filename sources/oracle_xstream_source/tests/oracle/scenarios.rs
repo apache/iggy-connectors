@@ -490,7 +490,8 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
     fixture.sql(&format!(
         "CREATE USER {leftover} IDENTIFIED BY \"Iggy_test_1\";\n"
     ));
-    let found = fixture.find_leftovers();
+    let found = fixture.find_leftovers(Some(fixture.server()));
+    let at_start = fixture.find_leftovers(None);
     fixture.sql(&format!("DROP USER {leftover} CASCADE;\n"));
 
     let message = found.expect_err("the leftover was not found");
@@ -502,7 +503,12 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
         message.contains("(1)"),
         "the objects of the fixture were counted: {message}"
     );
+    let at_start = at_start.expect_err("the objects of the fixture were not counted at start");
+    assert!(
+        at_start.contains("(3)") && at_start.contains(fixture.server()),
+        "a check that excludes nothing must also name the object with the name of the fixture: {at_start}"
+    );
     fixture
-        .find_leftovers()
+        .find_leftovers(Some(fixture.server()))
         .expect("nothing is left after the drop");
 }

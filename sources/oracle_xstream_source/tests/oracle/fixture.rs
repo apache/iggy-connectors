@@ -38,6 +38,7 @@ use crate::env::OracleEnv;
 /// so change them together.
 const NAME_PREFIX: &str = "IGGYT";
 const NAME_PATTERN: &str = "^IGGYT_[0-9]+$";
+const NO_OWN_OBJECT: &str = "-";
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
 const SCHEMA_PASSWORD: &str = "Iggy_test_1";
@@ -48,6 +49,7 @@ const PROGRESS_DEADLINE: Duration = Duration::from_secs(120);
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 static LEFTOVERS: OnceLock<Result<(), String>> = OnceLock::new();
 
+/// Its calls run `sqlplus` and sleep on the calling thread, so each blocks the one runtime thread of an async test.
 pub struct OracleFixture {
     env: OracleEnv,
     name: String,
@@ -72,7 +74,7 @@ impl OracleFixture {
             schema_pdbs: Vec::new(),
             server_created: false,
         };
-        if let Err(error) = LEFTOVERS.get_or_init(|| fixture.find_leftovers()) {
+        if let Err(error) = LEFTOVERS.get_or_init(|| fixture.find_leftovers(None)) {
             panic!("{error}");
         }
         let pdb = fixture.env.pdb.clone();
@@ -103,7 +105,7 @@ impl OracleFixture {
 
     /// Like `sql_root`, and returns what the script printed.
     pub fn query_root(&self, script: &str) -> String {
-        self.run_checked(&self.env.admin_connect, script)
+        self.run_checked(&self.env.dba_login, script)
     }
 
     fn run_checked(&self, connect: &str, script: &str) -> String {
@@ -125,7 +127,7 @@ impl OracleFixture {
         match self
             .env
             .sqlplus
-            .run_until(&self.env.admin_connect, script, deadline)
+            .run_until(&self.env.dba_login, script, deadline)
         {
             Ok(output) => output,
             Err(error) => panic!("SQL failed for {}: {error}", self.name),
@@ -273,17 +275,18 @@ impl OracleFixture {
 
     /// Lists the test objects of an earlier run, and deletes nothing. A run that died leaves its schema and its outbound
     /// server, which hold capture and apply processes. Deleting them by name could hit the objects of someone else, so
-    /// the suite stops and asks for the teardown script, which a person runs on an idle database. The objects of this
-    /// fixture are not counted.
-    pub fn find_leftovers(&self) -> Result<(), String> {
-        let own = &self.name;
+    /// the suite stops and asks for the teardown script, which a person runs on an idle database. `own` names objects
+    /// that exist because of this fixture and are not counted. `start` passes `None`, because the fixture has created
+    /// nothing yet, so even an object with the name it is about to take is a leftover.
+    pub fn find_leftovers(&self, own: Option<&str>) -> Result<(), String> {
+        let own = own.unwrap_or(NO_OWN_OBJECT);
         let script = format!(
             "SELECT server_name FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '{NAME_PATTERN}') AND server_name <> '{own}' UNION ALL SELECT u.username || ' in ' || p.pdb_name FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE REGEXP_LIKE(u.username, '{NAME_PATTERN}') AND u.username <> '{own}';\n"
         );
         let output = self
             .env
             .sqlplus
-            .run(&self.env.admin_connect, &script)
+            .run(&self.env.dba_login, &script)
             .map_err(|error| format!("cannot look for the objects of an earlier run: {error}"))?;
         let found: Vec<&str> = output
             .lines()
@@ -318,7 +321,7 @@ impl Drop for OracleFixture {
             )
             .expect("writing to a String cannot fail");
         }
-        let result = self.env.sqlplus.run(&self.env.admin_connect, &script);
+        let result = self.env.sqlplus.run(&self.env.dba_login, &script);
         if let Err(error) = result {
             let message = format!(
                 "cleanup of {} failed, run xstream_teardown.sql to remove it:\n{error}",

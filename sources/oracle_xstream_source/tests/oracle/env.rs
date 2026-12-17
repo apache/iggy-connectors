@@ -24,22 +24,23 @@ const LIBRARY: &str = "ORACLE_XSTREAM_LIBRARY";
 const PDB: &str = "ORACLE_XSTREAM_PDB";
 const SECOND_PDB: &str = "ORACLE_XSTREAM_PDB2";
 const SQLPLUS: &str = "ORACLE_XSTREAM_SQLPLUS";
-const ADMIN_CONNECT: &str = "ORACLE_XSTREAM_ADMIN_CONNECT";
-const DEFAULT_ADMIN_CONNECT: &str = "/ as sysdba";
+const DBA_LOGIN: &str = "ORACLE_XSTREAM_DBA_LOGIN";
+const DEFAULT_DBA_LOGIN: &str = "/ as sysdba";
 const SQLPLUS_CONNECT: &str = "ORACLE_XSTREAM_SQLPLUS_CONNECT";
 const REQUIRE_ALL: &str = "ORACLE_XSTREAM_REQUIRE_ALL";
 const IDENTIFIER_SYMBOLS: &str = "_#$";
 
 /// The settings of the tests. `CONNECT`, `USER` and `PASSWORD` name the `XStream` administrator and the Easy Connect
 /// string of the CDB root, as in the connector configuration. `SQLPLUS` starts `sqlplus` for the DBA session that
-/// creates schemas and runs the SQL of the tests, and `ADMIN_CONNECT` is that session's login. `SQLPLUS_CONNECT` is the
+/// creates schemas and runs the SQL of the tests, and `DBA_LOGIN` is that session's login. `SQLPLUS_CONNECT` is the
 /// connect string that `sqlplus` itself uses for the `XStream` administrator. It differs from `CONNECT` when `sqlplus`
 /// runs inside the database container, where the listener port is not the published one. A test whose setting is
-/// missing skips, unless `REQUIRE_ALL` is `1`, which turns every skip into a failure.
+/// missing skips, unless `REQUIRE_ALL` is `1`, which turns every skip into a failure. `REQUIRE_ALL` accepts only `0`
+/// and `1`.
 #[derive(Clone)]
 pub struct OracleEnv {
     pub sqlplus: Sqlplus,
-    pub admin_connect: String,
+    pub dba_login: String,
     pub pdb: String,
     pub connect_string: String,
     pub sqlplus_connect_string: String,
@@ -52,13 +53,17 @@ pub struct OracleEnv {
 impl OracleEnv {
     /// Returns `None` and prints the missing setting, so a run without Oracle skips and does not fail.
     pub fn require() -> Option<Self> {
-        match Self::read() {
-            Ok(env) => {
-                env.validate();
-                Some(env)
-            }
+        match Self::read_validated() {
+            Ok(env) => Some(env),
             Err(name) => skip(name, "run the Oracle tests"),
         }
+    }
+
+    /// Like `require`, and names the missing setting in the error for a caller that cannot skip.
+    pub fn read_validated() -> Result<Self, &'static str> {
+        let env = Self::read()?;
+        env.validate();
+        Ok(env)
     }
 
     /// The settings for a test of two PDBs: one for the PDB of `ORACLE_XSTREAM_PDB` and one for `ORACLE_XSTREAM_PDB2`.
@@ -106,8 +111,7 @@ impl OracleEnv {
         let connect_string = setting(CONNECT)?;
         Ok(Self {
             sqlplus: Sqlplus::new(&setting(SQLPLUS)?).ok_or(SQLPLUS)?,
-            admin_connect: std::env::var(ADMIN_CONNECT)
-                .unwrap_or_else(|_| DEFAULT_ADMIN_CONNECT.to_owned()),
+            dba_login: std::env::var(DBA_LOGIN).unwrap_or_else(|_| DEFAULT_DBA_LOGIN.to_owned()),
             pdb: setting(PDB)?.to_uppercase(),
             sqlplus_connect_string: std::env::var(SQLPLUS_CONNECT)
                 .unwrap_or_else(|_| connect_string.clone()),
@@ -122,10 +126,15 @@ impl OracleEnv {
 
 fn skip<T>(name: &str, goal: &str) -> Option<T> {
     let message = format!("set {name} to {goal}, see the README");
-    assert!(
-        std::env::var(REQUIRE_ALL).as_deref() != Ok("1"),
-        "{message}"
-    );
+    assert!(!require_all(), "{message}");
     eprintln!("skipped: {message}");
     None
+}
+
+fn require_all() -> bool {
+    match std::env::var(REQUIRE_ALL).as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(_) => false,
+        Ok(other) => panic!("{REQUIRE_ALL} must be 0 or 1, got {other:?}"),
+    }
 }

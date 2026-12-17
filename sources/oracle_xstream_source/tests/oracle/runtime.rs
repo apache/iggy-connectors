@@ -20,6 +20,7 @@
 //! test where the library is installed (see the README).
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::fs;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{CommitPolicy, Consumer, Identifier, PollOptions, PollingStrategy};
 use iggy_connector_sdk::ConnectorState;
-use integration::harness::{TestBinaryError, TestFixture, seeds};
+use integration::harness::{TestBinary, TestBinaryError, TestFixture, seeds};
 use integration::iggy_harness;
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
@@ -37,17 +38,18 @@ use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::SavedState;
 
-const ENV_PREFIX: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_PLUGIN_CONFIG";
-const ENV_STREAM: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_STREAMS_0_STREAM";
-const ENV_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_STREAMS_0_TOPIC";
-const ENV_SCHEMA: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_XSTREAM_STREAMS_0_SCHEMA";
+const ENV_PREFIX: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_PLUGIN_CONFIG";
+const ENV_STREAM: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_STREAMS_0_STREAM";
+const ENV_TOPIC: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_STREAMS_0_TOPIC";
+const ENV_SCHEMA: &str = "IGGY_CONNECTORS_SOURCE_ORACLE_STREAMS_0_SCHEMA";
 const STREAM_SCHEMA: &str = "json";
 const ROW_COUNT: usize = 3;
+const ROWS_AFTER_RESTART: usize = 2;
 const POLL_BATCH: u32 = 10;
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const DELIVERY_DEADLINE: Duration = Duration::from_secs(120);
 const CONSUMER_NAME: &str = "oracle_test_consumer";
-const STATE_FILE: &str = "source_oracle_xstream.state";
+const STATE_FILE: &str = "source_oracle.state";
 
 struct OracleRuntimeFixture {
     oracle: OracleFixture,
@@ -56,8 +58,8 @@ struct OracleRuntimeFixture {
 #[async_trait]
 impl TestFixture for OracleRuntimeFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let env = OracleEnv::require().ok_or_else(|| TestBinaryError::InvalidState {
-            message: "the ORACLE_XSTREAM_* settings of the README are missing".to_string(),
+        let env = OracleEnv::read_validated().map_err(|name| TestBinaryError::InvalidState {
+            message: format!("set {name} to run the Oracle runtime test, see the README"),
         })?;
         let oracle = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")]);
         Ok(Self { oracle })
@@ -75,32 +77,16 @@ impl TestFixture for OracleRuntimeFixture {
     }
 }
 
-#[iggy_harness(
-    server(connectors_runtime(config_path = "tests/oracle/runtime.toml")),
-    seed = seeds::connector_stream
-)]
-#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_the_topic(
-    harness: &TestHarness,
-    fixture: OracleRuntimeFixture,
-) {
-    let table = fixture.oracle.table("T");
-    let mut script: String = (1..=ROW_COUNT)
-        .map(|id| format!("INSERT INTO {table} VALUES ({id}, 'row_{id}');\n"))
-        .collect::<Vec<_>>()
-        .concat();
-    script.push_str("COMMIT;\n");
-    fixture.oracle.sql(&script);
-
-    let client = harness.root_client().await.expect("root client");
+/// Polls the topic as the test consumer until `count` events arrived. The consumer commits on read, so a later call
+/// starts after the events of the earlier ones.
+async fn poll_events(client: &(impl MessageClient + Sync), count: usize) -> Vec<Value> {
     let stream_id: Identifier = seeds::names::STREAM.try_into().expect("stream id");
     let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic id");
     let consumer = Consumer::new(CONSUMER_NAME.try_into().expect("consumer id"));
-
     let mut events: Vec<Value> = Vec::new();
     let mut last_error = None;
     timeout(DELIVERY_DEADLINE, async {
-        while events.len() < ROW_COUNT {
+        while events.len() < count {
             match client
                 .poll_messages(
                     &stream_id,
@@ -130,10 +116,27 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected {ROW_COUNT} events within {DELIVERY_DEADLINE:?}, got {}, last poll error: {last_error:?}",
+            "expected {count} events within {DELIVERY_DEADLINE:?}, got {}, last poll error: {last_error:?}",
             events.len()
         )
     });
+    events
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/oracle/runtime.toml")),
+    seed = seeds::connector_stream
+)]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each_row_once(
+    harness: &mut TestHarness,
+    fixture: OracleRuntimeFixture,
+) {
+    let table = fixture.oracle.table("T");
+    fixture.oracle.sql(&insert_script(&table, 1..=ROW_COUNT));
+
+    let client = harness.root_client().await.expect("root client");
+    let events = poll_events(&client, ROW_COUNT).await;
 
     assert_eq!(
         events.len(),
@@ -173,4 +176,37 @@ async fn given_committed_rows_when_runtime_runs_the_source_should_write_them_to_
     // The runtime saves the checkpoint before it calls the plugin, so the state file alone does not show that Oracle
     // received the acknowledgement.
     fixture.oracle.wait_until_processed(&acknowledged);
+
+    let runtime = harness
+        .server_mut()
+        .connectors_runtime_mut()
+        .expect("connectors runtime");
+    runtime.stop().expect("stop the runtime");
+    runtime.start().expect("start the runtime");
+
+    let first_new = ROW_COUNT + 1;
+    fixture.oracle.sql(&insert_script(
+        &table,
+        first_new..=ROW_COUNT + ROWS_AFTER_RESTART,
+    ));
+    let resumed = poll_events(&client, ROWS_AFTER_RESTART).await;
+    let ids: Vec<u64> = resumed
+        .iter()
+        .map(|event| event["after"]["ID"].as_u64().expect("numeric ID"))
+        .collect();
+    let expected: Vec<u64> = (first_new as u64..).take(ROWS_AFTER_RESTART).collect();
+    assert_eq!(
+        ids, expected,
+        "after the restart the source must continue behind the saved position, without a replay"
+    );
+}
+
+fn insert_script(table: &str, ids: std::ops::RangeInclusive<usize>) -> String {
+    let mut script = String::new();
+    for id in ids {
+        writeln!(script, "INSERT INTO {table} VALUES ({id}, 'row_{id}');")
+            .expect("writing to a String cannot fail");
+    }
+    script.push_str("COMMIT;\n");
+    script
 }

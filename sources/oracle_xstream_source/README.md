@@ -190,7 +190,7 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_PDB`: the PDB that holds the test schemas.
 - `ORACLE_XSTREAM_SQLPLUS`: the command that starts `sqlplus` for the DBA session. The password goes to it on standard input.
 - `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
-- `ORACLE_XSTREAM_ADMIN_CONNECT`: the login of that DBA session. Defaults to `/ as sysdba`.
+- `ORACLE_XSTREAM_DBA_LOGIN`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
 - `ORACLE_XSTREAM_REQUIRE_ALL`: set it to `1` to make a test with a missing variable fail and name the variable. The workflow sets it.
 

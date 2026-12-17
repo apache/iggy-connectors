@@ -50,9 +50,10 @@ source_connector!(OracleSource);
 const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
-/// A receive blocked on a dead connection never ends, so `close` stops waiting for it after this long. The limit is
-/// above the detach drain limit of the session, so a receive that is merely finishing is still awaited.
-const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A receive blocked on a dead connection never ends, so `open`, `poll`, `set_low_position` and `close` stop waiting
+/// for it after this long. The limit is above the detach drain limit of the session, so a receive that is merely
+/// finishing is still awaited.
+const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
 
 /// Stages committed Oracle changes until the runtime acknowledges the batch.
@@ -76,7 +77,7 @@ pub struct OracleSource {
     receive_failures: AtomicU32,
     /// Whether `state` holds the source database, so a poll asks the stream for it only until it is bound.
     database_bound: AtomicBool,
-    close_wait: Duration,
+    receive_wait: Duration,
     client: Option<Arc<Client>>,
 }
 
@@ -136,7 +137,7 @@ impl OracleSource {
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
             database_bound: AtomicBool::new(database_bound),
-            close_wait: CLOSE_WAIT_TIMEOUT,
+            receive_wait: RECEIVE_WAIT_TIMEOUT,
             client: None,
         }
     }
@@ -388,14 +389,34 @@ impl OracleSource {
 
     /// A receive blocked on a dead connection keeps the guard until it ends, so every caller bounds its wait.
     async fn lock_receiving(&self) -> Result<OwnedMutexGuard<()>, Error> {
-        timeout(self.close_wait, Arc::clone(&self.receiving).lock_owned())
+        timeout(self.receive_wait, Arc::clone(&self.receiving).lock_owned())
             .await
             .map_err(|_| {
                 Error::Connection(format!(
                     "an earlier receive still holds the connection after {:?}",
-                    self.close_wait
+                    self.receive_wait
                 ))
             })
+    }
+
+    /// A receive that failed or never got the connection counts toward `max_reattach_attempts`. After the last attempt
+    /// the source stops, so a worker that never ends cannot keep `poll` failing for ever.
+    async fn receive_failed(
+        &self,
+        settings: &Settings,
+        error: Error,
+    ) -> Result<ProducedMessages, Error> {
+        let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        warn!(
+            "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
+            self.id, settings.max_reattach_attempts
+        );
+        if failures >= settings.max_reattach_attempts {
+            *self.fatal.lock().await = Some(error);
+            return Ok(produced(Vec::new(), None));
+        }
+        sleep(settings.reattach_backoff).await;
+        Err(error)
     }
 
     async fn set_low_position(&self, position: Vec<u8>) {
@@ -465,7 +486,10 @@ impl Source for OracleSource {
         if let Some(error) = self.fatal.lock().await.clone() {
             return Err(error);
         }
-        let receiving = self.lock_receiving().await?;
+        let receiving = match self.lock_receiving().await {
+            Ok(receiving) => receiving,
+            Err(error) => return self.receive_failed(settings, error).await,
+        };
         let (receiving, session) = match self.take_session(receiving).await {
             Ok(taken) => taken,
             Err(error) => {
@@ -524,18 +548,8 @@ impl Source for OracleSource {
                 Ok(batch)
             }
             Err(error) => {
-                let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                warn!(
-                    "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
-                    self.id, settings.max_reattach_attempts
-                );
-                let error = Error::Connection(error.to_string());
-                if failures >= settings.max_reattach_attempts {
-                    *self.fatal.lock().await = Some(error);
-                    return Ok(produced(Vec::new(), None));
-                }
-                sleep(settings.reattach_backoff).await;
-                Err(error)
+                self.receive_failed(settings, Error::Connection(error.to_string()))
+                    .await
             }
         }
     }
@@ -583,12 +597,12 @@ impl Source for OracleSource {
             let _slot = self.session.lock().await;
             self.closed.store(true, Ordering::SeqCst);
         }
-        let Ok(_no_receive_in_flight) = timeout(self.close_wait, self.receiving.lock()).await
+        let Ok(_no_receive_in_flight) = timeout(self.receive_wait, self.receiving.lock()).await
         else {
             warn!(
                 "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach. \
                  Set a network timeout so that a lost connection ends the receive",
-                self.id, self.close_wait
+                self.id, self.receive_wait
             );
             return Ok(());
         };
@@ -1218,7 +1232,7 @@ mod tests {
     async fn given_receive_that_does_not_return_when_closing_should_give_up_and_detach_the_late_session()
      {
         let mut source = OracleSource::new(1, test_config(), None);
-        source.close_wait = Duration::from_millis(50);
+        source.receive_wait = Duration::from_millis(50);
         let stream = ScriptedStream::new(Vec::new())
             .0
             .with_receive_delay(Duration::from_millis(600));
@@ -1249,7 +1263,7 @@ mod tests {
 
     async fn source_with_receive_in_flight() -> OracleSource {
         let mut source = OracleSource::new(1, test_config(), None);
-        source.close_wait = Duration::from_millis(50);
+        source.receive_wait = Duration::from_millis(50);
         let stream = ScriptedStream::new(Vec::new())
             .0
             .with_receive_delay(Duration::from_millis(1500));
@@ -1269,6 +1283,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_receive_that_never_returns_when_polling_repeatedly_should_stop_after_the_attempt_limit()
+     {
+        let source = source_with_receive_in_flight().await;
+        let attempts = source.config.max_reattach_attempts.expect("limit");
+        for _ in 1..attempts {
+            assert!(source.poll().await.is_err());
+        }
+        let stop_batch = source
+            .poll()
+            .await
+            .expect("the last attempt ends with an empty batch");
+        assert!(stop_batch.messages.is_empty());
+        let stopped = source
+            .poll()
+            .await
+            .expect_err("the source must stay stopped");
+        assert!(matches!(stopped, Error::Connection(_)), "{stopped:?}");
+    }
+
+    #[tokio::test]
     async fn given_receive_that_does_not_return_when_setting_low_position_should_give_up() {
         let source = source_with_receive_in_flight().await;
         let started = std::time::Instant::now();
@@ -1277,9 +1311,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_reopen_after_close_gave_up_should_still_detach_the_late_session() {
+    async fn given_close_that_gave_up_when_reopening_should_still_detach_the_late_session() {
         let mut source = OracleSource::new(1, test_config(), None);
-        source.close_wait = Duration::from_millis(50);
+        source.receive_wait = Duration::from_millis(50);
         let stream = ScriptedStream::new(Vec::new())
             .0
             .with_receive_delay(Duration::from_millis(600));

@@ -16,7 +16,7 @@
 # under the License.
 
 type = "source"
-key = "oracle_xstream"
+key = "oracle"
 enabled = true
 version = 0
 name = "Oracle XStream source"

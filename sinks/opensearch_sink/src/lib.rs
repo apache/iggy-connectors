@@ -23,7 +23,6 @@ use bytes::{BufMut, Bytes, BytesMut};
 use iggy_common::{IggyTimestamp, calculate_256};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, JsonHeaders, MessagesMetadata, Payload, Sink, TopicMetadata,
-    convert::owned_value_into_serde_json,
     retry::{
         RetryPolicy, is_transient_status, parse_duration, requested_retry_after, retry_after_delay,
         retry_async, retry_backoff,
@@ -47,6 +46,7 @@ use opensearch::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny, ser::SerializeMap};
 use serde_json::{Map, Value, json};
+use simd_json::{OwnedValue, StaticNode, owned::Object as DecodedObject};
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -756,15 +756,9 @@ impl OpenSearchSink {
             fields: mut document,
             is_object,
         } = match payload {
-            Payload::Json(value) => PayloadDocument::from_json(owned_value_into_serde_json(value)),
+            Payload::Json(value) => PayloadDocument::from_decoded(value),
             Payload::Raw(bytes) => PayloadDocument::from_raw(&bytes),
-            Payload::Text(text) | Payload::Proto(text) => PayloadDocument {
-                fields: Map::from_iter([
-                    ("text".to_string(), Value::String(text)),
-                    ("data_type".to_string(), Value::String("text".to_string())),
-                ]),
-                is_object: false,
-            },
+            Payload::Text(text) | Payload::Proto(text) => PayloadDocument::from_text(text),
             // The payload's own type, since a transform can change it from
             // the stream schema. Not its `Display`, which prints the content.
             other @ (Payload::FlatBuffer(_) | Payload::Avro(_)) => {
@@ -780,7 +774,7 @@ impl OpenSearchSink {
                 // OpenSearch rejects `_id` in the body, and its value lives on
                 // as the document `_id`, so nothing is lost.
                 if self.config.document_id_field.as_deref() == Some(ID_METADATA_FIELD) {
-                    let _: Option<Value> = document.remove(ID_METADATA_FIELD);
+                    document.remove(ID_METADATA_FIELD);
                 }
                 id
             }
@@ -834,12 +828,12 @@ impl OpenSearchSink {
     /// which are not fields of the message and must not supply its `_id`.
     fn document_id_from_field(
         &self,
-        object: Option<&Map<String, Value>>,
+        object: Option<&DocumentFields>,
     ) -> Result<Option<String>, Error> {
         let Some(field) = self.config.document_id_field.as_deref() else {
             return Ok(None);
         };
-        let Some(value) = object.and_then(|object| object.get(field)) else {
+        let Some(candidate) = object.and_then(|object| object.id_candidate(field)) else {
             if !self
                 .missing_document_id_field_warned
                 .swap(true, Ordering::Relaxed)
@@ -852,24 +846,14 @@ impl OpenSearchSink {
             return Ok(None);
         };
 
-        // Borrowed until it passes the checks, so a rejected string is never cloned.
-        let id: Cow<'_, str> = match value {
-            Value::String(text) => Cow::Borrowed(text),
-            // A json stream decodes a number with a fraction or an exponent
-            // through f64, which can round two numbers to one `_id`. Raw rejects
-            // them too, so the `_id` does not depend on the schema.
-            Value::Number(number) => {
-                let text = number.as_str();
-                if !is_integer_text(text) {
-                    return Err(Error::InvalidRecordValue(format!(
-                        "OpenSearch document_id_field '{field}' must be an integer, not a number with a fraction or an exponent"
-                    )));
-                }
-                // The JSON decoder reads `-0` as 0, and a raw payload keeps the sign.
-                Cow::Borrowed(if text == "-0" { "0" } else { text })
+        let id = match candidate {
+            IdCandidate::Text(id) => id,
+            IdCandidate::NonInteger => {
+                return Err(Error::InvalidRecordValue(format!(
+                    "OpenSearch document_id_field '{field}' must be an integer, not a number with a fraction or an exponent"
+                )));
             }
-            Value::Bool(flag) => Cow::Borrowed(if *flag { "true" } else { "false" }),
-            Value::Null | Value::Array(_) | Value::Object(_) => {
+            IdCandidate::Unsupported => {
                 return Err(Error::InvalidRecordValue(format!(
                     "OpenSearch document_id_field '{field}' must be a string, integer, or boolean"
                 )));
@@ -1802,50 +1786,189 @@ fn parse_bulk_response(
 /// A payload as the fields of an `OpenSearch` document. A document must be an
 /// object, so a payload that is not one is wrapped in fields of the sink's own.
 struct PayloadDocument {
-    fields: Map<String, Value>,
+    fields: DocumentFields,
     /// Whether the payload was itself a JSON object rather than wrapped in one.
     is_object: bool,
 }
 
 impl PayloadDocument {
-    fn from_json(value: Value) -> Self {
+    /// Keeps the decoded value as it is. Converting it to `serde_json` would
+    /// rebuild every object and array and, with `arbitrary_precision`, store
+    /// every number as its own `String`.
+    fn from_decoded(value: OwnedValue) -> Self {
         match value {
-            Value::Object(fields) => Self {
-                fields,
+            OwnedValue::Object(fields) => Self {
+                fields: DocumentFields::Decoded(*fields),
                 is_object: true,
             },
-            other @ (Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_)) => Self {
-                fields: Map::from_iter([("value".to_string(), other)]),
-                is_object: false,
-            },
+            other @ (OwnedValue::Static(_) | OwnedValue::String(_) | OwnedValue::Array(_)) => {
+                let mut fields = DecodedObject::default();
+                let _: Option<OwnedValue> = fields.insert("value".to_string(), other);
+                Self {
+                    fields: DocumentFields::Decoded(fields),
+                    is_object: false,
+                }
+            }
         }
     }
 
     // `serde_json::from_slice` parses without mutating `bytes` (unlike
     // `simd_json`, which parses in place), so the base64 fallback can reuse the
-    // original buffer instead of cloning the whole payload up front.
+    // original buffer instead of cloning the whole payload up front. It also
+    // keeps every number exact, which the decoder's f64 would not.
     fn from_raw(bytes: &[u8]) -> Self {
-        serde_json::from_slice::<Value>(bytes).map_or_else(
-            |_| Self {
-                fields: Map::from_iter([
-                    (
-                        "data".to_string(),
-                        Value::String(general_purpose::STANDARD.encode(bytes)),
-                    ),
-                    ("data_type".to_string(), Value::String("raw".to_string())),
-                    (
-                        "data_encoding".to_string(),
-                        Value::String(ENCODING_BASE64.to_string()),
-                    ),
-                ]),
-                is_object: false,
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(Value::Object(fields)) => Self {
+                fields: DocumentFields::Exact(fields),
+                is_object: true,
             },
-            Self::from_json,
-        )
+            Ok(
+                other @ (Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Array(_)),
+            ) => Self::wrapped([("value", other)]),
+            Err(_) => Self::wrapped([
+                (
+                    "data",
+                    Value::String(general_purpose::STANDARD.encode(bytes)),
+                ),
+                ("data_type", Value::String("raw".to_string())),
+                ("data_encoding", Value::String(ENCODING_BASE64.to_string())),
+            ]),
+        }
+    }
+
+    fn from_text(text: String) -> Self {
+        Self::wrapped([
+            ("text", Value::String(text)),
+            ("data_type", Value::String("text".to_string())),
+        ])
+    }
+
+    fn wrapped<const N: usize>(fields: [(&str, Value); N]) -> Self {
+        Self {
+            fields: DocumentFields::Exact(
+                fields
+                    .into_iter()
+                    .map(|(field, value)| (field.to_string(), value))
+                    .collect(),
+            ),
+            is_object: false,
+        }
+    }
+}
+
+/// The fields of a document, in the form its payload arrived in, so that they
+/// are written without being rebuilt.
+enum DocumentFields {
+    /// A `Payload::Json`, or Proto text holding a JSON document. A value that
+    /// is not an object is wrapped under `value`.
+    ///
+    /// Written as it is, so it relies on every SDK producer of a
+    /// `Payload::Json` keeping one copy of a repeated key: a second copy
+    /// would reach `OpenSearch`.
+    Decoded(DecodedObject),
+    /// A raw payload parsed by the sink, with every number exact, or the
+    /// sink's wrapper around raw bytes that are not JSON, or text.
+    Exact(Map<String, Value>),
+}
+
+impl DocumentFields {
+    fn id_candidate(&self, field: &str) -> Option<IdCandidate<'_>> {
+        match self {
+            Self::Decoded(fields) => fields.get(field).map(IdCandidate::from),
+            Self::Exact(fields) => fields.get(field).map(IdCandidate::from),
+        }
+    }
+
+    fn remove(&mut self, field: &str) {
+        match self {
+            Self::Decoded(fields) => {
+                let _: Option<OwnedValue> = fields.remove(field);
+            }
+            Self::Exact(fields) => {
+                let _: Option<Value> = fields.remove(field);
+            }
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        match self {
+            Self::Decoded(fields) => fields.retain(|field, _| keep(field)),
+            Self::Exact(fields) => fields.retain(|field, _| keep(field)),
+        }
+    }
+
+    fn serialize_entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        match self {
+            Self::Decoded(fields) => {
+                for (field, value) in fields {
+                    map.serialize_entry(field, value)?;
+                }
+            }
+            Self::Exact(fields) => {
+                for (field, value) in fields {
+                    map.serialize_entry(field, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A payload value as a candidate document `_id`.
+enum IdCandidate<'a> {
+    /// A string value stays borrowed until it passes the checks, so a
+    /// rejected one is never cloned.
+    Text(Cow<'a, str>),
+    /// A number written with a fraction or an exponent. A json stream decodes
+    /// one through f64, which can round two numbers to one `_id`. Raw rejects
+    /// them too, so the `_id` does not depend on the schema.
+    NonInteger,
+    /// `null`, an array or an object.
+    Unsupported,
+}
+
+impl<'a> From<&'a OwnedValue> for IdCandidate<'a> {
+    fn from(value: &'a OwnedValue) -> Self {
+        match value {
+            OwnedValue::String(text) => Self::Text(Cow::Borrowed(text)),
+            OwnedValue::Static(StaticNode::I64(number)) => {
+                Self::Text(Cow::Owned(number.to_string()))
+            }
+            OwnedValue::Static(StaticNode::U64(number)) => {
+                Self::Text(Cow::Owned(number.to_string()))
+            }
+            OwnedValue::Static(StaticNode::F64(_)) => Self::NonInteger,
+            OwnedValue::Static(StaticNode::Bool(flag)) => Self::from(*flag),
+            OwnedValue::Static(StaticNode::Null) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
+                Self::Unsupported
+            }
+        }
+    }
+}
+
+impl<'a> From<&'a Value> for IdCandidate<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::String(text) => Self::Text(Cow::Borrowed(text)),
+            Value::Number(number) => match number.as_str() {
+                // The JSON decoder reads `-0` as 0, and a raw payload keeps the sign.
+                "-0" => Self::Text(Cow::Borrowed("0")),
+                text if is_integer_text(text) => Self::Text(Cow::Borrowed(text)),
+                _ => Self::NonInteger,
+            },
+            Value::Bool(flag) => Self::from(*flag),
+            Value::Null | Value::Array(_) | Value::Object(_) => Self::Unsupported,
+        }
+    }
+}
+
+impl From<bool> for IdCandidate<'_> {
+    fn from(flag: bool) -> Self {
+        Self::Text(Cow::Borrowed(if flag { "true" } else { "false" }))
     }
 }
 
@@ -1859,9 +1982,9 @@ impl PayloadDocument {
 /// that header's field to the payload value's type, and later documents with a
 /// real `trace` header fail. `iggy_offset.x` makes an object of the field the
 /// sink writes a number to, and the document itself is rejected.
-fn remove_reserved_fields(id: u32, document: &mut Map<String, Value>) {
-    document.retain(|field, _| {
-        let name = field.split_once('.').map_or(field.as_str(), |(name, _)| name);
+fn remove_reserved_fields(id: u32, document: &mut DocumentFields) {
+    document.retain(|field| {
+        let name = field.split_once('.').map_or(field, |(name, _)| name);
         let is_reserved = METADATA_FIELDS.contains(&name);
         if is_reserved {
             debug!(
@@ -1882,16 +2005,14 @@ struct IndexedDocument<'a> {
     /// When `metadata` is set, `remove_reserved_fields` has taken out every
     /// field of `METADATA_FIELDS` and every key that continues one with a dot,
     /// so that no name is written twice.
-    fields: &'a Map<String, Value>,
+    fields: &'a DocumentFields,
     metadata: Option<DocumentMetadata<'a>>,
 }
 
 impl Serialize for IndexedDocument<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        for (field, value) in self.fields {
-            map.serialize_entry(field, value)?;
-        }
+        self.fields.serialize_entries(&mut map)?;
         if let Some(metadata) = &self.metadata {
             metadata.serialize_entries(&mut map)?;
         }
@@ -2313,6 +2434,8 @@ mod tests {
     use iggy_connector_sdk::{Schema, StreamDecoder};
     use iggy_connector_testing::headers::{header_case_map, header_cases};
     use serde_json::json;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::sync::{Arc, Mutex};
@@ -2326,6 +2449,52 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TEST_INDEX: &str = "iggy_messages";
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts the allocations of each thread, so that a test can tell what
+    /// preparing one document costs whatever the other tests are doing.
+    struct CountingAllocator;
+
+    #[expect(
+        unsafe_code,
+        reason = "a test-only allocator that counts and then defers to the system allocator"
+    )]
+    // SAFETY: every call goes to `System` with the arguments it was given.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+            unsafe { System.dealloc(pointer, layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count_allocation();
+            // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+            unsafe { System.realloc(pointer, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn count_allocation() {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Allocations and reallocations this thread makes while `work` runs.
+    fn count_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = ALLOCATIONS.with(Cell::get);
+        let result = work();
+        (result, ALLOCATIONS.with(Cell::get) - before)
+    }
 
     /// Counts the warnings logged under its subscriber.
     struct Warnings(Arc<AtomicUsize>);
@@ -3448,6 +3617,133 @@ mod tests {
 
             assert_rejected_as_non_integer(&result, body);
         }
+    }
+
+    /// Allocations made preparing a decoded JSON document whose `values`
+    /// field holds `integers` integers.
+    fn allocations_preparing_decoded_integers(integers: usize) -> usize {
+        let sink = sink_with_config(base_config());
+        let values: Vec<String> = (0..integers).map(|value| value.to_string()).collect();
+        let body = format!(r#"{{"order_id":"A-1","values":[{}]}}"#, values.join(","));
+        let payload = JsonStreamDecoder
+            .decode(body.into_bytes())
+            .expect("decode JSON payload");
+        let consumed = message(payload);
+        let (topic, messages) = (topic_metadata(), messages_metadata());
+
+        let (prepared, allocations) =
+            count_allocations(|| sink.prepare_document(&topic, &messages, consumed));
+
+        let prepared = prepared.expect("prepare document");
+        assert_eq!(
+            prepared.document()["values"]
+                .as_array()
+                .expect("values array")
+                .len(),
+            integers
+        );
+        allocations
+    }
+
+    // Each number must not get its own allocation. `serde_json` would give it
+    // one, since the sink's `Cargo.toml` enables `arbitrary_precision`.
+    #[test]
+    fn given_many_integers_when_json_decoded_should_not_allocate_per_integer() {
+        // The output buffer still grows a few times for the longer line.
+        const OUTPUT_GROWTH_ALLOWANCE: usize = 16;
+
+        // The small case runs first, so one-time setup allocations do not
+        // count against the large one.
+        let few = allocations_preparing_decoded_integers(10);
+        let many = allocations_preparing_decoded_integers(1000);
+
+        assert!(
+            many <= few + OUTPUT_GROWTH_ALLOWANCE,
+            "10 integers took {few} allocations and 1000 took {many}"
+        );
+    }
+
+    // The decoder keeps an object of more than 32 keys in a hash map and a
+    // smaller one in a list, so the field rules have to hold for both.
+    #[test]
+    fn given_decoded_json_with_many_fields_should_apply_the_same_field_rules() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+        let fields: Vec<String> = (0..40)
+            .map(|number| format!(r#""field_{number}":{number}"#))
+            .collect();
+        let body = format!(
+            r#"{{"_id":17,"iggy_offset":"spoofed","iggy_headers.trace":1,{}}}"#,
+            fields.join(",")
+        );
+        let payload = JsonStreamDecoder
+            .decode(body.into_bytes())
+            .expect("decode JSON payload");
+        let Payload::Json(OwnedValue::Object(object)) = &payload else {
+            panic!("the decoder should give an object: {payload:?}");
+        };
+        assert!(
+            !object.is_vec(),
+            "43 keys should be past the size the decoder keeps in a list"
+        );
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "17");
+        let document = prepared.document();
+        assert!(document.get("_id").is_none(), "{document}");
+        assert!(document.get("iggy_headers.trace").is_none(), "{document}");
+        assert_ne!(document["iggy_offset"], "spoofed");
+        for number in 0..40 {
+            assert_eq!(document[format!("field_{number}")], number, "{document}");
+        }
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        assert_eq!(lines.matches("\"iggy_offset\":").count(), 1, "{lines}");
+    }
+
+    #[test]
+    fn given_raw_payload_with_id_as_document_id_field_should_remove_it_from_the_body() {
+        let mut config = base_config();
+        config.document_id_field = Some("_id".to_string());
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(br#"{"_id":"r-1","name":"Alice"}"#.to_vec())),
+            )
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "r-1");
+        let document = prepared.document();
+        assert!(document.get("_id").is_none(), "{document}");
+        assert_eq!(document["name"], "Alice");
+    }
+
+    // The sink writes a decoded payload as it is, so it relies on the decoder
+    // keeping only the last copy of a repeated key.
+    #[test]
+    fn given_repeated_key_when_json_decoded_should_use_and_write_the_last_copy_once() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let sink = sink_with_config(config);
+        let payload = JsonStreamDecoder
+            .decode(br#"{"order_id":"A","name":"first","order_id":"B","name":"last"}"#.to_vec())
+            .expect("decode JSON payload");
+
+        let prepared = sink
+            .prepare_document(&topic_metadata(), &messages_metadata(), message(payload))
+            .expect("prepare document");
+
+        assert_eq!(prepared.id, "B");
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        assert_eq!(lines.matches("\"order_id\":").count(), 1, "{lines}");
+        assert_eq!(lines.matches("\"name\":").count(), 1, "{lines}");
+        assert_eq!(prepared.document()["name"], "last");
     }
 
     #[test]

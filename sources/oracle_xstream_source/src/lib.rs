@@ -364,14 +364,10 @@ impl OracleSource {
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
-        let receiving = timeout(self.close_wait, Arc::clone(&self.receiving).lock_owned())
+        let receiving = self
+            .lock_receiving()
             .await
-            .map_err(|_| {
-                Error::InitError(format!(
-                    "the worker of an earlier open still holds the connection after {:?}",
-                    self.close_wait
-                ))
-            })?;
+            .map_err(|error| Error::InitError(error.to_string()))?;
         drop(
             self.connect(receiving)
                 .await
@@ -390,8 +386,30 @@ impl OracleSource {
         self.closed = Arc::new(AtomicBool::new(false));
     }
 
+    /// A receive blocked on a dead connection keeps the guard until it ends, so every caller bounds its wait.
+    async fn lock_receiving(&self) -> Result<OwnedMutexGuard<()>, Error> {
+        timeout(self.close_wait, Arc::clone(&self.receiving).lock_owned())
+            .await
+            .map_err(|_| {
+                Error::Connection(format!(
+                    "an earlier receive still holds the connection after {:?}",
+                    self.close_wait
+                ))
+            })
+    }
+
     async fn set_low_position(&self, position: Vec<u8>) {
-        let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        let receiving = match self.lock_receiving().await {
+            Ok(receiving) => receiving,
+            Err(error) => {
+                warn!(
+                    "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
+                     Oracle keeps the redo until a later acknowledgement moves it: {error}",
+                    self.id
+                );
+                return;
+            }
+        };
         let Some(mut session) = self.session.lock().await.take() else {
             return;
         };
@@ -447,7 +465,7 @@ impl Source for OracleSource {
         if let Some(error) = self.fatal.lock().await.clone() {
             return Err(error);
         }
-        let receiving = Arc::clone(&self.receiving).lock_owned().await;
+        let receiving = self.lock_receiving().await?;
         let (receiving, session) = match self.take_session(receiving).await {
             Ok(taken) => taken,
             Err(error) => {
@@ -1227,6 +1245,35 @@ mod tests {
             source.session.lock().await.is_none(),
             "a session that ended after close must not stay in the slot"
         );
+    }
+
+    async fn source_with_receive_in_flight() -> OracleSource {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.close_wait = Duration::from_millis(50);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(1500));
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        source
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_does_not_return_when_polling_should_fail_after_the_wait() {
+        let source = source_with_receive_in_flight().await;
+        let started = std::time::Instant::now();
+        let error = source.poll().await.expect_err("the poll must give up");
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_does_not_return_when_setting_low_position_should_give_up() {
+        let source = source_with_receive_in_flight().await;
+        let started = std::time::Instant::now();
+        source.set_low_position(vec![1]).await;
+        assert!(started.elapsed() < Duration::from_millis(1000));
     }
 
     #[tokio::test]

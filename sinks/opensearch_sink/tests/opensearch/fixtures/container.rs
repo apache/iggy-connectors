@@ -21,7 +21,7 @@ use reqwest_middleware::ClientWithMiddleware as HttpClient;
 use reqwest_retry::RetryTransientMiddleware;
 use reqwest_retry::policies::ExponentialBackoff;
 use serde::Deserialize;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use testcontainers_modules::testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -45,8 +45,9 @@ const OPENSEARCH_HEALTH_ENDPOINT: &str = "/_cluster/health";
 // creates it, later test processes attach by name. Per-test isolation comes
 // from a unique index per fixture, not a fresh container. Reuse matches by
 // name, not image, so the name differs from the OpenSearch source fixture,
-// which runs another OpenSearch version.
-const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-opensearch-sink";
+// which runs another OpenSearch version. Docker matches names by substring,
+// so neither name may contain the other.
+const OPENSEARCH_CONTAINER_NAME: &str = "iggy-test-sink-opensearch";
 // Indices from earlier runs older than this are leftovers. Under nextest a
 // live test's index is at most about 5 minutes old (terminate-after), so
 // the sweep cannot race it. Under plain `cargo test`, or with a test paused
@@ -103,6 +104,9 @@ pub struct OpenSearchContainer {
 /// Elasticsearch fixture, same bound.
 const CONTAINER_START_ATTEMPTS: u32 = 30;
 const CONTAINER_START_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CLUSTER_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const CLUSTER_READY_INTERVAL: Duration = Duration::from_millis(250);
+const CLUSTER_READY_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBinaryError> {
     let mut conflict = String::new();
@@ -115,7 +119,7 @@ async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBi
                     .with_port(OPENSEARCH_PORT.tcp())
                     .with_expected_status_code(200u16),
             ))
-            .with_startup_timeout(Duration::from_secs(120))
+            .with_startup_timeout(CLUSTER_READY_TIMEOUT)
             .with_env_var("discovery.type", "single-node")
             .with_env_var("DISABLE_SECURITY_PLUGIN", "true")
             .with_env_var("DISABLE_INSTALL_DEMO_CONFIG", "true")
@@ -156,6 +160,7 @@ async fn start_shared_container() -> Result<ContainerAsync<GenericImage>, TestBi
 
 impl OpenSearchContainer {
     pub async fn start() -> Result<Self, TestBinaryError> {
+        let deadline = Instant::now() + CLUSTER_READY_TIMEOUT;
         let container = start_shared_container().await?;
 
         info!("Started OpenSearch container");
@@ -182,8 +187,75 @@ impl OpenSearchContainer {
             container,
             base_url,
         };
+        // testcontainers skips its wait on a reused container, and its wait
+        // passes on a red cluster.
+        started.wait_until_ready(deadline).await?;
         started.sweep_stale_indices().await;
         Ok(started)
+    }
+
+    async fn wait_until_ready(&self, deadline: Instant) -> Result<(), TestBinaryError> {
+        #[derive(Deserialize)]
+        struct ClusterHealth {
+            timed_out: bool,
+        }
+
+        // No retries: a hung request would look like a stuck test.
+        let client = reqwest::Client::builder()
+            .timeout(CLUSTER_READY_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| TestBinaryError::FixtureSetup {
+                fixture_type: "OpenSearchContainer".to_string(),
+                message: format!("Failed to build readiness HTTP client: {error}"),
+            })?;
+        // Without wait_for_status a red cluster answers 200.
+        let health_url = format!(
+            "{}{OPENSEARCH_HEALTH_ENDPOINT}?wait_for_status=yellow&timeout=1s",
+            self.base_url
+        );
+        let mut attempt: u32 = 0;
+        let mut last_error: String;
+
+        loop {
+            attempt += 1;
+            match client.get(&health_url).send().await {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<ClusterHealth>().await {
+                        Ok(health) if !health.timed_out => return Ok(()),
+                        Ok(_) => {
+                            last_error = format!("cluster health timed out on attempt {attempt}");
+                        }
+                        Err(error) => {
+                            last_error = format!(
+                                "cluster health body unparsable on attempt {attempt}: {error}"
+                            );
+                        }
+                    }
+                }
+                Ok(response) => {
+                    last_error = format!(
+                        "cluster health status {} on attempt {attempt}",
+                        response.status()
+                    );
+                }
+                Err(error) => {
+                    last_error =
+                        format!("cluster health request failed on attempt {attempt}: {error}");
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            sleep(CLUSTER_READY_INTERVAL).await;
+        }
+
+        Err(TestBinaryError::FixtureSetup {
+            fixture_type: "OpenSearchContainer".to_string(),
+            message: format!(
+                "OpenSearch at {} not ready after {CLUSTER_READY_TIMEOUT:?} ({attempt} attempts): {last_error}",
+                self.base_url
+            ),
+        })
     }
 
     /// Deletes test indices left by earlier runs, so their shards do not pile

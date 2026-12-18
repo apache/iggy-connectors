@@ -21,6 +21,7 @@ members = [
     "sdk",
     "sinks/bigquery_sink",
     "sinks/clickhouse_sink",
+    "sinks/databricks_sink",
     "sinks/delta_sink",
     "sinks/doris_sink",
     "sinks/elasticsearch_sink",
@@ -87,6 +88,7 @@ crossfire = "3.1.23"
 csv = "1.4.0"
 ctor = "1.0.14"
 dashmap = "6.2.1"
+databricks-zerobus-ingest-sdk = "3.4.0"
 deltalake = { version = "1.1.2", features = ["azure", "gcs", "s3"] }
 derive_more = { version = "2.1.1", features = ["full"] }
 dirs = "7.0.0"

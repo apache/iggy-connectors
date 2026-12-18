@@ -3,6 +3,7 @@
   "pages": [
     "sink",
     "clickhouse",
+    "databricks",
     "delta",
     "doris",
     "elasticsearch",

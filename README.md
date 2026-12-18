@@ -236,6 +236,7 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | --------------------------------------------------- | ----------------------------------------------------------------------- |
 | [BigQuery](sinks/bigquery_sink/README.md)           | a Google BigQuery table, through the Storage Write API                  |
 | [ClickHouse](sinks/clickhouse_sink/README.md)       | ClickHouse tables                                                       |
+| [Databricks](sinks/databricks_sink/README.md)       | a Unity Catalog managed Delta table, through Zerobus Ingest             |
 | [Delta Lake](sinks/delta_sink/README.md)            | Delta Lake tables                                                       |
 | [Apache Doris](sinks/doris_sink/README.md)          | Apache Doris tables, through the Stream Load HTTP API                   |
 | [Elasticsearch](sinks/elasticsearch_sink/README.md) | Elasticsearch indices                                                   |

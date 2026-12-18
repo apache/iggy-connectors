@@ -4,6 +4,7 @@
     "source",
     "elasticsearch",
     "influxdb",
+    "mysql",
     "oracle_xstream",
     "postgres",
     "random",

@@ -1,0 +1,111 @@
+---
+title: Cassandra Sink
+description: "Write Iggy messages as rows of an existing Apache Cassandra or ScyllaDB table."
+---
+
+The Cassandra sink writes each Iggy message as one row of an existing Apache Cassandra or ScyllaDB table. Each field of the JSON message goes into the column with the same name, and Cassandra converts the values to the column types. One connector writes to one table.
+
+The sink does not create keyspaces or tables. You create the table and choose its primary key.
+
+## Configuration
+
+Follow the [sink configuration guide](/docs/connectors/sinks/sink#configuration) to set up the runtime and connect it to Iggy. Run the build from the root of an `apache/iggy-connectors` checkout that includes the Cassandra sink.
+
+```bash
+cargo build --release -p iggy-connectors -p iggy_connector_cassandra_sink
+```
+
+Save the example below in the runtime's connector configuration directory. Adjust the stream, topic, hosts, keyspace, and table to match your setup.
+
+```toml
+type = "sink"
+key = "cassandra"
+enabled = true
+version = 0
+name = "Cassandra sink"
+path = "target/release/libiggy_connector_cassandra_sink"
+
+[[streams]]
+stream = "sensors"
+topics = ["readings"]
+schema = "json"
+consumer_group = "cassandra_sink"
+
+[plugin_config]
+hosts = ["127.0.0.1:9042"]
+keyspace = "iot"
+table = "readings"
+```
+
+Create the keyspace and the table before you start the sink. The sink fails to start when the table does not exist.
+
+### Plugin options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `hosts` | list of strings | required | Contact points as `host:port`. The driver connects to them first and then finds the other nodes of the cluster. The list must not be empty. A contact point that does not resolve only logs a driver warning. The sink fails to start when none of them resolves. |
+| `keyspace` | string | required | Keyspace of the table. See [Keyspace and table names](#keyspace-and-table-names). |
+| `table` | string | required | Table that receives the rows. It must exist when the sink starts. See [Keyspace and table names](#keyspace-and-table-names). |
+| `local_datacenter` | string | none | Datacenter whose nodes receive the writes. See [Datacenter](#datacenter). |
+| `username` | string | none | Role for password authentication. Set it together with `password`. |
+| `password` | string | none | Password of the role. Set it together with `username`. The sink never logs it. See [Credentials](#credentials). |
+| `consistency` | string | `"local_quorum"` | Consistency level of every write. See [Consistency](#consistency). |
+| `tls_ca_file` | path | none | CA certificate in PEM format. When set, the sink connects with TLS and trusts only this CA. Client certificates are not supported. A relative path resolves from the runtime's working directory. |
+| `batch_size` | positive integer | `100` | Messages written at the same time. See [Batch size and throughput](#batch-size-and-throughput). |
+| `max_retries` | positive integer | `3` | Attempts per message, including the first. `1` disables retries. Only transient errors, such as timeouts and unavailable replicas, are retried. |
+| `retry_delay` | duration string | `"1s"` | Wait before the first retry, for example `"250ms"`. Each later retry waits twice as long as the one before. Every wait varies randomly by up to 20%. |
+| `verbose_logging` | bool | `false` | Log the per-call write count at info level instead of debug. |
+
+Unknown plugin options fail configuration parsing. Use the lowercase values shown in this page. The sink checks the options when the connector starts, and an invalid value stops the connector before it consumes any message.
+
+### Keyspace and table names
+
+`keyspace` and `table` must start with an ASCII letter and contain only ASCII letters, digits, and underscores. The sink writes them into its CQL statement without quotes. CQL ignores the case of unquoted names, so `Readings` refers to the table `readings`. A table created with a quoted mixed-case name, such as `"Readings"`, cannot be used. Reserved CQL words, such as `table`, cannot be used either.
+
+### Consistency
+
+`consistency` sets how many replicas must confirm each write before Cassandra reports success. Cassandra sends every write to all replicas that are up, whatever the level. The level only decides how many confirmations the sink waits for.
+
+| Level | Replicas that must confirm the write |
+| ----- | ------------------------------------ |
+| `any` | One node. When every replica is down, that node can keep the write as a hint. The row cannot be read until a replica receives the hint, and the write is lost if that node fails first. |
+| `one`, `two`, `three` | One, two, or three replicas. |
+| `quorum` | A majority of all replicas, counted over every datacenter. |
+| `all` | Every replica. One replica that is down makes every write to its rows fail. |
+| `local_quorum` | A majority of the replicas in the local datacenter. This is the default. |
+| `each_quorum` | A majority of the replicas in each datacenter. |
+| `local_one` | One replica in the local datacenter. |
+
+With a replication factor of 3 in one datacenter, `quorum` and `local_quorum` need 2 replicas, so writes continue when one replica is down. `one` continues with two replicas down, and `all` stops with one down. More confirmations make a confirmed write survive more node failures, and make each write slower.
+
+A replica confirms a write when the write is in its commit log. With the default `commitlog_sync: periodic` of Cassandra and ScyllaDB, the commit log reaches the disk every 10 seconds. A power loss on every replica that confirmed a write can lose it.
+
+`serial` and `local_serial` are rejected. They apply only to conditional writes with an `IF` clause, which the sink does not use.
+
+### Datacenter
+
+Set `local_datacenter` on a cluster with more than one datacenter. The sink then sends each write only to nodes in that datacenter, and `local_quorum` and `local_one` count the replicas there. Cassandra still replicates the row to the other datacenters. If every node in the local datacenter is down, writes fail. The sink does not send them to another datacenter.
+
+Without `local_datacenter`, the sink sends writes to nodes in any datacenter. The `local_quorum` and `local_one` levels then count the replicas in the datacenter of the node that receives each write, which can differ from one write to the next.
+
+To find the datacenter names, run `nodetool status` on a node, or `SELECT data_center FROM system.local;` in `cqlsh`. The name is case-sensitive.
+
+### Credentials
+
+Set `username` and `password` when the cluster uses password authentication. One without the other fails configuration parsing. The sink never logs the password.
+
+To keep the password out of the connector file, set it with an [environment variable override](/docs/connectors/sinks/sink#environment-variable-overrides). `CASSANDRA` is the uppercase connector key from the example.
+
+```bash
+export IGGY_CONNECTORS_SINK_CASSANDRA_PLUGIN_CONFIG_PASSWORD='change-me'
+```
+
+The runtime turns an override that reads as a number, a boolean, or a bracketed list, such as `123456`, `1e5`, `true`, or `[secret]`, into that type. The sink rejects it without logging the value. Put such a password in a protected connector file instead.
+
+The runtime's HTTP API returns the plugin configuration with the password in it, so keep that API on a network you trust.
+
+### Batch size and throughput
+
+The sink splits each call into chunks of `batch_size` messages. It sends the writes of one chunk at the same time and starts the next chunk when the slowest write of the chunk finishes. Each subscribed topic can have up to `batch_size` writes in flight.
+
+Raise `batch_size` when the cluster is far away and writes wait on the network. Lower it when the cluster reports overload or write timeouts.

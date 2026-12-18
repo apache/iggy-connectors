@@ -65,7 +65,7 @@ tls_ca_cert_path = "/etc/iggy/opensearch-ca.pem"
 
 | Option | Default | Description |
 | ------ | ------- | ----------- |
-| `url` | required | Base URL. A path is kept as the base for every request, so a reverse-proxy subpath works. A URL without a scheme is treated as `http://`. Credentials in the URL are rejected |
+| `url` | required | Base URL. A path is kept as the base for every request, so a reverse-proxy subpath works. A URL without a scheme is treated as `http://`. Credentials in the URL are rejected, and so is any URL that contains `@` (write a literal one in a base path as `%40`) |
 | `index` | required | Target index or alias. Wildcards, comma lists and date math fail validation. A data stream is not supported |
 | `username` / `password` | none | HTTP Basic authentication. Both or neither. An environment override parses a password that looks like a number, so `0123` becomes `123`: set such a password in the TOML file as a quoted string. AWS SigV4, as used by Amazon OpenSearch Service and OpenSearch Serverless, is not supported |
 | `tls_ca_cert_path` | none | PEM file of extra CA certificates to trust for an `https://` URL. The hostname is still verified, and OpenSearch's demo certificate names only `node-0.example.com`, `localhost`, `127.0.0.1` and `::1`. There is no option to accept any certificate |

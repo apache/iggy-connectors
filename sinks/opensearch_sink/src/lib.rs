@@ -495,7 +495,9 @@ impl OpenSearchSink {
         let normalized_url = normalize_url(self.id, &self.config.url)?;
         info!(
             "Opening OpenSearch sink connector with ID: {} for URL: {}, index: {}",
-            self.id, normalized_url, self.config.index
+            self.id,
+            redact_url_credentials(&normalized_url),
+            self.config.index
         );
 
         let ca_certificate = self.load_ca_certificate().await?;
@@ -2705,8 +2707,7 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
         {
             trimmed.to_string()
         }
-        // The text before `://` is not echoed: in a schemeless URL such as
-        // `admin:secret://x@host` it is a credential.
+        // Not echoed: the text before `://` may be a credential.
         Some(_) => {
             return Err(Error::Connection(
                 "Invalid OpenSearch URL: unsupported scheme, expected http or https".to_string(),
@@ -2714,18 +2715,16 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
         }
         None => format!("http://{trimmed}"),
     };
-    let mut url = Url::parse(&with_scheme)
-        .map_err(|error| Error::Connection(format!("Invalid OpenSearch URL: {error}")))?;
-    // Rejected rather than silently honored: reqwest promotes URL userinfo
-    // into a real `Authorization: Basic` header on every request, which
-    // would bypass both `warn_if_credentials_use_insecure_http` (gated on
-    // the dedicated `password` field) and the `SecretString` redaction the
-    // `username`/`password` config fields get.
-    if !url.username().is_empty() || url.password().is_some() {
+    // reqwest sends URL userinfo as Basic auth, past the insecure-http
+    // warning and the `SecretString` redaction. Any `@` is rejected, since
+    // credentials can parse outside the userinfo, as in `admin:12/pw@host`.
+    if trimmed.contains('@') {
         return Err(Error::InvalidConfigValue(
-            "OpenSearch URL must not embed credentials; use the username/password config fields instead".to_string(),
+            "OpenSearch URL must not contain '@'; use the username/password config fields for credentials, and write a literal '@' in a base path as %40".to_string(),
         ));
     }
+    let mut url = Url::parse(&with_scheme)
+        .map_err(|error| Error::Connection(format!("Invalid OpenSearch URL: {error}")))?;
     if url.query().is_some() || url.fragment().is_some() {
         warn!(
             "OpenSearch sink connector ID: {id}: ignoring the query string and fragment on the configured URL"
@@ -2752,9 +2751,8 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
 /// password that holds an unencoded `/`. The two cannot be told apart, so
 /// everything before that `@` is hidden.
 ///
-/// Only `http` and `https` are kept as a scheme. Any other text before `://`
-/// may be a credential of a schemeless URL, so the input is handled as
-/// schemeless and that text goes with everything else before the last `@`.
+/// Only `http` and `https` count as a scheme: other text before `://` may be
+/// a credential.
 fn redact_url_credentials(raw: &str) -> String {
     let (scheme, rest) = match raw.split_once("://") {
         Some((scheme, rest))
@@ -9256,6 +9254,37 @@ mod tests {
             .expect_err("embedded username without a password should still be rejected");
 
         assert!(matches!(error, Error::InvalidConfigValue(_)));
+    }
+
+    #[test]
+    fn given_credentials_that_parse_outside_the_userinfo_should_fail_normalization() {
+        for raw in [
+            "https:/admin:hunter2@opensearch.example.com:9200",
+            "https://admin:/hunter2@opensearch.example.com:9200",
+            "https://admin:12/hunter2@opensearch.example.com:9200",
+            "https://AbC/hunter2@opensearch.example.com:9200",
+            "https://admin:1234?hunter2@opensearch.example.com:9200",
+            "https://admin:1234#hunter2@opensearch.example.com:9200",
+            "https://admin?hunter2@opensearch.example.com:9200",
+            "https://admin:hunter2x/@opensearch.example.com:9200",
+            "https://opensearch.example.com:9200/?owner=a@b",
+        ] {
+            let error = normalize_url(1, raw).expect_err("an '@' in the URL should be rejected");
+
+            assert!(
+                matches!(&error, Error::InvalidConfigValue(message) if message.contains("must not contain '@'")),
+                "{raw}: {error}"
+            );
+            assert!(!format!("{error}").contains("hunter2"), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn given_percent_encoded_at_sign_in_base_path_should_normalize() {
+        assert_eq!(
+            normalize_url(1, "https://proxy.example.com/team%40search").expect("normalize"),
+            "https://proxy.example.com/team%40search"
+        );
     }
 
     #[test]

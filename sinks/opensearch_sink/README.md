@@ -47,7 +47,9 @@ text option. Set such values in the TOML file as quoted strings instead.
   fragments are ignored. A URL without a scheme is treated as `http://`, and
   any scheme other than `http` or `https` fails `open()`. It must not embed
   credentials (`https://user:pass@host`). Use `username` and `password`
-  instead, or `open()` fails config validation.
+  instead, or `open()` fails config validation. A URL that contains `@`
+  anywhere is rejected the same way. Write a literal `@` in a base path as
+  `%40`.
 - `index`: Target index name. It must be one concrete index or alias name
   that follows OpenSearch's naming rules: lowercase, at most 255 bytes, not
   `.` or `..`, no leading `_`, `-` or `+`, and none of

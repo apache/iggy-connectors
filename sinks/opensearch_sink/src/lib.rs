@@ -1612,7 +1612,8 @@ struct BulkResponseBody {
     items: Vec<BulkItem>,
 }
 
-/// One `_bulk` response item, e.g. `{"index": {"status": 201}}`. `index` is
+/// One `_bulk` response item, e.g.
+/// `{"index": {"status": 201, "result": "created"}}`. `index` is
 /// hardcoded rather than kept dynamic: this sink only ever sends `index`
 /// actions (`build_bulk_body`), and `OpenSearch` always echoes back the same
 /// action verb it was sent, so the response key is guaranteed. Unknown keys
@@ -1633,18 +1634,23 @@ struct BulkItemResult {
 /// What `OpenSearch` did with a bulk item, from its `result` field.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum BulkItemOutcome {
+    /// `created` or `updated`: the document is in the index.
+    Written,
     /// The document was not written, although the item has a 2xx status and
     /// no error. `build_bulk_body` only sends `index` actions, which always
     /// write, so this is an ingest pipeline dropping the document.
     Noop,
-    /// `created`, `updated`, any other value, or no `result` at all, as on a
-    /// failed item.
+    /// Any other value, or no `result` at all, as on a failed item. On an
+    /// item that reports success it leaves open whether the document was
+    /// written, since `result` is the only field that tells a dropped
+    /// document from an indexed one.
     #[default]
-    Other,
+    Unknown,
 }
 
-/// Reads any JSON value, so that a `result` of an unexpected type cannot fail
-/// a whole response whose `status` and `error` fields are sound.
+/// Reads any JSON value, so that a `result` of an unexpected type on a failed
+/// item cannot fail a whole response whose `status` and `error` fields are
+/// sound.
 fn deserialize_outcome<'de, D>(deserializer: D) -> Result<BulkItemOutcome, D::Error>
 where
     D: Deserializer<'de>,
@@ -1657,8 +1663,12 @@ where
     }
 
     Ok(match Repr::deserialize(deserializer)? {
-        Repr::Text(text) if text == "noop" => BulkItemOutcome::Noop,
-        Repr::Text(_) | Repr::Other(_) => BulkItemOutcome::Other,
+        Repr::Text(text) => match text.as_ref() {
+            "created" | "updated" => BulkItemOutcome::Written,
+            "noop" => BulkItemOutcome::Noop,
+            _ => BulkItemOutcome::Unknown,
+        },
+        Repr::Other(_) => BulkItemOutcome::Unknown,
     })
 }
 
@@ -1679,6 +1689,11 @@ enum BulkResponseError {
     MalformedItem {
         position: usize,
     },
+    /// A 2xx item with no error whose `result` is missing or is not
+    /// `created`, `updated` or `noop`.
+    UnknownResult {
+        position: usize,
+    },
     /// `errors: true` with no failed item. `OpenSearch` sets the flag only
     /// when an item failed, so the items may have lost that failure.
     ContradictoryErrorsFlag,
@@ -1694,6 +1709,10 @@ impl std::fmt::Display for BulkResponseError {
             Self::MalformedItem { position } => {
                 write!(f, "item at position {position} has no recognizable outcome")
             }
+            Self::UnknownResult { position } => write!(
+                f,
+                "item at position {position} reports success, but its `result` is missing or is not `created`, `updated` or `noop`"
+            ),
             Self::ContradictoryErrorsFlag => {
                 f.write_str("response reports `errors: true` but no item failed")
             }
@@ -1740,16 +1759,23 @@ fn parse_bulk_response(
             return Err(BulkResponseError::MalformedItem { position });
         };
         if result.error.is_none() && status.is_success() {
-            // Permanent: a resend is dropped again, and counting it as indexed
-            // would let the runtime store its offset. OpenSearch leaves
-            // `errors` false for it, so it does not set `saw_failed_item`.
-            if result.result == BulkItemOutcome::Noop {
-                attempt.permanent.push(position);
-                let _: &mut String = attempt.first_permanent_failure.get_or_insert_with(|| {
-                    format!("status {}: {NOOP_ITEM_REASON}", status.as_u16())
-                });
-            } else {
-                attempt.indexed += 1;
+            match result.result {
+                BulkItemOutcome::Written => attempt.indexed += 1,
+                // Permanent: a resend is dropped again, and counting it as
+                // indexed would let the runtime store its offset. OpenSearch
+                // leaves `errors` false for it, so it does not set
+                // `saw_failed_item`.
+                BulkItemOutcome::Noop => {
+                    attempt.permanent.push(position);
+                    let _: &mut String = attempt.first_permanent_failure.get_or_insert_with(|| {
+                        format!("status {}: {NOOP_ITEM_REASON}", status.as_u16())
+                    });
+                }
+                // With no known `result` a dropped document looks like an
+                // indexed one, so the outcome is unknown.
+                BulkItemOutcome::Unknown => {
+                    return Err(BulkResponseError::UnknownResult { position });
+                }
             }
             continue;
         }
@@ -5084,23 +5110,88 @@ mod tests {
     }
 
     #[test]
-    fn given_bulk_item_whose_result_is_not_noop_should_count_as_indexed() {
+    fn given_bulk_items_created_or_updated_should_count_as_indexed() {
         let response = json!({
             "errors": false,
             "items": [
-                { "index": { "_id": "updated", "_version": 2, "result": "updated", "status": 200 } },
-                { "index": { "_id": "null", "result": null, "status": 201 } },
-                { "index": { "_id": "unknown", "result": "something_else", "status": 200 } },
-                { "index": { "_id": "number", "result": 7, "status": 201 } },
-                { "index": { "_id": "object", "result": { "noop": true }, "status": 201 } },
-                { "index": { "_id": "absent", "status": 201 } }
+                { "index": { "_id": "created", "_version": 1, "result": "created", "status": 201 } },
+                { "index": { "_id": "updated", "_version": 2, "result": "updated", "status": 200 } }
             ]
         });
 
-        let attempt = parsed(&response, 6).expect("well-formed response");
+        let attempt = parsed(&response, 2).expect("well-formed response");
 
-        assert_eq!(attempt.indexed, 6);
+        assert_eq!(attempt.indexed, 2);
         assert_eq!(attempt.permanent, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn given_successful_bulk_item_without_a_known_result_should_be_rejected_as_unparsable() {
+        for item in [
+            json!({ "index": { "_id": "absent", "status": 201 } }),
+            json!({ "index": { "_id": "null", "result": null, "status": 201 } }),
+            json!({ "index": { "_id": "unknown", "result": "something_else", "status": 200 } }),
+            json!({ "index": { "_id": "case", "result": "Created", "status": 201 } }),
+            json!({ "index": { "_id": "number", "result": 7, "status": 201 } }),
+            json!({ "index": { "_id": "object", "result": { "noop": true }, "status": 201 } }),
+        ] {
+            let response = json!({
+                "errors": false,
+                "items": [
+                    { "index": { "_id": "kept", "result": "created", "status": 201 } },
+                    item
+                ]
+            });
+
+            assert!(
+                matches!(
+                    parsed(&response, 2),
+                    Err(BulkResponseError::UnknownResult { position: 1 })
+                ),
+                "{response}"
+            );
+        }
+    }
+
+    // The failed item makes `errors: true` honest, and the item beside it
+    // still cannot be counted without its `result`.
+    #[test]
+    fn given_failed_item_beside_a_successful_one_without_a_result_should_be_rejected_as_unparsable()
+    {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "rejected", "status": 400, "error": { "reason": "mapping" } } },
+                { "index": { "_id": "unknown", "status": 201 } }
+            ]
+        });
+
+        let error = parsed(&response, 2).expect_err("the second item's outcome is unknown");
+
+        assert!(
+            matches!(error, BulkResponseError::UnknownResult { position: 1 }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("`result`"), "{error}");
+    }
+
+    // A failed item has no `result`, and its status and error decide it.
+    #[test]
+    fn given_failed_bulk_item_without_a_result_should_classify_it_by_status() {
+        let response = json!({
+            "errors": true,
+            "items": [
+                { "index": { "_id": "kept", "result": "created", "status": 201 } },
+                { "index": { "_id": "rejected", "status": 400, "error": { "reason": "mapping" } } },
+                { "index": { "_id": "busy", "status": 429, "error": { "reason": "queue full" } } }
+            ]
+        });
+
+        let attempt = parsed(&response, 3).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 1);
+        assert_eq!(attempt.permanent, [1]);
+        assert_eq!(attempt.retryable, [2]);
     }
 
     #[test]
@@ -5428,7 +5519,7 @@ mod tests {
         for status in [200, 299] {
             let response = json!({
                 "errors": false,
-                "items": [{ "index": { "_id": "a", "status": status } }]
+                "items": [{ "index": { "_id": "a", "status": status, "result": "updated" } }]
             });
 
             let attempt = parsed(&response, 1).expect("well-formed response");
@@ -5490,7 +5581,7 @@ mod tests {
         let response = json!({
             "errors": false,
             "items": [
-                { "index": { "_id": "a", "status": 201 } },
+                { "index": { "_id": "a", "status": 201, "result": "created" } },
                 { "index": { "_id": "b", "status": 500 } }
             ]
         });

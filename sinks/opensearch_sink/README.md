@@ -775,11 +775,12 @@ its `document_id_field` value (see [Document ID](#document-id)).
   set, until the attempts run out, which stops the delivery of that topic. A
   call with both a transient and a permanent failure counts as transient, so
   it is retried until the transient cause clears and then stops at the
-  permanent one. A malformed `_bulk` response, such as one with the wrong
-  number of items, an item without a 2xx, 4xx or 5xx status, or a top-level
-  `errors` flag that disagrees with the items, also counts as transient, so
+  permanent one. A malformed `_bulk` response also counts as transient, so
   a proxy that keeps returning one is retried without end unless
-  `retry_max_attempts` is set.
+  `retry_max_attempts` is set. Such a response has the wrong number of
+  items, an item without a 2xx, 4xx or 5xx status, a successful item whose
+  `result` is missing or is not `created`, `updated` or `noop`, or a
+  top-level `errors` flag that disagrees with the items.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the

@@ -2705,10 +2705,12 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
         {
             trimmed.to_string()
         }
-        Some((scheme, _)) => {
-            return Err(Error::Connection(format!(
-                "Invalid OpenSearch URL: unsupported scheme '{scheme}', expected http or https"
-            )));
+        // The text before `://` is not echoed: in a schemeless URL such as
+        // `admin:secret://x@host` it is a credential.
+        Some(_) => {
+            return Err(Error::Connection(
+                "Invalid OpenSearch URL: unsupported scheme, expected http or https".to_string(),
+            ));
         }
         None => format!("http://{trimmed}"),
     };
@@ -2749,8 +2751,19 @@ fn normalize_url(id: u32, raw: &str) -> Result<String, Error> {
 /// An `@` after the first `/` is either part of the path or the end of a
 /// password that holds an unencoded `/`. The two cannot be told apart, so
 /// everything before that `@` is hidden.
+///
+/// Only `http` and `https` are kept as a scheme. Any other text before `://`
+/// may be a credential of a schemeless URL, so the input is handled as
+/// schemeless and that text goes with everything else before the last `@`.
 fn redact_url_credentials(raw: &str) -> String {
-    let (scheme, rest) = raw.split_once("://").unwrap_or(("", raw));
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (scheme, rest)
+        }
+        _ => ("", raw),
+    };
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, remainder) = rest.split_at(authority_end);
     let redacted = if let Some((_, tail)) = remainder.rsplit_once('@') {
@@ -9168,12 +9181,25 @@ mod tests {
     }
 
     #[test]
-    fn given_unsupported_scheme_should_fail_normalization() {
-        let error =
-            normalize_url(1, "ftp://localhost:9200").expect_err("ftp is not a supported scheme");
+    fn given_scheme_other_than_http_or_https_should_fail_without_echoing_it() {
+        for raw in [
+            "ftp://localhost:9200",
+            "admin:hunter2://x@opensearch.example.com:9200",
+            "hunter2://x@opensearch.example.com:9200",
+            "my_token://x@opensearch.example.com:9200",
+            "\"https://opensearch.example.com:9200\"",
+        ] {
+            let error = normalize_url(1, raw).expect_err("the URL should be rejected");
 
-        assert!(matches!(error, Error::Connection(_)));
-        assert!(format!("{error}").contains("ftp"));
+            assert!(
+                matches!(
+                    &error,
+                    Error::Connection(message)
+                        if message == "Invalid OpenSearch URL: unsupported scheme, expected http or https"
+                ),
+                "{raw}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -9363,13 +9389,18 @@ mod tests {
     // Debug can run before open() ever validates the URL.
     #[test]
     fn given_debug_formatted_sink_with_url_credentials_should_redact_them() {
-        let mut config = base_config();
-        config.url = "https://admin:hunter2@opensearch.example.com:9200".to_string();
+        for url in [
+            "https://admin:hunter2@opensearch.example.com:9200",
+            "admin:hunter2://x@opensearch.example.com:9200",
+        ] {
+            let mut config = base_config();
+            config.url = url.to_string();
 
-        let rendered = format!("{:?}", sink_with_config(config));
+            let rendered = format!("{:?}", sink_with_config(config));
 
-        assert!(!rendered.contains("hunter2"), "{rendered}");
-        assert!(rendered.contains("opensearch.example.com"), "{rendered}");
+            assert!(!rendered.contains("hunter2"), "{rendered}");
+            assert!(rendered.contains("opensearch.example.com"), "{rendered}");
+        }
     }
 
     #[test]
@@ -9378,6 +9409,10 @@ mod tests {
             redact_url_credentials("https://opensearch.example.com:9200/path"),
             "https://opensearch.example.com:9200/path"
         );
+        assert_eq!(
+            redact_url_credentials("ftp://opensearch.example.com:9200"),
+            "ftp://opensearch.example.com:9200"
+        );
     }
 
     #[test]
@@ -9385,6 +9420,10 @@ mod tests {
         assert_eq!(
             redact_url_credentials("https://admin:hunter2@opensearch.example.com:9200/path"),
             "https://opensearch.example.com:9200/path"
+        );
+        assert_eq!(
+            redact_url_credentials("HTTPS://admin:hunter2@opensearch.example.com:9200/path"),
+            "HTTPS://opensearch.example.com:9200/path"
         );
     }
 
@@ -9413,6 +9452,20 @@ mod tests {
             redact_url_credentials("admin:hunter2@opensearch.example.com:9200"),
             "opensearch.example.com:9200"
         );
+    }
+
+    #[test]
+    fn given_scheme_separator_inside_schemeless_credentials_should_redact_them() {
+        for raw in [
+            "admin:hunter2://x@opensearch.example.com:9200",
+            "hunter2://x@opensearch.example.com:9200",
+            "my_token://x@opensearch.example.com:9200",
+        ] {
+            assert_eq!(
+                redact_url_credentials(raw),
+                "[REDACTED]@opensearch.example.com:9200"
+            );
+        }
     }
 
     #[test]

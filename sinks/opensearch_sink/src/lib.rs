@@ -1097,14 +1097,8 @@ impl OpenSearchSink {
             }
 
             retries += 1;
-            self.sleep_before_retry(
-                "bulk request",
-                retries,
-                self.config.max_retries,
-                &failure,
-                retry_after,
-            )
-            .await;
+            self.sleep_before_retry(retries, &failure, retry_after)
+                .await;
         }
     }
 
@@ -1138,27 +1132,20 @@ impl OpenSearchSink {
             .await
     }
 
-    /// Waits out the backoff for an already-incremented `retries`.
+    /// Waits out the backoff before a bulk retry, for an already-incremented
+    /// `retries`.
     /// `retry_after` can lengthen that wait up to `max_retry_delay` but never
     /// shorten it: a `Retry-After: 0` would otherwise spend every retry at
     /// once, and an hours-long one would stall the sink.
-    async fn sleep_before_retry(
-        &self,
-        operation: &str,
-        retries: u32,
-        max_retries: u32,
-        failure: &str,
-        retry_after: Option<Duration>,
-    ) {
+    async fn sleep_before_retry(&self, retries: u32, failure: &str, retry_after: Option<Duration>) {
         let max_delay = self.config.max_retry_delay;
         let backoff = retry_backoff(self.config.retry_delay, retries, max_delay);
         let delay = retry_after_delay(retry_after, backoff, max_delay);
         warn!(
-            "OpenSearch sink connector ID: {}: {} failed (retry {}/{}): {}.{} Retrying in {:?}...",
+            "OpenSearch sink connector ID: {}: bulk request failed (retry {}/{}): {}.{} Retrying in {:?}...",
             self.id,
-            operation,
             retries,
-            max_retries,
+            self.config.max_retries,
             failure,
             RetryAfterCapNote {
                 requested: retry_after,
@@ -7782,11 +7769,9 @@ mod tests {
         let sink = paced_sink("100ms", "150ms");
 
         let start = tokio::time::Instant::now();
-        sink.sleep_before_retry("bulk request", 1, 3, "queue full", None)
-            .await;
+        sink.sleep_before_retry(1, "queue full", None).await;
         let first = start.elapsed();
-        sink.sleep_before_retry("bulk request", 2, 3, "queue full", None)
-            .await;
+        sink.sleep_before_retry(2, "queue full", None).await;
         let second = start.elapsed().checked_sub(first).unwrap();
 
         // 100ms within the 20% jitter, then 200ms capped at 150ms.
@@ -7805,17 +7790,11 @@ mod tests {
         let sink = paced_sink("100ms", "5s");
 
         let start = tokio::time::Instant::now();
-        sink.sleep_before_retry("bulk request", 1, 3, "busy", Some(Duration::from_secs(1)))
+        sink.sleep_before_retry(1, "busy", Some(Duration::from_secs(1)))
             .await;
         let honored = start.elapsed();
-        sink.sleep_before_retry(
-            "bulk request",
-            1,
-            3,
-            "busy",
-            Some(Duration::from_secs(3600)),
-        )
-        .await;
+        sink.sleep_before_retry(1, "busy", Some(Duration::from_secs(3600)))
+            .await;
         let capped = start.elapsed().checked_sub(honored).unwrap();
 
         assert_eq!(honored, Duration::from_secs(1));
@@ -7834,8 +7813,7 @@ mod tests {
 
         for requested in [Duration::ZERO, Duration::from_millis(10)] {
             let start = tokio::time::Instant::now();
-            sink.sleep_before_retry("bulk request", 1, 3, "busy", Some(requested))
-                .await;
+            sink.sleep_before_retry(1, "busy", Some(requested)).await;
             let waited = start.elapsed();
 
             // The 100ms backoff, within its 20% jitter.

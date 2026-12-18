@@ -27,22 +27,31 @@ mod batch {
 
     pub struct PendingBatch {
         schema: Schema,
-        deliveries: Vec<(ProducedMessage, Acker)>,
+        messages: Vec<ProducedMessage>,
+        last_acker: Acker,
     }
 
     impl PendingBatch {
-        pub const fn new(schema: Schema, deliveries: Vec<(ProducedMessage, Acker)>) -> Self {
-            Self { schema, deliveries }
+        pub const fn new(
+            schema: Schema,
+            messages: Vec<ProducedMessage>,
+            last_acker: Acker,
+        ) -> Self {
+            Self {
+                schema,
+                messages,
+                last_acker,
+            }
         }
 
         pub fn next_attempt(&self) -> ProducedMessages {
-            // Keep the originals and their ackers for replay if the runtime returns a NACK.
+            // Keep the original messages for replay if the runtime returns a NACK.
             ProducedMessages {
                 schema: self.schema,
                 messages: self
-                    .deliveries
+                    .messages
                     .iter()
-                    .map(|(message, _)| ProducedMessage {
+                    .map(|message| ProducedMessage {
                         id: message.id,
                         checksum: message.checksum,
                         timestamp: message.timestamp,
@@ -56,17 +65,16 @@ mod batch {
         }
 
         pub fn is_usable(&self) -> bool {
-            self.deliveries
-                .last()
-                .is_none_or(|(_, acker)| acker.usable())
+            self.last_acker.usable()
         }
 
         pub async fn acknowledge(&self) -> Result<(), Error> {
-            let Some((_, acker)) = self.deliveries.last() else {
-                return Ok(());
-            };
             // The source processes one batch at a time on a dedicated channel.
-            match acker.ack(BasicAckOptions { multiple: true }).await {
+            match self
+                .last_acker
+                .ack(BasicAckOptions { multiple: true })
+                .await
+            {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(Error::Connection(
                     "RabbitMQ acknowledgement channel is closed".into(),
@@ -211,6 +219,7 @@ mod tls {
 }
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     num::NonZeroU32,
     sync::atomic::{AtomicU32, Ordering},
@@ -225,19 +234,18 @@ use iggy_connector_sdk::{
     source_connector,
 };
 use lapin::{
-    Acker, Connection, ConnectionProperties, message::Delivery, options::BasicRejectOptions,
-    tcp::OwnedTLSConfig,
+    Acker, Connection, ConnectionProperties, options::BasicRejectOptions, tcp::OwnedTLSConfig,
 };
 use secrecy::ExposeSecret;
 use tokio::{
     sync::Mutex,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tracing::{debug, error, info, warn};
 
 use crate::{
     batch::PendingBatch,
-    config::RabbitMqSourceConfig,
+    config::{RabbitMqSourceConfig, default_timeout_secs},
     driver::RabbitMqDriver,
     message::{DeliveryPreparation, MAX_PAYLOAD_BYTES, prepare_delivery},
 };
@@ -253,7 +261,7 @@ pub struct RabbitMQSource {
     driver: Mutex<Option<RabbitMqDriver>>,
     pending: Mutex<Option<PendingBatch>>,
     overflow: Mutex<Option<(ProducedMessage, Acker, Instant)>>,
-    deferred_failure: Mutex<Option<Failure>>,
+    deferred_rejection: Mutex<Option<Acker>>,
     retry_attempts: AtomicU32,
     consecutive_ack_failures: AtomicU32,
     ack_retry_deadline: Mutex<Option<Instant>>,
@@ -264,12 +272,6 @@ struct Failure {
     operation: &'static str,
     reply_code: Option<String>,
     error: Error,
-}
-
-enum RejectOutcome {
-    Continue(RabbitMqDriver),
-    FinishBatch(RabbitMqDriver),
-    Failed(Error),
 }
 
 impl Failure {
@@ -286,6 +288,10 @@ impl Failure {
         if operation == "consume"
             && let lapin::ErrorKind::ProtocolError(protocol_error) = error.kind()
             && protocol_error.get_id() == 501
+            && protocol_error
+                .get_message()
+                .as_str()
+                .starts_with("frame too large: ")
         {
             return Self {
                 operation: "frame_max",
@@ -345,7 +351,7 @@ impl RabbitMQSource {
             driver: Mutex::new(None),
             pending: Mutex::new(None),
             overflow: Mutex::new(None),
-            deferred_failure: Mutex::new(None),
+            deferred_rejection: Mutex::new(None),
             retry_attempts: AtomicU32::new(0),
             consecutive_ack_failures: AtomicU32::new(0),
             ack_retry_deadline: Mutex::new(None),
@@ -431,13 +437,24 @@ impl RabbitMQSource {
         Duration::from_millis(delay_ms)
     }
 
+    fn operation_deadline(&self, now: Instant) -> Instant {
+        if let Some(deadline) = now.checked_add(Duration::from_secs(self.config.timeout_secs)) {
+            return deadline;
+        }
+
+        let fallback_secs = default_timeout_secs();
+        warn!(connector_id = self.id, queue = %self.config.queue, timeout_secs = self.config.timeout_secs, fallback_secs, "Using the default timeout because the RabbitMQ operation deadline overflowed");
+        now.checked_add(Duration::from_secs(fallback_secs))
+            .unwrap_or(now)
+    }
+
     async fn close_driver(&self, driver: RabbitMqDriver) {
-        match timeout(
-            Duration::from_secs(self.config.timeout_secs),
-            driver.close(),
-        )
-        .await
-        {
+        let deadline = self.operation_deadline(Instant::now());
+        self.close_driver_until(driver, deadline).await;
+    }
+
+    async fn close_driver_until(&self, driver: RabbitMqDriver, deadline: Instant) {
+        match timeout_at(deadline, driver.close()).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 warn!(connector_id = self.id, queue = %self.config.queue, "Failed to close RabbitMQ connection");
@@ -451,29 +468,32 @@ impl RabbitMQSource {
     async fn reject_unsupported(
         &self,
         reason: &str,
-        delivery: Delivery,
-        driver: RabbitMqDriver,
-        deliveries: &[(ProducedMessage, Acker)],
-    ) -> RejectOutcome {
-        warn!(connector_id = self.id, queue = %self.config.queue, reason, "Rejecting RabbitMQ delivery: {reason}");
-        let result = timeout(
-            Duration::from_secs(self.config.timeout_secs),
-            delivery.acker.reject(BasicRejectOptions { requeue: false }),
-        )
-        .await;
-        let failure = match result {
-            Ok(Ok(true)) => return RejectOutcome::Continue(driver),
-            Ok(Err(error)) => Failure::lapin("poison_reject", &error),
-            _ => Failure::simple("poison_reject", "RabbitMQ poison rejection failed"),
-        };
-        if !deliveries.is_empty() {
-            // The valid deliveries need their original channel until they are acknowledged.
-            *self.deferred_failure.lock().await = Some(failure);
-            return RejectOutcome::FinishBatch(driver);
+        acker: Acker,
+        has_pending_messages: bool,
+    ) -> Result<Option<Acker>, Failure> {
+        warn!(connector_id = self.id, queue = %self.config.queue, reason, "Unsupported RabbitMQ delivery: {reason}");
+        if has_pending_messages {
+            // End the batch here so its cumulative ACK cannot cover this delivery.
+            return Ok(Some(acker));
         }
-        self.close_driver(driver).await;
-        self.wait_before_retry(&failure).await;
-        RejectOutcome::Failed(failure.error)
+        Self::reject_delivery(acker, self.operation_deadline(Instant::now())).await?;
+        Ok(None)
+    }
+
+    async fn reject_delivery(acker: Acker, deadline: Instant) -> Result<(), Failure> {
+        match timeout_at(
+            deadline,
+            acker.reject(BasicRejectOptions { requeue: false }),
+        )
+        .await
+        {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Err(error)) => Err(Failure::lapin("poison_reject", &error)),
+            _ => Err(Failure::simple(
+                "poison_reject",
+                "RabbitMQ poison rejection failed",
+            )),
+        }
     }
 
     const fn empty_batch(&self) -> ProducedMessages {
@@ -562,16 +582,10 @@ impl Source for RabbitMQSource {
                 None => false,
             }
         };
-        if poisoned_batch {
+        let poisoned_delivery = if poisoned_batch {
             drop(self.overflow.lock().await.take());
-            drop(self.deferred_failure.lock().await.take());
-            let driver = self.driver.lock().await.take();
-            if let Some(driver) = driver {
-                self.close_driver(driver).await;
-            }
-            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch with a closed channel; deliveries will be requeued");
-        }
-        let poisoned_overflow = {
+            true
+        } else {
             let mut overflow = self.overflow.lock().await;
             if overflow
                 .as_ref()
@@ -583,13 +597,14 @@ impl Source for RabbitMQSource {
                 false
             }
         };
-        if poisoned_overflow {
-            drop(self.deferred_failure.lock().await.take());
+        if poisoned_delivery {
+            drop(self.deferred_rejection.lock().await.take());
+            let failure = Failure::simple("consume", "RabbitMQ delivery channel closed");
             let driver = self.driver.lock().await.take();
             if let Some(driver) = driver {
                 self.close_driver(driver).await;
             }
-            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ overflow delivery with a closed channel; delivery will be requeued");
+            self.wait_before_retry(&failure).await;
         }
         let current_driver = self.driver.lock().await.take();
         let mut driver = match current_driver {
@@ -606,16 +621,18 @@ impl Source for RabbitMQSource {
             },
         };
         let batch_size = usize::from(self.config.batch_size);
-        let mut deliveries = Vec::with_capacity(batch_size);
+        let mut messages = Vec::with_capacity(batch_size);
+        let mut last_acker = None;
         let mut batch_bytes = 0;
         let overflow = self.overflow.lock().await.take();
         let mut deadline = overflow.map(|(message, acker, received_at)| {
             batch_bytes = encoded_message_size(&message);
-            deliveries.push((message, acker));
+            messages.push(message);
+            last_acker = Some(acker);
             received_at + self.batch_timeout
         });
         loop {
-            if deliveries.len() >= batch_size || batch_bytes == MAX_PAYLOAD_BYTES {
+            if messages.len() >= batch_size || batch_bytes == MAX_PAYLOAD_BYTES {
                 break;
             }
             let wait = deadline.map_or(Duration::from_secs(1), |deadline: Instant| {
@@ -642,95 +659,71 @@ impl Source for RabbitMQSource {
             };
             let received_at = Instant::now();
             let _: &mut Instant = deadline.get_or_insert(received_at + self.batch_timeout);
-            let (message, rejection_reason) =
+            let preparation_result =
                 match prepare_delivery(&mut delivery, self.config.include_metadata, self.id) {
-                    Ok(DeliveryPreparation::Prepared(message)) => (Some(message), None),
+                    Ok(DeliveryPreparation::Prepared(message)) => {
+                        let message_bytes = encoded_message_size(&message);
+                        if message_bytes > MAX_PAYLOAD_BYTES {
+                            Err(Cow::Borrowed(
+                                "encoded message exceeds the 64 MB batch payload budget",
+                            ))
+                        } else {
+                            Ok((message, message_bytes))
+                        }
+                    }
                     Ok(DeliveryPreparation::Rejected(reason)) => {
-                        (None, Some(std::borrow::Cow::Borrowed(reason.as_str())))
+                        Err(Cow::Borrowed(reason.as_str()))
                     }
-                    Err(error) => (
-                        None,
-                        Some(std::borrow::Cow::Owned(format!(
-                            "preparation failed: {error}"
-                        ))),
-                    ),
+                    Err(error) => Err(Cow::Owned(format!("preparation failed: {error}"))),
                 };
-            if let Some(reason) = rejection_reason {
-                match self
-                    .reject_unsupported(&reason, delivery, driver, &deliveries)
-                    .await
-                {
-                    RejectOutcome::Continue(next_driver) => {
-                        driver = next_driver;
-                        continue;
-                    }
-                    RejectOutcome::FinishBatch(next_driver) => {
-                        driver = next_driver;
-                        break;
-                    }
-                    RejectOutcome::Failed(error) => return Err(error),
-                }
-            }
-            if let Some(message) = message {
-                let message_bytes = encoded_message_size(&message);
-                if message_bytes > MAX_PAYLOAD_BYTES {
+            let (message, message_bytes) = match preparation_result {
+                Ok(prepared) => prepared,
+                Err(reason) => {
                     match self
-                        .reject_unsupported(
-                            "encoded message exceeds the 64 MB batch payload budget",
-                            delivery,
-                            driver,
-                            &deliveries,
-                        )
+                        .reject_unsupported(&reason, delivery.acker, !messages.is_empty())
                         .await
                     {
-                        RejectOutcome::Continue(next_driver) => {
-                            driver = next_driver;
-                            continue;
-                        }
-                        RejectOutcome::FinishBatch(next_driver) => {
-                            driver = next_driver;
+                        Ok(None) => continue,
+                        Ok(Some(acker)) => {
+                            *self.deferred_rejection.lock().await = Some(acker);
                             break;
                         }
-                        RejectOutcome::Failed(error) => return Err(error),
+                        Err(failure) => {
+                            self.close_driver(driver).await;
+                            self.wait_before_retry(&failure).await;
+                            return Err(failure.error);
+                        }
                     }
                 }
-                if message_bytes > MAX_PAYLOAD_BYTES - batch_bytes {
-                    *self.overflow.lock().await = Some((message, delivery.acker, received_at));
-                    break;
-                }
-                batch_bytes += message_bytes;
-                deliveries.push((message, delivery.acker));
-                if deliveries.len() >= batch_size {
-                    break;
-                }
+            };
+            if message_bytes > MAX_PAYLOAD_BYTES - batch_bytes {
+                *self.overflow.lock().await = Some((message, delivery.acker, received_at));
+                break;
             }
+            batch_bytes += message_bytes;
+            messages.push(message);
+            last_acker = Some(delivery.acker);
         }
-        if deliveries.is_empty() {
+        let Some(last_acker) = last_acker else {
             *self.driver.lock().await = Some(driver);
             return Ok(self.empty_batch());
-        }
-        let batch = PendingBatch::new(self.schema(), deliveries);
+        };
+        let batch = PendingBatch::new(self.schema(), messages, last_acker);
         if !batch.is_usable() {
             drop(batch);
             drop(self.overflow.lock().await.take());
-            let failure = self
-                .deferred_failure
-                .lock()
-                .await
-                .take()
-                .unwrap_or_else(|| {
-                    Failure::simple(
-                        "consume",
-                        "RabbitMQ channel closed before sending the batch",
-                    )
-                });
+            drop(self.deferred_rejection.lock().await.take());
+            let failure = Failure::simple(
+                "consume",
+                "RabbitMQ channel closed before sending the batch",
+            );
             self.close_driver(driver).await;
             warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch with a closed channel before sending; deliveries will be requeued");
             self.wait_before_retry(&failure).await;
             return Ok(self.empty_batch());
         }
-        let messages = batch.next_attempt();
-        let prepared_message_count = messages.messages.len();
+        let produced = batch.next_attempt();
+        let prepared_message_count = produced.messages.len();
         if self.config.verbose_logging.unwrap_or(false) {
             info!(connector_id = self.id, queue = %self.config.queue, batch_size = prepared_message_count, "Prepared RabbitMQ source batch");
         } else {
@@ -738,7 +731,7 @@ impl Source for RabbitMQSource {
         }
         *self.driver.lock().await = Some(driver);
         *self.pending.lock().await = Some(batch);
-        Ok(messages)
+        Ok(produced)
     }
 
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
@@ -750,26 +743,24 @@ impl Source for RabbitMQSource {
             return Ok(());
         };
         drop(pending);
-        let acknowledgement_result = timeout(
-            Duration::from_secs(self.config.timeout_secs),
-            batch.acknowledge(),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(Error::Connection(
-                "RabbitMQ acknowledgement timed out".into(),
-            ))
-        });
+        let deadline = self.operation_deadline(Instant::now());
+        let acknowledgement_result = timeout_at(deadline, batch.acknowledge())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Connection(
+                    "RabbitMQ acknowledgement timed out".into(),
+                ))
+            });
         if let Err(error) = acknowledgement_result {
             /* An acker is single-use and the broker outcome is uncertain. Closing the
              * connection lets RabbitMQ requeue unsettled deliveries, possibly causing duplicates.
              * Back off per failure so a broker that keeps rejecting acknowledgements cannot turn
              * the redelivery into an unthrottled duplicate loop. */
             drop(self.overflow.lock().await.take());
-            drop(self.deferred_failure.lock().await.take());
+            drop(self.deferred_rejection.lock().await.take());
             let driver = self.driver.lock().await.take();
             if let Some(driver) = driver {
-                self.close_driver(driver).await;
+                self.close_driver_until(driver, deadline).await;
             }
             let failure = Failure {
                 operation: "ack",
@@ -784,14 +775,18 @@ impl Source for RabbitMQSource {
 
         let ack_failures = self.consecutive_ack_failures.swap(0, Ordering::Relaxed);
         let retry_attempts = self.retry_attempts.swap(0, Ordering::Relaxed);
-        let failure = self.deferred_failure.lock().await.take();
-        if let Some(failure) = failure {
-            let driver = self.driver.lock().await.take();
-            if let Some(driver) = driver {
-                self.close_driver(driver).await;
+        let rejection = self.deferred_rejection.lock().await.take();
+        if let Some(acker) = rejection {
+            let rejection_deadline = self.operation_deadline(Instant::now());
+            if let Err(failure) = Self::reject_delivery(acker, rejection_deadline).await {
+                let driver = self.driver.lock().await.take();
+                if let Some(driver) = driver {
+                    self.close_driver_until(driver, rejection_deadline).await;
+                }
+                let attempts = self.retry_attempts.fetch_add(1, Ordering::Relaxed);
+                self.schedule_retry(attempts, &failure).await;
+                return Ok(());
             }
-            let attempts = self.retry_attempts.fetch_add(1, Ordering::Relaxed);
-            self.schedule_retry(attempts, &failure).await;
         }
         if ack_failures > 0 || retry_attempts > 0 {
             info!(connector_id = self.id, queue = %self.config.queue, "RabbitMQ source recovered");
@@ -802,7 +797,7 @@ impl Source for RabbitMQSource {
     async fn close(&mut self) -> Result<(), Error> {
         drop(self.pending.get_mut().take());
         drop(self.overflow.get_mut().take());
-        drop(self.deferred_failure.get_mut().take());
+        drop(self.deferred_rejection.get_mut().take());
         *self.ack_retry_deadline.get_mut() = None;
         if let Some(driver) = self.driver.get_mut().take() {
             self.close_driver(driver).await;
@@ -854,6 +849,16 @@ mod source_tests {
     }
 
     #[test]
+    fn given_overflowing_timeout_when_calculating_deadline_should_use_default_timeout() {
+        let mut source = source();
+        let default_timeout = Duration::from_secs(source.config.timeout_secs);
+        source.config.timeout_secs = u64::MAX;
+        let now = tokio::time::Instant::now();
+
+        assert_eq!(source.operation_deadline(now) - now, default_timeout);
+    }
+
+    #[test]
     fn given_lapin_error_with_url_secrets_should_not_expose_error_details() {
         let secret_url = "amqp://user:password@broker.example/private?token=secret";
         let error = std::io::Error::other(secret_url);
@@ -876,9 +881,9 @@ mod source_tests {
     }
 
     #[test]
-    fn given_frame_error_when_consuming_should_recommend_larger_frame_max() {
+    fn given_oversized_frame_when_consuming_should_recommend_larger_frame_max() {
         let broker_error =
-            lapin::protocol::AMQPError::from_id(501, "oversized delivery frame".into())
+            lapin::protocol::AMQPError::from_id(501, "frame too large: 262144 bytes".into())
                 .expect("frame error must be valid");
         let error = lapin::ErrorKind::ProtocolError(broker_error).into();
         let failure = Failure::lapin("consume", &error);
@@ -891,6 +896,23 @@ mod source_tests {
                 .to_string()
                 .contains("raise the frame_max URL parameter")
         );
+    }
+
+    #[test]
+    fn given_invalid_heartbeat_when_consuming_should_report_protocol_error() {
+        let protocol_error = lapin::protocol::AMQPError::from_id(
+            501,
+            "heartbeat frame received on channel 3".into(),
+        )
+        .expect("frame error must be valid");
+        let error = lapin::ErrorKind::ProtocolError(protocol_error).into();
+        let failure = Failure::lapin("consume", &error);
+
+        assert_eq!(failure.operation, "consume");
+        assert_eq!(failure.reply_code.as_deref(), Some("501"));
+        let message = failure.error.to_string();
+        assert!(message.contains("RabbitMQ consume failed"));
+        assert!(!message.contains("frame_max"));
     }
 
     #[test]
@@ -935,7 +957,7 @@ mod source_tests {
             let source = source();
             let delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
             let batch =
-                PendingBatch::new(Schema::Raw, vec![(message(delivery.data), delivery.acker)]);
+                PendingBatch::new(Schema::Raw, vec![message(delivery.data)], delivery.acker);
             let first = batch.next_attempt();
             assert!(first.state.is_none());
             *source.pending.lock().await = Some(batch);
@@ -963,10 +985,8 @@ mod source_tests {
             let second_delivery = Delivery::mock(2, "".into(), "events".into(), false, vec![2]);
             let batch = PendingBatch::new(
                 Schema::Raw,
-                vec![
-                    (message(first_delivery.data), first_delivery.acker),
-                    (message(second_delivery.data), second_delivery.acker),
-                ],
+                vec![message(first_delivery.data), message(second_delivery.data)],
+                second_delivery.acker,
             );
             let expected = batch.next_attempt();
             *source.pending.lock().await = Some(batch);
@@ -1007,7 +1027,8 @@ mod source_tests {
             let acker = delivery.acker.clone();
             *source.pending.lock().await = Some(PendingBatch::new(
                 Schema::Raw,
-                vec![(message(delivery.data), delivery.acker)],
+                vec![message(delivery.data)],
+                delivery.acker,
             ));
             source.close().await.expect("first close must succeed");
             source.close().await.expect("second close must succeed");
@@ -1034,7 +1055,8 @@ mod source_tests {
         );
         *source.pending.lock().await = Some(PendingBatch::new(
             Schema::Raw,
-            vec![(message(delivery.data), delivery.acker)],
+            vec![message(delivery.data)],
+            delivery.acker,
         ));
         source
             .on_batch_result(SourceBatchResult::Ack)
@@ -1059,7 +1081,8 @@ mod source_tests {
             );
             *source.pending.lock().await = Some(PendingBatch::new(
                 Schema::Raw,
-                vec![(message(delivery.data), delivery.acker)],
+                vec![message(delivery.data)],
+                delivery.acker,
             ));
             source
                 .on_batch_result(SourceBatchResult::Ack)
@@ -1094,7 +1117,8 @@ mod source_tests {
         let delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
         *source.pending.lock().await = Some(PendingBatch::new(
             Schema::Raw,
-            vec![(message(delivery.data), delivery.acker)],
+            vec![message(delivery.data)],
+            delivery.acker,
         ));
         source
             .on_batch_result(SourceBatchResult::Ack)
@@ -1112,7 +1136,7 @@ mod source_tests {
             let delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
             let acker = delivery.acker.clone();
             let batch =
-                PendingBatch::new(Schema::Raw, vec![(message(delivery.data), delivery.acker)]);
+                PendingBatch::new(Schema::Raw, vec![message(delivery.data)], delivery.acker);
             let _: ProducedMessages = batch.next_attempt();
             *source.pending.lock().await = Some(batch);
             source
@@ -1137,39 +1161,75 @@ mod source_tests {
     }
 
     #[test]
-    fn given_deferred_preparation_failure_when_batch_is_retried_should_wait_for_ack() {
+    fn given_failed_deferred_rejection_when_batch_is_acked_should_schedule_retry() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
         runtime.block_on(async {
             let source = source();
             let delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
             let acker = delivery.acker.clone();
             let batch =
-                PendingBatch::new(Schema::Raw, vec![(message(delivery.data), delivery.acker)]);
+                PendingBatch::new(Schema::Raw, vec![message(delivery.data)], delivery.acker);
             let _: ProducedMessages = batch.next_attempt();
             *source.pending.lock().await = Some(batch);
-            *source.deferred_failure.lock().await = Some(Failure::simple("prepare", "failed"));
-
-            source
-                .on_batch_result(SourceBatchResult::Nack)
-                .await
-                .expect("Nack must succeed");
-            assert!(source.deferred_failure.lock().await.is_some());
-            assert!(acker.usable());
-            let _: ProducedMessages = source
-                .pending
-                .lock()
-                .await
-                .as_mut()
-                .expect("batch must remain pending")
-                .next_attempt();
+            let unsupported = Delivery::mock(2, "".into(), "events".into(), false, Vec::new());
+            assert!(
+                unsupported
+                    .acker
+                    .reject(lapin::options::BasicRejectOptions { requeue: false })
+                    .await
+                    .expect("first rejection must succeed")
+            );
+            *source.deferred_rejection.lock().await = Some(unsupported.acker);
             source.retry_attempts.store(3, Ordering::Relaxed);
             source
                 .on_batch_result(SourceBatchResult::Ack)
                 .await
                 .expect("Ack must succeed");
             assert!(!acker.usable());
-            assert!(source.deferred_failure.lock().await.is_none());
+            assert!(source.deferred_rejection.lock().await.is_none());
             assert_eq!(source.retry_attempts.load(Ordering::Relaxed), 1);
+            assert!(source.ack_retry_deadline.lock().await.is_some());
+        });
+    }
+
+    #[test]
+    fn given_valid_deliveries_pending_when_unsupported_delivery_arrives_should_reject_after_ack() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime must start");
+        runtime.block_on(async {
+            let source = source();
+            let valid = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
+            let unsupported = Delivery::mock(2, "".into(), "events".into(), false, Vec::new());
+            let acker = unsupported.acker.clone();
+            let Ok(Some(rejection)) = source
+                .reject_unsupported("empty body in raw mode", unsupported.acker, true)
+                .await
+            else {
+                panic!("the rejection must wait for the batch");
+            };
+            assert!(acker.usable());
+            *source.deferred_rejection.lock().await = Some(rejection);
+            *source.pending.lock().await = Some(PendingBatch::new(
+                Schema::Raw,
+                vec![message(valid.data)],
+                valid.acker,
+            ));
+
+            source
+                .on_batch_result(SourceBatchResult::Nack)
+                .await
+                .expect("Nack must leave the rejection pending");
+            assert!(acker.usable());
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("Ack must complete the rejection");
+            assert!(!acker.usable());
+            assert!(source.deferred_rejection.lock().await.is_none());
+            assert!(source.ack_retry_deadline.lock().await.is_none());
         });
     }
 }
@@ -1292,7 +1352,7 @@ mod tests {
             headers: None,
             payload: delivery.data.clone(),
         };
-        let batch = PendingBatch::new(Schema::Raw, vec![(message, delivery.acker)]);
+        let batch = PendingBatch::new(Schema::Raw, vec![message], delivery.acker);
         let first = batch.next_attempt();
         let replay = batch.next_attempt();
         assert_eq!(replay.schema, first.schema);
@@ -1320,7 +1380,7 @@ mod tests {
                 headers: None,
                 payload: delivery.data,
             };
-            let batch = PendingBatch::new(Schema::Raw, vec![(message, delivery.acker)]);
+            let batch = PendingBatch::new(Schema::Raw, vec![message], delivery.acker);
             assert!(batch.acknowledge().await.is_err());
         });
     }

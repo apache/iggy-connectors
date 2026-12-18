@@ -30,7 +30,7 @@ exactly_once = false
 
 [[streams]]
 stream = "example_stream"
-topic = "example_topic"
+topic = "rabbitmq"
 schema = "raw"
 batch_length = 100
 linger_time = "5ms"

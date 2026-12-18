@@ -15,11 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::{collections::BTreeMap, io::Write, sync::LazyLock};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    sync::LazyLock,
+};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, encoded_len, engine::general_purpose::STANDARD};
 
-use iggy_common::{HeaderKey, HeaderValue};
+use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE};
 use iggy_connector_sdk::{Error, ProducedMessage};
 use lapin::{
     message::Delivery,
@@ -52,6 +56,41 @@ fn encode_delivery_with_limit(
     delivery: &Delivery,
     max_payload_bytes: usize,
 ) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let body_prefix = b"{\"body_base64\":\"";
+    let Some(body_len) =
+        encoded_len(delivery.data.len(), true).and_then(|len| len.checked_add(body_prefix.len()))
+    else {
+        return Ok(None);
+    };
+    let Some(metadata_limit) = max_payload_bytes.checked_sub(body_len) else {
+        return Ok(None);
+    };
+    let mut metadata = MetadataWriter {
+        bytes: Vec::new(),
+        limit: metadata_limit,
+    };
+    match write_metadata(delivery, &mut metadata) {
+        Ok(()) => {}
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+
+    let mut output = Vec::with_capacity(body_len + metadata.bytes.len());
+    output.extend_from_slice(body_prefix);
+    {
+        let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
+        encoder
+            .write_all(&delivery.data)
+            .map_err(serde_json::Error::io)?;
+        let _finished_encoder = encoder.finish().map_err(serde_json::Error::io)?;
+    }
+    output.extend_from_slice(&metadata.bytes);
+    Ok(Some(output))
+}
+
+fn write_metadata(delivery: &Delivery, mut writer: impl Write) -> Result<(), serde_json::Error> {
     let mut properties = Map::new();
     for (name, value) in [
         ("message_id", delivery.properties.message_id()),
@@ -89,45 +128,55 @@ fn encode_delivery_with_limit(
         .map(|table| encode_table(table, 0))
         .transpose()?
         .unwrap_or_else(|| Value::Object(Map::new()));
-    let mut metadata = Vec::new();
-    metadata.extend_from_slice(b"\",\"delivery\":");
+    writer
+        .write_all(b"\",\"delivery\":")
+        .map_err(serde_json::Error::io)?;
     serde_json::to_writer(
-        &mut metadata,
+        &mut writer,
         &json!({
             "exchange": delivery.exchange.as_str(),
             "routing_key": delivery.routing_key.as_str(),
             "redelivered": delivery.redelivered,
         }),
     )?;
-    metadata.extend_from_slice(b",\"headers\":");
-    serde_json::to_writer(&mut metadata, &headers)?;
-    metadata.extend_from_slice(b",\"properties\":");
-    serde_json::to_writer(&mut metadata, &properties)?;
-    metadata.extend_from_slice(b",\"version\":1}");
+    writer
+        .write_all(b",\"headers\":")
+        .map_err(serde_json::Error::io)?;
+    serde_json::to_writer(&mut writer, &headers)?;
+    writer
+        .write_all(b",\"properties\":")
+        .map_err(serde_json::Error::io)?;
+    serde_json::to_writer(&mut writer, &properties)?;
+    writer
+        .write_all(b",\"version\":1}")
+        .map_err(serde_json::Error::io)
+}
 
-    let body_base64_len = delivery.data.len().div_ceil(3) * 4;
-    let body_prefix = b"{\"body_base64\":\"";
-    let Some(encoded_len) = body_prefix
-        .len()
-        .checked_add(body_base64_len)
-        .and_then(|len| len.checked_add(metadata.len()))
-    else {
-        return Ok(None);
-    };
-    if encoded_len > max_payload_bytes {
-        return Ok(None);
+struct MetadataWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for MetadataWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let len = self.bytes.len();
+        if bytes.len() > self.limit - len {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let new_len = len + bytes.len();
+        let capacity = self.bytes.capacity();
+        if new_len > capacity {
+            // Vec's default growth can request more space than the metadata budget.
+            let new_capacity = capacity.saturating_mul(2).max(new_len).min(self.limit);
+            self.bytes.reserve_exact(new_capacity - len);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
-    let mut output = Vec::with_capacity(encoded_len);
-    output.extend_from_slice(body_prefix);
-    {
-        let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
-        encoder
-            .write_all(&delivery.data)
-            .map_err(serde_json::Error::io)?;
-        let _finished_encoder = encoder.finish().map_err(serde_json::Error::io)?;
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
-    output.extend_from_slice(&metadata);
-    Ok(Some(output))
 }
 
 fn header_key(key: &LazyLock<Option<HeaderKey>>) -> Result<&HeaderKey, Error> {
@@ -196,10 +245,8 @@ fn encode_value_at_depth(value: &AMQPValue, depth: usize) -> Result<Value, serde
                 .map(|nested_value| encode_value_at_depth(nested_value, next_depth))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut wrapper = Map::new();
-            let _: Option<Value> = wrapper.insert(
-                "type".to_owned(),
-                Value::String("field_array".to_owned()),
-            );
+            let _: Option<Value> =
+                wrapper.insert("type".to_owned(), Value::String("field_array".to_owned()));
             let _: Option<Value> = wrapper.insert("value".to_owned(), Value::Array(encoded));
             Ok(Value::Object(wrapper))
         }
@@ -208,10 +255,8 @@ fn encode_value_at_depth(value: &AMQPValue, depth: usize) -> Result<Value, serde
             let next_depth = next_header_depth(depth)?;
             let encoded = encode_table(value, next_depth)?;
             let mut wrapper = Map::new();
-            let _: Option<Value> = wrapper.insert(
-                "type".to_owned(),
-                Value::String("field_table".to_owned()),
-            );
+            let _: Option<Value> =
+                wrapper.insert("type".to_owned(), Value::String("field_table".to_owned()));
             let _: Option<Value> = wrapper.insert("value".to_owned(), encoded);
             Ok(Value::Object(wrapper))
         }
@@ -245,8 +290,7 @@ fn format_float(value: f64) -> String {
 }
 
 pub const MAX_PAYLOAD_BYTES: usize = iggy_common::MAX_PAYLOAD_SIZE as usize;
-// The envelope needs space beyond the padded Base64 body.
-const MAX_METADATA_BODY_BYTES: usize = (MAX_PAYLOAD_BYTES / 4 - 1) * 3;
+const MAX_METADATA_ENVELOPE_BYTES: usize = MAX_PAYLOAD_BYTES - IGGY_MESSAGE_HEADER_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryRejection {
@@ -260,7 +304,9 @@ impl DeliveryRejection {
         match self {
             Self::EmptyRawBody => "empty body in raw mode",
             Self::PayloadTooLarge => "payload exceeds 64,000,000 bytes",
-            Self::MetadataEnvelopeTooLarge => "metadata envelope exceeds 64,000,000 bytes",
+            Self::MetadataEnvelopeTooLarge => {
+                "metadata envelope and Iggy header exceed 64,000,000 bytes"
+            }
         }
     }
 }
@@ -275,11 +321,8 @@ pub fn prepare_delivery(
     include_metadata: bool,
     connector_id: u32,
 ) -> Result<DeliveryPreparation, Error> {
-    if let Some(reason) = unsupported_body(delivery.data.len(), include_metadata) {
-        return Ok(DeliveryPreparation::Rejected(reason));
-    }
     let (payload, headers) = if include_metadata {
-        let Some(payload) = encode_delivery_with_limit(delivery, MAX_PAYLOAD_BYTES)
+        let Some(payload) = encode_delivery_with_limit(delivery, MAX_METADATA_ENVELOPE_BYTES)
             .map_err(|error| Error::Serialization(error.to_string()))?
         else {
             return Ok(DeliveryPreparation::Rejected(
@@ -288,6 +331,9 @@ pub fn prepare_delivery(
         };
         (payload, None)
     } else {
+        if let Some(reason) = unsupported_raw_body(delivery.data.len()) {
+            return Ok(DeliveryPreparation::Rejected(reason));
+        }
         let headers = raw_headers(delivery, connector_id)?;
         (std::mem::take(&mut delivery.data), Some(headers))
     };
@@ -301,17 +347,8 @@ pub fn prepare_delivery(
     }))
 }
 
-const fn unsupported_body(
-    size: usize,
-    include_metadata: bool,
-) -> Option<DeliveryRejection> {
-    if include_metadata {
-        if size > MAX_METADATA_BODY_BYTES {
-            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
-        } else {
-            None
-        }
-    } else if size == 0 {
+const fn unsupported_raw_body(size: usize) -> Option<DeliveryRejection> {
+    if size == 0 {
         Some(DeliveryRejection::EmptyRawBody)
     } else if size > MAX_PAYLOAD_BYTES {
         Some(DeliveryRejection::PayloadTooLarge)
@@ -375,7 +412,7 @@ fn insert_string(
 mod tests {
     use super::{
         DeliveryPreparation, DeliveryRejection, MAX_PAYLOAD_BYTES, prepare_delivery,
-        unsupported_body,
+        unsupported_raw_body,
     };
     use iggy_common::HeaderKey;
     use lapin::{BasicProperties, message::Delivery};
@@ -454,30 +491,16 @@ mod tests {
     }
 
     #[test]
-    fn given_body_size_boundaries_should_apply_the_payload_limit() {
-        assert_eq!(unsupported_body(MAX_PAYLOAD_BYTES, false), None);
-        assert_eq!(unsupported_body(47_999_997, true), None);
+    fn given_raw_body_size_boundaries_should_apply_the_payload_limit() {
+        assert_eq!(unsupported_raw_body(MAX_PAYLOAD_BYTES), None);
         assert_eq!(
-            unsupported_body(47_999_998, true),
-            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
-        );
-        assert_eq!(
-            unsupported_body(48_000_000, true),
-            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
-        );
-        assert_eq!(
-            unsupported_body(MAX_PAYLOAD_BYTES + 1, false),
+            unsupported_raw_body(MAX_PAYLOAD_BYTES + 1),
             Some(DeliveryRejection::PayloadTooLarge)
         );
         assert_eq!(
-            unsupported_body(MAX_PAYLOAD_BYTES + 1, true),
-            Some(DeliveryRejection::MetadataEnvelopeTooLarge)
-        );
-        assert_eq!(
-            unsupported_body(0, false),
+            unsupported_raw_body(0),
             Some(DeliveryRejection::EmptyRawBody)
         );
-        assert_eq!(unsupported_body(0, true), None);
     }
 
     #[test]
@@ -528,13 +551,48 @@ mod tests {
 
 #[cfg(test)]
 mod envelope_tests {
-    use super::{encode_delivery, encode_value, encode_value_at_depth};
+    use std::io::ErrorKind;
+
+    use super::{
+        MetadataWriter, encode_delivery, encode_delivery_with_limit, encode_value,
+        encode_value_at_depth, write_metadata,
+    };
     use lapin::{
         BasicProperties,
         message::Delivery,
         types::{AMQPValue, DecimalValue, FieldTable},
     };
     use serde_json::json;
+
+    #[test]
+    fn given_escaped_headers_when_metadata_exceeds_the_budget_should_stop_writing() {
+        let mut headers = FieldTable::default();
+        let _: &mut FieldTable =
+            headers.insert("text".into(), AMQPValue::LongString(vec![0; 64].into()));
+        let mut delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![0, 255]);
+        delivery.properties = BasicProperties::default().with_headers(headers);
+
+        let mut metadata = MetadataWriter {
+            bytes: Vec::new(),
+            limit: 160,
+        };
+        let error =
+            write_metadata(&delivery, &mut metadata).expect_err("metadata must exceed limit");
+        assert_eq!(error.io_error_kind(), Some(ErrorKind::FileTooLarge));
+        assert!(metadata.bytes.len() <= metadata.limit);
+        assert!(metadata.bytes.ends_with(br"\u0000"));
+
+        let envelope = encode_delivery(&delivery).expect("envelope must serialize");
+        for (limit, expected) in [
+            (b"{\"body_base64\":\"".len(), None),
+            (envelope.len() - 1, None),
+            (envelope.len(), Some(envelope.as_slice())),
+        ] {
+            let result =
+                encode_delivery_with_limit(&delivery, limit).expect("size check must succeed");
+            assert_eq!(result.as_deref(), expected);
+        }
+    }
 
     #[test]
     fn given_binary_delivery_should_encode_the_envelope() {

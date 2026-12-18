@@ -44,16 +44,16 @@ Set `amqp_url` to a broker that the runtime can reach. Set `queue` to an existin
 | `amqp_url` | Yes | None | RabbitMQ URL. Use `amqp://` or `amqps://`. |
 | `queue` | Yes | None | Existing queue name. It must contain 1 to 255 bytes. |
 | `batch_size` | No | `100` | Maximum messages in a batch and the broker prefetch count. It must be from 1 to 65,535. |
-| `batch_timeout` | No | `"10ms"` | Maximum wait after the first delivery before the source returns a batch. It must be greater than zero. |
+| `batch_timeout` | No | `"10ms"` | Window for collecting deliveries after the first delivery arrives. It must be greater than zero. |
 | `max_consecutive_nacks` | No | None | Stop the source after this many rejected batches. Set a positive integer. Omit it to retry without a limit. |
 | `include_metadata` | No | `false` | Set to `true` to emit a JSON envelope. Use the `json` stream schema. |
-| `timeout_secs` | No | `30` | Timeout for connection setup, consumer setup, and acknowledgements. It must be greater than zero. |
+| `timeout_secs` | No | `30` | Timeout in seconds. The batch acknowledgement and the deferred rejection each get this timeout. If either operation fails, the connection close shares the timeout of the failed operation. Connection setup, consumer setup, rejection during collection, and other connection closes each use a separate timeout. It must be greater than zero. If an acknowledgement, rejection, or close deadline exceeds the clock limit at runtime, the source uses the 30-second default for that deadline. |
 | `verbose_logging` | No | `false` | Log prepared batches at info level when enabled. |
 | `tls.ca_file` | No | None | PEM file for a custom CA. |
 | `tls.client_cert_file` | No | None | PEM client certificate for mutual TLS. Set it with `tls.client_key_file`. |
 | `tls.client_key_file` | No | None | PEM client key for mutual TLS. Set it with `tls.client_cert_file`. |
 
-The broker prefetch count equals `batch_size`. A batch can end when it reaches that message count, the payload byte limit, or `batch_timeout`. The source acknowledges a batch before it collects the next one.
+The broker prefetch count equals `batch_size`. A batch can end when it reaches that message count, when `batch_timeout` expires, or when adding another message would exceed the batch size limit in bytes. The source acknowledges a batch before it collects the next one.
 
 ## Payload format
 
@@ -107,12 +107,20 @@ The broker must trust the client certificate and require client certificates. Ra
 
 ## Limits and operations
 
-The source limits each prepared payload and the total payloads in a batch to 64,000,000 bytes. This limit applies to the JSON envelope in metadata mode. The source can also hold prefetched deliveries. RabbitMQ counts prefetch by messages, not bytes, so a large `batch_size` can use substantial memory. Lower `batch_size` when the queue carries large messages.
+The 64,000,000-byte limit applies to each encoded Iggy message and to the sum of the encoded message sizes in a batch. In raw mode, the size includes the original body, the fixed Iggy message header, and the encoded Iggy headers that carry selected AMQP values. In metadata mode, it includes the JSON envelope and the fixed Iggy message header.
 
-In raw mode, the source rejects deliveries with an empty body. It also rejects a delivery if the payload, Iggy message header, and any AMQP Iggy headers together exceed 64,000,000 bytes.
+The source can also hold prefetched deliveries. RabbitMQ counts prefetched messages regardless of size, so a large `batch_size` can use substantial memory. Lower `batch_size` when the queue carries large messages.
+
+The source treats deliveries that exceed the message size limit as unsupported. In raw mode, it also treats deliveries with an empty body as unsupported.
 
 When `amqp_url` omits `frame_max`, the source leaves it unset and lets Lapin negotiate a limit with RabbitMQ. To request an explicit value, set `frame_max` in the URL. This limit applies to each AMQP frame, not the complete delivery.
 
-When the source rejects a delivery, it attempts to reject it without requeuing. If RabbitMQ accepts the rejection, it dead-letters the message when a dead-letter route exists. Otherwise, RabbitMQ drops it. If the rejection fails or the acker is unusable, the source closes the connection and RabbitMQ requeues the delivery.
+The source recommends raising `frame_max` only when Lapin reports that a frame exceeds the limit.
+
+For an unsupported delivery, the source logs the reason and sends `basic.reject` with requeuing disabled. If valid deliveries are pending, the source ends batch collection and waits for Iggy to accept the batch. Once the source acknowledges the batch to RabbitMQ, it attempts the rejection with a new `timeout_secs` timeout.
+
+If a rejection fails, the source attempts to close the connection.
+
+If RabbitMQ accepts the rejection, it dead-letters the message when a dead-letter route exists. Otherwise, RabbitMQ drops it. If the rejection times out, RabbitMQ may already have applied it. RabbitMQ requeues only deliveries that remain unsettled when the connection closes.
 
 Check the runtime logs for startup, connection, and delivery errors. Check the queue's consumer count and its ready and unacknowledged message counts in RabbitMQ. Publish a message, then read it from the configured Iggy topic to make sure that the full path works.

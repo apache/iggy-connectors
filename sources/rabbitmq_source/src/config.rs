@@ -131,6 +131,6 @@ fn default_batch_timeout() -> String {
     "10ms".to_owned()
 }
 
-const fn default_timeout_secs() -> u64 {
+pub const fn default_timeout_secs() -> u64 {
     30
 }

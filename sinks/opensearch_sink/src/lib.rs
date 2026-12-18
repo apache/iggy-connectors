@@ -2402,7 +2402,7 @@ fn generated_document_id(
         topic_metadata.topic.as_str(),
         messages_metadata.partition_id,
         offset,
-        message_id.to_string(),
+        AsText(message_id),
     );
     #[expect(
         clippy::expect_used,
@@ -5030,11 +5030,25 @@ mod tests {
         assert_ne!(first_id, second_id);
     }
 
+    // Zero is the ID of a message whose producer set none, and the largest
+    // one has the most digits. Like the fixed message above, these pin the
+    // hash input, here for how the message ID is written into it.
     #[test]
-    fn given_max_u128_message_id_should_generate_id() {
-        let id = generated_document_id(&topic_metadata(), &messages_metadata(), 11, u128::MAX);
+    fn given_smallest_and_largest_message_ids_should_generate_stable_document_ids() {
+        for (message_id, expected) in [
+            (
+                0,
+                "iggy_1a835c499f7ff7c977499c031db848b8d1a1e312c97c7aeed39817040ab5c9ba",
+            ),
+            (
+                u128::MAX,
+                "iggy_3ae9fbbffe64b9bd2d5f00c1c2660d29d55f79cf236230ba2c431ac402bbae60",
+            ),
+        ] {
+            let id = generated_document_id(&topic_metadata(), &messages_metadata(), 11, message_id);
 
-        assert!(id.starts_with(GENERATED_ID_PREFIX));
+            assert_eq!(id, expected, "message ID {message_id}");
+        }
     }
 
     #[test]

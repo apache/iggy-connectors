@@ -35,9 +35,10 @@ pub use sink::{
 /// `Ok` or `POLL_TIMEOUT` has passed. A probe returns `Err` with why the
 /// condition does not hold yet. One still running after `PROBE_TIMEOUT`, or at
 /// the deadline when that comes first, is cancelled, so the poll stops at the
-/// deadline. Its error reads `after the <POLL_TIMEOUT> deadline, <reason>`,
-/// where the reason is the last answer a probe returned, noting when the final
-/// probe got none.
+/// deadline. An `Ok` seen only after the deadline counts as a late answer,
+/// not as success. The error reads `after the <POLL_TIMEOUT> deadline,
+/// <reason>`, where the reason is the last answer a probe returned, or notes
+/// that the final probe got none.
 pub async fn poll_until<T, F, Fut>(mut probe: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
@@ -48,7 +49,13 @@ where
     let mut probe_timeout = PROBE_TIMEOUT.min(POLL_TIMEOUT);
     loop {
         let answered = match timeout(probe_timeout, probe()).await {
-            Ok(Ok(value)) => return Ok(value),
+            // `timeout` polls the probe before the probe's timer, so a task
+            // that wakes after the deadline still sees the probe's `Ok`.
+            Ok(Ok(value)) if Instant::now() <= deadline => return Ok(value),
+            Ok(Ok(_)) => {
+                last_answer = Some("the last probe succeeded only after the deadline".to_string());
+                true
+            }
             Ok(Err(reason)) => {
                 last_answer = Some(reason);
                 true
@@ -104,7 +111,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 mod tests {
     use std::{future::pending, time::Duration};
 
-    use tokio::time::{Instant, sleep};
+    use tokio::time::{Instant, advance, sleep};
 
     use super::{POLL_INTERVAL, POLL_TIMEOUT, PROBE_TIMEOUT, poll_until};
 
@@ -239,6 +246,45 @@ mod tests {
             Err("after the 30s deadline, the last probe was cut off by the deadline after 1s with no answer, and before that not yet".to_string())
         );
         assert_eq!(started.elapsed(), POLL_TIMEOUT);
+    }
+
+    // The deadline itself still counts as in time.
+    #[tokio::test(start_paused = true)]
+    async fn given_probe_when_its_success_is_seen_at_the_deadline_should_return_its_value() {
+        let started = Instant::now();
+
+        let result = poll_until(|| async {
+            advance(POLL_TIMEOUT).await;
+            Ok::<_, String>(())
+        })
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(started.elapsed(), POLL_TIMEOUT);
+    }
+
+    // Moving the clock inside the probe stands in for a task that wakes late:
+    // when it runs again, the probe has answered and the probe's timer has
+    // fired.
+    #[tokio::test(start_paused = true)]
+    async fn given_probe_when_its_success_is_seen_late_should_fail_after_the_deadline() {
+        let wake_delay = POLL_TIMEOUT + Duration::from_secs(1);
+        let started = Instant::now();
+
+        let result = poll_until(|| async {
+            advance(wake_delay).await;
+            Ok::<_, String>(())
+        })
+        .await;
+
+        assert_eq!(
+            result,
+            Err(
+                "after the 30s deadline, the last probe succeeded only after the deadline"
+                    .to_string()
+            )
+        );
+        assert_eq!(started.elapsed(), wake_delay);
     }
 
     #[tokio::test(start_paused = true)]

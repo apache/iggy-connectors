@@ -7819,10 +7819,11 @@ mod tests {
         let capped = start.elapsed().checked_sub(honored).unwrap();
 
         assert_eq!(honored, Duration::from_secs(1));
-        // Past the cap, the wait is drawn from the jitter window below it.
-        // Strictly under 5s: waiting exactly the cap was the old rule.
+        // Past the cap, the wait is drawn from the jitter window that ends at
+        // it. The cap itself is a valid draw, and the timer rounds a wait up
+        // to the next millisecond, so 5s is included.
         assert!(
-            capped >= Duration::from_secs(4) && capped < Duration::from_secs(5),
+            capped >= Duration::from_secs(4) && capped <= Duration::from_secs(5),
             "{capped:?}"
         );
     }

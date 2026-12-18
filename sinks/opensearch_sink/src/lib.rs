@@ -921,9 +921,7 @@ impl OpenSearchSink {
         for chunk in chunks {
             let outcome = self.index_chunk(client, chunk).await;
             indexed += outcome.indexed;
-            if let Some(error) = outcome.error(&self.config.index) {
-                first_error = first_error.take().or(Some(error));
-            }
+            first_error = first_error.or_else(|| outcome.error(&self.config.index));
             failed_offsets.extend(outcome.failed_offsets);
             debug!(
                 "OpenSearch sink with ID: {} indexed {}/{} documents",
@@ -7134,10 +7132,13 @@ mod tests {
         assert_eq!(error.not_attempted, 0);
     }
 
-    // index_documents must report the first chunk's failure, not whichever
-    // chunk fails last, since that is the one an operator can act on.
-    #[tokio::test]
-    async fn given_chunks_failing_differently_should_keep_first_chunks_error() {
+    /// The failure of indexing two chunks of two documents each, where the
+    /// first chunk gets `first` and the second gets `second`. With no retries,
+    /// each chunk is sent once.
+    async fn index_two_failing_chunks(
+        first: ResponseTemplate,
+        second: ResponseTemplate,
+    ) -> PartialIndexError {
         let server = MockServer::start().await;
         let mut config = fast_retry_config(1);
         config.url = server.uri();
@@ -7147,34 +7148,66 @@ mod tests {
         let client = mock_client(&sink);
         let documents: Vec<PreparedDocument> =
             ["a", "b", "c", "d"].into_iter().map(prepared).collect();
-        let chunk1_body = build_bulk_body(&[&documents[0], &documents[1]]);
-        let chunk2_body = build_bulk_body(&[&documents[2], &documents[3]]);
+        let chunk_bodies = [
+            build_bulk_body(&[&documents[0], &documents[1]]),
+            build_bulk_body(&[&documents[2], &documents[3]]),
+        ];
 
-        Mock::given(method("POST"))
-            .and(path("/_bulk"))
-            .and(body_bytes(chunk1_body))
-            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-                "error": { "type": "illegal_argument_exception", "reason": "malformed request" }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/_bulk"))
-            .and(body_bytes(chunk2_body))
-            .respond_with(ResponseTemplate::new(503))
-            .expect(1) // max_retries = 0: no retry, exhausted after the first attempt
-            .mount(&server)
-            .await;
+        for (chunk_body, response) in chunk_bodies.into_iter().zip([first, second]) {
+            Mock::given(method("POST"))
+                .and(path("/_bulk"))
+                .and(body_bytes(chunk_body))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
 
-        let error = sink
-            .index_documents(&client, documents)
+        sink.index_documents(&client, documents)
             .await
-            .expect_err("both chunks failing should surface an error");
+            .expect_err("both chunks failing should surface an error")
+    }
+
+    fn malformed_request_response() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(json!({
+            "error": { "type": "illegal_argument_exception", "reason": "malformed request" }
+        }))
+    }
+
+    // index_documents must report the first chunk's failure, not whichever
+    // chunk fails last, since that is the one an operator can act on.
+    #[tokio::test]
+    async fn given_permanent_then_transient_chunk_failures_should_keep_the_permanent_error() {
+        let error =
+            index_two_failing_chunks(malformed_request_response(), ResponseTemplate::new(503))
+                .await;
 
         assert!(
-            matches!(error.error, Error::PermanentHttpError(_)),
+            matches!(
+                &error.error,
+                Error::PermanentHttpError(reason)
+                    if reason.contains("malformed request") && !reason.contains("503")
+            ),
             "expected the first chunk's permanent error to survive, got {:?}",
+            error.error
+        );
+        assert_eq!(error.indexed, 0);
+        assert_eq!(error.failed_offsets.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn given_transient_then_permanent_chunk_failures_should_keep_the_transient_error() {
+        let error =
+            index_two_failing_chunks(ResponseTemplate::new(503), malformed_request_response())
+                .await;
+
+        assert!(
+            matches!(
+                &error.error,
+                Error::HttpRequestFailed(reason)
+                    if reason.contains("503") && !reason.contains("malformed request")
+            ),
+            "expected the first chunk's transient error to survive, got {:?}",
             error.error
         );
         assert_eq!(error.indexed, 0);

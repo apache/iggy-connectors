@@ -18,7 +18,7 @@
 //! Indexes Iggy messages into an `OpenSearch` index or alias with the `_bulk` API.
 
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose};
+use base64::{display::Base64Display, engine::general_purpose};
 use bytes::{BufMut, Bytes, BytesMut};
 use iggy_common::{IggyTimestamp, calculate_256};
 use iggy_connector_sdk::{
@@ -104,6 +104,9 @@ const DEFAULT_MAX_RETRY_DELAY: &str = "5s";
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
 const ENCODING_BASE64: &str = "base64";
+/// Room beside a binary payload's base64 text for the action line and the
+/// metadata of a typical message. Longer names or headers grow the buffer.
+const BINARY_LINE_OVERHEAD: usize = 1024;
 const GENERATED_ID_PREFIX: &str = "iggy_";
 const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
 const NOOP_ITEM_REASON: &str = "OpenSearch did not index the document (result noop), likely because an ingest \
@@ -815,6 +818,7 @@ impl OpenSearchSink {
                 fields: &document,
                 metadata,
             },
+            document.line_capacity(),
         )
     }
 
@@ -1330,8 +1334,16 @@ struct PreparedDocument {
 }
 
 impl PreparedDocument {
-    fn new(index: &str, id: String, offset: u64, document: &impl Serialize) -> Result<Self, Error> {
-        let mut lines = Vec::new();
+    /// `capacity` is the expected length of the lines where it is known
+    /// before they are written, and zero otherwise.
+    fn new(
+        index: &str,
+        id: String,
+        offset: u64,
+        document: &impl Serialize,
+        capacity: usize,
+    ) -> Result<Self, Error> {
+        let mut lines = Vec::with_capacity(capacity);
         serde_json::to_writer(
             &mut lines,
             &BulkActionLine {
@@ -1864,14 +1876,10 @@ impl<'a> PayloadDocument<'a> {
                 fields: DocumentFields::Raw(BTreeMap::from([(Cow::Borrowed("value"), other)])),
                 is_object: false,
             },
-            None => Self::wrapped([
-                (
-                    "data",
-                    Value::String(general_purpose::STANDARD.encode(bytes)),
-                ),
-                ("data_type", Value::String("raw".to_string())),
-                ("data_encoding", Value::String(ENCODING_BASE64.to_string())),
-            ]),
+            None => Self {
+                fields: DocumentFields::Binary(bytes),
+                is_object: false,
+            },
         }
     }
 
@@ -1908,8 +1916,14 @@ enum DocumentFields<'a> {
     /// A raw payload that is JSON: the fields of an object, or any other
     /// value under `value`.
     Raw(BTreeMap<Cow<'a, str>, RawJson<'a>>),
-    /// The sink's wrapper around text, or around raw bytes that are not JSON.
-    /// None of its fields is a field of the message.
+    /// Raw bytes that are not JSON, written as `data` in base64 with
+    /// `data_type` and `data_encoding` beside it. The text is encoded
+    /// straight into the output and never held as a `String` of its own.
+    /// None of the three is a field of the message, so `remove` and `retain`
+    /// leave them all.
+    Binary(&'a [u8]),
+    /// The sink's wrapper around text. None of its fields is a field of the
+    /// message.
     Wrapped(Map<String, Value>),
 }
 
@@ -1918,7 +1932,19 @@ impl DocumentFields<'_> {
         match self {
             Self::Decoded(fields) => fields.get(field).map(IdCandidate::from),
             Self::Raw(fields) => fields.get(field).map(IdCandidate::from),
-            Self::Wrapped(_) => None,
+            Self::Binary(_) | Self::Wrapped(_) => None,
+        }
+    }
+
+    /// Bytes to reserve for the bulk lines, where their length is known
+    /// before they are written. Zero lets the buffer grow as it fills.
+    fn line_capacity(&self) -> usize {
+        match self {
+            // The base64 text arrives in small chunks, so without room for it
+            // the buffer would double again and again, copying each time.
+            Self::Binary(bytes) => base64::encoded_len(bytes.len(), true)
+                .map_or(0, |encoded| encoded.saturating_add(BINARY_LINE_OVERHEAD)),
+            Self::Decoded(_) | Self::Raw(_) | Self::Wrapped(_) => 0,
         }
     }
 
@@ -1930,6 +1956,7 @@ impl DocumentFields<'_> {
             Self::Raw(fields) => {
                 let _: Option<RawJson<'_>> = fields.remove(field);
             }
+            Self::Binary(_) => {}
             Self::Wrapped(fields) => {
                 let _: Option<Value> = fields.remove(field);
             }
@@ -1940,6 +1967,7 @@ impl DocumentFields<'_> {
         match self {
             Self::Decoded(fields) => fields.retain(|field, _| keep(field)),
             Self::Raw(fields) => fields.retain(|field, _| keep(field)),
+            Self::Binary(_) => {}
             Self::Wrapped(fields) => fields.retain(|field, _| keep(field)),
         }
     }
@@ -1955,6 +1983,12 @@ impl DocumentFields<'_> {
                 for (field, value) in fields {
                     map.serialize_entry(field, value)?;
                 }
+            }
+            Self::Binary(bytes) => {
+                let data = Base64Display::new(bytes, &general_purpose::STANDARD);
+                map.serialize_entry("data", &AsText(data))?;
+                map.serialize_entry("data_type", "raw")?;
+                map.serialize_entry("data_encoding", ENCODING_BASE64)?;
             }
             Self::Wrapped(fields) => {
                 for (field, value) in fields {
@@ -2286,7 +2320,8 @@ impl DocumentMetadata<'_> {
     }
 }
 
-/// A number written as a JSON string, without building the string first.
+/// A value written as a JSON string of its `Display` text, without building
+/// the string first.
 struct AsText<T>(T);
 
 impl<T: std::fmt::Display> Serialize for AsText<T> {
@@ -2660,6 +2695,7 @@ mod tests {
     use axum::Router;
     use axum::routing::{get, head};
     use axum_server::tls_rustls::RustlsConfig;
+    use base64::Engine as _;
     use iggy_common::{HeaderKey, HeaderValue};
     use iggy_connector_sdk::decoders::json::JsonStreamDecoder;
     use iggy_connector_sdk::headers::DATA_ENCODING_UTF8;
@@ -2684,10 +2720,12 @@ mod tests {
 
     thread_local! {
         static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Counts the allocations of each thread, so that a test can tell what
-    /// preparing one document costs whatever the other tests are doing.
+    /// Counts the allocations of each thread and the bytes they ask for, so
+    /// that a test can tell what preparing one document costs whatever the
+    /// other tests are doing.
     struct CountingAllocator;
 
     #[expect(
@@ -2697,7 +2735,7 @@ mod tests {
     // SAFETY: every call goes to `System` with the arguments it was given.
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            count_allocation();
+            count_allocation(layout.size());
             // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
             unsafe { System.alloc(layout) }
         }
@@ -2708,7 +2746,7 @@ mod tests {
         }
 
         unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            count_allocation();
+            count_allocation(new_size);
             // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
             unsafe { System.realloc(pointer, layout, new_size) }
         }
@@ -2717,8 +2755,9 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-    fn count_allocation() {
+    fn count_allocation(bytes: usize) {
         ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        ALLOCATED_BYTES.with(|total| total.set(total.get() + bytes));
     }
 
     /// Allocations and reallocations this thread makes while `work` runs.
@@ -2726,6 +2765,14 @@ mod tests {
         let before = ALLOCATIONS.with(Cell::get);
         let result = work();
         (result, ALLOCATIONS.with(Cell::get) - before)
+    }
+
+    /// Bytes this thread asks the allocator for while `work` runs. A
+    /// reallocation counts its whole new size.
+    fn count_allocated_bytes<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = ALLOCATED_BYTES.with(Cell::get);
+        let result = work();
+        (result, ALLOCATED_BYTES.with(Cell::get) - before)
     }
 
     /// Counts the warnings logged under its subscriber.
@@ -2783,7 +2830,7 @@ mod tests {
 
     /// A document prepared for `TEST_INDEX`, the index of `base_config`.
     fn prepared_document(id: &str, offset: u64, document: &Value) -> PreparedDocument {
-        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, document)
+        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, document, 0)
             .expect("prepare test document")
     }
 
@@ -3420,6 +3467,29 @@ mod tests {
         assert_eq!(prepared.document()["data"], "AAECAw==");
         assert_eq!(prepared.document()["data_encoding"], ENCODING_BASE64);
         assert_eq!(prepared.document()["data_type"], "raw");
+    }
+
+    // The base64 text is written in chunks, so this spans several of them.
+    #[test]
+    fn given_raw_non_json_payload_longer_than_one_chunk_should_base64_encode_every_byte() {
+        let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(5000).collect();
+        let expected = general_purpose::STANDARD.encode(&bytes);
+
+        let prepared = sink_with_config(base_config())
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Raw(bytes)),
+            )
+            .expect("prepare document");
+
+        let lines = std::str::from_utf8(&prepared.lines).expect("bulk lines are UTF-8");
+        assert!(
+            lines.contains(&format!(
+                r#"{{"data":"{expected}","data_type":"raw","data_encoding":"base64","#
+            )),
+            "{lines}"
+        );
     }
 
     #[test]
@@ -4309,13 +4379,10 @@ mod tests {
         assert!(lines.contains(r#""data_encoding":"base64""#));
     }
 
-    /// Allocations made preparing a raw payload whose `values` field holds
-    /// `integers` integers.
-    fn allocations_preparing_raw_integers(integers: usize) -> usize {
+    /// Allocations made preparing a raw payload of `bytes`.
+    fn allocations_preparing_raw(bytes: &[u8]) -> usize {
         let sink = sink_with_config(base_config());
-        let values: Vec<String> = (0..integers).map(|value| value.to_string()).collect();
-        let body = format!(r#"{{"order_id":"A-1","values":[{}]}}"#, values.join(","));
-        let consumed = message(Payload::Raw(body.into_bytes()));
+        let consumed = message(Payload::Raw(bytes.to_vec()));
         let (topic, messages) = (topic_metadata(), messages_metadata());
 
         let (prepared, allocations) =
@@ -4323,6 +4390,40 @@ mod tests {
 
         assert!(prepared.is_ok(), "{prepared:?}");
         allocations
+    }
+
+    // A count cannot tell a `String` of the base64 text from any other
+    // allocation, so this adds up the bytes asked for. The line is sized once
+    // and then trimmed to length, and that reallocation counts its whole new
+    // size, which makes twice the text. A `String` of the text would make it
+    // three times.
+    #[test]
+    fn given_raw_non_json_payload_should_ask_for_under_three_times_its_base64_length() {
+        let sink = sink_with_config(base_config());
+        let (topic, messages) = (topic_metadata(), messages_metadata());
+        let encoded = 1024 * 1024;
+        let payload = || message(Payload::Raw(vec![0xff; 768 * 1024]));
+
+        // Run first, so one-time setup allocations do not count below.
+        let warm_up = sink.prepare_document(&topic, &messages, payload());
+        assert!(warm_up.is_ok(), "{warm_up:?}");
+        let consumed = payload();
+        let (prepared, bytes) =
+            count_allocated_bytes(|| sink.prepare_document(&topic, &messages, consumed));
+
+        assert!(prepared.is_ok(), "{prepared:?}");
+        assert!(
+            bytes < encoded * 5 / 2,
+            "{bytes} bytes were asked for to write {encoded} bytes of base64"
+        );
+    }
+
+    /// Allocations made preparing a raw payload whose `values` field holds
+    /// `integers` integers.
+    fn allocations_preparing_raw_integers(integers: usize) -> usize {
+        let values: Vec<String> = (0..integers).map(|value| value.to_string()).collect();
+        let body = format!(r#"{{"order_id":"A-1","values":[{}]}}"#, values.join(","));
+        allocations_preparing_raw(body.as_bytes())
     }
 
     #[test]
@@ -5769,9 +5870,14 @@ mod tests {
     #[test]
     fn given_document_id_with_json_special_characters_should_be_escaped_not_corrupted() {
         let index = "iggy_probe";
-        let document =
-            PreparedDocument::new(index, "a\"b\\c\nd".to_string(), 0, &json!({ "value": 1 }))
-                .expect("prepare document");
+        let document = PreparedDocument::new(
+            index,
+            "a\"b\\c\nd".to_string(),
+            0,
+            &json!({ "value": 1 }),
+            0,
+        )
+        .expect("prepare document");
 
         let body = build_bulk_body(&[&document]);
         let mut lines = std::str::from_utf8(&body).expect("valid utf8").lines();

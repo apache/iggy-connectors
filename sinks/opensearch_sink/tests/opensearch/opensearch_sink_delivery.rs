@@ -17,11 +17,12 @@
 
 //! At-least-once delivery against a live server: a rejected document stops
 //! the topic, and a restart once writes are accepted indexes it. A failed
-//! `consume` call stores no offset of its messages, including copies of an
-//! `_id` that the sink dropped in favor of a later one.
+//! `consume` call stores no offset of its messages. Every copy of a repeated
+//! `_id` is written in order, and a rejected one fails the call.
 
 use crate::fixtures::{
-    OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, SINK_CONSUMER_GROUP, poll_until,
+    OpenSearchAtLeastOnceSinkFixture, OpenSearchOps, SINK_CONSUMER_GROUP, fixture_index_name,
+    poll_until,
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
@@ -33,11 +34,8 @@ use serde_json::{Value, json};
 
 const SINK_KEY: &str = "opensearch";
 
-// The sink sends only the last copy of an `_id` in a batch, so an earlier
-// copy is safe to drop only while a failed `consume` call stores no offset of
-// its messages. The stored-offset check guards that runtime behavior: if it
-// changed, the dropped copy's offset would be stored although OpenSearch
-// never received it.
+// The valid earlier copy is written, and the rejected last one still fails
+// the call.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
     seed = seeds::connector_multi_topic_stream
@@ -71,21 +69,11 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
     .await;
     let stopped = wait_for_sink(harness, ConnectorStatus::Error).await;
 
-    let documents = fixture
-        .search_all(fixture.index())
+    let copy = fixture
+        .get_document(fixture.index(), "K")
         .await
-        .expect("search index");
-    let ids: Vec<&str> = documents["hits"]["hits"]
-        .as_array()
-        .expect("hits array")
-        .iter()
-        .filter_map(|hit| hit["_id"].as_str())
-        .collect();
-    assert_eq!(
-        ids,
-        ["D-1"],
-        "neither copy of K should be indexed: one with K means the copies arrived in separate batches"
-    );
+        .expect("the valid earlier copy of K should be indexed");
+    assert_eq!(copy["_source"]["v"], 2);
 
     let error = stopped
         .last_error
@@ -93,7 +81,7 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
         .message;
     assert!(
         error.contains("at offset: 1"),
-        "the batch should fail from its first message, the dropped copy: {error}"
+        "the batch should fail from its first message. Offset 2 means the copies arrived in separate batches: {error}"
     );
     assert!(
         error.contains("with status: 2"),
@@ -105,7 +93,190 @@ async fn given_at_least_once_when_the_last_copy_of_a_repeated_id_is_rejected_sho
             .await
             .unwrap_or_else(|error| panic!("{error}")),
         Some(0),
-        "the stored offset must not cover the dropped copy at offset 1"
+        "the stored offset must not cover the batch that held the rejected copy"
+    );
+}
+
+// The rejected earlier copy fails the call, though the later one is written.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_at_least_once_when_an_earlier_copy_of_a_repeated_id_is_rejected_should_store_no_offset_of_the_batch(
+    harness: &TestHarness,
+    fixture: OpenSearchAtLeastOnceSinkFixture,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    wait_for_sink(harness, ConnectorStatus::Running).await;
+
+    // Maps `v` as `long`, so the first copy of K below is rejected.
+    send_all(&client, &[(1, json!({ "order_id": "D-1", "v": 1 }))]).await;
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the message before the batch should be indexed");
+    wait_for_stored_offset(&client, 0).await;
+
+    // One send, so both copies reach the sink in one `consume` call.
+    send_all(
+        &client,
+        &[
+            (2, json!({ "order_id": "K", "v": "not a number" })),
+            (3, json!({ "order_id": "K", "v": 3 })),
+        ],
+    )
+    .await;
+    let stopped = wait_for_sink(harness, ConnectorStatus::Error).await;
+
+    let copy = fixture
+        .get_document(fixture.index(), "K")
+        .await
+        .expect("the valid later copy of K should be indexed");
+    assert_eq!(copy["_source"]["v"], 3);
+
+    let error = stopped
+        .last_error
+        .expect("a stopped sink reports its error")
+        .message;
+    assert!(
+        error.contains("at offset: 1"),
+        "the call should fail at the rejected copy, the first message of the batch: {error}"
+    );
+    assert!(
+        error.contains("with status: 2"),
+        "the mapping conflict should be classified as permanent: {error}"
+    );
+    assert_eq!(
+        stored_offset(&client)
+            .await
+            .unwrap_or_else(|error| panic!("{error}")),
+        Some(0),
+        "the stored offset must not cover the rejected copy at offset 1"
+    );
+}
+
+// `_version` counts writes, so 3 means no copy was skipped.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_at_least_once_when_an_id_repeats_in_one_batch_should_write_every_copy_in_order(
+    harness: &TestHarness,
+    fixture: OpenSearchAtLeastOnceSinkFixture,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    wait_for_sink(harness, ConnectorStatus::Running).await;
+
+    // One send, so every copy reaches the sink in one `consume` call.
+    send_all(
+        &client,
+        &[
+            (1, json!({ "order_id": "K", "v": 1 })),
+            (2, json!({ "order_id": "U", "v": 10 })),
+            (3, json!({ "order_id": "K", "v": 2 })),
+            (4, json!({ "order_id": "K", "v": 3 })),
+        ],
+    )
+    .await;
+    wait_for_stored_offset(&client, 3).await;
+
+    let copy = fixture
+        .get_document(fixture.index(), "K")
+        .await
+        .expect("K should be indexed");
+    assert_eq!(copy["_source"]["v"], 3, "{copy}");
+    assert_eq!(
+        copy["_version"], 3,
+        "each copy of K should be one write. More than 3 means a request was sent again: {copy}"
+    );
+    assert_eq!(
+        fixture
+            .count_documents(fixture.index())
+            .await
+            .expect("count documents"),
+        2
+    );
+}
+
+// The sink sends every copy of an `_id` in one request and relies on
+// OpenSearch writing them in the order sent. OpenSearch does not document
+// that, so this sends such a request itself, to an index of several shards.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_one_bulk_request_when_it_repeats_ids_should_write_the_copies_in_order(
+    harness: &TestHarness,
+    fixture: OpenSearchAtLeastOnceSinkFixture,
+) {
+    const COPIES: u64 = 20;
+    const KEYS: [&str; 6] = ["P-1", "P-2", "P-3", "P-4", "P-5", "P-6"];
+    // The fixture's container is up once its sink runs.
+    wait_for_sink(harness, ConnectorStatus::Running).await;
+    let base_url = &fixture.container().base_url;
+    let index = fixture_index_name("ordering");
+    let created = fixture
+        .http_client()
+        .put(format!("{base_url}/{index}"))
+        .json(&json!({ "settings": { "number_of_shards": 3, "number_of_replicas": 0 } }))
+        .send()
+        .await
+        .expect("create the index");
+    assert!(created.status().is_success(), "{}", created.status());
+
+    let mut lines = Vec::new();
+    for copy in 1..=COPIES {
+        for key in KEYS {
+            lines.push(json!({ "index": { "_index": index, "_id": key } }).to_string());
+            lines.push(json!({ "v": copy }).to_string());
+        }
+    }
+    let response: Value = fixture
+        .http_client()
+        .post(format!("{base_url}/_bulk"))
+        .header("Content-Type", "application/x-ndjson")
+        .body(lines.join("\n") + "\n")
+        .send()
+        .await
+        .expect("send the bulk request")
+        .json()
+        .await
+        .expect("parse the bulk response");
+    assert_eq!(response["errors"], false, "{response}");
+
+    let mut shards = Vec::new();
+    for key in KEYS {
+        let copy = fixture
+            .get_document(&index, key)
+            .await
+            .expect("each key should be indexed");
+        assert_eq!(copy["_source"]["v"], COPIES, "{copy}");
+        assert_eq!(copy["_version"], COPIES, "{copy}");
+
+        let routed: Value = fixture
+            .http_client()
+            .get(format!("{base_url}/{index}/_search_shards?routing={key}"))
+            .send()
+            .await
+            .expect("ask for the shard of a key")
+            .json()
+            .await
+            .expect("parse the shard of a key");
+        let shard = routed["shards"][0][0]["shard"].clone();
+        assert!(shard.is_u64(), "{routed}");
+        if !shards.contains(&shard) {
+            shards.push(shard);
+        }
+    }
+    assert!(
+        shards.len() > 1,
+        "the keys should spread over several shards: {shards:?}"
     );
 }
 

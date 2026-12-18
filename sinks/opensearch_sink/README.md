@@ -322,15 +322,48 @@ IDs Across Backing Indices](#duplicate-ids-across-backing-indices)).
 If a user-provided `document_id_field` value collides across otherwise
 distinct messages, those messages will collapse into a single document in one
 concrete index. Operators choosing this field are responsible for its
-uniqueness. Within one batch the last message for an `_id` wins and earlier
-ones are not sent, so a per-item retry can never overwrite a newer copy with
-an older one. Superseded copies count neither as indexed nor as errors. If the
-newest copy is then rejected permanently, the older copies are not written
-either, and skipping its offset at least once skips them too.
+uniqueness.
 
-Across batches there is no such guarantee. A bulk request that the sink
-retried or gave up on can still reach OpenSearch later, after a later batch
-wrote a newer value for the same `document_id_field` value. Bulk `index` is
+When several messages of one batch have the same `_id`, the sink sends every
+one of them, in message order, and OpenSearch writes them in that order, so
+the last message's content is the one that stays. Each write raises the
+document's `_version`, so a key that changes often costs one write for each
+message. A message that OpenSearch rejects fails the call whichever copy it
+is. Each message counts once, as indexed or as failed, and the count leans
+toward failed: when a retry request gets no usable answer, a copy that was
+written before and sent again in it counts as failed too.
+
+When OpenSearch rejects one of these copies with a 429 or a 5xx, the sink
+sends it again together with every later copy of the same `_id` that
+had been written, in order. Sent alone, the retried copy would be written
+last, and its older content would stay. Those later copies are written a
+second time, which raises `_version` again.
+
+When any copy of an `_id` fails, the document can be left with an older
+copy's content. At least once, the
+runtime redelivers the batch after a transient failure, which writes every
+copy again, and a permanent one stops the delivery of the topic until its
+cause is fixed (see [Delivery Semantics](#delivery-semantics)). At most
+once, the older content stays until a newer message is written, and the sink
+logs the offset.
+
+The order rests on two things. OpenSearch runs the writes of one request to
+one shard in the order they were sent. That is how it works, not something
+its documentation promises, so with `document_id_field` the sink checks it
+on every response: the copies of an `_id` written to one index must come
+back with rising `_seq_no` values, or the response counts as malformed and
+the request is sent again. A response that leaves out `_seq_no` for a
+repeated `_id`, as a proxy that filters it would, cannot be checked and is a
+permanent failure. The sink's tests also check the order against a live
+cluster. And every copy of an `_id` reaches the same shard, which holds
+unless an ingest pipeline rewrites `_id`, `_routing` or `_index`. Across the
+requests of one batch the order holds because the sink finishes each
+request, retries included, before it sends the next.
+
+That order holds for requests the sink got an answer to. A bulk request that
+the sink retried or gave up on can still reach OpenSearch later, after a
+later request, of the same batch or of a later one, wrote a newer value for
+the same `document_id_field` value. Bulk `index` is
 last write wins, so the late request puts the older value back, and the sink
 reports no error. It takes a request that OpenSearch processes after the sink
 stopped waiting for it: after `timeout` has passed, for example on an
@@ -782,13 +815,15 @@ its `document_id_field` value (see [Document ID](#document-id)).
   a proxy that keeps returning one is retried without end unless
   `retry_max_attempts` is set. Such a response has the wrong number of
   items, an item without a 2xx, 4xx or 5xx status, a successful item whose
-  `result` is missing or is not `created`, `updated` or `noop`, or a
-  top-level `errors` flag that disagrees with the items.
+  `result` is missing or is not `created`, `updated` or `noop`, copies of
+  one `_id` whose `_seq_no` values do not rise, or a top-level `errors` flag
+  that disagrees with the items.
 - A permanent failure stops the delivery of that topic at that batch, while
   the sink's other topics keep delivering: a mapping conflict, an
   index with `index.blocks.write` set, a reserved field such as `_id` in the
   body, a document an [ingest pipeline](#ingest-pipelines) discards, a record
-  the sink cannot index at all, or any other whole-request
+  the sink cannot index at all, a response without `_seq_no` for a repeated
+  `_id` (see [Document ID](#document-id)), or any other whole-request
   status, such as 401, 403, an HTTP 408 or 413 (see `max_bulk_bytes`). Fix
   the cause and restart the sink, or move the consumer offset past the
   document as the runtime's [sink delivery
@@ -817,9 +852,12 @@ document among many still indexes the valid ones. Item failures are classified
 as retryable (HTTP 429/5xx, or a 2xx item that carries an error) or permanent
 (any other 4xx, including OpenSearch mapping/parsing errors, and a 2xx item
 with `"result": "noop"`, which an [ingest pipeline](#ingest-pipelines)
-discarded). Retryable items are resent on their own, under the same
-`max_retries` and backoff bounds that govern a whole-request failure, so a
-`429` from a saturated indexing queue does not cost those documents.
+discarded). Retryable items are resent under the same `max_retries` and
+backoff bounds that govern a whole-request failure, so a `429` from a
+saturated indexing queue does not cost those documents. The retry leaves out
+the documents already settled, except that with `document_id_field` the
+later copies of a resent item's `_id` that had been written go with it (see
+[Document ID](#document-id)).
 Permanent item failures are never resent.
 Anything still failing once retries are exhausted is reported as a failed
 document for the batch, with the consequences described above for each
@@ -837,11 +875,12 @@ fails. When the delivery stops, for example on a permanent failure or once
 last failed call and the stop together add two.
 
 The sink's own counters, reported in its close-time log line, count documents:
-`documents_indexed` the successful bulk index operations and `errors` the
+`documents_indexed` the messages OpenSearch indexed and `errors` the
 dropped or failed ones, leaving out those not attempted. `errors` can include
-documents OpenSearch indexed but did not confirm. Both counters count bulk
-operations, not distinct documents, so a redelivered or replayed batch is
-indexed and counted again. A retry by the sink resends the same `_id`, so it
-adds no extra copy within one concrete index. A redelivered or replayed batch
+documents OpenSearch indexed but did not confirm. Both counters count
+messages, not distinct documents, so a redelivered or replayed batch is
+indexed and counted again, while a message the sink sends again in a retry
+counts once. A retry by the sink resends the same `_id`, so it adds no extra
+copy within one concrete index. A redelivered or replayed batch
 adds none either, unless a transform computes its `document_id_field` value
 (see [Document ID](#document-id)).

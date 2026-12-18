@@ -24,7 +24,7 @@ mod container;
 mod failure;
 mod sink;
 
-pub use container::OpenSearchOps;
+pub use container::{OpenSearchOps, fixture_index_name};
 pub use failure::OpenSearchFailureFixture;
 pub use sink::{
     OpenSearchAliasSinkFixture, OpenSearchAtLeastOnceSinkFixture, OpenSearchIdFieldSinkFixture,

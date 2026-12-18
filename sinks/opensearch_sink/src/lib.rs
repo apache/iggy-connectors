@@ -44,13 +44,21 @@ use opensearch::{
     params::Refresh,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny, ser::SerializeMap};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{IgnoredAny, Visitor},
+    ser::SerializeMap,
+};
 use serde_json::{Map, Value, json, value::RawValue};
 use simd_json::{OwnedValue, StaticNode, owned::Object as DecodedObject};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::{
+        BTreeMap, HashMap, HashSet,
+        hash_map::{DefaultHasher, Entry},
+    },
     future::Future,
+    hash::{Hash, Hasher},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -891,21 +899,8 @@ impl OpenSearchSink {
     async fn index_documents(
         &self,
         client: &OpenSearch,
-        mut documents: Vec<PreparedDocument>,
+        documents: Vec<PreparedDocument>,
     ) -> Result<usize, PartialIndexError> {
-        let total = documents.len();
-        // Generated IDs are unique per message, so only a configured
-        // `document_id_field` can repeat an ID within a batch.
-        if self.config.document_id_field.is_some() {
-            retain_last_per_id(&mut documents);
-        }
-        let superseded = total - documents.len();
-        if superseded > 0 {
-            debug!(
-                "OpenSearch sink with ID: {} skipped {superseded} documents superseded by a newer copy of the same _id",
-                self.id
-            );
-        }
         let mut indexed = 0;
         let mut failed_offsets = Vec::new();
         // At most once, stopping early would lose the remaining chunks, and the
@@ -944,25 +939,21 @@ impl OpenSearchSink {
         })
     }
 
-    /// Every failure goes into the returned outcome, so documents an earlier
-    /// attempt indexed still count.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "One retry loop that settles each response shape in place, so the accounting stays in one function"
-    )]
+    /// Sends one chunk until each document is indexed or has failed for good.
+    ///
+    /// Copies of one `_id` go in message order, and the last one stays:
+    /// `OpenSearch` runs a request's items for one shard in order. That is
+    /// observed, not documented, so `check_copy_order` verifies it on every
+    /// response and the delivery tests check it live. It assumes no ingest
+    /// pipeline rewrites `_id`, `_routing` or `_index`.
     async fn index_chunk(
         &self,
         client: &OpenSearch,
         documents: &[PreparedDocument],
     ) -> BulkOutcome {
-        // Only the documents OpenSearch has not yet accepted. A per-item
-        // transient rejection (429 under load, most commonly) shrinks this to
-        // just those documents rather than resending the whole chunk.
-        let mut pending: Vec<&PreparedDocument> = documents.iter().collect();
-        // Rebuilt only when `pending` shrinks; `Bytes` clones are a refcount
-        // bump, so a whole-request retry resends without re-serializing.
-        let mut body = build_bulk_body(&pending);
-        let mut outcome = BulkOutcome::default();
+        let mut delivery = ChunkDelivery::new(documents);
+        // Rebuilt only when the pending set changes. Cloning `Bytes` is cheap.
+        let mut body = build_bulk_body(&delivery.pending_documents());
         let mut retries = 0u32;
 
         loop {
@@ -979,66 +970,54 @@ impl OpenSearchSink {
                         // A bulk call answers 200 even when individual documents
                         // fail, so the per-item results decide the outcome.
                         match response.json::<BulkResponseBody>().await {
-                            Ok(payload) => match parse_bulk_response(&payload, pending.len()) {
-                                Ok(attempt) => {
-                                    if attempt.retryable.is_empty()
-                                        || retries >= self.config.max_retries
-                                    {
-                                        outcome.merge(attempt.into_outcome(&pending));
-                                        return outcome;
-                                    }
-
-                                    // Only the permanent half is final; the retryable half
-                                    // is settled by a later attempt.
-                                    outcome.merge(BulkOutcome {
-                                        indexed: attempt.indexed,
-                                        failed_offsets: attempt
-                                            .permanent
-                                            .iter()
-                                            .map(|&position| pending[position].offset)
-                                            .collect(),
-                                        transient: false,
-                                        first_failure: attempt.first_permanent_failure,
+                            Ok(payload) => {
+                                let parsed = parse_bulk_response(&payload, delivery.pending.len())
+                                    .and_then(|attempt| {
+                                        // Generated IDs never repeat.
+                                        if self.config.document_id_field.is_some() {
+                                            check_copy_order(
+                                                &payload,
+                                                &delivery.pending_documents(),
+                                            )?;
+                                        }
+                                        Ok(attempt)
                                     });
-
-                                    let rejected = attempt.retryable.len();
-                                    // `retryable` lists positions once each in request order,
-                                    // so when every pending document is retryable the
-                                    // previous body is resent as is.
-                                    if rejected < pending.len() {
-                                        // `parse_bulk_response` rejects a response whose item
-                                        // count differs from `pending`, so every position is
-                                        // in range.
-                                        pending = attempt
-                                            .retryable
-                                            .iter()
-                                            .map(|&position| pending[position])
-                                            .collect();
-                                        body = build_bulk_body(&pending);
+                                match parsed {
+                                    Ok(attempt) => {
+                                        let rejected = attempt.retryable.len();
+                                        delivery.record(attempt);
+                                        if rejected == 0 || retries >= self.config.max_retries {
+                                            return delivery.into_outcome();
+                                        }
+                                        if delivery.retry() {
+                                            body = build_bulk_body(&delivery.pending_documents());
+                                        }
+                                        format!(
+                                            "{rejected} document(s) rejected with a transient status, first: {}",
+                                            delivery
+                                                .transient_failure
+                                                .as_deref()
+                                                .unwrap_or("unknown")
+                                        )
                                     }
-                                    format!(
-                                        "{rejected} document(s) rejected with a transient status, first: {}",
-                                        attempt
-                                            .first_retryable_failure
-                                            .as_deref()
-                                            .unwrap_or("unknown")
-                                    )
+                                    // No retry would bring the missing number, so
+                                    // this stops the delivery and does not loop.
+                                    Err(error @ BulkResponseError::CopyOrderUnknown { .. }) => {
+                                        delivery.fail_pending(
+                                            DocumentState::Permanent,
+                                            format!("unverifiable bulk response: {error}"),
+                                        );
+                                        return delivery.into_outcome();
+                                    }
+                                    // Outcome unknown, so retry. Sending it again
+                                    // does no harm: the request ends with each
+                                    // `_id`'s newest copy that can still be written.
+                                    Err(error) => {
+                                        format!("untrusted bulk response: {error}")
+                                    }
                                 }
-                                // A 200 that can't be trusted to cover every
-                                // pending document leaves the true per-item
-                                // outcome unknown. Retrying is safe because indexing
-                                // is idempotent by `_id`, so this is treated as
-                                // transient rather than silently counting the chunk
-                                // as handled.
-                                Err(error) => {
-                                    format!("untrusted bulk response: {error}")
-                                }
-                            },
-                            // A 200 with an unparsable body leaves the true
-                            // per-item outcome unknown. Retrying is safe
-                            // because indexing is idempotent by `_id`, so this
-                            // is treated as transient rather than hard-failing
-                            // a chunk OpenSearch may already have accepted.
+                            }
+                            // Outcome unknown, so retry, as above.
                             Err(error) => {
                                 format!(
                                     "failed to parse bulk response body: {}",
@@ -1055,21 +1034,14 @@ impl OpenSearchSink {
                         }
                         let response_body = response.text().await.unwrap_or_default();
                         let error = if status == StatusCode::PAYLOAD_TOO_LARGE {
-                            payload_too_large(pending.len(), body.len())
+                            payload_too_large(delivery.pending.len(), body.len())
                         } else {
                             map_status_error("bulk request", status, &response_body)
                         };
                         if !is_transient_status(status) {
-                            // Documents an earlier attempt in this same retry loop
-                            // already indexed must still count; only `pending` (not
-                            // yet accepted) is failed by this non-transient status.
-                            outcome.merge(BulkOutcome {
-                                indexed: 0,
-                                failed_offsets: offsets_of(&pending),
-                                transient: false,
-                                first_failure: Some(error.to_string()),
-                            });
-                            return outcome;
+                            // Fails only what this request held.
+                            delivery.fail_pending(DocumentState::Permanent, error.to_string());
+                            return delivery.into_outcome();
                         }
                         error.to_string()
                     }
@@ -1082,16 +1054,14 @@ impl OpenSearchSink {
             };
 
             if retries >= self.config.max_retries {
-                outcome.merge(BulkOutcome {
-                    indexed: 0,
-                    failed_offsets: offsets_of(&pending),
-                    transient: true,
-                    first_failure: Some(format!(
+                delivery.fail_pending(
+                    DocumentState::Transient,
+                    format!(
                         "OpenSearch bulk request failed after {} retries ({failure})",
                         self.config.max_retries
-                    )),
-                });
-                return outcome;
+                    ),
+                );
+                return delivery.into_outcome();
             }
 
             retries += 1;
@@ -1311,7 +1281,7 @@ impl Sink for OpenSearchSink {
 /// exact bytes every bulk body and retry then reuses.
 #[derive(Debug)]
 struct PreparedDocument {
-    /// Also inside `lines`, but kept apart for the per-batch dedup by `_id`.
+    /// Also inside `lines`. Kept apart to find copies of one `_id` on a retry.
     id: String,
     offset: u64,
     /// The `index` action line and the document source, each ending in a newline.
@@ -1406,9 +1376,8 @@ struct PartialIndexError {
     error: Error,
 }
 
-/// Aggregated result of every `_bulk` attempt made for one chunk, including
-/// the per-item retries.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// Result of one chunk across its attempts. Each document counts once.
+#[derive(Debug, PartialEq, Eq)]
 struct BulkOutcome {
     indexed: usize,
     failed_offsets: Vec<u64>,
@@ -1417,20 +1386,6 @@ struct BulkOutcome {
 }
 
 impl BulkOutcome {
-    /// Folds one attempt's totals in. The first failure is reported, except
-    /// that a transient reason replaces a permanent one.
-    fn merge(&mut self, other: Self) {
-        self.indexed += other.indexed;
-        self.failed_offsets.extend(other.failed_offsets);
-        // A transient outcome is retried, so its reason must be transient too.
-        self.first_failure = if other.transient && !self.transient {
-            other.first_failure.or_else(|| self.first_failure.take())
-        } else {
-            self.first_failure.take().or(other.first_failure)
-        };
-        self.transient |= other.transient;
-    }
-
     fn error(&self, index: &str) -> Option<Error> {
         let failure = self.first_failure.as_deref()?;
         let failed = self.failed_offsets.len();
@@ -1458,23 +1413,139 @@ struct BulkAttempt {
     first_retryable_failure: Option<String>,
 }
 
-impl BulkAttempt {
-    /// Collapses one attempt into the aggregate shape, counting every
-    /// still-retryable item as failed. This is what a caller out of retries
-    /// reports. `sent` is the slice the positions point into.
-    fn into_outcome(self, sent: &[&PreparedDocument]) -> BulkOutcome {
+/// A chunk document's state after the last attempt that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocumentState {
+    Unsent,
+    Indexed,
+    /// Rejected for good or dropped by a pipeline. Never resent.
+    Permanent,
+    /// Rejected with a 429 or 5xx, or sent in a request with no usable answer.
+    Transient,
+}
+
+/// One chunk's documents across attempts. Holds a state per document, not
+/// totals, since `retry` can resend an indexed one.
+struct ChunkDelivery<'a> {
+    documents: &'a [PreparedDocument],
+    states: Vec<DocumentState>,
+    /// Positions in `documents` to send next, in message order.
+    pending: Vec<usize>,
+    first_permanent_failure: Option<String>,
+    /// Why the `Transient` documents failed.
+    transient_failure: Option<String>,
+}
+
+impl<'a> ChunkDelivery<'a> {
+    fn new(documents: &'a [PreparedDocument]) -> Self {
+        Self {
+            documents,
+            states: vec![DocumentState::Unsent; documents.len()],
+            pending: (0..documents.len()).collect(),
+            first_permanent_failure: None,
+            transient_failure: None,
+        }
+    }
+
+    fn pending_documents(&self) -> Vec<&'a PreparedDocument> {
+        self.pending
+            .iter()
+            .map(|&position| &self.documents[position])
+            .collect()
+    }
+
+    /// Applies a response to the pending documents. The attempt's positions
+    /// index `pending`.
+    fn record(&mut self, attempt: BulkAttempt) {
+        for &position in &self.pending {
+            self.states[position] = DocumentState::Indexed;
+        }
+        for &sent in &attempt.permanent {
+            self.states[self.pending[sent]] = DocumentState::Permanent;
+        }
+        for &sent in &attempt.retryable {
+            self.states[self.pending[sent]] = DocumentState::Transient;
+        }
+        if self.first_permanent_failure.is_none() {
+            self.first_permanent_failure = attempt.first_permanent_failure;
+        }
+        self.transient_failure = attempt.first_retryable_failure;
+    }
+
+    /// Narrows `pending` to the rejected documents plus each later indexed
+    /// copy of their `_id`, and says whether it changed. Resent alone, an
+    /// older copy would land after the newer one and its content would stay.
+    ///
+    /// Invariant: a request with a copy of an `_id` has every later copy
+    /// that can still be written.
+    fn retry(&mut self) -> bool {
+        let mut rejected_ids = HashSet::new();
+        let documents = self.documents;
+        let states = &self.states;
+        let retried: Vec<usize> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|&position| {
+                let id = documents[position].id.as_str();
+                match states[position] {
+                    DocumentState::Transient => {
+                        let _: bool = rejected_ids.insert(id);
+                        true
+                    }
+                    DocumentState::Indexed => rejected_ids.contains(id),
+                    DocumentState::Permanent | DocumentState::Unsent => false,
+                }
+            })
+            .collect();
+        let changed = retried.len() != self.pending.len();
+        self.pending = retried;
+        changed
+    }
+
+    /// Fails every pending document, including an indexed copy this request
+    /// resent. That errs on the side of failure: the index holds the copy
+    /// before it only if the request was applied in part.
+    fn fail_pending(&mut self, state: DocumentState, reason: String) {
+        for &position in &self.pending {
+            self.states[position] = state;
+        }
+        if state == DocumentState::Transient {
+            self.transient_failure = Some(reason);
+        } else if self.first_permanent_failure.is_none() {
+            self.first_permanent_failure = Some(reason);
+        }
+    }
+
+    /// A transient reason wins over a permanent one, since the outcome is
+    /// retried. A document with no recorded result counts as failed for now,
+    /// so a chunk never passes with one unaccounted for.
+    fn into_outcome(self) -> BulkOutcome {
+        let failed_offsets: Vec<u64> = self
+            .documents
+            .iter()
+            .zip(&self.states)
+            .filter(|&(_, &state)| state != DocumentState::Indexed)
+            .map(|(document, _)| document.offset)
+            .collect();
+        let transient = self
+            .states
+            .iter()
+            .any(|&state| matches!(state, DocumentState::Transient | DocumentState::Unsent));
+        let reason = if transient {
+            self.transient_failure.or(self.first_permanent_failure)
+        } else {
+            self.first_permanent_failure
+        };
         BulkOutcome {
-            indexed: self.indexed,
-            failed_offsets: self
-                .permanent
-                .iter()
-                .chain(&self.retryable)
-                .map(|&position| sent[position].offset)
-                .collect(),
-            transient: !self.retryable.is_empty(),
-            first_failure: self
-                .first_retryable_failure
-                .or(self.first_permanent_failure),
+            indexed: self.documents.len() - failed_offsets.len(),
+            first_failure: if failed_offsets.is_empty() {
+                None
+            } else {
+                Some(reason.unwrap_or_else(|| "no result was recorded".to_string()))
+            },
+            failed_offsets,
+            transient,
         }
     }
 }
@@ -1519,10 +1590,6 @@ impl std::fmt::Display for InvalidRecordsNote<'_> {
             _ => Ok(()),
         }
     }
-}
-
-fn offsets_of(documents: &[&PreparedDocument]) -> Vec<u64> {
-    documents.iter().map(|document| document.offset).collect()
 }
 
 /// Sorted offsets shown as ranges, such as `10-19, 25`, to keep one log line
@@ -1584,23 +1651,6 @@ fn build_bulk_body(documents: &[&PreparedDocument]) -> Bytes {
     buffer.freeze()
 }
 
-/// Keeps only the last document for each `_id`. A per-item retry resends just
-/// the rejected documents, so an older copy rejected transiently would
-/// otherwise be re-indexed after a newer copy with the same `_id` succeeded.
-/// At least once, dropping the older copies is safe only because the runtime
-/// stores no offset from a failed `consume` call. At most once, a rejected
-/// newest copy leaves the older copies unwritten too.
-fn retain_last_per_id(documents: &mut Vec<PreparedDocument>) {
-    let mut seen = HashSet::with_capacity(documents.len());
-    let keep: Vec<bool> = documents
-        .iter()
-        .rev()
-        .map(|document| seen.insert(document.id.as_str()))
-        .collect();
-    let mut keep = keep.into_iter().rev();
-    documents.retain(|_| keep.next().unwrap_or(true));
-}
-
 /// Only the fields this sink reads are typed, so `serde_json` skips the rest without allocating.
 #[derive(Debug, Deserialize)]
 struct BulkResponseBody {
@@ -1623,6 +1673,13 @@ struct BulkItem {
 #[derive(Debug, Default, Deserialize)]
 struct BulkItemResult {
     status: Option<u16>,
+    /// Where the write sits in its shard's sequence of operations.
+    #[serde(rename = "_seq_no")]
+    seq_no: Option<i64>,
+    /// A hash of the index the item was written to, which tells two indices
+    /// apart without holding a name for every item.
+    #[serde(default, rename = "_index", deserialize_with = "deserialize_index_key")]
+    index_key: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_outcome")]
     result: BulkItemOutcome,
     error: Option<BulkItemErrorDetail>,
@@ -1669,6 +1726,33 @@ where
     })
 }
 
+fn deserialize_index_key<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct IndexKey;
+
+    impl Visitor<'_> for IndexKey {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an index name or null")
+        }
+
+        fn visit_str<E>(self, name: &str) -> Result<Self::Value, E> {
+            let mut hasher = DefaultHasher::new();
+            name.hash(&mut hasher);
+            Ok(Some(hasher.finish()))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(IndexKey)
+}
+
 #[derive(Debug, Deserialize)]
 struct BulkItemErrorDetail {
     reason: Option<String>,
@@ -1691,6 +1775,16 @@ enum BulkResponseError {
     UnknownResult {
         position: usize,
     },
+    /// A written copy of an `_id` whose `_seq_no` does not follow that of
+    /// the copy sent before it.
+    CopyOutOfOrder {
+        position: usize,
+    },
+    /// A written copy of a repeated `_id` without a `_seq_no`, so the order
+    /// cannot be checked.
+    CopyOrderUnknown {
+        position: usize,
+    },
     /// `errors: true` with no failed item. `OpenSearch` sets the flag only
     /// when an item failed, so the items may have lost that failure.
     ContradictoryErrorsFlag,
@@ -1709,6 +1803,14 @@ impl std::fmt::Display for BulkResponseError {
             Self::UnknownResult { position } => write!(
                 f,
                 "item at position {position} reports success, but its `result` is missing or is not `created`, `updated` or `noop`"
+            ),
+            Self::CopyOutOfOrder { position } => write!(
+                f,
+                "item at position {position} has a `_seq_no` that does not follow the earlier copy of its `_id`, so the copies were not written in the order sent"
+            ),
+            Self::CopyOrderUnknown { position } => write!(
+                f,
+                "item at position {position} repeats an `_id` and has no `_seq_no`, so the order its copies were written in cannot be checked"
             ),
             Self::ContradictoryErrorsFlag => {
                 f.write_str("response reports `errors: true` but no item failed")
@@ -1813,6 +1915,41 @@ fn parse_bulk_response(
     }
 
     Ok(attempt)
+}
+
+/// Checks that the written copies of each `_id` were written in the order
+/// sent, which `OpenSearch` does but does not promise. Copies of one `_id` in
+/// one index share a shard, where a later write has a higher `_seq_no`.
+/// Copies an ingest pipeline sent to different indices are not compared.
+fn check_copy_order(
+    response: &BulkResponseBody,
+    sent: &[&PreparedDocument],
+) -> Result<(), BulkResponseError> {
+    let mut last_written: HashMap<(&str, Option<u64>), Option<i64>> = HashMap::new();
+    for (position, (item, document)) in response.items.iter().zip(sent).enumerate() {
+        let Some(result) = item
+            .index
+            .as_ref()
+            .filter(|result| result.error.is_none() && result.result == BulkItemOutcome::Written)
+        else {
+            continue;
+        };
+        match last_written.entry((document.id.as_str(), result.index_key)) {
+            Entry::Vacant(first) => {
+                let _: &mut Option<i64> = first.insert(result.seq_no);
+            }
+            Entry::Occupied(mut earlier) => {
+                let (Some(before), Some(after)) = (*earlier.get(), result.seq_no) else {
+                    return Err(BulkResponseError::CopyOrderUnknown { position });
+                };
+                if after <= before {
+                    return Err(BulkResponseError::CopyOutOfOrder { position });
+                }
+                let _: Option<i64> = earlier.insert(result.seq_no);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A payload as the fields of an `OpenSearch` document. A document must be an
@@ -4154,7 +4291,7 @@ mod tests {
         config.document_id_field = Some("order_id".to_string());
         let sink = sink_with_config(config);
 
-        let mut documents: Vec<PreparedDocument> = [
+        let documents: Vec<PreparedDocument> = [
             br#"{"order_id":18446744073709551616}"#,
             br#"{"order_id":18446744073709551617}"#,
         ]
@@ -4168,7 +4305,6 @@ mod tests {
             .expect("prepare document")
         })
         .collect();
-        retain_last_per_id(&mut documents);
 
         let ids: Vec<&str> = documents
             .iter()
@@ -5069,14 +5205,16 @@ mod tests {
     // 3.8.0; the shapes are measured, not assumed.
 
     impl BulkAttempt {
-        /// Resolves positions against documents whose offset is their position.
+        /// The outcome of a chunk with this attempt as its only response,
+        /// where each offset is its position.
         fn into_outcome_at_offsets(self) -> BulkOutcome {
             let count = self.indexed + self.permanent.len() + self.retryable.len();
             let documents: Vec<PreparedDocument> = (0..count as u64)
                 .map(|offset| prepared_document(&offset.to_string(), offset, &json!({})))
                 .collect();
-            let sent: Vec<&PreparedDocument> = documents.iter().collect();
-            self.into_outcome(&sent)
+            let mut delivery = ChunkDelivery::new(&documents);
+            delivery.record(self);
+            delivery.into_outcome()
         }
     }
 
@@ -5442,68 +5580,189 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn given_merged_outcomes_of_one_class_should_accumulate_totals_and_keep_first_failure() {
-        let mut outcome = BulkOutcome {
-            indexed: 2,
-            failed_offsets: vec![1],
-            transient: false,
-            first_failure: Some("first".to_string()),
-        };
+    /// A copy of `id`, told apart by its offset.
+    fn copy_at(id: &str, offset: u64) -> PreparedDocument {
+        prepared_document(id, offset, &json!({ "id": id, "version": offset }))
+    }
 
-        outcome.merge(BulkOutcome {
-            indexed: 3,
-            failed_offsets: vec![2, 3, 4, 5],
-            transient: false,
-            first_failure: Some("second".to_string()),
-        });
+    /// An attempt on `sent` documents that rejected the given positions.
+    fn attempt_rejecting(sent: usize, permanent: &[usize], retryable: &[usize]) -> BulkAttempt {
+        BulkAttempt {
+            indexed: sent - permanent.len() - retryable.len(),
+            permanent: permanent.to_vec(),
+            first_permanent_failure: (!permanent.is_empty())
+                .then(|| "mapping conflict".to_string()),
+            retryable: retryable.to_vec(),
+            first_retryable_failure: (!retryable.is_empty()).then(|| "queue full".to_string()),
+        }
+    }
+
+    fn pending_offsets(delivery: &ChunkDelivery<'_>) -> Vec<u64> {
+        delivery
+            .pending_documents()
+            .iter()
+            .map(|document| document.offset)
+            .collect()
+    }
+
+    #[test]
+    fn given_rejected_copy_should_retry_it_with_the_later_indexed_copies_of_its_id() {
+        let documents = [
+            copy_at("a", 1),
+            copy_at("k", 2),
+            copy_at("b", 3),
+            copy_at("k", 4),
+            copy_at("k", 5),
+            copy_at("k", 6),
+            copy_at("c", 7),
+        ];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        // Offset 2 is rejected for now, offset 5 for good.
+        delivery.record(attempt_rejecting(7, &[4], &[1]));
+        let changed = delivery.retry();
+
+        assert!(changed);
+        assert_eq!(pending_offsets(&delivery), [2, 4, 6]);
+    }
+
+    #[test]
+    fn given_rejected_newer_copy_should_retry_it_without_the_older_indexed_copy() {
+        let documents = [copy_at("k", 1), copy_at("k", 2)];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        delivery.record(attempt_rejecting(2, &[], &[1]));
+        let changed = delivery.retry();
+
+        assert!(changed);
+        assert_eq!(pending_offsets(&delivery), [2]);
+    }
+
+    #[test]
+    fn given_every_copy_rejected_should_retry_them_all_unchanged() {
+        let documents = [copy_at("k", 1), copy_at("k", 2)];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        delivery.record(attempt_rejecting(2, &[], &[0, 1]));
+        let changed = delivery.retry();
+
+        assert!(!changed);
+        assert_eq!(pending_offsets(&delivery), [1, 2]);
+    }
+
+    #[test]
+    fn given_rejected_documents_with_distinct_ids_should_retry_only_those() {
+        let documents = [copy_at("a", 1), copy_at("b", 2), copy_at("c", 3)];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        delivery.record(attempt_rejecting(3, &[], &[1]));
+        let changed = delivery.retry();
+
+        assert!(changed);
+        assert_eq!(pending_offsets(&delivery), [2]);
+    }
+
+    // Indexed, then rejected on the retry: failed, not also indexed.
+    #[test]
+    fn given_copy_indexed_and_then_rejected_on_a_retry_should_count_once_as_failed() {
+        let documents = [
+            copy_at("a", 1),
+            copy_at("k", 2),
+            copy_at("k", 4),
+            copy_at("b", 5),
+        ];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        delivery.record(attempt_rejecting(4, &[], &[1]));
+        assert!(delivery.retry());
+        delivery.record(attempt_rejecting(2, &[], &[1]));
+        let outcome = delivery.into_outcome();
 
         assert_eq!(
             outcome,
             BulkOutcome {
-                indexed: 5,
-                failed_offsets: vec![1, 2, 3, 4, 5],
-                transient: false,
-                first_failure: Some("first".to_string()),
+                indexed: 3,
+                failed_offsets: vec![4],
+                transient: true,
+                first_failure: Some("queue full".to_string()),
             }
         );
     }
 
     #[test]
-    fn given_permanent_then_transient_outcome_when_merged_should_report_the_transient_reason() {
-        let mut outcome = BulkOutcome {
-            indexed: 0,
-            failed_offsets: vec![1],
-            transient: false,
-            first_failure: Some("mapping conflict".to_string()),
-        };
+    fn given_request_failing_on_a_retry_should_fail_only_the_documents_it_sent() {
+        let documents = [copy_at("a", 1), copy_at("k", 2), copy_at("k", 3)];
+        let mut delivery = ChunkDelivery::new(&documents);
 
-        outcome.merge(BulkOutcome {
-            indexed: 0,
-            failed_offsets: vec![2],
-            transient: true,
-            first_failure: Some("queue full".to_string()),
-        });
+        delivery.record(attempt_rejecting(3, &[], &[1]));
+        assert!(delivery.retry());
+        delivery.fail_pending(DocumentState::Transient, "timed out".to_string());
+        let outcome = delivery.into_outcome();
 
-        assert!(outcome.transient);
-        assert_eq!(outcome.first_failure.as_deref(), Some("queue full"));
+        assert_eq!(
+            outcome,
+            BulkOutcome {
+                indexed: 1,
+                failed_offsets: vec![2, 3],
+                transient: true,
+                first_failure: Some("timed out".to_string()),
+            }
+        );
     }
 
     #[test]
-    fn given_merge_into_clean_outcome_should_adopt_the_incoming_failure() {
-        let mut outcome = BulkOutcome::default();
+    fn given_permanent_failures_in_two_attempts_should_keep_the_first_reason() {
+        let documents = [copy_at("a", 1), copy_at("b", 2), copy_at("c", 3)];
+        let mut delivery = ChunkDelivery::new(&documents);
 
-        outcome.merge(BulkOutcome {
-            indexed: 1,
-            failed_offsets: vec![7],
-            transient: false,
-            first_failure: Some("only".to_string()),
-        });
-        outcome.merge(BulkOutcome::default());
+        delivery.record(attempt_rejecting(3, &[0], &[1, 2]));
+        assert!(delivery.retry());
+        delivery.fail_pending(DocumentState::Permanent, "forbidden".to_string());
+        let outcome = delivery.into_outcome();
 
-        assert_eq!(outcome.first_failure.as_deref(), Some("only"));
-        assert_eq!(outcome.indexed, 1);
-        assert_eq!(outcome.failed_offsets.len(), 1);
+        assert_eq!(
+            outcome,
+            BulkOutcome {
+                indexed: 0,
+                failed_offsets: vec![1, 2, 3],
+                transient: false,
+                first_failure: Some("mapping conflict".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn given_documents_with_no_recorded_result_should_count_as_failed_for_now() {
+        let documents = [copy_at("a", 1), copy_at("b", 2)];
+
+        let outcome = ChunkDelivery::new(&documents).into_outcome();
+
+        assert_eq!(
+            outcome,
+            BulkOutcome {
+                indexed: 0,
+                failed_offsets: vec![1, 2],
+                transient: true,
+                first_failure: Some("no result was recorded".to_string()),
+            }
+        );
+        assert!(matches!(
+            outcome.error("iggy_probe"),
+            Some(Error::HttpRequestFailed(_))
+        ));
+    }
+
+    #[test]
+    fn given_permanent_and_transient_failures_should_report_the_transient_reason() {
+        let documents = [copy_at("a", 1), copy_at("b", 2)];
+        let mut delivery = ChunkDelivery::new(&documents);
+
+        delivery.record(attempt_rejecting(2, &[0], &[1]));
+        let outcome = delivery.into_outcome();
+
+        assert!(outcome.transient);
+        assert_eq!(outcome.first_failure.as_deref(), Some("queue full"));
+        assert_eq!(outcome.failed_offsets, [1, 2]);
     }
 
     #[test]
@@ -5765,54 +6024,261 @@ mod tests {
         prepared_document(id, 0, &json!({ "id": id }))
     }
 
-    fn versioned(id: &str, version: u32) -> PreparedDocument {
-        prepared_document(id, 0, &json!({ "id": id, "version": version }))
+    fn created_item() -> Value {
+        json!({ "index": { "status": 201, "result": "created" } })
+    }
+
+    fn updated_item() -> Value {
+        json!({ "index": { "status": 200, "result": "updated" } })
+    }
+
+    fn busy_item() -> Value {
+        json!({ "index": { "status": 429, "error": { "reason": "queue full" } } })
+    }
+
+    fn unmappable_item() -> Value {
+        json!({
+            "index": {
+                "status": 400,
+                "error": {
+                    "type": "mapper_parsing_exception",
+                    "reason": "failed to parse field [version]"
+                }
+            }
+        })
+    }
+
+    /// A response of `items`, where each written one gets the next `_seq_no`,
+    /// as a shard gives it.
+    fn bulk_response(items: &[Value]) -> ResponseTemplate {
+        let errors = items.iter().any(|item| item["index"]["error"].is_object());
+        let items: Vec<Value> = items
+            .iter()
+            .zip(0u64..)
+            .map(|(item, seq_no)| {
+                let mut item = item.clone();
+                if item["index"]["error"].is_null() {
+                    item["index"]["_seq_no"] = json!(seq_no);
+                }
+                item
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_json(json!({ "errors": errors, "items": items }))
+    }
+
+    fn items_of(items: &Value) -> BulkResponseBody {
+        serde_json::from_value(json!({ "errors": false, "items": items }))
+            .expect("bulk response fixture")
+    }
+
+    fn written(seq_no: impl Into<Value>) -> Value {
+        json!({ "index": { "status": 200, "result": "updated", "_seq_no": seq_no.into() } })
     }
 
     #[test]
-    fn given_repeated_ids_should_keep_only_the_last_document_in_order() {
-        let mut documents = vec![
-            versioned("a", 1),
-            versioned("b", 1),
-            versioned("a", 2),
-            versioned("c", 1),
-            versioned("b", 2),
+    fn given_copies_written_in_the_order_sent_should_pass_the_order_check() {
+        let documents = [
+            copy_at("k", 1),
+            copy_at("a", 2),
+            copy_at("k", 3),
+            copy_at("k", 4),
         ];
+        let sent: Vec<&PreparedDocument> = documents.iter().collect();
+        let response = items_of(&json!([
+            written(7),
+            // Another shard, so its number says nothing about `k`.
+            written(900),
+            unmappable_item(),
+            written(9),
+        ]));
 
-        retain_last_per_id(&mut documents);
+        assert!(check_copy_order(&response, &sent).is_ok());
+    }
 
-        let kept: Vec<(&str, u64)> = documents
-            .iter()
-            .map(|document| {
-                (
-                    document.id.as_str(),
-                    document.document()["version"].as_u64().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(kept, [("a", 2), ("c", 1), ("b", 2)]);
+    #[test]
+    fn given_copy_without_a_later_sequence_number_should_fail_the_order_check() {
+        let documents = [copy_at("k", 1), copy_at("a", 2), copy_at("k", 3)];
+        let sent: Vec<&PreparedDocument> = documents.iter().collect();
+
+        for (first, second) in [(9, 7), (7, 7)] {
+            let response = items_of(&json!([written(first), written(900), written(second)]));
+
+            let result = check_copy_order(&response, &sent);
+
+            assert!(
+                matches!(
+                    result,
+                    Err(BulkResponseError::CopyOutOfOrder { position: 2 })
+                ),
+                "{first} then {second} gave {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_repeated_copy_without_a_sequence_number_should_leave_the_order_unknown() {
+        let documents = [copy_at("k", 1), copy_at("k", 2)];
+        let sent: Vec<&PreparedDocument> = documents.iter().collect();
+
+        for (first, second) in [(json!(7), Value::Null), (Value::Null, json!(7))] {
+            let response = items_of(&json!([written(first.clone()), written(second.clone())]));
+
+            let result = check_copy_order(&response, &sent);
+
+            assert!(
+                matches!(
+                    result,
+                    Err(BulkResponseError::CopyOrderUnknown { position: 1 })
+                ),
+                "{first} then {second} gave {result:?}"
+            );
+        }
+    }
+
+    // An ingest pipeline can send copies of one `_id` to different indices,
+    // whose shards number their writes apart.
+    #[test]
+    fn given_copies_written_to_different_indices_should_not_be_compared() {
+        let documents = [copy_at("k", 1), copy_at("k", 2), copy_at("k", 3)];
+        let sent: Vec<&PreparedDocument> = documents.iter().collect();
+        let written_to = |index: &str, seq_no: i64| json!({ "index": { "_index": index, "status": 201, "result": "created", "_seq_no": seq_no } });
+
+        let apart = items_of(&json!([
+            written_to("logs-11", 40),
+            written_to("logs-12", 3)
+        ]));
+        let together = items_of(&json!([
+            written_to("logs-11", 40),
+            written_to("logs-12", 3),
+            written_to("logs-11", 39)
+        ]));
+
+        assert!(check_copy_order(&apart, &sent).is_ok());
+        assert!(matches!(
+            check_copy_order(&together, &sent),
+            Err(BulkResponseError::CopyOutOfOrder { position: 2 })
+        ));
+    }
+
+    #[test]
+    fn given_distinct_ids_without_sequence_numbers_should_pass_the_order_check() {
+        let documents = [copy_at("a", 1), copy_at("b", 2)];
+        let sent: Vec<&PreparedDocument> = documents.iter().collect();
+        let response = items_of(&json!([created_item(), created_item()]));
+
+        assert!(check_copy_order(&response, &sent).is_ok());
     }
 
     #[tokio::test]
-    async fn given_repeated_document_id_should_send_only_the_newest_copy() {
+    async fn given_copies_always_reported_out_of_order_should_fail_once_retries_run_out() {
         let server = MockServer::start().await;
-        let mut config = fast_retry_config(1);
-        config.url = server.uri();
-        config.document_id_field = Some("id".to_string());
-        let sink = sink_with_config(config);
+        let sink = mock_bulk_sink(&server, 2);
         let client = mock_client(&sink);
-        let documents = vec![versioned("a", 1), versioned("b", 1), versioned("a", 2)];
-        let expected_body = build_bulk_body(&[&documents[1], &documents[2]]);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
-            .and(body_bytes(expected_body))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "errors": false,
-                "items": [
-                    { "index": { "_id": "b", "status": 201, "result": "created" } },
-                    { "index": { "_id": "a", "status": 201, "result": "created" } }
-                ]
+                "items": [written(8), written(7)]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the order was never confirmed");
+
+        assert_eq!(partial.indexed, 0);
+        assert_eq!(partial.failed_offsets, [1, 2]);
+        assert!(
+            matches!(&partial.error, Error::HttpRequestFailed(reason) if reason.contains("`_seq_no`")),
+            "{:?}",
+            partial.error
+        );
+    }
+
+    // Sending it again would not bring the number, so the call fails for good
+    // after one request.
+    #[tokio::test]
+    async fn given_repeated_copies_without_sequence_numbers_should_fail_for_good() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [created_item(), updated_item()]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the order cannot be checked");
+
+        assert_eq!(partial.failed_offsets, [1, 2]);
+        assert!(
+            matches!(&partial.error, Error::PermanentHttpError(reason) if reason.contains("cannot be checked")),
+            "{:?}",
+            partial.error
+        );
+    }
+
+    // The newer copy is written, sent again behind the busy older one, and
+    // then rejected for good, which leaves the older content in the index.
+    #[tokio::test]
+    async fn given_copy_sent_again_and_then_rejected_for_good_should_fail_its_offset() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[busy_item(), created_item()]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[created_item(), unmappable_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the newer copy is not in the index");
+
+        assert_eq!(partial.indexed, 1);
+        assert_eq!(partial.failed_offsets, [2]);
+        assert!(matches!(partial.error, Error::PermanentHttpError(_)));
+    }
+
+    // Generated IDs never repeat, so their responses are not checked.
+    #[tokio::test]
+    async fn given_no_document_id_field_should_not_check_the_order_of_copies() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        let sink = sink_with_config(config);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [created_item(), updated_item()]
             })))
             .expect(1)
             .mount(&server)
@@ -5821,37 +6287,144 @@ mod tests {
         let indexed = sink
             .index_documents(&client, documents)
             .await
-            .expect("both retained copies should be acknowledged");
+            .expect("the response is taken as it is");
 
         assert_eq!(indexed, 2);
     }
 
     #[tokio::test]
-    async fn given_rejected_newest_copy_should_count_superseded_copies_as_neither_indexed_nor_failed()
-     {
+    async fn given_at_least_once_when_consume_gets_two_copies_of_an_id_should_send_both_in_order() {
         let server = MockServer::start().await;
         let mut config = fast_retry_config(1);
         config.url = server.uri();
-        config.document_id_field = Some("id".to_string());
-        let sink = sink_with_config(config);
+        config.batch_size = Some(1);
+        config.document_id_field = Some("order_id".to_string());
+        config.include_metadata = Some(false);
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[created_item()]))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let messages = [(10, 1), (11, 2)]
+            .into_iter()
+            .map(|(offset, version)| ConsumedMessage {
+                offset,
+                ..message(Payload::Raw(
+                    format!(r#"{{"order_id":"K","v":{version}}}"#).into_bytes(),
+                ))
+            })
+            .collect();
+        sink.consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect("both copies should be acknowledged");
+
+        let bodies: Vec<String> = received_bulk_bodies(&server)
+            .await
+            .into_iter()
+            .map(|body| String::from_utf8(body).expect("bulk bodies are UTF-8"))
+            .collect();
+        let action = format!(r#"{{"index":{{"_index":"{TEST_INDEX}","_id":"K"}}}}"#);
+        assert_eq!(
+            bodies,
+            [
+                format!("{action}\n{{\"order_id\":\"K\",\"v\":1}}\n"),
+                format!("{action}\n{{\"order_id\":\"K\",\"v\":2}}\n"),
+            ]
+        );
+    }
+
+    // The request is sent again, which ends on the newest copy.
+    #[tokio::test]
+    async fn given_copies_reported_out_of_order_should_send_the_request_again() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
         let client = mock_client(&sink);
-        let documents = vec![versioned("a", 1), versioned("a", 2), versioned("a", 3)];
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
 
         Mock::given(method("POST"))
             .and(path("/_bulk"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "errors": true,
-                "items": [{
-                    "index": {
-                        "_id": "a",
-                        "status": 400,
-                        "error": {
-                            "type": "mapper_parsing_exception",
-                            "reason": "failed to parse field [version]"
-                        }
-                    }
-                }]
+                "errors": false,
+                "items": [written(8), written(7)]
             })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[updated_item(), updated_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("the second answer is in order");
+
+        assert_eq!(indexed, 2);
+    }
+
+    /// `_bulk` request bodies in arrival order.
+    async fn received_bulk_bodies(server: &MockServer) -> Vec<Vec<u8>> {
+        server
+            .received_requests()
+            .await
+            .expect("the server records its requests")
+            .into_iter()
+            .map(|request| request.body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn given_repeated_document_id_should_send_every_copy_in_message_order() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("a", 1), copy_at("b", 2), copy_at("a", 3)];
+        let expected_body = build_bulk_body(&[&documents[0], &documents[1], &documents[2]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(expected_body))
+            .respond_with(bulk_response(&[
+                created_item(),
+                created_item(),
+                updated_item(),
+            ]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("every copy should be acknowledged");
+
+        assert_eq!(indexed, 3);
+    }
+
+    #[tokio::test]
+    async fn given_rejected_newest_copy_should_count_the_earlier_copies_as_indexed() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("a", 1), copy_at("a", 2), copy_at("a", 3)];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[
+                created_item(),
+                updated_item(),
+                unmappable_item(),
+            ]))
             .expect(1)
             .mount(&server)
             .await;
@@ -5861,9 +6434,326 @@ mod tests {
             .await
             .expect_err("a rejected newest copy should fail the batch");
 
-        assert_eq!(partial.indexed, 0);
-        assert_eq!(partial.failed_offsets.len(), 1);
+        assert_eq!(partial.indexed, 2);
+        assert_eq!(partial.failed_offsets, [3]);
         assert_eq!(partial.not_attempted, 0);
+        assert!(matches!(partial.error, Error::PermanentHttpError(_)));
+    }
+
+    // The body proves the older copy is sent.
+    #[tokio::test]
+    async fn given_unmappable_older_copy_and_valid_newer_copy_should_fail_the_older_offset() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("a", 1), copy_at("a", 2)];
+        let both = build_bulk_body(&[&documents[0], &documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(both))
+            .respond_with(bulk_response(&[unmappable_item(), created_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("a rejected older copy should fail the batch");
+
+        assert_eq!(partial.indexed, 1);
+        assert_eq!(partial.failed_offsets, [1]);
+        assert!(matches!(partial.error, Error::PermanentHttpError(_)));
+    }
+
+    // Alone, the older copy would land last and its content would stay.
+    #[tokio::test]
+    async fn given_busy_older_copy_and_indexed_newer_copy_should_send_both_again_in_order() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+        let both = build_bulk_body(&[&documents[0], &documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[busy_item(), created_item()]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[created_item(), updated_item()]))
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both copies should be acknowledged after the retry");
+
+        assert_eq!(indexed, 2);
+        assert_eq!(
+            received_bulk_bodies(&server).await,
+            [both.to_vec(), both.to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn given_busy_newer_copy_and_indexed_older_copy_should_send_only_the_newer_again() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+        let both = build_bulk_body(&[&documents[0], &documents[1]]);
+        let newer = build_bulk_body(&[&documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(both.clone()))
+            .respond_with(bulk_response(&[created_item(), busy_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(newer.clone()))
+            .respond_with(bulk_response(&[updated_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both copies should be acknowledged after the retry");
+
+        assert_eq!(indexed, 2);
+        assert_eq!(
+            received_bulk_bodies(&server).await,
+            [both.to_vec(), newer.to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn given_busy_copy_among_other_ids_should_send_again_only_the_copies_of_its_id() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 3);
+        let client = mock_client(&sink);
+        let documents = vec![
+            copy_at("a", 1),
+            copy_at("k", 2),
+            copy_at("b", 3),
+            copy_at("k", 4),
+        ];
+        let copies_of_k = build_bulk_body(&[&documents[1], &documents[3]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(copies_of_k))
+            .respond_with(bulk_response(&[created_item(), updated_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[
+                created_item(),
+                busy_item(),
+                created_item(),
+                created_item(),
+            ]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("every document should be acknowledged after the retry");
+
+        assert_eq!(indexed, 4);
+    }
+
+    // Indexed, then rejected when resent, with no retry left.
+    #[tokio::test]
+    async fn given_retries_running_out_on_a_copy_sent_again_should_fail_its_offset() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+        let both = build_bulk_body(&[&documents[0], &documents[1]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[busy_item(), created_item()]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[created_item(), busy_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the newer copy is not in the index");
+
+        assert_eq!(partial.indexed, 1);
+        assert_eq!(partial.failed_offsets, [2]);
+        assert_eq!(partial.not_attempted, 0);
+        assert!(matches!(partial.error, Error::HttpRequestFailed(_)));
+        assert_eq!(
+            received_bulk_bodies(&server).await,
+            [both.to_vec(), both.to_vec()]
+        );
+    }
+
+    // The newer copy was resent in the failed request, so it fails too.
+    #[tokio::test]
+    async fn given_unavailable_cluster_on_a_retry_should_fail_the_copies_sent_again() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("a", 1), copy_at("k", 2), copy_at("k", 3)];
+        let copies_of_k = build_bulk_body(&[&documents[1], &documents[2]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(copies_of_k))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[
+                created_item(),
+                busy_item(),
+                created_item(),
+            ]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the copies of k are not known to be in the index");
+
+        assert_eq!(partial.indexed, 1);
+        assert_eq!(partial.failed_offsets, [2, 3]);
+        assert_eq!(partial.not_attempted, 0);
+        assert!(matches!(partial.error, Error::HttpRequestFailed(_)));
+    }
+
+    // The cluster wrote nothing, so the indexed copy resent in the refused
+    // request is over-reported as failed. Pinned as the safe side.
+    #[tokio::test]
+    async fn given_forbidden_retry_request_should_fail_the_indexed_copy_it_resent() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 1);
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("a", 1), copy_at("k", 2), copy_at("k", 3)];
+        let copies_of_k = build_bulk_body(&[&documents[1], &documents[2]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .and(body_bytes(copies_of_k))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[
+                created_item(),
+                busy_item(),
+                created_item(),
+            ]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the refused request should fail the batch");
+
+        assert_eq!(partial.indexed, 1);
+        assert_eq!(partial.failed_offsets, [2, 3]);
+        assert!(matches!(partial.error, Error::PermanentHttpError(_)));
+    }
+
+    // The newer copy waits for the redelivery.
+    #[tokio::test]
+    async fn given_at_least_once_when_an_older_copy_is_rejected_should_not_send_the_newer_copy() {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.document_id_field = Some("id".to_string());
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+        let older = build_bulk_body(&[&documents[0]]);
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[unmappable_item()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial = sink
+            .index_documents(&client, documents)
+            .await
+            .expect_err("the rejected older copy should fail the batch");
+
+        assert_eq!(partial.indexed, 0);
+        assert_eq!(partial.failed_offsets, [1]);
+        assert_eq!(partial.not_attempted, 1);
+        assert_eq!(received_bulk_bodies(&server).await, [older.to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn given_at_least_once_when_an_id_repeats_with_one_document_per_request_should_send_each_copy_in_order()
+     {
+        let server = MockServer::start().await;
+        let mut config = fast_retry_config(1);
+        config.url = server.uri();
+        config.batch_size = Some(1);
+        config.document_id_field = Some("id".to_string());
+        let mut sink = sink_with_config(config);
+        sink.enable_at_least_once()
+            .expect("the sink supports at-least-once delivery");
+        let client = mock_client(&sink);
+        let documents = vec![copy_at("k", 1), copy_at("k", 2)];
+        let bodies = [
+            build_bulk_body(&[&documents[0]]).to_vec(),
+            build_bulk_body(&[&documents[1]]).to_vec(),
+        ];
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(bulk_response(&[created_item()]))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let indexed = sink
+            .index_documents(&client, documents)
+            .await
+            .expect("both copies should be acknowledged");
+
+        assert_eq!(indexed, 2);
+        assert_eq!(received_bulk_bodies(&server).await, bodies);
     }
 
     #[test]
@@ -6258,6 +7148,8 @@ mod tests {
         let mut config = fast_retry_config(1);
         config.url = server.uri();
         config.max_retries = Some(max_retries);
+        // Turns on the check of the order copies were written in.
+        config.document_id_field = Some("id".to_string());
         sink_with_config(config)
     }
 

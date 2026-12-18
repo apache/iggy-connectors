@@ -382,6 +382,39 @@ pub trait OpenSearchOps: Sync {
         }
     }
 
+    /// One document with its metadata, such as `_version`. Realtime.
+    fn get_document(
+        &self,
+        index_name: &str,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, TestBinaryError>> + Send {
+        async move {
+            let url = format!("{}/{}/_doc/{}", self.container().base_url, index_name, id);
+
+            let response = self.http_client().get(&url).send().await.map_err(|error| {
+                TestBinaryError::InvalidState {
+                    message: format!("Failed to get OpenSearch document: {error}"),
+                }
+            })?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(TestBinaryError::InvalidState {
+                    message: format!(
+                        "Failed to get OpenSearch document: status={status}, body={body}"
+                    ),
+                });
+            }
+
+            response.json::<serde_json::Value>().await.map_err(|error| {
+                TestBinaryError::InvalidState {
+                    message: format!("Failed to parse OpenSearch document response: {error}"),
+                }
+            })
+        }
+    }
+
     /// Turns `index.blocks.write` on or off: while on, every write gets a 403.
     fn set_write_block(
         &self,

@@ -336,9 +336,12 @@ reports no error. It takes a request that OpenSearch processes after the sink
 stopped waiting for it: after `timeout` has passed, for example on an
 overloaded node, or after a dropped connection or a proxy's 502 or 504. A
 generated `_id` belongs to one message, so there a late request rewrites the
-same message, and only `iggy_ingested_at`, when the sink writes it, can go
-back. A longer `timeout` makes this rarer, and only leaving
-`document_id_field` unset rules it out.
+same message. What can go back is whatever differs between two times the
+message is processed: `iggy_ingested_at`, when the sink writes it, and any
+value a transform takes from the clock or generates at random, such as
+`timestamp_millis` or `uuid_v7`. A longer `timeout` makes a late request
+rarer, and only leaving `document_id_field` unset rules out an older message
+replacing a newer one.
 
 OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as

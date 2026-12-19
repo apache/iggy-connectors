@@ -234,15 +234,18 @@ pub fn column_value(data: ColumnData<'static>) -> Result<Value, ConversionError>
 }
 
 /// The first 16 bytes of a BLAKE3 hash, never 0, because 0 tells the server to assign an id.
-pub fn message_id(database: &str, table: &TableName, position: Position, operation: u8) -> u128 {
+/// It hashes the table's `object_id`, not its name, so a change replayed after a rename keeps its id.
+pub fn message_id(
+    database: &str,
+    source_object_id: i32,
+    position: Position,
+    operation: u8,
+) -> u128 {
     let mut hasher = blake3::Hasher::new();
     let _: &mut blake3::Hasher = hasher
         .update(database.as_bytes())
         .update(&[0])
-        .update(table.schema.as_bytes())
-        .update(&[0])
-        .update(table.table.as_bytes())
-        .update(&[0])
+        .update(&source_object_id.to_be_bytes())
         .update(position.start_lsn.as_bytes())
         .update(&position.command_id.to_be_bytes())
         .update(position.seqval.as_bytes())
@@ -301,7 +304,7 @@ fn build_event<'a>(
     EncodedEvent {
         id: message_id(
             database,
-            &instance.table,
+            instance.source_object_id,
             identity.position,
             identity.operation,
         ),
@@ -424,6 +427,8 @@ mod tests {
     use tiberius::xml::XmlData;
     use tiberius::{IntoSql, Uuid};
 
+    const USERS_OBJECT_ID: i32 = 7;
+
     fn key(start_lsn: u8, seqval: u8, instance: usize) -> ChangeKey {
         ChangeKey {
             position: position(start_lsn, i32::from(seqval), seqval),
@@ -440,6 +445,7 @@ mod tests {
             name: format!("dbo_{table}"),
             key: format!("dbo.{table}"),
             table: TableName::new("dbo", table),
+            source_object_id: USERS_OBJECT_ID,
             columns,
             select_list: String::new(),
         }
@@ -642,7 +648,7 @@ mod tests {
         );
         assert_eq!(
             events[1].id,
-            message_id("shop", &instances[0].table, position(6, 1, 1), 4)
+            message_id("shop", USERS_OBJECT_ID, position(6, 1, 1), 4)
         );
     }
 
@@ -944,35 +950,60 @@ mod tests {
 
     #[test]
     fn given_same_change_should_hash_to_same_message_id() {
-        let table = TableName::new("dbo", "users");
-
         assert_eq!(
-            message_id("shop", &table, position(5, 1, 1), 2),
-            message_id("shop", &table, position(5, 1, 1), 2)
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2)
         );
         assert_ne!(
-            message_id("shop", &table, position(5, 1, 1), 2),
-            message_id("shop", &table, position(5, 1, 1), 1)
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 1)
         );
     }
 
     #[test]
     fn given_same_seqval_and_operation_with_different_command_id_should_hash_to_different_ids() {
-        let table = TableName::new("dbo", "users");
-
         assert_ne!(
-            message_id("shop", &table, position(5, 1, 3), 2),
-            message_id("shop", &table, position(5, 2, 3), 2)
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 3), 2),
+            message_id("shop", USERS_OBJECT_ID, position(5, 2, 3), 2)
         );
     }
 
     #[test]
-    fn given_two_databases_with_same_lsn_should_hash_to_different_ids() {
-        let table = TableName::new("dbo", "users");
-
+    fn given_two_tables_with_same_position_should_hash_to_different_ids() {
         assert_ne!(
-            message_id("shop", &table, position(5, 1, 1), 2),
-            message_id("billing", &table, position(5, 1, 1), 2)
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", USERS_OBJECT_ID + 1, position(5, 1, 1), 2)
+        );
+    }
+
+    #[test]
+    fn given_renamed_table_should_keep_message_id() {
+        let mut customers = users();
+        customers.table = TableName::new("dbo", "customers");
+        let rows = || {
+            vec![row(
+                5,
+                1,
+                2,
+                0x07,
+                vec![json!(1), json!("1.00"), json!("a")],
+                0,
+            )]
+        };
+        let (before_rename, after_rename) = ([users()], [customers]);
+
+        let before = to_events(rows(), &before_rename, "shop").expect("events");
+        let after = to_events(rows(), &after_rename, "shop").expect("events");
+
+        assert_eq!(after[0].event.source.table, "customers");
+        assert_eq!(before[0].id, after[0].id);
+    }
+
+    #[test]
+    fn given_two_databases_with_same_lsn_should_hash_to_different_ids() {
+        assert_ne!(
+            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("billing", USERS_OBJECT_ID, position(5, 1, 1), 2)
         );
     }
 }

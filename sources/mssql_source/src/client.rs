@@ -68,6 +68,8 @@ pub struct CaptureInstance {
     pub(crate) table: TableName,
     /// `schema.table`, the key of this table in the saved state.
     pub(crate) key: String,
+    /// The table's `object_id`. Message ids hash it, so they survive a rename.
+    pub(crate) source_object_id: i32,
     pub(crate) columns: Vec<CapturedColumn>,
     /// Precomputed select list with per-type casts.
     pub(crate) select_list: String,
@@ -105,6 +107,7 @@ impl CaptureInstance {
             name: discovered.name,
             key: table.to_string(),
             table,
+            source_object_id: discovered.source_object_id,
             columns: discovered.columns,
             select_list,
         })

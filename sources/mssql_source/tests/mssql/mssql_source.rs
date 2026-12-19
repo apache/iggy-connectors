@@ -1148,6 +1148,64 @@ async fn swapped_table_names_keep_their_state_after_restart(
     assert_logs_contain(restarted, "dbo.customers is dbo.orders renamed");
 }
 
+// A crash between the send and the state save replays the batch. The id must not follow the name.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn changes_replayed_after_table_rename_keep_their_message_ids(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
+    let state_file = runtime.state_path().join(STATE_FILE);
+    wait_for_checkpoint_save(harness, None).await;
+    let state_before_changes = std::fs::read(&state_file).expect("read state file");
+    let saved_before = modified(&state_file);
+    fixture
+        .execute(
+            "INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00); \
+             INSERT INTO dbo.customers (id, visits) VALUES (1, 1)",
+        )
+        .await;
+    let first = receive_from(harness, "mssql_rename_replay", 2).await;
+    wait_for_checkpoint_save(harness, saved_before).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'swap_holder'; \
+             EXEC sp_rename 'dbo.customers', 'orders'; \
+             EXEC sp_rename 'dbo.swap_holder', 'customers'",
+        )
+        .await;
+    std::fs::write(&state_file, state_before_changes).expect("restore state file");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    let replayed = receive_from(harness, "mssql_rename_replay", 2).await;
+
+    let tables = |received: &[Received]| -> Vec<String> {
+        received
+            .iter()
+            .map(|message| message.table().to_owned())
+            .collect()
+    };
+    assert_eq!(tables(&first), ["orders", "customers"]);
+    assert_eq!(tables(&replayed), ["customers", "orders"]);
+    let ids = |received: &[Received]| -> Vec<u128> {
+        received.iter().map(|message| message.id).collect()
+    };
+    assert_eq!(ids(&first), ids(&replayed));
+}
+
 // The change table keeps the column, and its rows read as NULL from then on.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mssql/source.toml")),

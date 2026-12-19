@@ -281,7 +281,7 @@ Each message payload is one JSON object (`schema = "json"`):
 
 NULL column values are explicit in the images. The connector sets no message headers.
 
-The message id is a hash of the database, table, commit LSN, command id, sequence value and operation. Consumers can use it to
+The message id is a hash of the database, the table's `object_id`, commit LSN, command id, sequence value and operation. Consumers can use it to
 drop duplicates after a redelivery.
 
 ### Value mapping
@@ -367,8 +367,8 @@ connector in the `Error` state. The log names the cause.
 | Capture instance re-created under the same name | A running source stops with the cleanup error, or with `column <column> of <table> is no longer captured`. Startup then fails with the cleanup error until the saved state is reset |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
-| Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` and the message id use the new name |
-| Two configured tables swap names | A running source keeps reading both under their old names. At the next startup each table takes the saved state of its `object_id`, so both resume from the checkpoint under their new names |
+| Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` uses the new name. The message id does not change, so a change sent again after the rename keeps its id |
+| Two configured tables swap names | A running source keeps reading both under their old names. At the next startup each table takes the saved state of its `object_id`, so both resume from the checkpoint under their new names. Message ids do not change |
 | CDC disabled on the database | Startup fails, or a running source stops |
 | Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
 | Deadlock, permission error, other server error | Logged. The next poll retries |

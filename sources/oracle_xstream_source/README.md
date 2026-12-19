@@ -157,10 +157,10 @@ These are planned for later PRs.
 
 This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions and a large transaction is read to its commit.
+- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions, and the budget never cuts a transaction whose rows the connector forwards.
   One exception exists: a record that the table filter skips can end the batch inside a transaction when the budget is spent.
   The limit `max_batch_events` can also end a batch inside a transaction.
-  In both cases the saved position stays at the last commit, and the rest of that transaction arrives again in the next batch.
+  In both cases the saved position stays at the last commit, and the rest of that transaction arrives in the next batch.
 - A poll with no changes lasts as long as the idle receive of Oracle. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it.
 - A larger `max_batch_events` saves one acknowledgement per batch, and `poll_interval` only applies after a poll that returned nothing.
 - Rows of tables that `tables` excludes are skipped before their columns are decoded, so a large excluded transaction costs little.
@@ -223,7 +223,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In one full run the suite took 2440 seconds (about 40 minutes). A small test took about 2.5 minutes, mostly in the creation and the removal of the outbound server.
+In the latest full run the suite took 2881 seconds (about 48 minutes), and the runtime test alone took about 3 minutes.
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 

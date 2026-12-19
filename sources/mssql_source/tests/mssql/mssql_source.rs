@@ -55,6 +55,8 @@ const RUNTIME_STOP_MARKER: &str = "batch result could not be applied";
 const NO_USABLE_INSTANCE_MARKER: &str = "no capture instance of";
 // The requirement the zero-minimum hint names, as the README quotes it.
 const CHANGE_DATA_ACCESS_MARKER: &str = "membership in the instance's gating role, if one was set";
+// The text of error 1222, which sp_cdc_enable_table reports inside its own error 22832.
+const LOCK_TIMEOUT_MARKER: &str = "Lock request time out period exceeded";
 const INSTANCE_MISSING_MARKER: &str = "no longer exists";
 const INSTANCE_UNREADABLE_MARKER: &str =
     "can no longer read the change data of capture instance dbo_gated of dbo.gated";
@@ -832,6 +834,77 @@ async fn second_capture_instance_is_read_after_restart_without_loss(
     received.extend(receive_from(harness, "mssql_rotation", 1).await);
 
     assert_eq!(received.len(), 5, "every change must arrive exactly once");
+    assert_unique_ids(&received);
+}
+
+// SQL Server creates _v2 only once no open transaction has written to the table, so a change from
+// before _v2 is committed and read from _v1. A transaction opened before _v2 that writes afterwards
+// is captured in _v2.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn transaction_open_across_rotation_is_read_from_second_instance(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    let mut received = deliver_three_orders(harness, &fixture, "mssql_rotation_open").await;
+    fixture
+        .execute("CREATE TABLE dbo.uncaptured (id INT)")
+        .await;
+    let writer = fixture
+        .begin_transaction("INSERT INTO dbo.orders (id, amount) VALUES (4, 4.00)")
+        .await;
+    let blocked = fixture.try_add_orders_instance("dbo_orders_v2").await;
+    let error = blocked.expect_err("_v2 must wait for the open write to dbo.orders");
+    assert!(error.contains(LOCK_TIMEOUT_MARKER), "{error}");
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let state_file = runtime.state_path().join(STATE_FILE);
+    let saved_before_writer = modified(&state_file);
+    writer.commit().await;
+    received.extend(receive_from(harness, "mssql_rotation_open", 1).await);
+    wait_for_checkpoint_save(harness, saved_before_writer).await;
+
+    // A transaction is in the log, and so older than _v2, only once it has written something.
+    let mut older = fixture
+        .begin_transaction("INSERT INTO dbo.uncaptured (id) VALUES (1)")
+        .await;
+    fixture.add_orders_instance("dbo_orders_v2").await;
+    let saved_before_marker = modified(&state_file);
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (5, 5.00)")
+        .await;
+    received.extend(receive_from(harness, "mssql_rotation_open", 1).await);
+    wait_for_checkpoint_save(harness, saved_before_marker).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    older
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (6, 6.00)")
+        .await;
+    older.commit().await;
+    fixture.drop_orders_instance(MSSQL_ORDERS_INSTANCE).await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_rotation_open", 1).await);
+
+    let ids: Vec<&Value> = received
+        .iter()
+        .map(|message| &message.event["after"]["id"])
+        .collect();
+    assert_eq!(
+        ids,
+        [1, 2, 3, 4, 5, 6]
+            .map(|id| json!(id))
+            .iter()
+            .collect::<Vec<_>>()
+    );
     assert_unique_ids(&received);
 }
 

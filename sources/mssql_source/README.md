@@ -398,9 +398,12 @@ a gap. Fix the data or the connector before the retention deadline.
 
 A schema change needs a new capture instance. SQL Server allows two per table. To switch without loss:
 
-1. Create `_v2` with `sys.sp_cdc_enable_table @capture_instance = N'dbo_users_v2'`.
+1. Create `_v2` with `sys.sp_cdc_enable_table @capture_instance = N'dbo_users_v2'`. The call waits for every open
+   transaction that wrote to the table, so `_v2` holds every change made after it was created. This was tested on
+   SQL Server 2022. While the call waits, it blocks new readers and writers of the table, and by default it waits
+   without limit. Run `SET LOCK_TIMEOUT 5000` first, which applies to the session, and retry: a call that times
+   out creates no capture instance and can be run again.
 2. Commit at least one captured change in the database, and let the connector acknowledge a batch after it.
-   Also make sure that no transaction on the table is still open from before `_v2` was created.
 3. Stop the connector. A running connector stops in the `Error` state when its instance is dropped.
 4. Drop `_v1` with `sys.sp_cdc_disable_table`.
 5. Start the connector. It switches to `_v2` at startup.

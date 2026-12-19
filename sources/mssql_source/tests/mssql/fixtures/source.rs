@@ -319,6 +319,23 @@ fixture_variant!(
     }
 );
 
+/// A session that holds a transaction open until `commit`.
+pub struct OpenTransaction {
+    client: SqlClient,
+}
+
+impl OpenTransaction {
+    pub async fn execute(&mut self, sql: &str) {
+        execute(&mut self.client, sql)
+            .await
+            .unwrap_or_else(|error| panic!("SQL failed: {error}\n{sql}"));
+    }
+
+    pub async fn commit(mut self) {
+        self.execute("COMMIT TRANSACTION").await;
+    }
+}
+
 impl MssqlSourceFixture {
     pub async fn client(&self) -> Result<SqlClient, TestBinaryError> {
         self.container.connect(&self.database).await
@@ -393,11 +410,32 @@ impl MssqlSourceFixture {
 
     /// Adds a second capture instance on `dbo.orders`.
     pub async fn add_orders_instance(&self, capture_instance: &str) {
-        self.execute(&format!(
-            "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', \
-             @role_name = NULL, @capture_instance = N'{capture_instance}'"
-        ))
-        .await;
+        self.execute(&enable_orders_instance(capture_instance))
+            .await;
+    }
+
+    /// Tries to add a second capture instance on `dbo.orders` and gives up on a lock after a second.
+    pub async fn try_add_orders_instance(&self, capture_instance: &str) -> Result<(), String> {
+        let mut client = self.client().await.expect("connect to test database");
+        let sql = format!(
+            "SET LOCK_TIMEOUT 1000; {}",
+            enable_orders_instance(capture_instance)
+        );
+        execute(&mut client, &sql)
+            .await
+            .map(|_rows| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Opens a transaction on its own session, runs `sql` in it and leaves it open.
+    pub async fn begin_transaction(&self, sql: &str) -> OpenTransaction {
+        let mut transaction = OpenTransaction {
+            client: self.client().await.expect("connect to test database"),
+        };
+        transaction
+            .execute(&format!("BEGIN TRANSACTION; {sql}"))
+            .await;
+        transaction
     }
 
     /// Adds a second capture instance on `dbo.gated`, without a gating role.
@@ -789,6 +827,13 @@ async fn drop_login(master: &mut SqlClient, login: &str) -> Result<(), tiberius:
     )
     .await
     .map(|_| ())
+}
+
+fn enable_orders_instance(capture_instance: &str) -> String {
+    format!(
+        "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', \
+         @role_name = NULL, @capture_instance = N'{capture_instance}'"
+    )
 }
 
 async fn drop_stale_databases(master: &mut SqlClient) -> Result<(), TestBinaryError> {

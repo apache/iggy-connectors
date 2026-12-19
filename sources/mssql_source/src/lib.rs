@@ -1389,11 +1389,12 @@ fn still_listed(
 /// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
 /// at or below `next_needed`. Zero minimums are unusable.
 ///
-/// A newer instance misses the rows of a transaction that was open when it was created, and
-/// nothing here can see that. So a table reads the oldest instance that covers it, and moves to a
-/// newer one only when the recorded instance stops covering it: it was dropped, or cleanup moved
-/// its minimum above `next_needed`. A recorded instance that is listed with a zero minimum still
-/// holds its rows, but the login cannot read them, so that is `Unreadable` and never a switch.
+/// A newer instance holds no change from before it was created. SQL Server creates it only once
+/// no open transaction has written to the table, so it holds every later change. A table reads
+/// the oldest instance that covers it, and moves to a newer one, which can capture other columns,
+/// only when the recorded instance stops covering it: it was dropped, or cleanup moved its minimum
+/// above `next_needed`. A recorded instance that is listed with a zero minimum still holds its
+/// rows, but the login cannot read them, so that is `Unreadable` and never a switch.
 ///
 /// Without `next_needed`, an earliest start with no checkpoint, the instance with the lowest
 /// minimum, which retains the most history. A table never read whose `next_needed` is below every

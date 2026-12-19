@@ -109,7 +109,7 @@ ALTER ROLE [<gating_role>] ADD MEMBER [<user>];
 | --- | --- | --- |
 | `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT`, their column types in `sys.columns`, and `cdc.lsn_time_mapping` | `server error 229` (permission denied) |
 | `SELECT` on the source table, or on every captured column | `OBJECT_ID` when resolving `tables`, and `sys.fn_cdc_get_min_lsn` | `table <table> does not exist, or the login has no permission on it`, or the gating role row below |
-| Gating role membership, when `@role_name` was set | `sys.fn_cdc_get_min_lsn`, which returns zero for a caller it does not authorize | `no capture instance of <table> …`, explained as needing `SELECT on every captured column of the table and membership in the instance's gating role, if one was set` |
+| Gating role membership, when `@role_name` was set | `sys.fn_cdc_get_min_lsn`, which returns zero for a caller it does not authorize | `no capture instance of <table> …` on a first start, `the login can no longer read the change data of capture instance …` on a restart, and `capture instance … no longer exists, or the login can no longer read its change data` while running. Each names `SELECT on every captured column of the table and membership in the instance's gating role, if one was set` |
 
 `VIEW DEFINITION` on a table is not enough: it resolves the table, but the minimum LSN stays zero. The connector reads
 the change tables directly, so the gating role does not grant it access to the changes, but `sys.fn_cdc_get_min_lsn`
@@ -360,6 +360,7 @@ connector in the `Error` state. The log names the cause.
 | Saved state cannot be decoded | Startup fails |
 | CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
+| Login loses access to the capture instance it reads, for example its gating role | Startup fails, or a running source stops. The connector does not switch to a second instance, because the first still holds the changes. Restore access and restart |
 | Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
 | Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error |
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
@@ -406,10 +407,11 @@ A schema change needs a new capture instance. SQL Server allows two per table. T
 
 Dropping `_v1` before step 2 leaves no way to prove that no change was missed, and startup fails. The connector
 switches instances only at startup, and only once the instance it reads no longer holds every needed change: it was
-dropped, or CDC cleanup moved its minimum past the checkpoint. A restart while both instances exist keeps reading
-`_v1`. Event shapes can change at the switch, because `_v2` can capture other columns. A connector first started while
-both instances exist reads the oldest instance that holds its start position, normally `_v1`, until that instance is
-dropped and the connector restarts.
+dropped, or CDC cleanup moved its minimum past the checkpoint. It does not switch when the login only lost access to
+`_v1`, and startup fails instead. A restart while both instances exist keeps reading `_v1`. Event shapes can change at
+the switch, because `_v2` can capture other columns. A connector first started while both instances exist reads the
+oldest instance that holds its start position, normally `_v1`, until that instance is dropped and the connector
+restarts.
 
 ---
 

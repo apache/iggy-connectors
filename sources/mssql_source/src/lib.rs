@@ -24,7 +24,7 @@ mod lsn;
 mod table;
 
 use async_trait::async_trait;
-use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey};
+use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance};
 use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
@@ -217,6 +217,7 @@ struct ByteBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Use(usize),
+    Unreadable(usize),
     Gap { min_lsn: Lsn },
     NoUsable,
 }
@@ -313,7 +314,13 @@ impl MssqlSource {
         resolved: TableName,
     ) -> Result<CaptureInstance, MssqlError> {
         let key = resolved.to_string();
-        let mut discovered = client.capture_instances(&resolved).await?;
+        let discovered = client.capture_instances(&resolved).await?;
+        let listed_names: Vec<&str> = discovered
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
+        let listed_minimums = client.listed_min_lsns(&listed_names).await?;
+        let (mut discovered, minimums) = still_listed(discovered, listed_minimums);
         if discovered.is_empty() {
             return Err(MssqlError::TableNotCaptured { table: key });
         }
@@ -321,13 +328,6 @@ impl MssqlSource {
         let names: Vec<&str> = discovered
             .iter()
             .map(|instance| instance.name.as_str())
-            .collect();
-        let minimums: Vec<(String, Lsn)> = client
-            .min_lsns(&names)
-            .await?
-            .into_iter()
-            .zip(&names)
-            .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
             .collect();
         self.reconcile_table_state(state, unclaimed, &key, source_object_id, &names);
         let recorded = state.tables.get(&key);
@@ -343,6 +343,12 @@ impl MssqlSource {
         );
         let index = match choice {
             Choice::Use(index) => index,
+            Choice::Unreadable(index) => {
+                return Err(MssqlError::InstanceUnreadable {
+                    table: key,
+                    capture_instance: minimums[index].0.clone(),
+                });
+            }
             Choice::Gap { min_lsn } => {
                 return Err(MssqlError::LsnGap {
                     table: key,
@@ -1362,13 +1368,32 @@ fn next_needed(checkpoint: Option<Position>, floor: Lsn) -> Position {
     }
 }
 
+/// The instances that still have a minimum, each with its name and minimum. One that was dropped
+/// after it was listed has none. Left in with a zero minimum, it would read as listed without
+/// access, and a recorded instance would then stop the source instead of switching.
+fn still_listed(
+    discovered: Vec<DiscoveredInstance>,
+    minimums: Vec<Option<Lsn>>,
+) -> (Vec<DiscoveredInstance>, Vec<(String, Lsn)>) {
+    let mut listed = Vec::with_capacity(discovered.len());
+    let mut named_minimums = Vec::with_capacity(discovered.len());
+    for (instance, min_lsn) in discovered.into_iter().zip(minimums) {
+        if let Some(min_lsn) = min_lsn {
+            named_minimums.push((instance.name.clone(), min_lsn));
+            listed.push(instance);
+        }
+    }
+    (listed, named_minimums)
+}
+
 /// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
 /// at or below `next_needed`. Zero minimums are unusable.
 ///
 /// A newer instance misses the rows of a transaction that was open when it was created, and
 /// nothing here can see that. So a table reads the oldest instance that covers it, and moves to a
-/// newer one only when the recorded instance stops covering it: it was dropped, its minimum reads
-/// as zero, or cleanup moved its minimum above `next_needed`.
+/// newer one only when the recorded instance stops covering it: it was dropped, or cleanup moved
+/// its minimum above `next_needed`. A recorded instance that is listed with a zero minimum still
+/// holds its rows, but the login cannot read them, so that is `Unreadable` and never a switch.
 ///
 /// Without `next_needed`, an earliest start with no checkpoint, the instance with the lowest
 /// minimum, which retains the most history. A table never read whose `next_needed` is below every
@@ -1379,15 +1404,20 @@ fn choose_instance(
     recorded: Option<&str>,
 ) -> Choice {
     let usable = |min_lsn: &Lsn| !min_lsn.is_zero();
-    let Some(next_needed) = next_needed else {
-        return lowest_minimum(instances);
-    };
     let recorded_minimum = recorded.and_then(|recorded| {
         instances
             .iter()
-            .position(|(name, min_lsn)| name == recorded && usable(min_lsn))
+            .position(|(name, _)| name == recorded)
             .map(|index| (index, instances[index].1))
     });
+    if let Some((index, min_lsn)) = recorded_minimum
+        && !usable(&min_lsn)
+    {
+        return Choice::Unreadable(index);
+    }
+    let Some(next_needed) = next_needed else {
+        return lowest_minimum(instances);
+    };
     if let Some((index, min_lsn)) = recorded_minimum
         && min_lsn <= next_needed
     {
@@ -1552,7 +1582,6 @@ fn describe_checkpoint(checkpoint: Option<Position>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client::DiscoveredInstance;
     use lsn::test_support::{lsn, position};
 
     const CONNECTION_STRING: &str = "Server=tcp:localhost,1433;Database=shop;User Id=sa;Password=Secret_Passw0rd;TrustServerCertificate=true";
@@ -2415,9 +2444,51 @@ mod tests {
         );
     }
 
+    // The newer instance covers the checkpoint, but the recorded one still holds its rows.
+    #[test]
+    fn given_recorded_instance_listed_with_zero_minimum_should_not_switch() {
+        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Unreadable(1)
+        );
+    }
+
+    #[test]
+    fn given_instance_dropped_after_listing_should_leave_it_out() {
+        let discovered = ["dbo_users_v2", "dbo_users"]
+            .map(|name| DiscoveredInstance {
+                name: name.to_string(),
+                source_object_id: 7,
+                columns: Vec::new(),
+            })
+            .into();
+
+        let (listed, minimums) = still_listed(discovered, vec![Some(lsn(5)), None]);
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(minimums, instances(&[("dbo_users_v2", 5)]));
+        // With the dropped instance left out, the recorded name is not listed, so this switches.
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_only_recorded_instance_with_zero_minimum_should_be_unreadable() {
+        let minimums = instances(&[("dbo_users", 0)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Unreadable(0)
+        );
+    }
+
     #[test]
     fn given_recorded_instance_cleaned_up_and_newer_at_or_below_next_needed_should_switch_to_it() {
-        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
+        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 7)]);
 
         assert_eq!(
             choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),

@@ -383,6 +383,24 @@ impl MssqlSourceFixture {
         .await;
     }
 
+    /// Adds a second capture instance on `dbo.gated`, without a gating role.
+    pub async fn add_gated_instance(&self, capture_instance: &str) {
+        self.execute(&format!(
+            "EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'gated', \
+             @role_name = NULL, @capture_instance = N'{capture_instance}'"
+        ))
+        .await;
+    }
+
+    /// Removes the restricted user, which is named after the database, from the gating role.
+    pub async fn leave_gating_role(&self) {
+        self.execute(&format!(
+            "ALTER ROLE [{GATED_ROLE}] DROP MEMBER [{}]",
+            self.database
+        ))
+        .await;
+    }
+
     /// Drops a capture instance of `dbo.orders` with all of its change rows.
     pub async fn drop_orders_instance(&self, capture_instance: &str) {
         self.execute(&format!(

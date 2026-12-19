@@ -85,7 +85,15 @@ pub enum MssqlError {
         /// `None` when the instance no longer captures the column.
         now: Option<String>,
     },
+    /// A running source read a zero minimum: the instance was dropped, or the login lost access.
     InstanceMissing {
+        table: String,
+        capture_instance: String,
+    },
+    /// At startup the saved instance is still listed, but its minimum reads as zero. The login
+    /// most likely lost access: `sys.fn_cdc_get_min_lsn` returns zero for a caller it does not
+    /// authorize.
+    InstanceUnreadable {
         table: String,
         capture_instance: String,
     },
@@ -140,6 +148,7 @@ impl MssqlError {
             | Self::NoUsableInstance { .. }
             | Self::ColumnChanged { .. }
             | Self::InstanceMissing { .. }
+            | Self::InstanceUnreadable { .. }
             | Self::LsnGap { .. }
             | Self::DatabaseChanged { .. }
             | Self::MissingMetadata(_)
@@ -271,6 +280,14 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "capture instance {capture_instance} of {table} no longer exists, or the login can no longer read \
                  its change data, which needs {CHANGE_DATA_ACCESS}"
+            ),
+            Self::InstanceUnreadable {
+                table,
+                capture_instance,
+            } => write!(
+                formatter,
+                "the login can no longer read the change data of capture instance {capture_instance} of {table}, \
+                 which needs {CHANGE_DATA_ACCESS}. Restore access and restart the connector"
             ),
             Self::LsnGap {
                 table,
@@ -415,6 +432,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::NoUsableInstance { .. }
             | MssqlError::ColumnChanged { .. }
             | MssqlError::InstanceMissing { .. }
+            | MssqlError::InstanceUnreadable { .. }
             | MssqlError::LsnGap { .. }
             | MssqlError::DatabaseChanged { .. }
             | MssqlError::MissingMetadata(_)

@@ -56,6 +56,8 @@ const NO_USABLE_INSTANCE_MARKER: &str = "no capture instance of";
 // The requirement the zero-minimum hint names, as the README quotes it.
 const CHANGE_DATA_ACCESS_MARKER: &str = "membership in the instance's gating role, if one was set";
 const INSTANCE_MISSING_MARKER: &str = "no longer exists";
+const INSTANCE_UNREADABLE_MARKER: &str =
+    "can no longer read the change data of capture instance dbo_gated of dbo.gated";
 const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
@@ -1424,6 +1426,47 @@ async fn restricted_login_without_gating_role_fails_source_initialization(
     assert_stops_with(harness, NO_USABLE_INSTANCE_MARKER).await;
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     assert_logs_contain(runtime, CHANGE_DATA_ACCESS_MARKER);
+}
+
+// The saved instance is still there, so a second instance that covers the checkpoint must not
+// replace it when the login loses the gating role. A dropped instance is a different case, in
+// `second_capture_instance_is_read_after_restart_without_loss`.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn losing_access_to_saved_instance_fails_source_initialization(
+    harness: &mut TestHarness,
+    fixture: MssqlRestrictedLoginFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (1, 1, NULL)")
+        .await;
+    let first = receive_from(harness, "mssql_lost_access", 1).await;
+    assert_eq!(first.len(), 1);
+    fixture.add_gated_instance("dbo_gated_v2").await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let saved_before = modified(&runtime.state_path().join(STATE_FILE));
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (2, 2, NULL)")
+        .await;
+    let second = receive_from(harness, "mssql_lost_access", 1).await;
+    assert_eq!(second.len(), 1);
+    wait_for_checkpoint_save(harness, saved_before).await;
+
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    fixture.leave_gating_role().await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, INSTANCE_UNREADABLE_MARKER).await;
 }
 
 #[test]

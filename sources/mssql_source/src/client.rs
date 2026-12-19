@@ -356,12 +356,25 @@ impl CdcClient {
             .collect())
     }
 
-    /// The minimum of each named instance, in the given order, in one query. Zero when the instance
-    /// is gone or the login cannot read its change data.
+    /// The minimum of each named instance, in the given order. Zero when the instance is gone or
+    /// the login cannot read its change data.
     pub(crate) async fn min_lsns(
         &mut self,
         capture_instances: &[&str],
     ) -> Result<Vec<Lsn>, MssqlError> {
+        let listed = self.listed_min_lsns(capture_instances).await?;
+        Ok(listed
+            .into_iter()
+            .map(|min_lsn| min_lsn.unwrap_or(Lsn::ZERO))
+            .collect())
+    }
+
+    /// The minimum of each named instance, in the given order, in one query. `None` when the
+    /// instance is gone, and zero when it is listed but the login cannot read its change data.
+    pub(crate) async fn listed_min_lsns(
+        &mut self,
+        capture_instances: &[&str],
+    ) -> Result<Vec<Option<Lsn>>, MssqlError> {
         if capture_instances.is_empty() {
             return Ok(Vec::new());
         }
@@ -372,7 +385,7 @@ impl CdcClient {
              FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
         );
         let rows = self.rows(&sql, &name_params(capture_instances)).await?;
-        let mut minimums = vec![Lsn::ZERO; capture_instances.len()];
+        let mut minimums = vec![None; capture_instances.len()];
         for row in &rows {
             let name = row
                 .try_get::<&str, _>(0)?
@@ -382,9 +395,10 @@ impl CdcClient {
             let Some(index) = capture_instances.iter().position(|wanted| *wanted == name) else {
                 continue;
             };
-            if let Some(bytes) = row.try_get::<&[u8], _>(1)? {
-                minimums[index] = Lsn::try_from(bytes)?;
-            }
+            minimums[index] = Some(match row.try_get::<&[u8], _>(1)? {
+                Some(bytes) => Lsn::try_from(bytes)?,
+                None => Lsn::ZERO,
+            });
         }
         Ok(minimums)
     }

@@ -91,6 +91,7 @@ jobs:
           echo "TNS_ADMIN=$client_root/tns" >> "$GITHUB_ENV"
 
       - name: Start Oracle 19c
+        id: database
         timeout-minutes: 45
         env:
           REGISTRY_USER: ${{ secrets.ORACLE_REGISTRY_USER }}
@@ -101,6 +102,8 @@ jobs:
             echo "::error::Set the repository secrets ORACLE_REGISTRY_USER and ORACLE_REGISTRY_PASSWORD, see the header of this workflow"
             exit 1
           fi
+          # The login stores the registry credentials in ~/.docker/config.json, where later build and test steps could read them.
+          trap 'docker logout container-registry.oracle.com || true' EXIT
           printf '%s' "$REGISTRY_PASSWORD" | docker login container-registry.oracle.com --username "$REGISTRY_USER" --password-stdin
 
           # Oracle 19c accepts at most 30 bytes in a password, and the prefix gives it an upper case letter and a digit.
@@ -108,8 +111,7 @@ jobs:
           admin_password="Ab1$(openssl rand -hex 10)"
           echo "::add-mask::$sys_password"
           echo "::add-mask::$admin_password"
-          echo "ORACLE_PWD=$sys_password" >> "$GITHUB_ENV"
-          echo "XSTREAM_ADMIN_PASSWORD=$admin_password" >> "$GITHUB_ENV"
+          echo "admin_password=$admin_password" >> "$GITHUB_OUTPUT"
 
           ORACLE_PWD="$sys_password" docker compose --file "$ORACLE_DIR/docker-compose.yml" up --detach
 
@@ -129,6 +131,8 @@ jobs:
 
       - name: Create the XStream administrator and the second PDB
         timeout-minutes: 15
+        env:
+          XSTREAM_ADMIN_PASSWORD: ${{ steps.database.outputs.admin_password }}
         run: |
           set -euo pipefail
           docker cp "$ORACLE_DIR/xstream_setup_19c.sql" "$ORACLE_CONTAINER:/tmp/xstream_setup_19c.sql"
@@ -155,7 +159,7 @@ jobs:
           ORACLE_XSTREAM_REQUIRE_ALL: "1"
           ORACLE_XSTREAM_CONNECT: localhost:${{ env.ORACLE_PORT }}/ORCLCDB
           ORACLE_XSTREAM_USER: ${{ env.XSTREAM_ADMIN }}
-          ORACLE_XSTREAM_PASSWORD: ${{ env.XSTREAM_ADMIN_PASSWORD }}
+          ORACLE_XSTREAM_PASSWORD: ${{ steps.database.outputs.admin_password }}
           ORACLE_XSTREAM_LIBRARY: ${{ env.ORACLE_CLIENT_LIBRARY_DIR }}/libclntsh.so
           ORACLE_XSTREAM_PDB: ${{ env.FIRST_PDB }}
           ORACLE_XSTREAM_PDB2: ${{ env.SECOND_PDB }}

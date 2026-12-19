@@ -20,7 +20,7 @@ Before you use the connector for an application, test it against your own licens
 
 - It has a `USERS` tablespace. The setup script does not create one.
 - The national character set of the database is AL16UTF16, which the test of national character columns needs.
-- The password of the administrator has no `"`, `&` or line break, and is not a JSON number, `true`, `false` or `null`. The runtime test passes it through an environment variable that the runtime parses as JSON.
+- The password of the administrator has no `"`, `&` or line break. `ORACLE_XSTREAM_CONNECT`, `ORACLE_XSTREAM_USER` and `ORACLE_XSTREAM_PASSWORD` must stay strings when the runtime parses them from the environment, so none of them may read as a number, `true`, `false`, `null` or a JSON list or object. The suite checks this at start and names the variable, not its value.
 - `ORACLE_XSTREAM_USER`, `ORACLE_XSTREAM_PDB` and `ORACLE_XSTREAM_PDB2` hold only letters, digits, `_`, `#` and `$`. The tests check these values before they run SQL.
 
 ## Requirements
@@ -200,7 +200,7 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 **What the tests do not cover.** These cases are not tested yet, so test them against your own database if they matter to you:
 
 - A restart in the middle of the 300,000-row transaction. The restart test uses 350 rows and passes the last checkpoint it saw, which is probably none, so it shows that Oracle replays the transaction with the same message ids. It does not show a restart from a saved checkpoint.
-- A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. No test stops the connectors runtime and starts it again.
+- A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. The runtime test stops the source and starts it again through the runtime, which is an orderly stop and not a kill.
 - A saved state of another database with a real second PDB. The saved-state test uses a made-up database name. The multi-PDB tests use the real second PDB, without a saved state.
 - Which PDB the connector binds to when two PDBs change. The multi-PDB test shows that it stops at the change of the second one, but the order depends on the order of the changes.
 

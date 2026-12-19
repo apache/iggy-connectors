@@ -55,6 +55,8 @@ const HEADER_OPERATION: &str = "op";
 /// finishing is still awaited.
 const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
+/// What a receive produced: the drained batch or the failure, and the source database that the stream bound.
+type Outcome = (Result<Drained, StreamError>, Option<String>);
 
 /// Stages committed Oracle changes until the runtime acknowledges the batch.
 pub struct OracleSource {
@@ -73,6 +75,11 @@ pub struct OracleSource {
     /// Held by a receive task for as long as it runs, even when the poll that started it was cancelled, so that
     /// `close` can wait for it.
     receiving: Arc<Mutex<()>>,
+    /// The result of the last receive until a poll takes it. A receive task writes it before it ends, so a poll that
+    /// was cancelled meanwhile does not lose the rows that the task drained: the session has moved past them, and only
+    /// the next poll can still hand them out. Each open has its own slot, so a worker that outlived a close cannot
+    /// leave rows of its old session in the slot of the new one.
+    unclaimed: Arc<Mutex<Option<Outcome>>>,
     fatal: Mutex<Option<Error>>,
     receive_failures: AtomicU32,
     /// Whether `state` holds the source database, so a poll asks the stream for it only until it is bound.
@@ -134,6 +141,7 @@ impl OracleSource {
             session: Arc::new(Mutex::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
             receiving: Arc::new(Mutex::new(())),
+            unclaimed: Arc::new(Mutex::new(None)),
             fatal: Mutex::new(None),
             receive_failures: AtomicU32::new(0),
             database_bound: AtomicBool::new(database_bound),
@@ -279,14 +287,33 @@ impl OracleSource {
         self.database_bound.store(true, Ordering::Relaxed);
     }
 
+    /// The result that a cancelled poll left, or else the result of a new receive. The error is a failed attach.
+    async fn next_outcome(
+        &self,
+        settings: &Settings,
+        receiving: OwnedMutexGuard<()>,
+    ) -> Result<Outcome, Error> {
+        let unclaimed = self.unclaimed.lock().await.take();
+        if let Some(unclaimed) = unclaimed {
+            return Ok(unclaimed);
+        }
+        let (receiving, session) = self.take_session(receiving).await?;
+        let limits = Limits {
+            max_events: settings.max_batch_events,
+            budget: settings.poll_budget,
+        };
+        Ok(self.receive(receiving, session, limits).await)
+    }
+
     async fn receive(
         &self,
         receiving: OwnedMutexGuard<()>,
         session: BoxedStream,
         limits: Limits,
-    ) -> (Result<Drained, StreamError>, Option<String>) {
+    ) -> Outcome {
         let filter = Arc::clone(&self.filter);
         let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
+        let unclaimed = Arc::clone(&self.unclaimed);
         let bind_pending = !self.database_bound.load(Ordering::Relaxed);
         let task = tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
@@ -299,22 +326,23 @@ impl OracleSource {
                 .flatten();
             // A live session is stored here, never returned from the task: when shutdown cancels the poll, a
             // session in the discarded result would be dropped on an async thread, which makes network calls. `close`
-            // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped. A failed
-            // session ends here, before the task returns, so its teardown cannot overlap the attach of the next poll.
+            // finds the stored session and detaches it. The rows go to `unclaimed` and not to the return value, because
+            // the session has moved past them and nothing replays them. A failed session ends here, before the task
+            // returns, so its teardown cannot overlap the attach of the next poll.
             if outcome.is_ok() {
                 store_session(&slot, &closed, session);
             } else {
                 drop(session);
             }
-            (outcome, bound)
+            *unclaimed.blocking_lock() = Some((outcome, bound));
         });
-        task.await.unwrap_or_else(|_| {
-            (
-                Err(StreamError::Protocol(
-                    "the receive task ended without a result".to_owned(),
-                )),
-                None,
-            )
+        let ended = task.await;
+        self.unclaimed.lock().await.take().unwrap_or_else(|| {
+            let reason = match ended {
+                Ok(()) => "the receive task left no result".to_owned(),
+                Err(error) => format!("the receive task failed: {error}"),
+            };
+            (Err(StreamError::Protocol(reason)), None)
         })
     }
 
@@ -361,7 +389,7 @@ impl OracleSource {
     async fn try_open(&mut self) -> Result<(), Error> {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
-        self.reset_closed();
+        self.reset_for_open();
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -381,10 +409,11 @@ impl OracleSource {
         Ok(())
     }
 
-    /// A worker that outlived a `close` keeps the flag of its own open, so it still detaches its session after the
-    /// source is opened again.
-    fn reset_closed(&mut self) {
+    /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session
+    /// after the source is opened again, and its rows do not reach the new open.
+    fn reset_for_open(&mut self) {
         self.closed = Arc::new(AtomicBool::new(false));
+        self.unclaimed = Arc::new(Mutex::new(None));
     }
 
     /// A receive blocked on a dead connection keeps the guard until it ends, so every caller bounds its wait.
@@ -490,8 +519,8 @@ impl Source for OracleSource {
             Ok(receiving) => receiving,
             Err(error) => return self.receive_failed(settings, error).await,
         };
-        let (receiving, session) = match self.take_session(receiving).await {
-            Ok(taken) => taken,
+        let (outcome, bound) = match self.next_outcome(settings, receiving).await {
+            Ok(outcome) => outcome,
             Err(error) => {
                 warn!(
                     "{CONNECTOR_NAME} ID: {} could not attach and will stop after this empty batch is acknowledged: {error}",
@@ -501,11 +530,6 @@ impl Source for OracleSource {
                 return Ok(produced(Vec::new(), None));
             }
         };
-        let limits = Limits {
-            max_events: settings.max_batch_events,
-            budget: settings.poll_budget,
-        };
-        let (outcome, bound) = self.receive(receiving, session, limits).await;
         self.bind_database(bound).await;
         match outcome {
             Ok(drained) => {
@@ -1261,6 +1285,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn given_cancelled_poll_when_its_receive_ends_later_should_deliver_the_drained_rows_to_the_next_poll()
+     {
+        let mut config = test_config();
+        config.max_batch_events = Some(1);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![
+            Ok(insert("APP.T", "1.1.1", 1)),
+            Ok(commit(7)),
+            Ok(insert("APP.T", "2.2.2", 2)),
+            Ok(commit(8)),
+        ];
+        let stream = ScriptedStream::new(script)
+            .0
+            .with_receive_delay(Duration::from_millis(100));
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        sleep(Duration::from_millis(600)).await;
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the next poll returns")
+            .expect("batch");
+        assert_eq!(batch.messages.len(), 1);
+        let payload = String::from_utf8_lossy(&batch.messages[0].payload);
+        assert!(
+            payload.contains("1.1.1"),
+            "the row that the cancelled poll drained was lost: {payload}"
+        );
+    }
+
     async fn source_with_receive_in_flight() -> OracleSource {
         let mut source = OracleSource::new(1, test_config(), None);
         source.receive_wait = Duration::from_millis(50);
@@ -1322,7 +1377,7 @@ mod tests {
         let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
         assert!(cancelled.is_err(), "the poll must still be running");
         source.close().await.expect("close");
-        source.reset_closed();
+        source.reset_for_open();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !detached.load(Ordering::SeqCst) {
             assert!(

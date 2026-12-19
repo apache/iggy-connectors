@@ -156,7 +156,8 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         .expect("connectors runtime")
         .state_path()
         .join(STATE_FILE);
-    let acknowledged = wait_for_checkpoint(&state_file, ROW_COUNT).await;
+    let acknowledged =
+        wait_for_checkpoint_past(&state_file, &event_position(&events[ROW_COUNT - 1])).await;
 
     // The runtime saves the checkpoint before it calls the plugin, so the state file alone does not show that Oracle
     // received the acknowledgement.
@@ -184,23 +185,32 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         "after the restart the source must continue behind the saved position, without a replay, in commit order"
     );
 
-    let covering_both_commits =
-        wait_for_checkpoint(&state_file, ROW_COUNT + ROWS_AFTER_RESTART).await;
-    assert_ne!(
-        covering_both_commits, acknowledged,
+    let covering_both_commits = wait_for_checkpoint_past(
+        &state_file,
+        &event_position(&resumed[ROWS_AFTER_RESTART - 1]),
+    )
+    .await;
+    assert!(
+        covering_both_commits > acknowledged,
         "the checkpoint did not move behind the commit of the last row"
     );
     fixture.oracle.wait_until_processed(&covering_both_commits);
 }
 
-/// Waits until the state file of the runtime records `produced` rows, and returns the position of its last commit.
-async fn wait_for_checkpoint(state_file: &std::path::Path, produced: usize) -> Vec<u8> {
+fn event_position(event: &Value) -> Vec<u8> {
+    hex::decode(event["position"].as_str().expect("position of the event")).expect("hex position")
+}
+
+/// Waits until the saved position lies behind `row_position`, the position of a row that the topic delivered. The
+/// position of a commit follows the positions of its rows, so this proves that the commit of that row is saved.
+/// Counting produced rows would accept a batch that ends before the commit.
+async fn wait_for_checkpoint_past(state_file: &std::path::Path, row_position: &[u8]) -> Vec<u8> {
     timeout(DELIVERY_DEADLINE, async {
         loop {
             if let Ok(bytes) = fs::read(state_file)
                 && let Some(state) = SavedState::decode(&ConnectorState(bytes))
-                && state.messages_produced == produced as u64
                 && let Some(position) = state.last_acked_position
+                && position.as_slice() > row_position
             {
                 return position;
             }
@@ -210,7 +220,7 @@ async fn wait_for_checkpoint(state_file: &std::path::Path, produced: usize) -> V
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "state file {} did not record {produced} acknowledged rows",
+            "state file {} did not move behind the position of the last delivered row",
             state_file.display()
         )
     })

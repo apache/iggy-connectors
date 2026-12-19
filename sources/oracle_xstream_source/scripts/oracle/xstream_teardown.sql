@@ -19,16 +19,12 @@
 -- object. A suite that finds leftovers prints the exact commands, servers first:
 --   sqlplus / as sysdba @xstream_teardown.sql server IGGYT_3
 --   sqlplus / as sysdba @xstream_teardown.sql schema IGGYT_3 ORCLPDB1
---   sqlplus / as sysdba @xstream_teardown.sql admin c##xstrmadmin
 -- The script drops only the object that you name, and only when its name has the form IGGYT_<number>. It never matches
 -- by pattern, so an object of another run, another PDB or another connector stays. A name that does not exist is
 -- reported and skipped. Do not run it while a suite runs.
 --   server <name>:        drops the outbound server, with its capture and apply processes.
 --   schema <name> <pdb>:  drops the user of that name in that PDB with CASCADE, and with it the tables of the test.
---   admin <name>:         drops the XStream administrator, which a suite needs to log in, so run it only to remove the
---                         setup. It drops the account only when xstream_setup_19c.sql created it, which the table
---                         XSTREAM_ADMIN_CREATED in the account proves. An account that existed before the setup, or
---                         that holds any other object, stays. The account is dropped without CASCADE as a second guard.
+-- The script never drops the XStream administrator, which a suite needs to log in and other connectors may use.
 -- It needs a CDB. On a non-CDB, drop the objects by hand.
 
 WHENEVER SQLERROR EXIT FAILURE
@@ -48,7 +44,6 @@ DECLARE
   test_name CONSTANT VARCHAR2(30) := '^IGGYT_[0-9]+$';
   valid NUMBER;
   found NUMBER;
-  others NUMBER;
 BEGIN
   IF kind IN ('server', 'schema') THEN
     SELECT COUNT(*) INTO valid FROM dual WHERE REGEXP_LIKE(target, test_name);
@@ -79,38 +74,8 @@ BEGIN
       DBMS_OUTPUT.PUT_LINE('Dropped the user ' || target || ' in ' || pdb || '.');
     END IF;
 
-  ELSIF kind = 'admin' THEN
-    SELECT COUNT(*) INTO found FROM dba_users WHERE username = target;
-    IF found = 0 THEN
-      DBMS_OUTPUT.PUT_LINE('No account ' || target || ' exists.');
-      RETURN;
-    END IF;
-    SELECT (SELECT COUNT(*) FROM dba_objects WHERE owner = target AND object_type NOT IN ('INDEX', 'LOB') AND object_name <> 'XSTREAM_ADMIN_CREATED')
-         + (SELECT COUNT(*) FROM dba_indexes WHERE owner = target AND table_name <> 'XSTREAM_ADMIN_CREATED')
-      INTO others FROM dual;
-    SELECT COUNT(*) INTO found FROM dba_tables WHERE owner = target AND table_name = 'XSTREAM_ADMIN_CREATED';
-    IF found = 0 THEN
-      DBMS_OUTPUT.PUT_LINE('The account ' || target || ' was not created by xstream_setup_19c.sql, so it stays. Drop it by hand if it is yours.');
-    ELSIF others > 0 THEN
-      DBMS_OUTPUT.PUT_LINE('The account ' || target || ' holds ' || others || ' objects besides the marker table, so it stays and nothing in it is dropped.');
-    ELSE
-      EXECUTE IMMEDIATE 'DROP TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(target) || '.XSTREAM_ADMIN_CREATED PURGE';
-      BEGIN
-        EXECUTE IMMEDIATE 'DROP USER ' || DBMS_ASSERT.SIMPLE_SQL_NAME(target);
-        DBMS_OUTPUT.PUT_LINE('Dropped the account ' || target || '.');
-      EXCEPTION
-        WHEN OTHERS THEN
-          -- The marker comes back so that a second run still knows that the setup created the account.
-          EXECUTE IMMEDIATE 'CREATE TABLE ' || DBMS_ASSERT.SIMPLE_SQL_NAME(target) || '.XSTREAM_ADMIN_CREATED (created_by_setup NUMBER)';
-          IF SQLCODE != -1922 THEN
-            RAISE;
-          END IF;
-          DBMS_OUTPUT.PUT_LINE('The account ' || target || ' got another object during the run, so it stays with its marker table.');
-      END;
-    END IF;
-
   ELSE
-    RAISE_APPLICATION_ERROR(-20003, 'the first argument must be server, schema or admin, got ' || kind);
+    RAISE_APPLICATION_ERROR(-20003, 'the first argument must be server or schema, got ' || kind);
   END IF;
 END;
 /

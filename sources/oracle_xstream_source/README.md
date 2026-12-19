@@ -64,7 +64,6 @@ sqlplus / as sysdba @scripts/oracle/xstream_setup_19c.sql c##xstrmadmin <passwor
 
 1. Turn on `ENABLE_GOLDENGATE_REPLICATION`, set `streams_pool_size` (300M is a start) and add minimal supplemental logging. Oracle requires `ENABLE_GOLDENGATE_REPLICATION` to be `TRUE` for the XStream APIs.
 2. Create the XStream administrator (`c##xstrmadmin` on a CDB) with a default tablespace and quota.
-   `xstream_setup_19c.sql` also creates the table `XSTREAM_ADMIN_CREATED` in a new administrator account, and the `admin` command of `xstream_teardown.sql` drops the account only when it finds that table. If you create the account by hand, no table exists and the teardown leaves the account.
 3. Grant it the capture privilege: `DBMS_XSTREAM_AUTH.GRANT_ADMIN_PRIVILEGE(grantee => 'C##XSTRMADMIN', privilege_type => 'CAPTURE', grant_select_privileges => TRUE, container => 'ALL')`. This is the 19c form.
 4. As the administrator, with no long transaction open (`CREATE_OUTBOUND` waits for them), create the outbound server:
 
@@ -220,7 +219,7 @@ sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql schema IGGYT_3 ORCLPDB1
 ```
 
 A suite that finds leftovers prints these commands with the right names, servers first. The script drops only the object that you name, and only when its name has the form `IGGYT_<number>`. It never matches by pattern, so an object of another run, another PDB or another connector stays. The `schema` command drops the user with `CASCADE`, so the tables of the test go with it. Do not run it while a suite runs.
-The administrator stays, because the suite needs it to log in. To remove the setup, run `... @scripts/oracle/xstream_teardown.sql admin c##xstrmadmin` after the servers and schemas. It drops the administrator only when the table `XSTREAM_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
+The script never drops the administrator, because the suite needs it to log in and other connectors may use it. To remove the setup, drop the account yourself with `DROP USER c##xstrmadmin CASCADE`, after the servers and schemas and after you have checked that nothing else uses it.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 

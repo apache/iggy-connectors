@@ -265,6 +265,21 @@ fixture_variant!(
 );
 
 fixture_variant!(
+    /// The capture instance of `dbo.totals` lists only a computed column. SQL Server allows that
+    /// only when the primary key, if any, is among the captured columns.
+    MssqlComputedOnlyFixture,
+    Settings {
+        tables: "[dbo.totals]",
+        extra_sql: Some(
+            "CREATE TABLE dbo.totals (qty INT NOT NULL, doubled AS (qty * 2)); \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'totals', \
+             @role_name = NULL, @captured_column_list = N'doubled', @supports_net_changes = 0"
+        ),
+        ..Settings::default()
+    }
+);
+
+fixture_variant!(
     /// `dbo.types` captures one column of every supported type.
     MssqlAllTypesFixture,
     Settings {

@@ -72,6 +72,11 @@ pub enum MssqlError {
         /// `(column, type)` pairs.
         columns: Vec<(String, String)>,
     },
+    /// Every captured column is computed, so the instance has nothing to read.
+    OnlyComputedColumns {
+        table: String,
+        capture_instance: String,
+    },
     NoUsableInstance {
         table: String,
         instances: Vec<(String, Lsn)>,
@@ -145,6 +150,7 @@ impl MssqlError {
             | Self::TableNotCaptured { .. }
             | Self::DuplicateTable { .. }
             | Self::UnsupportedType { .. }
+            | Self::OnlyComputedColumns { .. }
             | Self::NoUsableInstance { .. }
             | Self::ColumnChanged { .. }
             | Self::InstanceMissing { .. }
@@ -262,6 +268,13 @@ impl fmt::Display for MssqlError {
             Self::UnsupportedType { table, columns } => {
                 write_unsupported_types(formatter, table, columns)
             }
+            Self::OnlyComputedColumns {
+                table,
+                capture_instance,
+            } => write!(
+                formatter,
+                "capture instance {capture_instance} of {table} captures only computed columns, which CDC records as NULL. Disable it with sys.sp_cdc_disable_table and enable one that captures a non-computed column"
+            ),
             Self::NoUsableInstance {
                 table,
                 instances,
@@ -429,6 +442,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::TableNotCaptured { .. }
             | MssqlError::DuplicateTable { .. }
             | MssqlError::UnsupportedType { .. }
+            | MssqlError::OnlyComputedColumns { .. }
             | MssqlError::NoUsableInstance { .. }
             | MssqlError::ColumnChanged { .. }
             | MssqlError::InstanceMissing { .. }

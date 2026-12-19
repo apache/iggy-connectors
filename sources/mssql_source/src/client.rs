@@ -93,11 +93,19 @@ pub struct ChangeKey {
 }
 
 impl CaptureInstance {
-    /// Fails with `UnsupportedType` when a captured column has no JSON mapping.
+    /// Fails with `UnsupportedType` when a captured column has no JSON mapping, and with
+    /// `OnlyComputedColumns` when no column is left to read.
     pub(crate) fn new(
         discovered: DiscoveredInstance,
         table: TableName,
     ) -> Result<Self, MssqlError> {
+        // An empty select list would make the row query invalid.
+        if discovered.columns.is_empty() {
+            return Err(MssqlError::OnlyComputedColumns {
+                table: table.to_string(),
+                capture_instance: discovered.name,
+            });
+        }
         let select_list =
             select_list(&discovered.columns).map_err(|columns| MssqlError::UnsupportedType {
                 table: table.to_string(),
@@ -788,6 +796,23 @@ mod tests {
 
     fn column(sql_type: &str, max_length: i16) -> CapturedColumn {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    #[test]
+    fn given_instance_without_columns_should_be_rejected() {
+        let discovered = DiscoveredInstance {
+            name: "dbo_totals".to_string(),
+            source_object_id: 7,
+            columns: Vec::new(),
+        };
+
+        let result = CaptureInstance::new(discovered, TableName::new("dbo", "totals"));
+
+        assert!(matches!(
+            result,
+            Err(MssqlError::OnlyComputedColumns { table, capture_instance })
+                if table == "dbo.totals" && capture_instance == "dbo_totals"
+        ));
     }
 
     #[test]

@@ -17,11 +17,11 @@
 
 use crate::fixtures::{
     DOCUMENTED_GRANTS, MSSQL_ORDERS_INSTANCE, MssqlAllTypesFixture, MssqlCdcDisabledFixture,
-    MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture, MssqlLatestStartFixture,
-    MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture, MssqlRestrictedLoginFixture,
-    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
-    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
-    MssqlUnsupportedTypeFixture,
+    MssqlComputedOnlyFixture, MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture,
+    MssqlLatestStartFixture, MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture,
+    MssqlRestrictedLoginFixture, MssqlRestrictedLoginWithoutRoleFixture,
+    MssqlSmallByteBudgetFixture, MssqlSourceFixture, MssqlSourceManualScanFixture,
+    MssqlUncapturedTableFixture, MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -63,6 +63,8 @@ const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
 const NOT_CAPTURED_MARKER: &str = "has no CDC capture instance";
 const DUPLICATE_TABLE_MARKER: &str = "all resolve to";
+const COMPUTED_ONLY_MARKER: &str =
+    "capture instance dbo_totals of dbo.totals captures only computed columns";
 const UNSUPPORTED_TYPE_MARKER: &str = "columns of unsupported types";
 const UNSUPPORTED_TYPE_AT_OPEN_MARKER: &str = "Failed to open MSSQL source connector with ID 1: table dbo.types has columns of unsupported types";
 const CDC_NOT_ENABLED_MARKER: &str = "CDC is not enabled";
@@ -1298,6 +1300,17 @@ async fn two_names_for_one_table_fail_source_initialization(
     _fixture: MssqlDuplicateTableFixture,
 ) {
     assert_stops_with(harness, DUPLICATE_TABLE_MARKER).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn instance_with_only_computed_columns_fails_source_initialization(
+    harness: &TestHarness,
+    _fixture: MssqlComputedOnlyFixture,
+) {
+    assert_stops_with(harness, COMPUTED_ONLY_MARKER).await;
 }
 
 #[iggy_harness(

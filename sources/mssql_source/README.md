@@ -356,7 +356,7 @@ connector in the `Error` state. The log names the cause.
 
 | Failure | Result |
 | --- | --- |
-| Invalid configuration, login failure, CDC not enabled, table missing or not captured, unsupported column type, two names for one table | Startup fails |
+| Invalid configuration, login failure, CDC not enabled, table missing or not captured, unsupported column type, capture instance with only computed columns, two names for one table | Startup fails |
 | Saved state cannot be decoded | Startup fails |
 | CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |

@@ -59,8 +59,8 @@ job the connector stays `Running` but sees no new changes. The integration tests
   events one by one does not break a unique constraint.
 - **At-least-once delivery with stable ids.** The checkpoint advances only after Iggy accepts a batch. Every event
   carries a deterministic message id, so a batch read again after a failure has the same ids.
-- **Bounded batches.** `batch_size` limits the change rows per poll. A large transaction is split across batches
-  without loss.
+- **Bounded batches.** `batch_size` limits the change rows per poll, and `max_batch_bytes` limits their size as
+  JSON. A large transaction is split across batches without loss.
 - **Update pairing.** The before and after images of an update become one event. A primary key update stays a
   delete plus an insert, as SQL Server records it.
 - **Honest before images.** Values that SQL Server did not record are listed in `unavailable_columns` instead of
@@ -135,6 +135,7 @@ grants, denied `VIEW ANY DATABASE`.
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
+| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes. A batch can exceed it to hold one change. See [Batch size in bytes](#batch-size-in-bytes). |
 | `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
 | `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
 | `verbose_logging` | boolean | `false` | Logs every batch at `info` instead of `debug`. |
@@ -156,6 +157,21 @@ instance.
 
 The `latest` position is saved with the first acknowledged batch. If the connector stops before that, the next start
 picks a new `latest` position, and changes committed in between are skipped.
+
+### Batch size in bytes
+
+A request to Iggy holds up to `batch_length` messages of a batch (a `[[streams]]` setting, 1000 by default), so the
+runtime sends a batch as one request unless `batch_length` is below `batch_size`. The server rejects a request above
+its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for example
+1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the change
+that would take it past `max_batch_bytes`. The changes left out are read again by the next poll, which starts without
+waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read twice.
+
+The count covers the JSON the connector produces plus Iggy's fixed cost per message. It does not cover a transform
+that makes payloads larger. The default leaves half of the server's default limit for that. If the server runs with a
+lower `message_bus.max_message_size`, set `max_batch_bytes` below it.
+
+A batch always holds at least one change, so one change above `max_batch_bytes` is sent alone.
 
 ---
 
@@ -409,7 +425,8 @@ dropped and the connector restarts.
   at commit time. Run older servers in UTC to avoid this.
 - One database per connector. Use one connector per database.
 - A schema or table name that contains a dot cannot be configured, because `tables` splits `schema.table` on the dot.
-- A batch holds up to `batch_size` full rows in memory. Lower `batch_size` for tables with wide `(max)` columns.
+- A batch holds up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. Lower
+  `batch_size` for tables with wide `(max)` columns.
 - No initial snapshot of existing rows. Only changes captured by CDC are streamed.
 - Azure SQL Database redirects are not supported.
 - A change table that still holds rows from before SQL Server 2012 has no `__$command_id` for them. The connector

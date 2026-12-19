@@ -22,6 +22,7 @@ pub use source::{
     DOCUMENTED_GRANTS, MSSQL_ORDERS_INSTANCE, MssqlAllTypesFixture, MssqlCdcDisabledFixture,
     MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture, MssqlLatestStartFixture,
     MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture, MssqlRestrictedLoginFixture,
-    MssqlRestrictedLoginWithoutRoleFixture, MssqlSourceFixture, MssqlSourceManualScanFixture,
-    MssqlUncapturedTableFixture, MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
+    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
+    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
+    MssqlUnsupportedTypeFixture,
 };

@@ -28,7 +28,7 @@ use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey};
 use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
-use iggy_common::MAX_PAYLOAD_SIZE;
+use iggy_common::{IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::{BatchPolicy, SourceBatchResult},
@@ -54,6 +54,10 @@ const CONNECTOR_NAME: &str = "MSSQL source";
 const DEFAULT_POLL_INTERVAL: &str = "1s";
 const DEFAULT_QUERY_TIMEOUT: &str = "30s";
 const DEFAULT_BATCH_SIZE: usize = 1000;
+/// Half of the server's default `message_bus.max_message_size`.
+const DEFAULT_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Iggy's header and index entry per message.
+const MESSAGE_OVERHEAD_BYTES: usize = IGGY_MESSAGE_HEADER_SIZE + INDEX_SIZE;
 const STUCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Runtime configuration for the SQL Server CDC source.
@@ -67,6 +71,9 @@ pub struct MssqlSourceConfig {
     pub poll_interval: Option<String>,
     /// Target number of change rows in one batch. A batch can exceed it to finish a change.
     pub batch_size: Option<usize>,
+    /// Target bytes of one batch: its JSON plus Iggy's cost per message. Keep it below the
+    /// server's `message_bus.max_message_size`.
+    pub max_batch_bytes: Option<usize>,
     /// Upper bound for connecting and for each query. The connection is dropped when it expires.
     pub query_timeout: Option<String>,
     /// Where to start when there is no saved checkpoint.
@@ -132,6 +139,7 @@ struct ValidatedConfig {
     poll_interval: Duration,
     query_timeout: Duration,
     batch_size: usize,
+    max_batch_bytes: usize,
     tables: Vec<TableName>,
     verbose_logging: bool,
 }
@@ -188,6 +196,21 @@ struct RowScan {
     /// An instance returned fewer rows than its keys promised.
     missing_rows: Option<MssqlError>,
     query_error: Option<MssqlError>,
+}
+
+/// `cut_at` is the last position sent when the byte budget ended the batch early.
+#[derive(Debug)]
+struct EncodedBatch {
+    messages: Vec<ProducedMessage>,
+    cut_at: Option<Position>,
+}
+
+/// Keeps a batch, which can be one Iggy request, under the server's request limit.
+#[derive(Debug)]
+struct ByteBudget {
+    limit: usize,
+    used: usize,
+    last: Option<Position>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,20 +539,22 @@ impl MssqlSource {
             return Ok((Vec::new(), Candidate::Stop(error)));
         }
 
-        let messages = self.encode_rows(client, row_scan.rows, database).await?;
+        let encoded = self
+            .encode_rows(client, row_scan.rows, database, validated.max_batch_bytes)
+            .await?;
 
-        let behind = key_scan.any_full || batch.left_behind;
+        let (checkpoint, behind) = next_checkpoint(
+            encoded.cut_at,
+            batch.last,
+            key_scan.any_full || batch.left_behind,
+            state.checkpoint,
+            to,
+        );
         let mut candidate = state.clone();
-        candidate.checkpoint = if behind {
-            // `batch.last` is set whenever the source is behind. The fallback keeps the checkpoint
-            // if that ever breaks, as `None` would restart every table from its oldest change.
-            batch.last.or(state.checkpoint)
-        } else {
-            Some(Position::end_of(to))
-        };
-        let count = messages.len() as u64;
+        candidate.checkpoint = checkpoint;
+        let count = encoded.messages.len() as u64;
         Ok((
-            messages,
+            encoded.messages,
             self.batch_candidate(&state, candidate, count, behind),
         ))
     }
@@ -692,22 +717,38 @@ impl MssqlSource {
             .find_map(|(instance, columns)| check_columns(instance, columns)))
     }
 
-    /// Serializes the rows in commit order. A change that cannot be sent is logged as stuck.
+    /// Serializes the rows in commit order, up to `max_batch_bytes`. A change that cannot be sent
+    /// is logged as stuck.
     async fn encode_rows(
         &self,
         client: &mut CdcClient,
         rows: Vec<ChangeRow>,
         database: &str,
-    ) -> Result<Vec<ProducedMessage>, MssqlError> {
+        max_batch_bytes: usize,
+    ) -> Result<EncodedBatch, MssqlError> {
         let events = match to_events(rows, &self.instances, database) {
             Ok(events) => events,
             Err(error) => return Err(self.log_stuck(client, error).await),
         };
         let mut messages = Vec::with_capacity(events.len());
+        let mut budget = ByteBudget::new(max_batch_bytes);
         // Consumed, so each JSON tree is freed once its payload is serialized.
         for event in events {
             let message = produced_message(&event)
                 .map_err(|error| MssqlError::Encoding(error.to_string()))?;
+            // Admit before check_payload_size, so the changes ahead of an oversized one are still sent.
+            if !budget.admit(event.position, message.payload.len()) {
+                debug!(
+                    "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {} to stay within max_batch_bytes",
+                    self.id,
+                    messages.len(),
+                    describe_checkpoint(budget.last)
+                );
+                return Ok(EncodedBatch {
+                    messages,
+                    cut_at: budget.last,
+                });
+            }
             if let Err(error) =
                 check_payload_size(event.table, event.position, message.payload.len())
             {
@@ -715,7 +756,10 @@ impl MssqlSource {
             }
             messages.push(message);
         }
-        Ok(messages)
+        Ok(EncodedBatch {
+            messages,
+            cut_at: None,
+        })
     }
 
     /// Carries the new state only when it differs from the committed one or `open()` changes are pending.
@@ -825,6 +869,29 @@ impl MssqlSource {
     fn serialize_state(&self, state: &State) -> Result<ConnectorState, Error> {
         ConnectorState::serialize(state, CONNECTOR_NAME, self.id)
             .ok_or_else(|| Error::Serialization("cannot serialize connector state".to_string()))
+    }
+}
+
+impl ByteBudget {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            last: None,
+        }
+    }
+
+    /// False when the change waits for the next batch. The first change always fits, and changes
+    /// at one position stay together, as the checkpoint cannot stand between them.
+    fn admit(&mut self, position: Position, payload_bytes: usize) -> bool {
+        let bytes = payload_bytes.saturating_add(MESSAGE_OVERHEAD_BYTES);
+        let over = self.used.saturating_add(bytes) > self.limit;
+        if over && self.last.is_some_and(|last| last != position) {
+            return false;
+        }
+        self.used = self.used.saturating_add(bytes);
+        self.last = Some(position);
+        true
     }
 }
 
@@ -1011,6 +1078,12 @@ fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error>
             "batch_size must be greater than 0".to_string(),
         ));
     }
+    let max_batch_bytes = config.max_batch_bytes.unwrap_or(DEFAULT_MAX_BATCH_BYTES);
+    if max_batch_bytes == 0 {
+        return Err(Error::InvalidConfigValue(
+            "max_batch_bytes must be greater than 0".to_string(),
+        ));
+    }
     let poll_interval = parse_duration(
         config.poll_interval.as_deref(),
         DEFAULT_POLL_INTERVAL,
@@ -1042,6 +1115,7 @@ fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error>
         poll_interval,
         query_timeout,
         batch_size,
+        max_batch_bytes,
         tables,
         verbose_logging: config.verbose_logging.unwrap_or(false),
     })
@@ -1395,6 +1469,26 @@ fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Opti
     })
 }
 
+/// The checkpoint a batch stages, and whether changes are left for the next poll. A batch cut by
+/// the byte budget ends at `cut_at`, before `last`. Caught up, the checkpoint is the idle watermark.
+fn next_checkpoint(
+    cut_at: Option<Position>,
+    last: Option<Position>,
+    keys_left: bool,
+    current: Option<Position>,
+    to: Lsn,
+) -> (Option<Position>, bool) {
+    let behind = cut_at.is_some() || keys_left;
+    let checkpoint = if behind {
+        // One of the two is set whenever the source is behind. The fallback keeps the checkpoint
+        // if that ever breaks, as `None` would restart every table from its oldest change.
+        cut_at.or(last).or(current)
+    } else {
+        Some(Position::end_of(to))
+    };
+    (checkpoint, behind)
+}
+
 /// No checkpoint yet under `latest`. A NULL maximum means no change exists, so every table reads from its floor.
 fn latest_checkpoint(max_lsn: Option<Lsn>) -> Position {
     max_lsn.map_or_else(|| Position::start_of(Lsn::ZERO), Position::end_of)
@@ -1458,6 +1552,7 @@ mod tests {
             tables: vec!["dbo.users".to_string()],
             poll_interval: None,
             batch_size: None,
+            max_batch_bytes: None,
             query_timeout: None,
             start_position: StartPosition::default(),
             verbose_logging: None,
@@ -1624,6 +1719,16 @@ mod tests {
     }
 
     #[test]
+    fn given_zero_max_batch_bytes_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            max_batch_bytes: Some(0),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("max_batch_bytes"));
+    }
+
+    #[test]
     fn given_zero_poll_interval_should_reject_configuration() {
         let config = MssqlSourceConfig {
             poll_interval: Some("0s".to_string()),
@@ -1661,6 +1766,7 @@ mod tests {
         let validated = validate_config(&test_config()).expect("valid");
 
         assert_eq!(validated.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(validated.max_batch_bytes, DEFAULT_MAX_BATCH_BYTES);
         assert_eq!(validated.poll_interval, Duration::from_secs(1));
         assert_eq!(validated.query_timeout, Duration::from_secs(30));
         assert!(!validated.verbose_logging);
@@ -2481,6 +2587,86 @@ mod tests {
 
         assert!(matches!(error, MssqlError::PayloadTooLarge { .. }));
         assert_eq!(error.stuck_position(), Some(position(5, 1, 1)));
+    }
+
+    #[test]
+    fn given_batch_cut_by_byte_budget_should_stage_cut_position_and_stay_behind() {
+        let staged = next_checkpoint(
+            Some(position(5, 2, 2)),
+            Some(position(7, 1, 1)),
+            false,
+            Some(position(4, 1, 1)),
+            lsn(9),
+        );
+
+        assert_eq!(staged, (Some(position(5, 2, 2)), true));
+    }
+
+    #[test]
+    fn given_keys_left_behind_should_stage_last_position_of_batch() {
+        let staged = next_checkpoint(None, Some(position(7, 1, 1)), true, None, lsn(9));
+
+        assert_eq!(staged, (Some(position(7, 1, 1)), true));
+    }
+
+    #[test]
+    fn given_every_change_sent_should_stage_idle_watermark() {
+        let staged = next_checkpoint(None, Some(position(7, 1, 1)), false, None, lsn(9));
+
+        assert_eq!(staged, (Some(Position::end_of(lsn(9))), false));
+    }
+
+    #[test]
+    fn given_behind_without_a_position_should_keep_current_checkpoint() {
+        let staged = next_checkpoint(None, None, true, Some(position(4, 1, 1)), lsn(9));
+
+        assert_eq!(staged, (Some(position(4, 1, 1)), true));
+    }
+
+    #[test]
+    fn given_changes_within_budget_should_admit_all() {
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 2, 2), 100));
+        assert_eq!(budget.last, Some(position(5, 2, 2)));
+    }
+
+    #[test]
+    fn given_change_that_crosses_budget_should_cut_before_it() {
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 2, 2), 100));
+        assert!(!budget.admit(position(5, 3, 3), 1));
+        assert_eq!(budget.last, Some(position(5, 2, 2)));
+    }
+
+    #[test]
+    fn given_message_overhead_should_count_it_against_budget() {
+        let mut budget = ByteBudget::new(200 + MESSAGE_OVERHEAD_BYTES);
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(!budget.admit(position(5, 2, 2), 100));
+    }
+
+    #[test]
+    fn given_first_change_above_budget_should_admit_it_alone() {
+        let mut budget = ByteBudget::new(10);
+
+        assert!(budget.admit(position(5, 1, 1), 1000));
+        assert!(!budget.admit(position(5, 2, 2), 1));
+    }
+
+    // A checkpoint between two changes at one position would skip the second.
+    #[test]
+    fn given_delete_and_insert_at_one_position_should_keep_them_together() {
+        let mut budget = ByteBudget::new(100 + MESSAGE_OVERHEAD_BYTES);
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(!budget.admit(position(5, 2, 2), 1));
+        assert_eq!(budget.last, Some(position(5, 1, 1)));
     }
 
     #[test]

@@ -17,10 +17,10 @@
 
 use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, ENV_SOURCE_BATCH_SIZE, ENV_SOURCE_CONNECTION_STRING,
-    ENV_SOURCE_PATH, ENV_SOURCE_POLL_INTERVAL, ENV_SOURCE_START_POSITION,
-    ENV_SOURCE_STREAMS_0_SCHEMA, ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC,
-    ENV_SOURCE_TABLES, ENV_SOURCE_VERBOSE_LOGGING, MSSQL_CONTAINER_NAME, MssqlContainer,
-    SA_PASSWORD, SqlClient, connect_to, execute, setup_error,
+    ENV_SOURCE_MAX_BATCH_BYTES, ENV_SOURCE_PATH, ENV_SOURCE_POLL_INTERVAL,
+    ENV_SOURCE_START_POSITION, ENV_SOURCE_STREAMS_0_SCHEMA, ENV_SOURCE_STREAMS_0_STREAM,
+    ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLES, ENV_SOURCE_VERBOSE_LOGGING,
+    MSSQL_CONTAINER_NAME, MssqlContainer, SA_PASSWORD, SqlClient, connect_to, execute, setup_error,
 };
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
@@ -72,6 +72,8 @@ pub struct MssqlSourceFixture {
 struct Settings {
     poll_interval: &'static str,
     batch_size: usize,
+    /// `None` leaves the connector's default.
+    max_batch_bytes: Option<usize>,
     capture_job: CaptureJob,
     tables: &'static str,
     password: Option<&'static str>,
@@ -99,6 +101,7 @@ impl Default for Settings {
         Self {
             poll_interval: "100ms",
             batch_size: 1000,
+            max_batch_bytes: None,
             capture_job: CaptureJob::Running,
             tables: DEFAULT_TABLES,
             password: None,
@@ -149,6 +152,18 @@ fixture_variant!(
     Settings {
         poll_interval: "2s",
         batch_size: 10,
+        capture_job: CaptureJob::Stopped,
+        verbose_logging: true,
+        ..Settings::default()
+    }
+);
+
+fixture_variant!(
+    /// Capture job stopped, and a byte budget below any one change, so every batch is cut.
+    MssqlSmallByteBudgetFixture,
+    Settings {
+        poll_interval: "200ms",
+        max_batch_bytes: Some(1),
         capture_job: CaptureJob::Stopped,
         verbose_logging: true,
         ..Settings::default()
@@ -514,7 +529,7 @@ impl MssqlSourceFixture {
     }
 
     fn envs(&self) -> HashMap<String, String> {
-        HashMap::from([
+        let mut envs = HashMap::from([
             (
                 ENV_SOURCE_CONNECTION_STRING.to_string(),
                 match self.settings.restricted_login {
@@ -563,7 +578,14 @@ impl MssqlSourceFixture {
                 ENV_SOURCE_PATH.to_string(),
                 "../../target/debug/libiggy_connector_mssql_source".to_string(),
             ),
-        ])
+        ]);
+        if let Some(max_batch_bytes) = self.settings.max_batch_bytes {
+            let _: Option<String> = envs.insert(
+                ENV_SOURCE_MAX_BATCH_BYTES.to_string(),
+                max_batch_bytes.to_string(),
+            );
+        }
+        envs
     }
 }
 

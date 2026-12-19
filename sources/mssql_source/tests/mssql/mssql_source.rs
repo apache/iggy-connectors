@@ -19,8 +19,9 @@ use crate::fixtures::{
     DOCUMENTED_GRANTS, MSSQL_ORDERS_INSTANCE, MssqlAllTypesFixture, MssqlCdcDisabledFixture,
     MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture, MssqlLatestStartFixture,
     MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture, MssqlRestrictedLoginFixture,
-    MssqlRestrictedLoginWithoutRoleFixture, MssqlSourceFixture, MssqlSourceManualScanFixture,
-    MssqlUncapturedTableFixture, MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
+    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
+    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
+    MssqlUnsupportedTypeFixture,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -704,6 +705,51 @@ async fn transaction_larger_than_batch_size_is_split_without_loss(
         .filter(|line| line.contains(" polled ") && line.contains(" changes"))
         .count();
     assert!(batches >= 4, "expected at least 4 batches, got {batches}");
+}
+
+// Every change is above the byte budget, so the budget cuts every batch.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn batch_above_byte_budget_is_split_without_loss(
+    harness: &TestHarness,
+    fixture: MssqlSmallByteBudgetFixture,
+) {
+    const ROWS: usize = 12;
+    wait_until_running(harness).await;
+    fixture
+        .execute(&format!(
+            "WITH numbers AS (SELECT TOP ({ROWS}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS id \
+             FROM sys.all_objects) INSERT INTO dbo.orders (id, amount) SELECT id, 1.00 FROM numbers"
+        ))
+        .await;
+    fixture
+        .execute("UPDATE dbo.orders SET id = 100 WHERE id = 1")
+        .await;
+    fixture.scan().await;
+
+    let received = receive_from(harness, "mssql_byte_budget", ROWS + 2).await;
+
+    assert_eq!(received.len(), ROWS + 2);
+    assert_unique_ids(&received);
+    assert_eq!(received[ROWS].op(), "delete");
+    assert_eq!(received[ROWS].event["before"]["id"], json!(1));
+    assert_eq!(received[ROWS + 1].op(), "insert");
+    assert_eq!(received[ROWS + 1].event["after"]["id"], json!(100));
+    // One batch per insert, and at least one more for the primary key update.
+    let (stdout, _) = harness
+        .connectors_runtime()
+        .expect("connectors runtime")
+        .collect_logs();
+    let batches = stdout
+        .lines()
+        .filter(|line| line.contains(" polled ") && line.contains(" changes"))
+        .count();
+    assert!(
+        batches > ROWS,
+        "expected more than {ROWS} batches, got {batches}"
+    );
 }
 
 // One transaction, larger than a batch, with update pairs and a multi-row primary key update, so

@@ -40,6 +40,8 @@ connection_string = "Server=tcp:localhost,1433;Database=shop;User Id=iggy_cdc;Pa
 tables = ["dbo.users"]
 poll_interval = "1s"
 batch_size = 1000
+# Target bytes of one batch. Keep it below the server's message_bus.max_message_size (64 MiB by default).
+max_batch_bytes = 33554432
 query_timeout = "30s"
 # "earliest" reads every retained change on the first start. "latest" skips them.
 start_position = "earliest"

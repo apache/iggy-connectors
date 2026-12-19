@@ -155,8 +155,8 @@ A table read for the first time starts on the oldest capture instance that holds
 or else on the instance with the oldest retained change. With `earliest` and no checkpoint, that is the oldest
 instance.
 
-The `latest` position is saved with the first acknowledged batch. If the connector stops before that, the next start
-picks a new `latest` position, and changes committed in between are skipped.
+The `latest` position is saved before any change is read. If the connector stops before that save, the next start
+picks a new `latest` position. No change from the old position was sent, and changes committed in between are skipped.
 
 ### Batch size in bytes
 
@@ -328,7 +328,9 @@ export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_BATCH_SIZE=500
 
 ## Redelivery and Acknowledgment
 
-1. `poll()` reads one batch and stages a candidate checkpoint. It never commits it.
+1. After a start that changed the state, such as the first one, the first batch is empty and carries only that
+   state. No change is read until it is acknowledged. After that, `poll()` reads one batch and stages a candidate
+   checkpoint. It never commits it.
 2. The runtime sends the batch to Iggy and saves the staged state.
 3. On ACK the connector commits the candidate. On NACK it drops the candidate, and the next poll reads the same
    changes again with the same message ids.
@@ -336,7 +338,8 @@ export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_BATCH_SIZE=500
 The NACK limit is turned off. CDC rows stay in SQL Server until retention cleanup, so an Iggy outage only pauses the
 connector. It resumes when Iggy is back, without a restart. The same applies to a transform or encode error that
 fails every time: that batch is NACKed and read again forever, so watch the runtime's error count. So does a
-state save that keeps failing, and then the same batch reaches Iggy again on every attempt, as duplicates.
+state save that keeps failing, and then the same batch reaches Iggy again on every attempt, as duplicates. While
+the save of the first, empty batch keeps failing, no change is sent.
 
 When the connector is caught up, it moves its checkpoint to the newest LSN in the database, even with no changes for
 its tables. This keeps the checkpoint ahead of retention cleanup on quiet tables.

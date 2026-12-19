@@ -106,11 +106,12 @@ pub struct MssqlSource {
     client: Mutex<Option<CdcClient>>,
     instances: Vec<CaptureInstance>,
     state: Mutex<State>,
-    /// `open()` changed the state. Stage it on every poll until an ACK.
+    /// `open()` changed the state. Until it is `ACKed`, polls stage it and read no changes.
     open_changes_pending: AtomicBool,
     candidate: Mutex<Option<Candidate>>,
     rows_emitted: AtomicU64,
-    /// The last `ACKed` batch left changes behind, so the next poll starts without waiting.
+    /// The next poll starts without waiting. Set when the last `ACKed` batch left changes behind
+    /// or only saved the `open()` state, and by `open()` when it changed the state.
     skip_next_sleep: AtomicBool,
     stuck: Mutex<Stuck>,
 }
@@ -283,6 +284,8 @@ impl MssqlSource {
 
         if state != original {
             self.open_changes_pending.store(true, Ordering::SeqCst);
+            // The first poll only saves this state, so it does not wait.
+            self.skip_next_sleep.store(true, Ordering::SeqCst);
         }
         info!(
             "Opened {CONNECTOR_NAME} connector with ID {} on database {}, instances [{}], checkpoint {}",
@@ -848,10 +851,12 @@ impl MssqlSource {
         }
     }
 
-    /// An empty batch while a change is stuck. It still carries pending `open()` changes, such as the `latest` start.
-    async fn stuck_batch(&self) -> Result<ProducedMessages, Error> {
+    /// An empty batch that reads nothing. When `open()` changes are pending, it carries them and
+    /// is marked behind, so the poll after its ACK does not wait.
+    async fn state_only_batch(&self) -> Result<ProducedMessages, Error> {
         let committed = self.state.lock().await.clone();
-        let candidate = self.batch_candidate(&committed, committed.clone(), 0, false);
+        let pending = self.open_changes_pending.load(Ordering::SeqCst);
+        let candidate = self.batch_candidate(&committed, committed.clone(), 0, pending);
         let serialized = match &candidate {
             Candidate::Batch {
                 state: Some(state), ..
@@ -939,8 +944,14 @@ impl Source for MssqlSource {
         if !self.skip_next_sleep.swap(false, Ordering::SeqCst) {
             sleep(validated.poll_interval).await;
         }
+        // A restart reads from the saved state. If a batch went out before the state of `open()`
+        // was saved, a restart could start at a different checkpoint, such as a newer `latest`,
+        // and its first batch would differ from the one sent.
+        if self.open_changes_pending.load(Ordering::SeqCst) {
+            return self.state_only_batch().await;
+        }
         if !stuck_retry_due(self.stuck.lock().await.retry_at, Instant::now()) {
-            return self.stuck_batch().await;
+            return self.state_only_batch().await;
         }
 
         let existing = self.client.lock().await.take();
@@ -972,7 +983,7 @@ impl Source for MssqlSource {
                 self.report_stuck(position, None, error).await;
             }
             self.stuck.lock().await.retry_at = Some(Instant::now() + STUCK_LOG_INTERVAL);
-            return self.stuck_batch().await;
+            return self.state_only_batch().await;
         }
         let (messages, candidate) = outcome?;
         self.stuck.lock().await.retry_at = None;
@@ -2506,32 +2517,74 @@ mod tests {
         assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
     }
 
+    // No client is connected, so a poll that tried to read changes would fail to connect.
     #[test]
-    fn given_stuck_change_before_first_ack_should_stage_open_changes() {
-        let source = MssqlSource::new(1, test_config(), None);
+    fn given_open_changes_pending_should_stage_state_without_reading_changes() {
+        let config = MssqlSourceConfig {
+            poll_interval: Some("1ms".to_string()),
+            query_timeout: Some("100ms".to_string()),
+            ..test_config()
+        };
+        let mut source = MssqlSource::new(1, config, None);
+        source.validated = Some(validate_config(&source.config).expect("valid"));
         *source.state.blocking_lock() = saved_state();
         source.open_changes_pending.store(true, Ordering::SeqCst);
 
-        let batch = block_on(source.stuck_batch()).expect("empty batch");
+        let batch = block_on(source.poll()).expect("state only batch");
 
         assert!(batch.messages.is_empty());
-        assert!(
-            batch.state.is_some(),
-            "the open() changes must be saved even while stuck"
-        );
+        assert!(batch.state.is_some());
+        assert!(matches!(
+            *source.candidate.blocking_lock(),
+            Some(Candidate::Batch {
+                state: Some(_),
+                messages: 0,
+                behind: true
+            })
+        ));
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert!(!source.open_changes_pending.load(Ordering::SeqCst));
+        assert!(source.skip_next_sleep.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn given_stuck_change_after_first_ack_should_stage_nothing() {
+    fn given_nack_of_open_changes_should_stage_them_again_without_reading_changes() {
+        let config = MssqlSourceConfig {
+            poll_interval: Some("1ms".to_string()),
+            query_timeout: Some("100ms".to_string()),
+            ..test_config()
+        };
+        let mut source = MssqlSource::new(1, config, None);
+        source.validated = Some(validate_config(&source.config).expect("valid"));
+        *source.state.blocking_lock() = saved_state();
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+        let _first = block_on(source.poll()).expect("state only batch");
+
+        block_on(source.on_batch_result(SourceBatchResult::Nack)).expect("nack");
+        let batch = block_on(source.poll()).expect("state only batch");
+
+        assert!(batch.messages.is_empty());
+        assert!(batch.state.is_some());
+        assert!(source.open_changes_pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_no_open_changes_pending_should_stage_nothing() {
         let source = MssqlSource::new(1, test_config(), None);
         *source.state.blocking_lock() = saved_state();
 
-        let batch = block_on(source.stuck_batch()).expect("empty batch");
+        let batch = block_on(source.state_only_batch()).expect("empty batch");
 
         assert!(batch.state.is_none());
         assert!(matches!(
             *source.candidate.blocking_lock(),
-            Some(Candidate::Batch { state: None, .. })
+            Some(Candidate::Batch {
+                state: None,
+                behind: false,
+                ..
+            })
         ));
     }
 

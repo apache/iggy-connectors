@@ -20,7 +20,7 @@
 //! session of the PDB, which captures the same changes as a session of the table owner.
 //!
 //! A fixture removes only what it created itself. It never removes the objects of a run that died. The suite refuses to
-//! start while they exist, and `xstream_teardown.sql` removes them.
+//! start while they exist, names them, and prints the `xstream_teardown.sql` command that removes each one.
 
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -34,11 +34,12 @@ use crate::env::OracleEnv;
 
 /// Every schema and outbound server of the tests is named `IGGYT_<number>`. Names are unique because only one suite
 /// runs on a database at a time and `OracleFixture::start` refuses to run while an object of that form exists. The
-/// name is the only mark of a test object. `xstream_teardown.sql` and `xstream_teardown_pdb.sql` repeat `NAME_PATTERN`,
+/// name is the only mark of a test object. `xstream_teardown.sql` repeats `NAME_PATTERN`,
 /// so change them together.
 const NAME_PREFIX: &str = "IGGYT";
 const NAME_PATTERN: &str = "^IGGYT_[0-9]+$";
 const NO_OWN_OBJECT: &str = "-";
+const TEARDOWN_COMMAND: &str = "sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql";
 const POLL_INTERVAL: &str = "50ms";
 const POLL_BUDGET: &str = "1s";
 const SCHEMA_PASSWORD: &str = "Iggy_test_1";
@@ -275,32 +276,49 @@ impl OracleFixture {
 
     /// Lists the test objects of an earlier run, and deletes nothing. A run that died leaves its schema and its outbound
     /// server, which hold capture and apply processes. Deleting them by name could hit the objects of someone else, so
-    /// the suite stops and asks for the teardown script, which a person runs on an idle database. `own` names objects
+    /// the suite stops and prints one teardown command for each object, which a person runs on an idle database,
+    /// servers first because a server holds its schema. `own` names objects
     /// that exist because of this fixture and are not counted. `start` passes `None`, because the fixture has created
     /// nothing yet, so even an object with the name it is about to take is a leftover.
     pub fn find_leftovers(&self, own: Option<&str>) -> Result<(), String> {
         let own = own.unwrap_or(NO_OWN_OBJECT);
         let script = format!(
-            "SELECT server_name FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '{NAME_PATTERN}') AND server_name <> '{own}' UNION ALL SELECT u.username || ' in ' || p.pdb_name FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE REGEXP_LIKE(u.username, '{NAME_PATTERN}') AND u.username <> '{own}';\n"
+            "SELECT line FROM (SELECT 1 AS kind, 'server ' || server_name AS line FROM dba_xstream_outbound WHERE REGEXP_LIKE(server_name, '{NAME_PATTERN}') AND server_name <> '{own}' UNION ALL SELECT 2 AS kind, 'schema ' || u.username || ' ' || p.pdb_name AS line FROM cdb_users u JOIN cdb_pdbs p ON p.con_id = u.con_id WHERE REGEXP_LIKE(u.username, '{NAME_PATTERN}') AND u.username <> '{own}') ORDER BY kind, line;\n"
         );
         let output = self
             .env
             .sqlplus
             .run(&self.env.dba_login, &script)
             .map_err(|error| format!("cannot look for the objects of an earlier run: {error}"))?;
-        let found: Vec<&str> = output
+        let commands: Vec<String> = output
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
+            .map(|object| format!("{TEARDOWN_COMMAND} {object}"))
             .collect();
-        if found.is_empty() {
+        if commands.is_empty() {
             return Ok(());
         }
         Err(format!(
-            "Test objects of an earlier run exist ({}): {}. Run xstream_teardown.sql on an idle database, then run the suite again.",
-            found.len(),
-            found.join(", ")
+            "Test objects of an earlier run exist ({}). On an idle database, run these commands in the directory of the crate, then run the suite again:\n{}",
+            commands.len(),
+            commands.join("\n")
         ))
+    }
+
+    fn teardown_commands(&self) -> String {
+        let server = self
+            .server_created
+            .then(|| format!("{TEARDOWN_COMMAND} server {}", self.name));
+        let schemas = self
+            .schema_pdbs
+            .iter()
+            .map(|pdb| format!("{TEARDOWN_COMMAND} schema {} {pdb}", self.name));
+        server
+            .into_iter()
+            .chain(schemas)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -324,8 +342,9 @@ impl Drop for OracleFixture {
         let result = self.env.sqlplus.run(&self.env.dba_login, &script);
         if let Err(error) = result {
             let message = format!(
-                "cleanup of {} failed, run xstream_teardown.sql to remove it:\n{error}",
-                self.name
+                "cleanup of {} failed, remove it with:\n{}\n{error}",
+                self.name,
+                self.teardown_commands()
             );
             if std::thread::panicking() {
                 eprintln!("{message}");

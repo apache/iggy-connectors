@@ -64,7 +64,7 @@ sqlplus / as sysdba @scripts/oracle/xstream_setup_19c.sql c##xstrmadmin <passwor
 
 1. Turn on `ENABLE_GOLDENGATE_REPLICATION`, set `streams_pool_size` (300M is a start) and add minimal supplemental logging. Oracle requires `ENABLE_GOLDENGATE_REPLICATION` to be `TRUE` for the XStream APIs.
 2. Create the XStream administrator (`c##xstrmadmin` on a CDB) with a default tablespace and quota.
-   `xstream_setup_19c.sql` also creates the table `XSTREAM_ADMIN_CREATED` in a new administrator account, and `xstream_teardown.sql` drops the account only when it finds that table. If you create the account by hand, no table exists and the teardown leaves the account.
+   `xstream_setup_19c.sql` also creates the table `XSTREAM_ADMIN_CREATED` in a new administrator account, and the `admin` command of `xstream_teardown.sql` drops the account only when it finds that table. If you create the account by hand, no table exists and the teardown leaves the account.
 3. Grant it the capture privilege: `DBMS_XSTREAM_AUTH.GRANT_ADMIN_PRIVILEGE(grantee => 'C##XSTRMADMIN', privilege_type => 'CAPTURE', grant_select_privileges => TRUE, container => 'ALL')`. This is the 19c form.
 4. As the administrator, with no long transaction open (`CREATE_OUTBOUND` waits for them), create the outbound server:
 
@@ -171,7 +171,7 @@ This project publishes no performance figures. The notes below describe how the 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
 The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
-The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and asks for `xstream_teardown.sql`. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
+The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and prints the `xstream_teardown.sql` command that removes each one. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
 Run the live tests with `cargo test`, as below, and not with `cargo nextest`: nextest starts one process for each test, every process names its first fixture `IGGYT_0`, and the processes would see each other's objects as leftovers.
 
 ```bash
@@ -212,8 +212,15 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 
 The workflow has not run on GitHub yet, so expect to fix small things on the first run.
 
-[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes the test objects, and the administrator when `xstream_setup_19c.sql` created it. Run it as SYSDBA in the CDB root and name the administrator and the PDBs: `sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql c##xstrmadmin ORCLPDB1 ORCLPDB2`.
-It removes every object whose name has the form `IGGYT_<number>`, so do not run it while a suite runs. It stops at the first error. It drops the administrator only when the table `XSTREAM_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
+[`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) starts the 19c Enterprise image (log in to the Oracle container registry first). `xstream_teardown.sql` removes one object for each call, as SYSDBA in the CDB root:
+
+```bash
+sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql server IGGYT_3
+sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql schema IGGYT_3 ORCLPDB1
+```
+
+A suite that finds leftovers prints these commands with the right names, servers first. The script drops only the object that you name, and only when its name has the form `IGGYT_<number>`. It never matches by pattern, so an object of another run, another PDB or another connector stays. The `schema` command drops the user with `CASCADE`, so the tables of the test go with it. Do not run it while a suite runs.
+The administrator stays, because the suite needs it to log in. To remove the setup, run `... @scripts/oracle/xstream_teardown.sql admin c##xstrmadmin` after the servers and schemas. It drops the administrator only when the table `XSTREAM_ADMIN_CREATED` in the account shows that the setup created it, so an account that existed before stays. It cannot drop the administrator while outbound servers of real use exist.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 

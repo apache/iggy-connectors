@@ -496,7 +496,7 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
 
     let message = found.expect_err("the leftover was not found");
     assert!(
-        message.contains(&leftover) && message.contains("xstream_teardown.sql"),
+        message.contains(&format!("xstream_teardown.sql schema {leftover} ")),
         "{message}"
     );
     assert!(

@@ -1,0 +1,436 @@
+# Apache Iggy MSSQL Source Connector (`iggy_connector_mssql_source`)
+
+The **MSSQL source connector** streams row changes from Microsoft SQL Server into Apache Iggy. It reads SQL Server
+[change data capture (CDC)](https://learn.microsoft.com/sql/relational-databases/track-changes/about-change-data-capture-sql-server)
+change tables with the [`tiberius`](https://crates.io/crates/tiberius) driver, merges every configured table into one
+stream in commit order, and emits one JSON event per insert, update or delete.
+
+---
+
+## Architecture Overview
+
+```text
+  [ Applications ] ── INSERT / UPDATE / DELETE ──► [ SQL Server tables ]
+                                                          │
+                                                          │ transaction log
+                                                          ▼
+                                     [ CDC capture job (SQL Server Agent) ]
+                                                          │
+                                                          ▼
+                                     [ cdc.<capture_instance>_CT change tables ]
+                                                          │
+                                                          │ SELECT from the change table
+                                                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                     IGGY CONNECTORS RUNTIME PROCESS                      │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │  MSSQL source plugin (libiggy_connector_mssql_source)              │  │
+│  │  • Reads change keys from every table, cuts one batch in commit    │  │
+│  │    order, then reads only the rows inside the batch                │  │
+│  │  • Pairs update before and after images into one event             │  │
+│  │  • Stages its checkpoint and commits it only after Iggy ACKs       │  │
+│  └─────────────────────────────────┬──────────────────────────────────┘  │
+│                                    │ C-ABI FFI boundary                  │
+│  ┌─────────────────────────────────▼──────────────────────────────────┐  │
+│  │  Runtime core: transforms, state storage, Iggy producer            │  │
+│  └─────────────────────────────────┬──────────────────────────────────┘  │
+└────────────────────────────────────┼─────────────────────────────────────┘
+                                     ▼
+                     [ Iggy stream / topic, one partition ]
+```
+
+The connector never writes to SQL Server. It does not enable CDC, create capture instances or run cleanup.
+
+### Availability groups
+
+Availability group replicas share one recovery fork and one LSN sequence, so after a failover the connector resumes
+on the new primary without a state reset. Point `Server=` at the listener. CDC jobs live in `msdb` and do not fail
+over: run `sys.sp_cdc_add_job` for `capture` and `cleanup` on every replica that can become primary. Without a capture
+job the connector stays `Running` but sees no new changes. The integration tests do not cover availability groups.
+
+---
+
+## Features
+
+- **Commit order across tables.** Changes from all configured tables are merged by commit LSN, then by command id.
+  A transaction that touches two tables arrives in the order SQL Server applied it.
+- **Replay-safe order inside a transaction.** An update that SQL Server logs as deletes and inserts, such as swapping
+  a unique value between two rows, arrives with every delete before the insert that reuses its value. Applying the
+  events one by one does not break a unique constraint.
+- **At-least-once delivery with stable ids.** The checkpoint advances only after Iggy accepts a batch. Every event
+  carries a deterministic message id, so a batch read again after a failure has the same ids.
+- **Bounded batches.** `batch_size` limits the change rows per poll, and `max_batch_bytes` limits their size as
+  JSON. A large transaction is split across batches without loss.
+- **Update pairing.** The before and after images of an update become one event. A primary key update stays a
+  delete plus an insert, as SQL Server records it.
+- **Honest before images.** Values that SQL Server did not record are listed in `unavailable_columns` instead of
+  being reported as `null`.
+- **Loss detection.** The connector stops instead of skipping changes when CDC cleanup has deleted rows it has not
+  read, when a capture instance disappears, or when the database was restored or re-created.
+- **Capture instance rotation.** A second capture instance created for a schema change is picked up at restart
+  without loss, if the order under [Capture Instance Rotation](#capture-instance-rotation) is followed.
+
+---
+
+## CDC Setup and Permissions
+
+A DBA enables CDC before the connector starts. The connector checks the setup at startup and fails with a message
+that names the problem.
+
+```sql
+USE shop;
+EXEC sys.sp_cdc_enable_db;
+EXEC sys.sp_cdc_enable_table
+    @source_schema = N'dbo',
+    @source_name   = N'users',
+    @role_name     = NULL;   -- or a gating role, see below
+```
+
+SQL Server Agent must be running. Without it the capture job never runs and the change tables stay empty. In the
+official container image, set `MSSQL_AGENT_ENABLED=true`.
+
+The connector login needs no server-level permission, and none beyond these in the database. This script creates
+one. Fill in the placeholders and repeat the per-table and per-role lines as needed:
+
+```sql
+USE master;
+CREATE LOGIN [<user>] WITH PASSWORD = '<password>';
+
+USE [<database>];
+CREATE USER [<user>] FOR LOGIN [<user>];
+GRANT SELECT ON SCHEMA::cdc TO [<user>];
+-- For each source table. SELECT on every captured column of the table also works.
+GRANT SELECT ON [<schema>].[<table>] TO [<user>];
+-- For each capture instance enabled with @role_name. sp_cdc_enable_table creates the role.
+ALTER ROLE [<gating_role>] ADD MEMBER [<user>];
+```
+
+| Grant | Needed by | Without it |
+| --- | --- | --- |
+| `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT`, their column types in `sys.columns`, and `cdc.lsn_time_mapping` | `server error 229` (permission denied) |
+| `SELECT` on the source table, or on every captured column | `OBJECT_ID` when resolving `tables`, and `sys.fn_cdc_get_min_lsn` | `table <table> does not exist, or the login has no permission on it`, or the gating role row below |
+| Gating role membership, when `@role_name` was set | `sys.fn_cdc_get_min_lsn`, which returns zero for a caller it does not authorize | `no capture instance of <table> …`, explained as needing `SELECT on every captured column of the table and membership in the instance's gating role, if one was set` |
+
+`VIEW DEFINITION` on a table is not enough: it resolves the table, but the minimum LSN stays zero. The connector reads
+the change tables directly, so the gating role does not grant it access to the changes, but `sys.fn_cdc_get_min_lsn`
+still checks the role.
+
+The restore check reads `sys.database_recovery_status` and `sys.databases` for the connected database only. SQL
+Server shows a login those rows without any grant, also when `public` lacks `VIEW ANY DATABASE` or the login is
+denied it. This was tested on SQL Server 2022.
+
+The capture and cleanup jobs run under SQL Server Agent, not under this login.
+
+The integration tests `restricted_login_with_documented_grants_streams_changes` and
+`restricted_login_without_gating_role_fails_source_initialization` run the connector as a login with exactly these
+grants, denied `VIEW ANY DATABASE`.
+
+---
+
+## Configuration Options (`[plugin_config]`)
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `connection_string` | string | required | ADO.NET connection string, including `Database=`. Never logged. |
+| `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
+| `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
+| `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
+| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes. A batch can exceed it to hold one change. See [Batch size in bytes](#batch-size-in-bytes). |
+| `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
+| `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
+| `verbose_logging` | boolean | `false` | Logs every batch at `info` instead of `debug`. |
+
+Without a port the connection uses 1433. A named instance (`Server=host\instance`) needs its port, as in
+`Server=tcp:host,port`. Without one it needs a SQL Browser lookup, which is not supported, so startup rejects it.
+
+`tables` must not use brackets. Names are resolved by SQL Server, so `dbo.Users` and `dbo.users` are the same table
+under a case-insensitive collation, and listing both fails startup.
+
+`start_position = "earliest"` reads every change still retained by CDC. `"latest"` skips the changes CDC has captured
+before the first start and reads everything after the capture job's position at that moment
+(`sys.fn_cdc_get_max_lsn`). Changes committed shortly before the start that the capture job has not read yet still
+arrive, so the cutoff trails the start by the capture lag. Both apply only when no checkpoint is saved.
+
+A table read for the first time starts on the oldest capture instance that holds every change after the checkpoint,
+or else on the instance with the oldest retained change. With `earliest` and no checkpoint, that is the oldest
+instance.
+
+The `latest` position is saved before any change is read. If the connector stops before that save, the next start
+picks a new `latest` position. No change from the old position was sent, and changes committed in between are skipped.
+
+### Batch size in bytes
+
+A request to Iggy holds up to `batch_length` messages of a batch (a `[[streams]]` setting, 1000 by default), so the
+runtime sends a batch as one request unless `batch_length` is below `batch_size`. The server rejects a request above
+its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for example
+1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the change
+that would take it past `max_batch_bytes`. The changes left out are read again by the next poll, which starts without
+waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read twice.
+
+The count covers the JSON the connector produces plus Iggy's fixed cost per message. It does not cover a transform
+that makes payloads larger. The default leaves half of the server's default limit for that. If the server runs with a
+lower `message_bus.max_message_size`, set `max_batch_bytes` below it.
+
+A batch always holds at least one change, so one change above `max_batch_bytes` is sent alone.
+
+---
+
+## Configuration Examples
+
+### 1. Basic configuration
+
+```toml
+type = "source"
+key = "mssql"
+enabled = true
+version = 1
+name = "MSSQL source"
+path = "target/release/libiggy_connector_mssql_source"
+plugin_config_format = "json"
+
+[[streams]]
+stream = "cdc"
+topic = "mssql"
+schema = "json"
+batch_length = 1000
+linger_time = "5ms"
+
+[plugin_config]
+connection_string = "Server=tcp:sql.example.com,1433;Database=shop;User Id=iggy_cdc;Password=replace-me;Encrypt=true"
+tables = ["dbo.users", "dbo.orders"]
+poll_interval = "1s"
+batch_size = 1000
+start_position = "earliest"
+```
+
+### 2. Skip retained history on the first start
+
+```toml
+[plugin_config]
+connection_string = "Server=tcp:sql.example.com,1433;Database=shop;User Id=iggy_cdc;Password=replace-me;Encrypt=true"
+tables = ["dbo.users"]
+start_position = "latest"
+```
+
+### 3. Local development against a self-signed certificate
+
+```toml
+[plugin_config]
+connection_string = "Server=tcp:localhost,1433;Database=shop;User Id=sa;Password=replace-me;TrustServerCertificate=true"
+tables = ["dbo.users"]
+poll_interval = "100ms"
+```
+
+---
+
+## TLS
+
+TLS is set in the connection string. `Encrypt=true` encrypts the connection and verifies the server certificate.
+`Encrypt=strict` uses TDS 8.0 strict encryption, which the build supports. `TrustServerCertificate=true` turns off
+certificate verification. Use it only for local development, never in production.
+
+The driver uses rustls. It does not link OpenSSL or the platform TLS library.
+
+---
+
+## Topic and Ordering
+
+Events are in commit order only on a **one-partition topic**. The runtime producer balances messages across
+partitions, so a topic with more partitions reorders events. A connector config has no partition setting. Let the
+runtime create the topic, which creates one partition. A topic you create yourself needs one partition to keep the
+order, and `durability=persisted`. The runtime refuses to start the source without `durability=persisted`, but it
+does not check the partition count.
+
+---
+
+## Event Format
+
+Each message payload is one JSON object (`schema = "json"`):
+
+```json
+{
+  "source": { "database": "shop", "schema": "dbo", "table": "users" },
+  "op": "update",
+  "lsn": "0x0000002C000002400003",
+  "command_id": 1,
+  "seqval": "0x0000002C000002400002",
+  "commit_time": "2026-10-20T22:42:52.530+00:00",
+  "before": { "id": 1, "balance": "10.50" },
+  "after": { "id": 1, "balance": "11.00", "note": "vip" },
+  "unavailable_columns": ["note"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `source` | Database from `DB_NAME()`, and the canonical schema and table names. |
+| `op` | `insert`, `update` or `delete`. |
+| `lsn` | Commit LSN. Every change in one transaction shares it. |
+| `command_id` | Order of the change inside its transaction, across tables. |
+| `seqval` | Log sequence of the change. The delete and insert of one row in a deferred update can share it. |
+| `commit_time` | Commit time from `cdc.lsn_time_mapping`, with the UTC offset in effect at commit time. `null` when that table has no row for the LSN. |
+| `before` | Row before the change. `null` for inserts. |
+| `after` | Row after the change. `null` for deletes. |
+| `unavailable_columns` | Columns SQL Server did not record. They are left out of `before`. |
+
+`unavailable_columns` lists:
+
+- in an update's before image, every LOB column (`(max)` types, `xml`, `geography`, `geometry`, `text`, `ntext`,
+  `image`) that the update did not change. SQL Server stores NULL for them.
+- in every before image and every delete, `text`, `ntext` and `image` columns.
+
+NULL column values are explicit in the images. The connector sets no message headers.
+
+The message id is a hash of the database, table, commit LSN, command id, sequence value and operation. Consumers can use it to
+drop duplicates after a redelivery.
+
+### Value mapping
+
+| SQL Server type | JSON |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `bigint` | number |
+| `bit` | boolean |
+| `decimal`, `numeric`, `money`, `smallmoney` | string with full scale, for example `"10.50"` |
+| `real`, `float` | number |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | string, padding kept |
+| `date` | `"2026-10-20"` |
+| `time`, `datetime`, `datetime2`, `smalldatetime` | ISO 8601 without offset, up to 7 fraction digits |
+| `datetimeoffset` | ISO 8601 with offset |
+| `uniqueidentifier` | lowercase string |
+| `binary`, `varbinary`, `image`, `rowversion` | base64 string |
+| `geography`, `geometry`, `hierarchyid` | base64 string of the serialized value |
+
+A column of an alias type or of `sysname` maps as its base type, which is the type its change table has.
+
+Computed columns are left out, because CDC always records them as NULL. A captured column of any other type fails
+startup with a message that names it. That includes `sql_variant`, because a string cast truncates long values and
+loses float and datetime precision. Leave such columns out with `@captured_column_list`.
+
+### Using `unwrap_envelope`
+
+The `unwrap_envelope` transform with `field = "after"` gives a sink the flat row, but it drops `op`, and a delete
+becomes a JSON `null` payload. A sink that must apply deletes needs the full event.
+
+---
+
+## Environment Variable Overrides
+
+Every `[plugin_config]` option can be set through an environment variable. Use this for the connection string, so
+the password stays out of configuration files:
+
+```bash
+export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_CONNECTION_STRING="Server=tcp:sql,1433;Database=shop;User Id=iggy_cdc;Password=secret"
+export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_TABLES='[dbo.users,dbo.orders]'
+export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_BATCH_SIZE=500
+```
+
+---
+
+## Redelivery and Acknowledgment
+
+1. After a start that changed the state, such as the first one, the first batch is empty and carries only that
+   state. No change is read until it is acknowledged. After that, `poll()` reads one batch and stages a candidate
+   checkpoint. It never commits it.
+2. The runtime sends the batch to Iggy and saves the staged state.
+3. On ACK the connector commits the candidate. On NACK it drops the candidate, and the next poll reads the same
+   changes again with the same message ids.
+
+The NACK limit is turned off. CDC rows stay in SQL Server until retention cleanup, so an Iggy outage only pauses the
+connector. It resumes when Iggy is back, without a restart. The same applies to a transform or encode error that
+fails every time: that batch is NACKed and read again forever, so watch the runtime's error count. So does a
+state save that keeps failing, and then the same batch reaches Iggy again on every attempt, as duplicates. While
+the save of the first, empty batch keeps failing, no change is sent.
+
+When the connector is caught up, it moves its checkpoint to the newest LSN in the database, even with no changes for
+its tables. This keeps the checkpoint ahead of retention cleanup on quiet tables.
+
+Delivery is at least once. A transaction larger than `batch_size` is split across batches, so consumers can see part
+of a transaction before the rest. After a crash between two such batches, the first part arrives again.
+
+---
+
+## Failure Modes
+
+The source stops in two ways: `open()` fails at startup, or a running source stages a stop and the runtime shows the
+connector in the `Error` state. The log names the cause.
+
+| Failure | Result |
+| --- | --- |
+| Invalid configuration, login failure, CDC not enabled, table missing or not captured, unsupported column type, two names for one table | Startup fails |
+| Saved state cannot be decoded | Startup fails |
+| CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
+| Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
+| Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
+| Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error |
+| Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
+| Capture instance re-created under the same name | A running source stops with the cleanup error, or with `column <column> of <table> is no longer captured`. Startup then fails with the cleanup error until the saved state is reset |
+| Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
+| Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
+| Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` and the message id use the new name |
+| Two configured tables swap names | A running source keeps reading both under their old names. At the next startup each table takes the saved state of its `object_id`, so both resume from the checkpoint under their new names |
+| CDC disabled on the database | Startup fails, or a running source stops |
+| Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
+| Deadlock, permission error, other server error | Logged. The next poll retries |
+| A value cannot be converted or decoded, for example an unpaired UTF-16 surrogate in an `nvarchar` | Logged with the table and LSN. Progress waits at that change, and the status stays `Running` |
+
+### Recovering from a stop
+
+A stop for a column altered to another supported type only needs a restart. The saved state stays valid.
+
+A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
+state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =
+"earliest"`, the connector then reads all retained history again, so consumers see changes they already have.
+
+### A change that cannot be converted
+
+The connector reads it again once a minute and logs it with its age at `error` each time. Change-table rows never
+change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch that
+holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit is
+handled the same way. That check covers the JSON the connector produces, before any transforms. A transform that makes a
+payload larger is not covered. Nothing is lost until CDC retention passes that change (three days by default, set with
+`sys.sp_cdc_change_job @retention`). Then cleanup deletes it, and the next retry, within a minute, stops the source with
+a gap. Fix the data or the connector before the retention deadline.
+
+---
+
+## Capture Instance Rotation
+
+A schema change needs a new capture instance. SQL Server allows two per table. To switch without loss:
+
+1. Create `_v2` with `sys.sp_cdc_enable_table @capture_instance = N'dbo_users_v2'`.
+2. Commit at least one captured change in the database, and let the connector acknowledge a batch after it.
+   Also make sure that no transaction on the table is still open from before `_v2` was created.
+3. Stop the connector. A running connector stops in the `Error` state when its instance is dropped.
+4. Drop `_v1` with `sys.sp_cdc_disable_table`.
+5. Start the connector. It switches to `_v2` at startup.
+
+Dropping `_v1` before step 2 leaves no way to prove that no change was missed, and startup fails. The connector
+switches instances only at startup, and only once the instance it reads no longer holds every needed change: it was
+dropped, or CDC cleanup moved its minimum past the checkpoint. A restart while both instances exist keeps reading
+`_v1`. Event shapes can change at the switch, because `_v2` can capture other columns. A connector first started while
+both instances exist reads the oldest instance that holds its start position, normally `_v1`, until that instance is
+dropped and the connector restarts.
+
+---
+
+## Limitations
+
+- Columns outside `@captured_column_list`, and columns added after the capture instance was created, are not
+  captured. A captured column dropped from the table reads as NULL from then on. A dropped `(max)` column is still
+  listed in `unavailable_columns` of an update.
+- After a captured column is altered, the changes captured before the alter and not yet read are read as the new
+  type. For a column widened to `(max)`, an update from before the alter that left the column unchanged lists it in
+  `unavailable_columns`, although its before image holds the value. For a column narrowed from `(max)`, such an
+  update shows the column as NULL in `before` and does not list it.
+- A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
+- On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST
+  difference for a change committed on the other side of a DST switch. SQL Server 2022 applies the offset in effect
+  at commit time. Run older servers in UTC to avoid this.
+- One database per connector. Use one connector per database.
+- A schema or table name that contains a dot cannot be configured, because `tables` splits `schema.table` on the dot.
+- A batch holds up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. Lower
+  `batch_size` for tables with wide `(max)` columns.
+- No initial snapshot of existing rows. Only changes captured by CDC are streamed.
+- Azure SQL Database redirects are not supported.
+- A change table that still holds rows from before SQL Server 2012 has no `__$command_id` for them. The connector
+  logs such a row as stuck and waits at it instead of guessing its order. The status stays `Running`.

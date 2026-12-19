@@ -1,0 +1,2871 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Streams row changes from SQL Server change data capture tables into Iggy.
+
+mod client;
+mod encode;
+mod error;
+mod lsn;
+mod table;
+
+use async_trait::async_trait;
+use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey};
+use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
+use error::MssqlError;
+use humantime::Duration as HumanDuration;
+use iggy_common::{IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
+use iggy_connector_sdk::{
+    ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
+    source::{BatchPolicy, SourceBatchResult},
+    source_connector,
+};
+use lsn::{Lsn, Position};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use table::TableName;
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep};
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+source_connector!(MssqlSource);
+
+const CONNECTOR_NAME: &str = "MSSQL source";
+const DEFAULT_POLL_INTERVAL: &str = "1s";
+const DEFAULT_QUERY_TIMEOUT: &str = "30s";
+const DEFAULT_BATCH_SIZE: usize = 1000;
+/// Half of the server's default `message_bus.max_message_size`.
+const DEFAULT_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Iggy's header and index entry per message.
+const MESSAGE_OVERHEAD_BYTES: usize = IGGY_MESSAGE_HEADER_SIZE + INDEX_SIZE;
+const STUCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Runtime configuration for the SQL Server CDC source.
+#[derive(Debug, Deserialize)]
+pub struct MssqlSourceConfig {
+    /// ADO.NET connection string, including `Database=`. Never logged.
+    pub connection_string: SecretString,
+    /// Tables to stream, as unquoted `schema.table`. Each must already be enabled for CDC.
+    pub tables: Vec<String>,
+    /// Delay between polls. Also the reconnect backoff.
+    pub poll_interval: Option<String>,
+    /// Target number of change rows in one batch. A batch can exceed it to finish a change.
+    pub batch_size: Option<usize>,
+    /// Target bytes of one batch: its JSON plus Iggy's cost per message. Keep it below the
+    /// server's `message_bus.max_message_size`.
+    pub max_batch_bytes: Option<usize>,
+    /// Upper bound for connecting and for each query. The connection is dropped when it expires.
+    pub query_timeout: Option<String>,
+    /// Where to start when there is no saved checkpoint.
+    #[serde(default)]
+    pub start_position: StartPosition,
+    /// Upgrades per-batch logs to `info!`.
+    pub verbose_logging: Option<bool>,
+}
+
+/// Where reading starts when there is no saved checkpoint.
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPosition {
+    /// Read every change still retained by CDC.
+    #[default]
+    Earliest,
+    /// Skip the changes CDC has captured so far and read from the capture job's position at the first
+    /// start. Changes committed before that start but not yet captured are still read.
+    Latest,
+}
+
+/// Polls SQL Server CDC change tables and advances the checkpoint after acknowledgement.
+pub struct MssqlSource {
+    id: u32,
+    config: MssqlSourceConfig,
+    validated: Option<ValidatedConfig>,
+    /// A saved state was present but could not be decoded. `open()` refuses to start.
+    state_unreadable: bool,
+    // The client is moved out for I/O so no lock is held across a network await.
+    client: Mutex<Option<CdcClient>>,
+    instances: Vec<CaptureInstance>,
+    state: Mutex<State>,
+    /// `open()` changed the state. Until it is `ACKed`, polls stage it and read no changes.
+    open_changes_pending: AtomicBool,
+    candidate: Mutex<Option<Candidate>>,
+    rows_emitted: AtomicU64,
+    /// The next poll starts without waiting. Set when the last `ACKed` batch left changes behind
+    /// or only saved the `open()` state, and by `open()` when it changed the state.
+    skip_next_sleep: AtomicBool,
+    stuck: Mutex<Stuck>,
+}
+
+#[derive(Debug, Default)]
+struct Stuck {
+    /// The stuck position last logged at `error`, and when.
+    last_log: Option<(Position, Instant)>,
+    /// While a change is stuck, it is read again only after this. Change-table rows never change.
+    retry_at: Option<Instant>,
+}
+
+impl fmt::Debug for MssqlSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MssqlSource")
+            .field("id", &self.id)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct ValidatedConfig {
+    tiberius_config: tiberius::Config,
+    poll_interval: Duration,
+    query_timeout: Duration,
+    batch_size: usize,
+    max_batch_bytes: usize,
+    tables: Vec<TableName>,
+    verbose_logging: bool,
+}
+
+// Fields are append-only with #[serde(default)]: rmp_serde writes structs as positional arrays.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct State {
+    database: Option<DatabaseIdentity>,
+    /// Last emitted change, or an idle watermark `Position::end_of(max_lsn)`.
+    checkpoint: Option<Position>,
+    /// Keyed by the canonical `schema.table`.
+    tables: BTreeMap<String, TableState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DatabaseIdentity {
+    name: String,
+    recovery_fork_guid: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct TableState {
+    capture_instance: String,
+    /// The instance minimum when the table was first read. No rows are expected below it.
+    floor: Lsn,
+    /// The table's `object_id`, which survives a rename. `None` in state saved before it was kept.
+    #[serde(default)]
+    source_object_id: Option<i32>,
+}
+
+#[derive(Debug)]
+enum Candidate {
+    Batch {
+        state: Option<State>,
+        messages: u64,
+        behind: bool,
+    },
+    Stop(MssqlError),
+}
+
+/// Keys read so far. `query_error` is the query that found its change table gone.
+#[derive(Debug, Default)]
+struct KeyScan {
+    keys: Vec<ChangeKey>,
+    /// One instance filled a batch, so the source is not caught up.
+    any_full: bool,
+    query_error: Option<MssqlError>,
+}
+
+/// Rows read so far. `query_error` is the query that found its change table gone.
+#[derive(Debug, Default)]
+struct RowScan {
+    rows: Vec<ChangeRow>,
+    /// An instance returned fewer rows than its keys promised.
+    missing_rows: Option<MssqlError>,
+    query_error: Option<MssqlError>,
+}
+
+/// `cut_at` is the last position sent when the byte budget ended the batch early.
+#[derive(Debug)]
+struct EncodedBatch {
+    messages: Vec<ProducedMessage>,
+    cut_at: Option<Position>,
+}
+
+/// Keeps a batch, which can be one Iggy request, under the server's request limit.
+#[derive(Debug)]
+struct ByteBudget {
+    limit: usize,
+    used: usize,
+    last: Option<Position>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Use(usize),
+    Gap { min_lsn: Lsn },
+    NoUsable,
+}
+
+impl MssqlSource {
+    /// Construct a source and restore any saved checkpoint.
+    pub fn new(id: u32, config: MssqlSourceConfig, state: Option<ConnectorState>) -> Self {
+        let restored = state.map(|saved| saved.deserialize::<State>(CONNECTOR_NAME, id));
+        let state_unreadable = matches!(restored, Some(None));
+        Self {
+            id,
+            config,
+            validated: None,
+            state_unreadable,
+            client: Mutex::new(None),
+            instances: Vec::new(),
+            state: Mutex::new(restored.flatten().unwrap_or_default()),
+            open_changes_pending: AtomicBool::new(false),
+            candidate: Mutex::new(None),
+            rows_emitted: AtomicU64::new(0),
+            skip_next_sleep: AtomicBool::new(false),
+            stuck: Mutex::new(Stuck::default()),
+        }
+    }
+
+    async fn open_with(&mut self, validated: &ValidatedConfig) -> Result<(), MssqlError> {
+        let mut client =
+            CdcClient::connect(&validated.tiberius_config, validated.query_timeout).await?;
+        let mut state = self.state.lock().await.clone();
+        let original = state.clone();
+
+        if !client.has_time_zone_support() {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: SQL Server is older than 2022, so commit_time uses today's UTC offset for every change",
+                self.id
+            );
+        }
+        let (identity, max_lsn) = read_identity(&mut client, &state).await?;
+        let database = identity.name.clone();
+        state.database = Some(identity);
+
+        let resolved_tables = resolve_tables(&mut client, &validated.tables).await?;
+        let configured: HashSet<String> =
+            resolved_tables.iter().map(TableName::to_string).collect();
+        // A table that is no longer configured may have been renamed. Its state moves to the new
+        // name below, when a configured table has its `object_id`. State that a name swap pushes
+        // out of `state.tables` waits here for its table as well.
+        let (kept, mut unclaimed): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut state.tables)
+                .into_iter()
+                .partition(|(table, _)| configured.contains(table));
+        state.tables = kept;
+
+        if state.checkpoint.is_none() && self.config.start_position == StartPosition::Latest {
+            state.checkpoint = Some(latest_checkpoint(max_lsn));
+        }
+
+        let mut instances = Vec::with_capacity(resolved_tables.len());
+        for resolved in resolved_tables {
+            let instance = self
+                .select_instance(&mut client, &mut state, &mut unclaimed, resolved)
+                .await?;
+            instances.push(instance);
+        }
+
+        if state != original {
+            self.open_changes_pending.store(true, Ordering::SeqCst);
+            // The first poll only saves this state, so it does not wait.
+            self.skip_next_sleep.store(true, Ordering::SeqCst);
+        }
+        info!(
+            "Opened {CONNECTOR_NAME} connector with ID {} on database {}, instances [{}], checkpoint {}",
+            self.id,
+            database,
+            instances
+                .iter()
+                .map(|instance| format!("{} ({})", instance.table, instance.name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            describe_checkpoint(state.checkpoint),
+        );
+        self.instances = instances;
+        *self.state.lock().await = state;
+        *self.client.lock().await = Some(client);
+        Ok(())
+    }
+
+    /// Picks the capture instance one table reads from and records it in `state`.
+    async fn select_instance(
+        &self,
+        client: &mut CdcClient,
+        state: &mut State,
+        unclaimed: &mut BTreeMap<String, TableState>,
+        resolved: TableName,
+    ) -> Result<CaptureInstance, MssqlError> {
+        let key = resolved.to_string();
+        let mut discovered = client.capture_instances(&resolved).await?;
+        if discovered.is_empty() {
+            return Err(MssqlError::TableNotCaptured { table: key });
+        }
+        let source_object_id = discovered[0].source_object_id;
+        let names: Vec<&str> = discovered
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
+        let minimums: Vec<(String, Lsn)> = client
+            .min_lsns(&names)
+            .await?
+            .into_iter()
+            .zip(&names)
+            .map(|(min_lsn, name)| ((*name).to_string(), min_lsn))
+            .collect();
+        self.reconcile_table_state(state, unclaimed, &key, source_object_id, &names);
+        let recorded = state.tables.get(&key);
+        let first_read = recorded.is_none();
+        let needed = match recorded {
+            Some(entry) => Some(next_needed(state.checkpoint, entry.floor)),
+            None => state.checkpoint,
+        };
+        let choice = choose_instance(
+            &minimums,
+            needed.map(|position| position.start_lsn),
+            recorded.map(|entry| entry.capture_instance.as_str()),
+        );
+        let index = match choice {
+            Choice::Use(index) => index,
+            Choice::Gap { min_lsn } => {
+                return Err(MssqlError::LsnGap {
+                    table: key,
+                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+                    min_lsn,
+                });
+            }
+            Choice::NoUsable => {
+                return Err(MssqlError::NoUsableInstance {
+                    table: key,
+                    instances: minimums,
+                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+                });
+            }
+        };
+        let (name, min_lsn) = minimums[index].clone();
+        if let Some(needed) = needed
+            && first_read
+            && !needed.start_lsn.is_zero()
+            && min_lsn > needed.start_lsn
+        {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it starts at {name} with minimum {min_lsn}",
+                self.id, needed.start_lsn
+            );
+        }
+        self.record_instance(state, &key, name, min_lsn, source_object_id);
+        // `index` comes from `minimums`, built one entry per discovered instance.
+        let chosen = discovered.swap_remove(index);
+        CaptureInstance::new(chosen, resolved)
+    }
+
+    /// Gives the table the state saved for its `object_id`, under whatever name that was saved.
+    /// A table re-created under its name starts without state.
+    fn reconcile_table_state(
+        &self,
+        state: &mut State,
+        unclaimed: &mut BTreeMap<String, TableState>,
+        key: &str,
+        source_object_id: i32,
+        names: &[&str],
+    ) {
+        let replaced_id = state
+            .tables
+            .get(key)
+            .and_then(|entry| entry.source_object_id)
+            .filter(|saved_id| *saved_id != source_object_id);
+        // The state saved under this name belongs to another object. That object may be configured
+        // under a new name, so its state stays where the table of that name finds it.
+        if replaced_id.is_some()
+            && let Some(entry) = state.tables.remove(key)
+        {
+            let _: Option<TableState> = unclaimed.insert(key.to_string(), entry);
+        }
+        if state.tables.contains_key(key) {
+            return;
+        }
+        let renamed = take_by_object_id(&mut state.tables, source_object_id)
+            .or_else(|| take_renamed(unclaimed, source_object_id, names));
+        if let Some((old_key, entry)) = renamed {
+            info!(
+                "{CONNECTOR_NAME} connector with ID {}: {key} is {old_key} renamed (object_id {source_object_id}), so it keeps its state",
+                self.id
+            );
+            let _: Option<TableState> = state.tables.insert(key.to_string(), entry);
+        } else if let Some(saved_id) = replaced_id {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so it was re-created and starts as a new table",
+                self.id
+            );
+        }
+    }
+
+    /// Points the table's state at the chosen instance. A table without state starts at the instance minimum.
+    fn record_instance(
+        &self,
+        state: &mut State,
+        key: &str,
+        name: String,
+        min_lsn: Lsn,
+        source_object_id: i32,
+    ) {
+        match state.tables.get_mut(key) {
+            // The floor stays. A switch needs the new minimum at or below the next needed LSN.
+            Some(entry) => {
+                if entry.capture_instance != name {
+                    info!(
+                        "{CONNECTOR_NAME} connector with ID {} switches {key} from capture instance {} to {name}",
+                        self.id, entry.capture_instance
+                    );
+                    entry.capture_instance = name;
+                }
+                entry.source_object_id = Some(source_object_id);
+            }
+            None => {
+                let _: Option<TableState> = state.tables.insert(
+                    key.to_string(),
+                    TableState {
+                        capture_instance: name,
+                        floor: min_lsn,
+                        source_object_id: Some(source_object_id),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn read_batch(
+        &self,
+        client: &mut CdcClient,
+        validated: &ValidatedConfig,
+    ) -> Result<(Vec<ProducedMessage>, Candidate), MssqlError> {
+        let state = self.state.lock().await.clone();
+        let database = state
+            .database
+            .as_ref()
+            .map_or("", |identity| identity.name.as_str());
+        // A disabled database has no cdc.lsn_time_mapping, so the maximum fails with error 208.
+        let max_lsn = match client.max_lsn().await {
+            Err(error) if error.is_missing_object() => {
+                return match client.check_cdc_enabled(database).await {
+                    Err(disabled @ MssqlError::CdcNotEnabled { .. }) => {
+                        Ok((Vec::new(), Candidate::Stop(disabled)))
+                    }
+                    Err(other) => Err(other),
+                    Ok(()) => Err(error),
+                };
+            }
+            result => result?,
+        };
+        let Some(to) = max_lsn else {
+            return Ok((
+                Vec::new(),
+                self.batch_candidate(&state, state.clone(), 0, false),
+            ));
+        };
+        if let Err(error) = check_checkpoint(state.checkpoint, to) {
+            return Ok((Vec::new(), Candidate::Stop(error)));
+        }
+        // At the idle watermark nothing new can exist, so only the minimums below are read.
+        let idle = state.checkpoint == Some(Position::end_of(to));
+        let readable: &[CaptureInstance] = if idle { &[] } else { &self.instances };
+
+        let needed: Vec<Position> = self
+            .instances
+            .iter()
+            .map(|instance| {
+                let floor = state
+                    .tables
+                    .get(&instance.key)
+                    .map_or(Lsn::ZERO, |entry| entry.floor);
+                next_needed(state.checkpoint, floor)
+            })
+            .collect();
+
+        let key_scan = self
+            .read_keys(client, readable, &needed, to, validated.batch_size)
+            .await?;
+        let batch = cut(key_scan.keys, validated.batch_size);
+        let names: Vec<&str> = self
+            .instances
+            .iter()
+            .map(|instance| instance.name.as_str())
+            .collect();
+        let row_scan = if key_scan.query_error.is_none() {
+            match self.read_rows(client, &batch, &needed).await {
+                Ok(row_scan) => row_scan,
+                Err(error) => {
+                    return self
+                        .stop_if_unreadable(client, &names, &needed, error)
+                        .await;
+                }
+            }
+        } else {
+            RowScan::default()
+        };
+        let query_error = key_scan.query_error.or(row_scan.query_error);
+
+        // Read after the change queries so a cleanup during the scan is caught too.
+        let minimums = client.min_lsns(&names).await?;
+        if let Some(error) = self.first_gap(&minimums, &needed) {
+            return Ok((Vec::new(), Candidate::Stop(error)));
+        }
+        if let Some(error) = query_error {
+            return Err(error);
+        }
+        // After the minimum check, so rows removed by cleanup report as a gap. Any other shortfall
+        // would move the checkpoint past rows never read.
+        if let Some(error) = row_scan.missing_rows {
+            return Err(error);
+        }
+
+        // After the row queries, like the minimums, so a type that changed during the read is caught.
+        if !row_scan.rows.is_empty()
+            && let Some(error) = self.changed_column(client, &names).await?
+        {
+            return Ok((Vec::new(), Candidate::Stop(error)));
+        }
+
+        let encoded = self
+            .encode_rows(client, row_scan.rows, database, validated.max_batch_bytes)
+            .await?;
+
+        let (checkpoint, behind) = next_checkpoint(
+            encoded.cut_at,
+            batch.last,
+            key_scan.any_full || batch.left_behind,
+            state.checkpoint,
+            to,
+        );
+        let mut candidate = state.clone();
+        candidate.checkpoint = checkpoint;
+        let count = encoded.messages.len() as u64;
+        Ok((
+            encoded.messages,
+            self.batch_candidate(&state, candidate, count, behind),
+        ))
+    }
+
+    /// Reads the change keys of each instance, up to a full batch from each.
+    async fn read_keys(
+        &self,
+        client: &mut CdcClient,
+        readable: &[CaptureInstance],
+        needed: &[Position],
+        to: Lsn,
+        batch_size: usize,
+    ) -> Result<KeyScan, MssqlError> {
+        let mut scan = KeyScan::default();
+        // Once one instance fills a batch, keys above its last start LSN cannot make the cut.
+        let mut upper = to;
+        for (index, instance) in readable.iter().enumerate() {
+            match client
+                .change_keys(instance, index, needed[index], upper, batch_size)
+                .await
+            {
+                Ok(instance_keys) => {
+                    if instance_keys.len() >= batch_size {
+                        scan.any_full = true;
+                        upper = instance_keys
+                            .last()
+                            .map_or(upper, |last| upper.min(last.position.start_lsn));
+                    }
+                    scan.keys.extend(instance_keys);
+                }
+                Err(error) if error.is_missing_object() => {
+                    scan.query_error = Some(error);
+                    break;
+                }
+                Err(error @ MssqlError::Conversion { .. }) => {
+                    return Err(self.log_stuck(client, error).await);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Reads the rows of the keys inside the batch.
+    async fn read_rows(
+        &self,
+        client: &mut CdcClient,
+        batch: &Cut,
+        needed: &[Position],
+    ) -> Result<RowScan, MssqlError> {
+        let mut scan = RowScan {
+            rows: Vec::with_capacity(batch.instances.values().map(|rows| rows.count).sum()),
+            ..RowScan::default()
+        };
+        let Some(last) = batch.last else {
+            return Ok(scan);
+        };
+        for (&index, &instance_rows) in &batch.instances {
+            match client
+                .change_rows(
+                    &self.instances[index],
+                    index,
+                    needed[index],
+                    last,
+                    instance_rows,
+                )
+                .await
+            {
+                Ok(changes) => {
+                    if changes.len() < instance_rows.count && scan.missing_rows.is_none() {
+                        scan.missing_rows = Some(MssqlError::MissingRows {
+                            table: self.instances[index].table.to_string(),
+                            expected: instance_rows.count,
+                            found: changes.len(),
+                        });
+                    }
+                    scan.rows.extend(changes);
+                }
+                Err(error) if error.is_missing_object() => {
+                    scan.query_error = Some(error);
+                    break;
+                }
+                Err(error @ MssqlError::Conversion { .. }) => {
+                    return Err(self.log_stuck(client, error).await);
+                }
+                // The row stream stopped mid-read, so poll() drops this client and logs without it.
+                Err(MssqlError::Decode(message)) => {
+                    return Err(MssqlError::Undecodable {
+                        table: self.instances[index].table.to_string(),
+                        after: needed[index],
+                        message,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// A row query that the server rejects for a lasting reason is rejected again on every poll,
+    /// so the source stops with that reason instead.
+    async fn stop_if_unreadable(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+        needed: &[Position],
+        error: MssqlError,
+    ) -> Result<(Vec<ProducedMessage>, Candidate), MssqlError> {
+        if !matches!(error, MssqlError::Server { .. }) {
+            return Err(error);
+        }
+        let check = self.lasting_cause(client, names, needed).await;
+        if let Err(check_error) = &check
+            && check_error.breaks_connection()
+        {
+            warn!(
+                "{CONNECTOR_NAME} connector with ID {}: a row query was rejected ({error}), and the connection broke while checking why",
+                self.id
+            );
+        }
+        after_stop_check(error, check).map(|candidate| (Vec::new(), candidate))
+    }
+
+    /// Why the row queries can no longer work: a gap, or a column that the planned cast no longer
+    /// fits, such as a value too wide for it. The minimums come first, because a re-created
+    /// instance changes the columns too, and its gap is what a restart would report.
+    async fn lasting_cause(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+        needed: &[Position],
+    ) -> Result<Option<MssqlError>, MssqlError> {
+        let minimums = client.min_lsns(names).await?;
+        if let Some(error) = self.first_gap(&minimums, needed) {
+            return Ok(Some(error));
+        }
+        self.changed_column(client, names).await
+    }
+
+    /// The first instance whose minimum no longer covers what its table needs next.
+    fn first_gap(&self, minimums: &[Lsn], needed: &[Position]) -> Option<MssqlError> {
+        self.instances
+            .iter()
+            .zip(minimums)
+            .zip(needed)
+            .find_map(|((instance, min_lsn), needed)| check_minimum(instance, *needed, *min_lsn))
+    }
+
+    /// The first captured column that the select list built at `open()` no longer reads right.
+    async fn changed_column(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+    ) -> Result<Option<MssqlError>, MssqlError> {
+        let current = client.captured_columns(names).await?;
+        Ok(self
+            .instances
+            .iter()
+            .zip(&current)
+            .find_map(|(instance, columns)| check_columns(instance, columns)))
+    }
+
+    /// Serializes the rows in commit order, up to `max_batch_bytes`. A change that cannot be sent
+    /// is logged as stuck.
+    async fn encode_rows(
+        &self,
+        client: &mut CdcClient,
+        rows: Vec<ChangeRow>,
+        database: &str,
+        max_batch_bytes: usize,
+    ) -> Result<EncodedBatch, MssqlError> {
+        let events = match to_events(rows, &self.instances, database) {
+            Ok(events) => events,
+            Err(error) => return Err(self.log_stuck(client, error).await),
+        };
+        let mut messages = Vec::with_capacity(events.len());
+        let mut budget = ByteBudget::new(max_batch_bytes);
+        // Consumed, so each JSON tree is freed once its payload is serialized.
+        for event in events {
+            let message = produced_message(&event)
+                .map_err(|error| MssqlError::Encoding(error.to_string()))?;
+            // Admit before check_payload_size, so the changes ahead of an oversized one are still sent.
+            if !budget.admit(event.position, message.payload.len()) {
+                debug!(
+                    "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {} to stay within max_batch_bytes",
+                    self.id,
+                    messages.len(),
+                    describe_checkpoint(budget.last)
+                );
+                return Ok(EncodedBatch {
+                    messages,
+                    cut_at: budget.last,
+                });
+            }
+            if let Err(error) =
+                check_payload_size(event.table, event.position, message.payload.len())
+            {
+                return Err(self.log_stuck(client, error).await);
+            }
+            messages.push(message);
+        }
+        Ok(EncodedBatch {
+            messages,
+            cut_at: None,
+        })
+    }
+
+    /// Carries the new state only when it differs from the committed one or `open()` changes are pending.
+    fn batch_candidate(
+        &self,
+        state: &State,
+        candidate: State,
+        messages: u64,
+        behind: bool,
+    ) -> Candidate {
+        let changed = candidate != *state || self.open_changes_pending.load(Ordering::SeqCst);
+        Candidate::Batch {
+            state: changed.then_some(candidate),
+            messages,
+            behind,
+        }
+    }
+
+    /// Logs a change that blocks progress, with its age when the connection can still read it.
+    async fn log_stuck(&self, client: &mut CdcClient, error: MssqlError) -> MssqlError {
+        let Some(position) = error.stuck_position() else {
+            return error;
+        };
+        let age = match client.lsn_age_seconds(position.start_lsn).await {
+            Ok(age) => age,
+            Err(age_error) if age_error.breaks_connection() => {
+                self.report_stuck(position, None, &error).await;
+                return age_error;
+            }
+            Err(age_error) => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID {} cannot read the commit time of start_lsn {}: {age_error}",
+                    self.id, position.start_lsn
+                );
+                None
+            }
+        };
+        self.report_stuck(position, age, &error).await;
+        error
+    }
+
+    /// Logs at `error` once a minute per stuck position, and at `debug` in between.
+    async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
+        let age =
+            age_seconds.map_or_else(|| "unknown".to_string(), |seconds| format!("{seconds}s"));
+        let mut stuck = self.stuck.lock().await;
+        let now = Instant::now();
+        if should_log_stuck(stuck.last_log, position, now) {
+            error!(
+                "{CONNECTOR_NAME} connector with ID {} is stuck at start_lsn {} (committed {age} ago). Rows are lost once CDC retention passes it. {error}",
+                self.id, position.start_lsn
+            );
+            stuck.last_log = Some((position, now));
+            drop(stuck);
+        } else {
+            debug!(
+                "{CONNECTOR_NAME} connector with ID {} is still stuck at start_lsn {}: {error}",
+                self.id, position.start_lsn
+            );
+        }
+    }
+
+    async fn reconnect(&self, validated: &ValidatedConfig) -> Result<CdcClient, MssqlError> {
+        let mut client =
+            CdcClient::connect(&validated.tiberius_config, validated.query_timeout).await?;
+        let state = self.state.lock().await.clone();
+        let (identity, _) = read_identity(&mut client, &state).await?;
+        // debug, not info: a stuck undecodable change reconnects on every poll.
+        debug!(
+            "{CONNECTOR_NAME} connector with ID {} reconnected to database {}",
+            self.id, identity.name
+        );
+        Ok(client)
+    }
+
+    async fn stage_stop(&self, error: MssqlError) -> ProducedMessages {
+        error!(
+            "{CONNECTOR_NAME} connector with ID {} will stop: {error}",
+            self.id
+        );
+        *self.candidate.lock().await = Some(Candidate::Stop(error));
+        ProducedMessages {
+            schema: Schema::Json,
+            messages: Vec::new(),
+            state: None,
+        }
+    }
+
+    /// An empty batch that reads nothing. When `open()` changes are pending, it carries them and
+    /// is marked behind, so the poll after its ACK does not wait.
+    async fn state_only_batch(&self) -> Result<ProducedMessages, Error> {
+        let committed = self.state.lock().await.clone();
+        let pending = self.open_changes_pending.load(Ordering::SeqCst);
+        let candidate = self.batch_candidate(&committed, committed.clone(), 0, pending);
+        let serialized = match &candidate {
+            Candidate::Batch {
+                state: Some(state), ..
+            } => Some(self.serialize_state(state)?),
+            Candidate::Batch { .. } | Candidate::Stop(_) => None,
+        };
+        *self.candidate.lock().await = Some(candidate);
+        Ok(ProducedMessages {
+            schema: Schema::Json,
+            messages: Vec::new(),
+            state: serialized,
+        })
+    }
+
+    fn serialize_state(&self, state: &State) -> Result<ConnectorState, Error> {
+        ConnectorState::serialize(state, CONNECTOR_NAME, self.id)
+            .ok_or_else(|| Error::Serialization("cannot serialize connector state".to_string()))
+    }
+}
+
+impl ByteBudget {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            last: None,
+        }
+    }
+
+    /// False when the change waits for the next batch. The first change always fits, and changes
+    /// at one position stay together, as the checkpoint cannot stand between them.
+    fn admit(&mut self, position: Position, payload_bytes: usize) -> bool {
+        let bytes = payload_bytes.saturating_add(MESSAGE_OVERHEAD_BYTES);
+        let over = self.used.saturating_add(bytes) > self.limit;
+        if over && self.last.is_some_and(|last| last != position) {
+            return false;
+        }
+        self.used = self.used.saturating_add(bytes);
+        self.last = Some(position);
+        true
+    }
+}
+
+#[async_trait]
+impl Source for MssqlSource {
+    async fn open(&mut self) -> Result<(), Error> {
+        if self.state_unreadable {
+            error!(
+                "{CONNECTOR_NAME} connector with ID {} cannot decode its saved state",
+                self.id
+            );
+            return Err(Error::InitError(
+                "saved state cannot be decoded. Reset the connector's saved state to start over"
+                    .to_string(),
+            ));
+        }
+        let validated = validate_config(&self.config).inspect_err(|error| {
+            error!(
+                "Failed to validate {CONNECTOR_NAME} connector with ID {}: {error}",
+                self.id
+            );
+        })?;
+        if let Err(error) = self.open_with(&validated).await {
+            error!(
+                "Failed to open {CONNECTOR_NAME} connector with ID {}: {error}",
+                self.id
+            );
+            return Err(Error::InitError(error.to_string()));
+        }
+        self.validated = Some(validated);
+        Ok(())
+    }
+
+    fn batch_policy(&self) -> BatchPolicy {
+        // CDC rows can be read again, so an Iggy outage must not stop the source.
+        BatchPolicy::default().with_max_consecutive_nacks(None)
+    }
+
+    async fn poll(&self) -> Result<ProducedMessages, Error> {
+        let Some(validated) = self.validated.as_ref() else {
+            // Unreachable after a successful open(). The sleep keeps an SDK retry from spinning.
+            sleep(Duration::from_secs(1)).await;
+            return Err(Error::InvalidState);
+        };
+        if !self.skip_next_sleep.swap(false, Ordering::SeqCst) {
+            sleep(validated.poll_interval).await;
+        }
+        // A restart reads from the saved state. If a batch went out before the state of `open()`
+        // was saved, a restart could start at a different checkpoint, such as a newer `latest`,
+        // and its first batch would differ from the one sent.
+        if self.open_changes_pending.load(Ordering::SeqCst) {
+            return self.state_only_batch().await;
+        }
+        if !stuck_retry_due(self.stuck.lock().await.retry_at, Instant::now()) {
+            return self.state_only_batch().await;
+        }
+
+        let existing = self.client.lock().await.take();
+        let mut client = match existing {
+            Some(client) => client,
+            None => match self.reconnect(validated).await {
+                Ok(client) => client,
+                Err(
+                    error @ (MssqlError::DatabaseChanged { .. } | MssqlError::CdcNotEnabled { .. }),
+                ) => {
+                    return Ok(self.stage_stop(error).await);
+                }
+                // The SDK logs the returned error, so it is not logged here as well.
+                Err(error) => return Err(error.into()),
+            },
+        };
+
+        let outcome = self.read_batch(&mut client, validated).await;
+        // A broken client is dropped here. The SDK logs the returned error, so it is not logged twice.
+        if !matches!(&outcome, Err(error) if error.breaks_connection()) {
+            *self.client.lock().await = Some(client);
+        }
+
+        // A stuck change is logged once a minute. An Err would make the SDK log it again on every poll.
+        if let Err(error) = &outcome
+            && let Some(position) = error.stuck_position()
+        {
+            if matches!(error, MssqlError::Undecodable { .. }) {
+                self.report_stuck(position, None, error).await;
+            }
+            self.stuck.lock().await.retry_at = Some(Instant::now() + STUCK_LOG_INTERVAL);
+            return self.state_only_batch().await;
+        }
+        let (messages, candidate) = outcome?;
+        self.stuck.lock().await.retry_at = None;
+        match candidate {
+            Candidate::Stop(error) => Ok(self.stage_stop(error).await),
+            Candidate::Batch {
+                ref state,
+                messages: count,
+                ..
+            } => {
+                let serialized = state
+                    .as_ref()
+                    .map(|state| self.serialize_state(state))
+                    .transpose()?;
+                if count > 0 {
+                    if validated.verbose_logging {
+                        info!(
+                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes",
+                            self.id
+                        );
+                    } else {
+                        debug!(
+                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes",
+                            self.id
+                        );
+                    }
+                }
+                *self.candidate.lock().await = Some(candidate);
+                Ok(ProducedMessages {
+                    schema: Schema::Json,
+                    messages,
+                    state: serialized,
+                })
+            }
+        }
+    }
+
+    async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
+        let candidate = self.candidate.lock().await.take();
+        match (candidate, result) {
+            // stage_stop already logged the cause.
+            (Some(Candidate::Stop(error)), _) => Err(error.into()),
+            (
+                Some(Candidate::Batch {
+                    state,
+                    messages,
+                    behind,
+                }),
+                SourceBatchResult::Ack,
+            ) => {
+                if let Some(state) = state {
+                    *self.state.lock().await = state;
+                    self.open_changes_pending.store(false, Ordering::SeqCst);
+                }
+                let _: u64 = self.rows_emitted.fetch_add(messages, Ordering::Relaxed);
+                self.skip_next_sleep.store(behind, Ordering::SeqCst);
+                Ok(())
+            }
+            (Some(Candidate::Batch { .. }), SourceBatchResult::Nack) => {
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID {} batch was not acknowledged. It is read again from the last checkpoint",
+                    self.id
+                );
+                Ok(())
+            }
+            (None, _) => Ok(()),
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Error> {
+        *self.candidate.lock().await = None;
+        *self.client.lock().await = None;
+        info!(
+            "Closed {CONNECTOR_NAME} connector with ID {} after emitting {} changes",
+            self.id,
+            self.rows_emitted.load(Ordering::Relaxed)
+        );
+        Ok(())
+    }
+}
+
+fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error> {
+    if config.tables.is_empty() {
+        return Err(Error::InvalidConfigValue(
+            "tables must list at least one schema.table".to_string(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(config.tables.len());
+    let mut tables = Vec::with_capacity(config.tables.len());
+    for name in &config.tables {
+        let table = TableName::from_str(name)
+            .map_err(|error| Error::InvalidConfigValue(format!("tables: '{name}': {error}")))?;
+        if !seen.insert(name.as_str()) {
+            return Err(Error::InvalidConfigValue(format!(
+                "tables: '{name}' is listed twice"
+            )));
+        }
+        tables.push(table);
+    }
+    let batch_size = config.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
+    if batch_size == 0 {
+        return Err(Error::InvalidConfigValue(
+            "batch_size must be greater than 0".to_string(),
+        ));
+    }
+    let max_batch_bytes = config.max_batch_bytes.unwrap_or(DEFAULT_MAX_BATCH_BYTES);
+    if max_batch_bytes == 0 {
+        return Err(Error::InvalidConfigValue(
+            "max_batch_bytes must be greater than 0".to_string(),
+        ));
+    }
+    let poll_interval = parse_duration(
+        config.poll_interval.as_deref(),
+        DEFAULT_POLL_INTERVAL,
+        "poll_interval",
+    )?;
+    let query_timeout = parse_duration(
+        config.query_timeout.as_deref(),
+        DEFAULT_QUERY_TIMEOUT,
+        "query_timeout",
+    )?;
+    // The parse error can quote the string, so it is not passed on.
+    let tiberius_config = tiberius::Config::from_ado_string(
+        config.connection_string.expose_secret(),
+    )
+    .map_err(|_| {
+        Error::InvalidConfigValue(
+            "connection_string is not a valid ADO.NET connection string".to_string(),
+        )
+    })?;
+    if names_instance_without_port(config.connection_string.expose_secret()) {
+        return Err(Error::InvalidConfigValue(
+            "connection_string names an instance (host\\instance) without a port. SQL Browser lookup is not \
+             supported, so add the instance's port: Server=tcp:host,port"
+                .to_string(),
+        ));
+    }
+    Ok(ValidatedConfig {
+        tiberius_config,
+        poll_interval,
+        query_timeout,
+        batch_size,
+        max_batch_bytes,
+        tables,
+        verbose_logging: config.verbose_logging.unwrap_or(false),
+    })
+}
+
+/// A `Server=host\instance` value without `,port` makes the driver ask SQL Browser on UDP 1434.
+fn names_instance_without_port(connection_string: &str) -> bool {
+    effective_server(connection_string).is_some_and(|server| {
+        let address = server.strip_prefix("tcp:").unwrap_or(&server);
+        address.contains('\\') && !address.contains(',')
+    })
+}
+
+/// The endpoint tiberius connects to: the last `Server` value, else the last `Data Source`. Other
+/// aliases such as `Address` are ignored by tiberius 0.13, so they are ignored here too.
+fn effective_server(connection_string: &str) -> Option<String> {
+    let mut server = None;
+    let mut data_source = None;
+    for (key, value) in ado_pairs(connection_string) {
+        match key.as_str() {
+            "server" => server = Some(value),
+            "data source" => data_source = Some(value),
+            _ => {}
+        }
+    }
+    server.or(data_source)
+}
+
+/// Key and value pairs by the tokenizer rules of tiberius 0.13: `;` separates pairs, keys are trimmed
+/// and lower-cased, and a value can be quoted with `'…'` or `"…"` (a doubled quote escapes) or `{…}`.
+/// It runs only on a string tiberius already accepted, so malformed input needs no error.
+fn ado_pairs(connection_string: &str) -> Vec<(String, String)> {
+    let bytes = connection_string.as_bytes();
+    let mut pairs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b';' || bytes[index].is_ascii_whitespace()) {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let mut key = String::new();
+        while index < bytes.len() && bytes[index] != b';' {
+            if bytes[index] == b'=' {
+                // `==` in a key is a literal `=`.
+                if bytes.get(index + 1) == Some(&b'=') {
+                    key.push('=');
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                break;
+            }
+            key.push(char::from(bytes[index]));
+            index += 1;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let value = match bytes.get(index) {
+            Some(&quote @ (b'\'' | b'"')) => {
+                index += 1;
+                let mut value = String::new();
+                while index < bytes.len() {
+                    if bytes[index] == quote {
+                        if bytes.get(index + 1) == Some(&quote) {
+                            value.push(char::from(quote));
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    value.push(char::from(bytes[index]));
+                    index += 1;
+                }
+                value
+            }
+            Some(b'{') => {
+                let start = index + 1;
+                let end = connection_string[start..]
+                    .find('}')
+                    .map_or(bytes.len(), |offset| start + offset);
+                index = end + 1;
+                connection_string[start..end].to_string()
+            }
+            _ => {
+                let end = connection_string[index..]
+                    .find(';')
+                    .map_or(bytes.len(), |offset| index + offset);
+                let value = connection_string[index..end]
+                    .trim_end_matches(|character: char| character.is_ascii_whitespace())
+                    .to_string();
+                index = end;
+                value
+            }
+        };
+        while index < bytes.len() && bytes[index] != b';' {
+            index += 1;
+        }
+        let key = key
+            .trim_matches(|character: char| character.is_ascii_whitespace())
+            .to_ascii_lowercase();
+        pairs.push((key, value));
+    }
+    pairs
+}
+
+fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Duration, Error> {
+    let duration = HumanDuration::from_str(value.unwrap_or(default))
+        .map(|duration| *duration)
+        .map_err(|error| Error::InvalidConfigValue(format!("{field}: {error}")))?;
+    if duration.is_zero() {
+        return Err(Error::InvalidConfigValue(format!(
+            "{field} must be greater than 0"
+        )));
+    }
+    Ok(duration)
+}
+
+/// Resolves every configured table and rejects two names that reach the same table.
+async fn resolve_tables(
+    client: &mut CdcClient,
+    tables: &[TableName],
+) -> Result<Vec<TableName>, MssqlError> {
+    let mut resolved_tables = Vec::with_capacity(tables.len());
+    let mut canonical: BTreeMap<TableName, Vec<String>> = BTreeMap::new();
+    for table in tables {
+        let resolved = client.resolve_table(table).await?;
+        canonical
+            .entry(resolved.clone())
+            .or_default()
+            .push(table.to_string());
+        resolved_tables.push(resolved);
+    }
+    if let Some((table, configured)) = canonical.iter().find(|(_, names)| names.len() > 1) {
+        return Err(MssqlError::DuplicateTable {
+            table: table.to_string(),
+            configured: configured.clone(),
+        });
+    }
+    Ok(resolved_tables)
+}
+
+/// Reads the database identity and maximum LSN, and fails when they no longer match `state`.
+async fn read_identity(
+    client: &mut CdcClient,
+    state: &State,
+) -> Result<(DatabaseIdentity, Option<Lsn>), MssqlError> {
+    let (name, recovery_fork_guid) = client.database().await?;
+    client.check_cdc_enabled(&name).await?;
+    let max_lsn = client.max_lsn().await?;
+    let identity = DatabaseIdentity {
+        name,
+        recovery_fork_guid,
+    };
+    check_identity(state, &identity, max_lsn)?;
+    Ok((identity, max_lsn))
+}
+
+fn check_identity(
+    state: &State,
+    identity: &DatabaseIdentity,
+    max_lsn: Option<Lsn>,
+) -> Result<(), MssqlError> {
+    if let Some(saved) = &state.database
+        && saved != identity
+    {
+        return Err(MssqlError::DatabaseChanged {
+            reason: format!(
+                "the checkpoint belongs to database {} (fork {}), but the connection reaches {} (fork {}). It was restored, re-created or replaced",
+                saved.name, saved.recovery_fork_guid, identity.name, identity.recovery_fork_guid
+            ),
+        });
+    }
+    max_lsn.map_or(Ok(()), |max_lsn| {
+        check_checkpoint(state.checkpoint, max_lsn)
+    })
+}
+
+/// A checkpoint above the newest LSN means the database was restored or replaced under the connector.
+fn check_checkpoint(checkpoint: Option<Position>, max_lsn: Lsn) -> Result<(), MssqlError> {
+    match checkpoint {
+        Some(checkpoint) if checkpoint.start_lsn > max_lsn => Err(MssqlError::DatabaseChanged {
+            reason: format!(
+                "checkpoint {} is above the maximum LSN {max_lsn}",
+                checkpoint.start_lsn
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The state of a configured table that is this table under an old name, when two configured
+/// tables swapped names.
+fn take_by_object_id(
+    tables: &mut BTreeMap<String, TableState>,
+    source_object_id: i32,
+) -> Option<(String, TableState)> {
+    let old_key = tables
+        .iter()
+        .find(|(_, entry)| entry.source_object_id == Some(source_object_id))
+        .map(|(key, _)| key.clone())?;
+    tables.remove_entry(&old_key)
+}
+
+/// The state of an unconfigured table that is this table under an old name: the same
+/// `object_id`, which a rename keeps. State saved without the id falls back to the capture
+/// instance, as a rename keeps its name too.
+fn take_renamed(
+    unclaimed: &mut BTreeMap<String, TableState>,
+    source_object_id: i32,
+    names: &[&str],
+) -> Option<(String, TableState)> {
+    let old_key = unclaimed
+        .iter()
+        .find(|(_, entry)| {
+            entry.source_object_id.map_or_else(
+                || names.contains(&entry.capture_instance.as_str()),
+                |id| id == source_object_id,
+            )
+        })
+        .map(|(key, _)| key.clone())?;
+    unclaimed.remove_entry(&old_key)
+}
+
+/// The checkpoint when it is at or above the table's floor, else the floor itself.
+fn next_needed(checkpoint: Option<Position>, floor: Lsn) -> Position {
+    match checkpoint {
+        Some(checkpoint) if checkpoint.start_lsn >= floor => checkpoint,
+        _ => Position::start_of(floor),
+    }
+}
+
+/// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
+/// at or below `next_needed`. Zero minimums are unusable.
+///
+/// A newer instance misses the rows of a transaction that was open when it was created, and
+/// nothing here can see that. So a table reads the oldest instance that covers it, and moves to a
+/// newer one only when the recorded instance stops covering it: it was dropped, its minimum reads
+/// as zero, or cleanup moved its minimum above `next_needed`.
+///
+/// Without `next_needed`, an earliest start with no checkpoint, the instance with the lowest
+/// minimum, which retains the most history. A table never read whose `next_needed` is below every
+/// minimum also starts at the lowest minimum, as nothing below it is retained.
+fn choose_instance(
+    instances: &[(String, Lsn)],
+    next_needed: Option<Lsn>,
+    recorded: Option<&str>,
+) -> Choice {
+    let usable = |min_lsn: &Lsn| !min_lsn.is_zero();
+    let Some(next_needed) = next_needed else {
+        return lowest_minimum(instances);
+    };
+    let recorded_minimum = recorded.and_then(|recorded| {
+        instances
+            .iter()
+            .position(|(name, min_lsn)| name == recorded && usable(min_lsn))
+            .map(|index| (index, instances[index].1))
+    });
+    if let Some((index, min_lsn)) = recorded_minimum
+        && min_lsn <= next_needed
+    {
+        return Choice::Use(index);
+    }
+    if let Some(index) = instances
+        .iter()
+        .rposition(|(_, min_lsn)| usable(min_lsn) && *min_lsn <= next_needed)
+    {
+        return Choice::Use(index);
+    }
+    match (recorded, recorded_minimum) {
+        (None, _) => lowest_minimum(instances),
+        (Some(_), Some((_, min_lsn))) => Choice::Gap { min_lsn },
+        (Some(_), None) => Choice::NoUsable,
+    }
+}
+
+/// The usable instance with the lowest minimum. The list is newest first, it is walked in reverse,
+/// and `min_by_key` keeps the first of equal minimums, so a tie goes to the oldest instance.
+fn lowest_minimum(instances: &[(String, Lsn)]) -> Choice {
+    instances
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, (_, min_lsn))| !min_lsn.is_zero())
+        .min_by_key(|(_, (_, min_lsn))| *min_lsn)
+        .map_or(Choice::NoUsable, |(index, _)| Choice::Use(index))
+}
+
+/// A gap when cleanup moved the minimum past the next needed LSN, or a missing instance when it is zero.
+fn check_minimum(
+    instance: &CaptureInstance,
+    next_needed: Position,
+    min_lsn: Lsn,
+) -> Option<MssqlError> {
+    if min_lsn.is_zero() {
+        return Some(MssqlError::InstanceMissing {
+            table: instance.key.clone(),
+            capture_instance: instance.name.clone(),
+        });
+    }
+    (min_lsn > next_needed.start_lsn).then(|| MssqlError::LsnGap {
+        table: instance.key.clone(),
+        next_needed: next_needed.start_lsn,
+        min_lsn,
+    })
+}
+
+/// What a rejected row query becomes once its lasting causes were checked: a stop for the cause
+/// that was found, else the rejection itself.
+fn after_stop_check(
+    error: MssqlError,
+    check: Result<Option<MssqlError>, MssqlError>,
+) -> Result<Candidate, MssqlError> {
+    match check {
+        Ok(Some(cause)) => Ok(Candidate::Stop(cause)),
+        // The check found the connection broken, and only this error makes `poll()` drop the client.
+        Err(check_error) if check_error.breaks_connection() => Err(check_error),
+        Ok(None) | Err(_) => Err(error),
+    }
+}
+
+/// A column whose type no longer matches the cast or the LOB handling planned for it. An instance
+/// that is gone reports no columns here, and the minimum check reports it.
+fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Option<MssqlError> {
+    if current.is_empty() {
+        return None;
+    }
+    instance.columns.iter().find_map(|planned| {
+        let now = current.iter().find(|column| column.name == planned.name);
+        if now.is_some_and(|now| planned.reads_like(now)) {
+            return None;
+        }
+        // A restart cannot read this type either, so the stop says what `open()` would say.
+        if let Some(now) = now
+            && now.select_expression().is_none()
+        {
+            return Some(MssqlError::UnsupportedType {
+                table: instance.key.clone(),
+                columns: vec![(now.name.clone(), now.sql_type.clone())],
+            });
+        }
+        Some(MssqlError::ColumnChanged {
+            table: instance.key.clone(),
+            column: planned.name.clone(),
+            was: planned.type_label(),
+            now: now.map(CapturedColumn::type_label),
+        })
+    })
+}
+
+/// The checkpoint a batch stages, and whether changes are left for the next poll. A batch cut by
+/// the byte budget ends at `cut_at`, before `last`. Caught up, the checkpoint is the idle watermark.
+fn next_checkpoint(
+    cut_at: Option<Position>,
+    last: Option<Position>,
+    keys_left: bool,
+    current: Option<Position>,
+    to: Lsn,
+) -> (Option<Position>, bool) {
+    let behind = cut_at.is_some() || keys_left;
+    let checkpoint = if behind {
+        // One of the two is set whenever the source is behind. The fallback keeps the checkpoint
+        // if that ever breaks, as `None` would restart every table from its oldest change.
+        cut_at.or(last).or(current)
+    } else {
+        Some(Position::end_of(to))
+    };
+    (checkpoint, behind)
+}
+
+/// No checkpoint yet under `latest`. A NULL maximum means no change exists, so every table reads from its floor.
+fn latest_checkpoint(max_lsn: Option<Lsn>) -> Position {
+    max_lsn.map_or_else(|| Position::start_of(Lsn::ZERO), Position::end_of)
+}
+
+/// True when no change is stuck, or the wait before reading a stuck change again is over.
+fn stuck_retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|at| now >= at)
+}
+
+/// A new stuck position logs at once. The same position logs again once `STUCK_LOG_INTERVAL` passed.
+fn should_log_stuck(last: Option<(Position, Instant)>, position: Position, now: Instant) -> bool {
+    !matches!(last, Some((logged, at)) if logged == position && now.duration_since(at) < STUCK_LOG_INTERVAL)
+}
+
+/// Iggy rejects a larger message, and the batch would be `NACKed` forever.
+fn check_payload_size(
+    table: &TableName,
+    position: Position,
+    bytes: usize,
+) -> Result<(), MssqlError> {
+    if bytes > MAX_PAYLOAD_SIZE as usize {
+        return Err(MssqlError::PayloadTooLarge {
+            table: table.to_string(),
+            position,
+            bytes,
+            limit: MAX_PAYLOAD_SIZE,
+        });
+    }
+    Ok(())
+}
+
+fn produced_message(event: &EncodedEvent<'_>) -> Result<ProducedMessage, serde_json::Error> {
+    Ok(ProducedMessage {
+        id: Some(event.id),
+        checksum: None,
+        timestamp: None,
+        origin_timestamp: event
+            .commit_time
+            .and_then(|time| u64::try_from(time.timestamp_micros()).ok()),
+        headers: None,
+        payload: serde_json::to_vec(&event.event)?,
+    })
+}
+
+fn describe_checkpoint(checkpoint: Option<Position>) -> String {
+    checkpoint.map_or_else(|| "none".to_string(), |position| position.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client::DiscoveredInstance;
+    use lsn::test_support::{lsn, position};
+
+    const CONNECTION_STRING: &str = "Server=tcp:localhost,1433;Database=shop;User Id=sa;Password=Secret_Passw0rd;TrustServerCertificate=true";
+
+    fn test_config() -> MssqlSourceConfig {
+        MssqlSourceConfig {
+            connection_string: SecretString::from(CONNECTION_STRING),
+            tables: vec!["dbo.users".to_string()],
+            poll_interval: None,
+            batch_size: None,
+            max_batch_bytes: None,
+            query_timeout: None,
+            start_position: StartPosition::default(),
+            verbose_logging: None,
+        }
+    }
+
+    fn identity(fork: u128) -> DatabaseIdentity {
+        DatabaseIdentity {
+            name: "shop".to_string(),
+            recovery_fork_guid: Uuid::from_u128(fork),
+        }
+    }
+
+    fn saved_state() -> State {
+        State {
+            database: Some(identity(1)),
+            checkpoint: Some(position(5, 2, 2)),
+            tables: BTreeMap::from([(
+                "dbo.users".to_string(),
+                TableState {
+                    capture_instance: "dbo_users".to_string(),
+                    floor: lsn(1),
+                    source_object_id: None,
+                },
+            )]),
+        }
+    }
+
+    fn users_instance() -> CaptureInstance {
+        let discovered = DiscoveredInstance {
+            name: "dbo_users".to_string(),
+            source_object_id: 7,
+            columns: vec![CapturedColumn::new(
+                "id".to_string(),
+                1,
+                "int".to_string(),
+                4,
+            )],
+        };
+        CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+    }
+
+    fn reconciled(mut state: State, tables: &[(&str, i32, &str)]) -> BTreeMap<String, TableState> {
+        let source = MssqlSource::new(1, test_config(), None);
+        let mut unclaimed = BTreeMap::new();
+        for (key, source_object_id, capture_instance) in tables {
+            source.reconcile_table_state(
+                &mut state,
+                &mut unclaimed,
+                key,
+                *source_object_id,
+                &[capture_instance],
+            );
+        }
+        state.tables
+    }
+
+    fn state_of(tables: &[(&str, TableState)]) -> State {
+        State {
+            tables: tables
+                .iter()
+                .map(|(key, entry)| ((*key).to_string(), entry.clone()))
+                .collect(),
+            ..State::default()
+        }
+    }
+
+    fn instance_with(sql_type: &str, max_length: i16) -> CaptureInstance {
+        let discovered = DiscoveredInstance {
+            name: "dbo_users".to_string(),
+            source_object_id: 7,
+            columns: vec![balance_column(sql_type, max_length)],
+        };
+        CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+    }
+
+    fn balance_column(sql_type: &str, max_length: i16) -> CapturedColumn {
+        CapturedColumn::new("balance".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    fn rejected_query() -> MssqlError {
+        MssqlError::Server {
+            number: 8115,
+            message: "Arithmetic overflow".to_string(),
+        }
+    }
+
+    fn instances(minimums: &[(&str, u8)]) -> Vec<(String, Lsn)> {
+        minimums
+            .iter()
+            .map(|(name, min_lsn)| (name.to_string(), lsn(*min_lsn)))
+            .collect()
+    }
+
+    fn stage_batch(source: &MssqlSource, behind: bool) {
+        *source.candidate.blocking_lock() = Some(Candidate::Batch {
+            state: Some(saved_state()),
+            messages: 3,
+            behind,
+        });
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    fn rejected(config: &MssqlSourceConfig) -> String {
+        match validate_config(config) {
+            Err(Error::InvalidConfigValue(message)) => message,
+            other => panic!("expected InvalidConfigValue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_empty_tables_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            tables: Vec::new(),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("tables"));
+    }
+
+    #[test]
+    fn given_table_without_schema_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            tables: vec!["users".to_string()],
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("'users'"));
+    }
+
+    #[test]
+    fn given_bracketed_table_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            tables: vec!["[dbo].[users]".to_string()],
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("brackets"));
+    }
+
+    #[test]
+    fn given_duplicate_table_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            tables: vec!["dbo.users".to_string(), "dbo.users".to_string()],
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("twice"));
+    }
+
+    #[test]
+    fn given_zero_batch_size_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            batch_size: Some(0),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("batch_size"));
+    }
+
+    #[test]
+    fn given_zero_max_batch_bytes_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            max_batch_bytes: Some(0),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("max_batch_bytes"));
+    }
+
+    #[test]
+    fn given_zero_poll_interval_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            poll_interval: Some("0s".to_string()),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("poll_interval"));
+    }
+
+    #[test]
+    fn given_invalid_query_timeout_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            query_timeout: Some("soon".to_string()),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("query_timeout"));
+    }
+
+    #[test]
+    fn given_invalid_connection_string_should_reject_configuration_without_echoing_it() {
+        let config = MssqlSourceConfig {
+            connection_string: SecretString::from("Server=tcp:localhost,notaport;Password=hunter2"),
+            ..test_config()
+        };
+
+        let message = rejected(&config);
+
+        assert!(message.contains("connection_string"));
+        assert!(!message.contains("hunter2"));
+    }
+
+    #[test]
+    fn given_missing_optional_fields_should_use_defaults() {
+        let validated = validate_config(&test_config()).expect("valid");
+
+        assert_eq!(validated.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(validated.max_batch_bytes, DEFAULT_MAX_BATCH_BYTES);
+        assert_eq!(validated.poll_interval, Duration::from_secs(1));
+        assert_eq!(validated.query_timeout, Duration::from_secs(30));
+        assert!(!validated.verbose_logging);
+        assert_eq!(validated.tables, vec![TableName::new("dbo", "users")]);
+    }
+
+    #[test]
+    fn given_missing_start_position_should_default_to_earliest() {
+        let config: MssqlSourceConfig = serde_json::from_value(serde_json::json!({
+            "connection_string": CONNECTION_STRING,
+            "tables": ["dbo.users"],
+        }))
+        .expect("config");
+
+        assert_eq!(config.start_position, StartPosition::Earliest);
+    }
+
+    #[test]
+    fn given_latest_start_position_should_deserialize() {
+        let config: MssqlSourceConfig = serde_json::from_value(serde_json::json!({
+            "connection_string": CONNECTION_STRING,
+            "tables": ["dbo.users"],
+            "start_position": "latest",
+        }))
+        .expect("config");
+
+        assert_eq!(config.start_position, StartPosition::Latest);
+    }
+
+    #[test]
+    fn given_config_debug_should_not_contain_password() {
+        let source = MssqlSource::new(1, test_config(), None);
+
+        assert!(!format!("{source:?}").contains("Secret_Passw0rd"));
+    }
+
+    // The parsed config holds tiberius::Config, whose Debug includes the login.
+    #[test]
+    fn given_validated_config_debug_should_not_contain_password() {
+        let validated = validate_config(&test_config()).expect("valid");
+
+        assert!(!format!("{validated:?}").contains("Secret_Passw0rd"));
+    }
+
+    #[test]
+    fn given_persisted_state_should_restore_it() {
+        let saved = saved_state();
+        let connector_state = ConnectorState(rmp_serde::to_vec(&saved).expect("serialize"));
+
+        let source = MssqlSource::new(1, test_config(), Some(connector_state));
+
+        assert!(!source.state_unreadable);
+        assert_eq!(*source.state.blocking_lock(), saved);
+    }
+
+    #[test]
+    fn given_no_state_should_start_fresh() {
+        let source = MssqlSource::new(1, test_config(), None);
+
+        assert!(!source.state_unreadable);
+        assert_eq!(*source.state.blocking_lock(), State::default());
+    }
+
+    // Starting fresh would lose the restore check and, with `latest`, skip changes.
+    #[test]
+    fn given_invalid_state_should_refuse_to_open() {
+        let invalid = ConnectorState(b"not valid msgpack".to_vec());
+        let mut source = MssqlSource::new(1, test_config(), Some(invalid));
+
+        let result = block_on(source.open());
+
+        assert!(
+            matches!(&result, Err(Error::InitError(message)) if message.contains("cannot be decoded")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn given_state_with_appended_field_should_keep_saved_values() {
+        #[derive(Debug, Deserialize)]
+        struct NextState {
+            database: Option<DatabaseIdentity>,
+            checkpoint: Option<Position>,
+            tables: BTreeMap<String, TableState>,
+            #[serde(default)]
+            added: Option<u32>,
+        }
+        let saved = saved_state();
+
+        let next: NextState = rmp_serde::from_slice(&rmp_serde::to_vec(&saved).expect("serialize"))
+            .expect("deserialize");
+
+        assert_eq!(next.database, saved.database);
+        assert_eq!(next.checkpoint, saved.checkpoint);
+        assert_eq!(next.tables, saved.tables);
+        assert_eq!(next.added, None);
+    }
+
+    #[test]
+    fn state_should_be_serializable_and_deserializable() {
+        let original = saved_state();
+
+        let bytes = rmp_serde::to_vec(&original).expect("serialize");
+        let decoded: State = rmp_serde::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(decoded, original);
+    }
+
+    // Saved checkpoints must keep decoding after an upgrade. Change these bytes only with a migration.
+    #[test]
+    fn given_state_bytes_from_this_version_should_decode() {
+        const SAVED: &str = "9392a473686f70c41000000000000000000000000000000001939a00000000000000000005029a0000000000000000000281a964626f2e757365727392a964626f5f75736572739a00000000000000000001";
+        let bytes: Vec<u8> = (0..SAVED.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&SAVED[index..index + 2], 16).expect("hex"))
+            .collect();
+
+        let decoded: State = rmp_serde::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(decoded, saved_state());
+    }
+
+    #[test]
+    fn given_named_instance_without_port_should_reject_configuration() {
+        let config = MssqlSourceConfig {
+            connection_string: SecretString::from(
+                "Server=tcp:sql01\\SALES;Database=shop;User Id=sa;Password=x",
+            ),
+            ..test_config()
+        };
+
+        assert!(rejected(&config).contains("without a port"));
+    }
+
+    #[test]
+    fn given_named_instance_with_port_should_accept_configuration() {
+        let config = MssqlSourceConfig {
+            connection_string: SecretString::from(
+                "Data Source=sql01\\SALES,1433;Database=shop;User Id=sa;Password=x",
+            ),
+            ..test_config()
+        };
+
+        assert!(validate_config(&config).is_ok());
+    }
+
+    fn with_connection_string(connection_string: &str) -> MssqlSourceConfig {
+        MssqlSourceConfig {
+            connection_string: SecretString::from(connection_string),
+            ..test_config()
+        }
+    }
+
+    #[test]
+    fn given_server_overridden_with_port_should_accept_configuration() {
+        let config = with_connection_string(
+            r"Server=sql\INSTANCE;Server=tcp:sql,1433;Database=shop;User Id=sa;Password=x",
+        );
+
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn given_server_overridden_with_instance_without_port_should_reject_configuration() {
+        let config = with_connection_string(
+            r"Server=tcp:sql,1433;Server=sql\INSTANCE;Database=shop;User Id=sa;Password=x",
+        );
+
+        assert!(rejected(&config).contains("without a port"));
+    }
+
+    #[test]
+    fn given_quoted_password_holding_server_entry_should_accept_configuration() {
+        for password in [r"'x;Server=h\i'", r#""x"";Server=h\i""#, r"{x;Server=h\i}"] {
+            let config = with_connection_string(&format!(
+                "Server=tcp:sql,1433;Database=shop;User Id=sa;Password={password}"
+            ));
+
+            assert!(validate_config(&config).is_ok(), "{password}");
+        }
+    }
+
+    #[test]
+    fn given_server_and_data_source_should_use_server() {
+        let with_port = with_connection_string(
+            r"Data Source=sql\SALES;Server=sql,1433;Database=shop;User Id=sa;Password=x",
+        );
+        let without_port = with_connection_string(
+            r"Server=sql\SALES;Data Source=sql,1433;Database=shop;User Id=sa;Password=x",
+        );
+
+        assert!(validate_config(&with_port).is_ok());
+        assert!(rejected(&without_port).contains("without a port"));
+    }
+
+    #[test]
+    fn given_address_alias_should_be_ignored_like_the_driver() {
+        let config = with_connection_string(
+            r"Server=tcp:sql,1433;Address=sql\SALES;Database=shop;User Id=sa;Password=x",
+        );
+
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn given_checkpoint_above_floor_should_resume_from_checkpoint() {
+        assert_eq!(
+            next_needed(Some(position(5, 2, 2)), lsn(3)),
+            position(5, 2, 2)
+        );
+    }
+
+    fn table_state(capture_instance: &str, source_object_id: Option<i32>) -> TableState {
+        TableState {
+            capture_instance: capture_instance.to_string(),
+            floor: lsn(3),
+            source_object_id,
+        }
+    }
+
+    #[test]
+    fn given_unconfigured_table_with_same_object_id_should_take_its_state() {
+        let mut unclaimed = BTreeMap::from([
+            (
+                "dbo.accounts".to_string(),
+                table_state("dbo_users", Some(7)),
+            ),
+            ("dbo.orders".to_string(), table_state("dbo_orders", Some(8))),
+        ]);
+
+        let taken = take_renamed(&mut unclaimed, 7, &["dbo_users"]);
+
+        assert_eq!(
+            taken,
+            Some((
+                "dbo.accounts".to_string(),
+                table_state("dbo_users", Some(7))
+            ))
+        );
+        assert_eq!(unclaimed.len(), 1);
+    }
+
+    #[test]
+    fn given_unconfigured_table_with_same_instance_name_but_other_object_id_should_take_nothing() {
+        let mut unclaimed = BTreeMap::from([(
+            "dbo.accounts".to_string(),
+            table_state("dbo_users", Some(7)),
+        )]);
+
+        assert_eq!(take_renamed(&mut unclaimed, 9, &["dbo_users"]), None);
+        assert_eq!(unclaimed.len(), 1);
+    }
+
+    #[test]
+    fn given_unconfigured_table_saved_without_object_id_should_match_on_instance_name() {
+        let mut unclaimed = BTreeMap::from([
+            ("dbo.accounts".to_string(), table_state("dbo_users", None)),
+            ("dbo.orders".to_string(), table_state("dbo_orders", None)),
+        ]);
+
+        let taken = take_renamed(&mut unclaimed, 7, &["dbo_users_v2", "dbo_users"]);
+
+        assert_eq!(
+            taken,
+            Some(("dbo.accounts".to_string(), table_state("dbo_users", None)))
+        );
+        assert_eq!(take_renamed(&mut unclaimed, 7, &["dbo_users"]), None);
+    }
+
+    #[test]
+    fn given_two_configured_tables_with_swapped_names_should_swap_their_state() {
+        let users = TableState {
+            floor: lsn(4),
+            ..table_state("dbo_users", Some(7))
+        };
+        let orders = TableState {
+            floor: lsn(6),
+            ..table_state("dbo_orders", Some(8))
+        };
+        let state = state_of(&[("dbo.users", users.clone()), ("dbo.orders", orders.clone())]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 7, "dbo_users"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(tables.get("dbo.orders"), Some(&users));
+        assert_eq!(tables.get("dbo.users"), Some(&orders));
+    }
+
+    #[test]
+    fn given_three_configured_tables_with_rotated_names_should_follow_each_object_id() {
+        let state = state_of(&[
+            ("dbo.items", table_state("dbo_items", Some(9))),
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", Some(7))),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.items", 7, "dbo_users"),
+                ("dbo.orders", 9, "dbo_items"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.items"),
+            Some(&table_state("dbo_users", Some(7)))
+        );
+        assert_eq!(
+            tables.get("dbo.orders"),
+            Some(&table_state("dbo_items", Some(9)))
+        );
+        assert_eq!(
+            tables.get("dbo.users"),
+            Some(&table_state("dbo_orders", Some(8)))
+        );
+    }
+
+    // State saved before the object id was kept matches by name only, so this swap is not followed.
+    #[test]
+    fn given_swapped_names_and_one_entry_saved_without_object_id_should_keep_that_entry_by_name() {
+        let state = state_of(&[
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", None)),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 7, "dbo_users"),
+                ("dbo.users", 8, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(tables.get("dbo.orders"), None);
+        assert_eq!(
+            tables.get("dbo.users"),
+            Some(&table_state("dbo_users", None))
+        );
+    }
+
+    #[test]
+    fn given_recreated_table_should_drop_its_state() {
+        let state = state_of(&[
+            ("dbo.orders", table_state("dbo_orders", Some(8))),
+            ("dbo.users", table_state("dbo_users", Some(7))),
+        ]);
+
+        let tables = reconciled(
+            state,
+            &[
+                ("dbo.orders", 8, "dbo_orders"),
+                ("dbo.users", 9, "dbo_users"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders"),
+            Some(&table_state("dbo_orders", Some(8)))
+        );
+        assert_eq!(tables.get("dbo.users"), None);
+    }
+
+    #[test]
+    fn given_money_column_now_decimal_should_report_column_changed() {
+        let instance = instance_with("money", 8);
+
+        let error = check_columns(&instance, &[balance_column("decimal", 13)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { table, column, was, now })
+                if table == "dbo.users"
+                    && column == "balance"
+                    && was == "money"
+                    && now.as_deref() == Some("decimal")
+        ));
+    }
+
+    #[test]
+    fn given_decimal_column_now_money_should_report_column_changed() {
+        let instance = instance_with("decimal", 9);
+
+        let error = check_columns(&instance, &[balance_column("money", 8)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "decimal" && now.as_deref() == Some("money")
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_changed_column_should_stop() {
+        let changed = check_columns(&instance_with("money", 8), &[balance_column("decimal", 13)]);
+
+        let outcome = after_stop_check(rejected_query(), Ok(changed));
+
+        assert!(matches!(
+            outcome,
+            Ok(Candidate::Stop(MssqlError::ColumnChanged { .. }))
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_unchanged_columns_should_return_the_rejection() {
+        let outcome = after_stop_check(rejected_query(), Ok(None));
+
+        assert!(matches!(
+            outcome,
+            Err(MssqlError::Server { number: 8115, .. })
+        ));
+    }
+
+    #[test]
+    fn given_rejected_query_and_check_that_breaks_connection_should_return_the_check_error() {
+        let broken = MssqlError::Connect("reset".to_string());
+
+        let outcome = after_stop_check(rejected_query(), Err(broken));
+
+        assert!(matches!(&outcome, Err(error) if error.breaks_connection()));
+    }
+
+    #[test]
+    fn given_rejected_query_and_check_rejected_too_should_return_the_first_rejection() {
+        let second = MssqlError::Server {
+            number: 229,
+            message: "permission denied".to_string(),
+        };
+
+        let outcome = after_stop_check(rejected_query(), Err(second));
+
+        assert!(matches!(
+            outcome,
+            Err(MssqlError::Server { number: 8115, .. })
+        ));
+    }
+
+    #[test]
+    fn given_varchar_column_now_max_should_report_column_changed() {
+        let instance = instance_with("varchar", 50);
+
+        let error = check_columns(&instance, &[balance_column("varchar", -1)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "varchar" && now.as_deref() == Some("varchar(max)")
+        ));
+    }
+
+    #[test]
+    fn given_varchar_max_column_now_text_should_report_column_changed() {
+        let instance = instance_with("varchar", -1);
+
+        let error = check_columns(&instance, &[balance_column("text", 16)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { was, now, .. })
+                if was == "varchar(max)" && now.as_deref() == Some("text")
+        ));
+    }
+
+    #[test]
+    fn given_column_now_unsupported_type_should_report_unsupported_type() {
+        let instance = instance_with("int", 4);
+
+        let error = check_columns(&instance, &[balance_column("sql_variant", 8016)]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::UnsupportedType { table, columns })
+                if table == "dbo.users"
+                    && columns == [("balance".to_string(), "sql_variant".to_string())]
+        ));
+    }
+
+    #[test]
+    fn given_column_with_new_precision_or_length_should_read_the_same() {
+        let decimal = instance_with("decimal", 9);
+        let varchar = instance_with("varchar", 20);
+
+        assert!(check_columns(&decimal, &[balance_column("decimal", 13)]).is_none());
+        assert!(check_columns(&varchar, &[balance_column("varchar", 50)]).is_none());
+    }
+
+    #[test]
+    fn given_int_column_now_bigint_should_read_the_same() {
+        let instance = instance_with("int", 4);
+
+        assert!(check_columns(&instance, &[balance_column("bigint", 8)]).is_none());
+    }
+
+    #[test]
+    fn given_column_no_longer_captured_should_report_column_changed() {
+        let instance = instance_with("int", 4);
+        let other = CapturedColumn::new("name".to_string(), 2, "int".to_string(), 4);
+
+        let error = check_columns(&instance, &[other]);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { now: None, .. })
+        ));
+    }
+
+    #[test]
+    fn given_instance_without_current_columns_should_leave_it_to_the_minimum_check() {
+        let instance = instance_with("money", 8);
+
+        assert!(check_columns(&instance, &[]).is_none());
+    }
+
+    #[test]
+    fn given_state_with_object_id_should_round_trip() {
+        let mut original = saved_state();
+        if let Some(entry) = original.tables.get_mut("dbo.users") {
+            entry.source_object_id = Some(7);
+        }
+
+        let bytes = rmp_serde::to_vec(&original).expect("serialize");
+        let decoded: State = rmp_serde::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn given_floor_above_checkpoint_should_start_at_floor() {
+        assert_eq!(
+            next_needed(Some(position(5, 2, 2)), lsn(8)),
+            position(8, 0, 0)
+        );
+        assert_eq!(next_needed(None, lsn(8)), position(8, 0, 0));
+    }
+
+    #[test]
+    fn given_no_table_state_should_choose_lowest_minimum() {
+        let minimums = instances(&[("dbo_users_v2", 6), ("dbo_users", 3)]);
+
+        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(1));
+    }
+
+    #[test]
+    fn given_no_table_state_and_equal_minimums_should_choose_oldest() {
+        let minimums = instances(&[("dbo_users_v2", 3), ("dbo_users", 3)]);
+
+        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(1));
+    }
+
+    #[test]
+    fn given_no_table_state_and_both_covering_checkpoint_should_choose_oldest() {
+        let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), None),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_and_only_newest_covering_checkpoint_should_choose_newest() {
+        let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 6)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), None),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_and_checkpoint_below_every_minimum_should_choose_lowest_minimum() {
+        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), None),
+            Choice::Use(1)
+        );
+        assert_eq!(
+            choose_instance(&minimums, Some(Lsn::ZERO), None),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_should_skip_zero_minimum() {
+        let minimums = instances(&[("dbo_users_v2", 6), ("dbo_users", 0)]);
+
+        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(0));
+    }
+
+    #[test]
+    fn given_recorded_table_below_every_minimum_should_report_gap() {
+        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Gap { min_lsn: lsn(7) }
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_only_should_keep_it() {
+        let minimums = instances(&[("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_newer_instance_at_or_below_next_needed_should_keep_recorded_instance() {
+        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_dropped_and_newer_at_or_below_next_needed_should_switch_to_it() {
+        let minimums = instances(&[("dbo_users_v2", 5)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_cleaned_up_and_newer_at_or_below_next_needed_should_switch_to_it() {
+        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_newer_instance_above_next_needed_should_keep_recorded_instance() {
+        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_recorded_minimum_above_next_needed_should_report_gap() {
+        let minimums = instances(&[("dbo_users", 7)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Gap { min_lsn: lsn(7) }
+        );
+    }
+
+    #[test]
+    fn given_recorded_instance_gone_and_newer_above_should_have_no_usable_instance() {
+        let minimums = instances(&[("dbo_users_v2", 9)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::NoUsable
+        );
+    }
+
+    #[test]
+    fn given_zero_minimum_should_skip_instance() {
+        let minimums = instances(&[("dbo_users_v2", 0), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_minimum_above_next_needed_should_report_gap() {
+        let error = check_minimum(&users_instance(), position(5, 2, 2), lsn(6));
+
+        assert!(matches!(error, Some(MssqlError::LsnGap { .. })));
+    }
+
+    #[test]
+    fn given_new_table_with_floor_at_minimum_should_have_no_gap() {
+        assert!(check_minimum(&users_instance(), position(3, 0, 0), lsn(3)).is_none());
+    }
+
+    #[test]
+    fn given_idle_watermark_above_minimum_should_have_no_gap() {
+        let watermark = Position::end_of(lsn(9));
+
+        assert!(check_minimum(&users_instance(), watermark, lsn(4)).is_none());
+    }
+
+    #[test]
+    fn given_zero_minimum_should_report_missing_instance() {
+        let error = check_minimum(&users_instance(), position(5, 2, 2), Lsn::ZERO);
+
+        assert!(matches!(error, Some(MssqlError::InstanceMissing { .. })));
+    }
+
+    #[test]
+    fn given_different_recovery_fork_should_report_database_changed() {
+        let error = check_identity(&saved_state(), &identity(2), Some(lsn(9)));
+
+        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+    }
+
+    #[test]
+    fn given_checkpoint_above_max_lsn_should_report_database_changed() {
+        let error = check_identity(&saved_state(), &identity(1), Some(lsn(4)));
+
+        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+    }
+
+    #[test]
+    fn given_renamed_database_with_same_fork_should_report_database_changed() {
+        let renamed = DatabaseIdentity {
+            name: "shop_archive".to_string(),
+            recovery_fork_guid: Uuid::from_u128(1),
+        };
+
+        let error = check_identity(&saved_state(), &renamed, Some(lsn(9)));
+
+        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+    }
+
+    // No client is connected, so a poll that tried to read changes would fail to connect.
+    #[test]
+    fn given_open_changes_pending_should_stage_state_without_reading_changes() {
+        let config = MssqlSourceConfig {
+            poll_interval: Some("1ms".to_string()),
+            query_timeout: Some("100ms".to_string()),
+            ..test_config()
+        };
+        let mut source = MssqlSource::new(1, config, None);
+        source.validated = Some(validate_config(&source.config).expect("valid"));
+        *source.state.blocking_lock() = saved_state();
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+
+        let batch = block_on(source.poll()).expect("state only batch");
+
+        assert!(batch.messages.is_empty());
+        assert!(batch.state.is_some());
+        assert!(matches!(
+            *source.candidate.blocking_lock(),
+            Some(Candidate::Batch {
+                state: Some(_),
+                messages: 0,
+                behind: true
+            })
+        ));
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert!(!source.open_changes_pending.load(Ordering::SeqCst));
+        assert!(source.skip_next_sleep.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_nack_of_open_changes_should_stage_them_again_without_reading_changes() {
+        let config = MssqlSourceConfig {
+            poll_interval: Some("1ms".to_string()),
+            query_timeout: Some("100ms".to_string()),
+            ..test_config()
+        };
+        let mut source = MssqlSource::new(1, config, None);
+        source.validated = Some(validate_config(&source.config).expect("valid"));
+        *source.state.blocking_lock() = saved_state();
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+        let _first = block_on(source.poll()).expect("state only batch");
+
+        block_on(source.on_batch_result(SourceBatchResult::Nack)).expect("nack");
+        let batch = block_on(source.poll()).expect("state only batch");
+
+        assert!(batch.messages.is_empty());
+        assert!(batch.state.is_some());
+        assert!(source.open_changes_pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_no_open_changes_pending_should_stage_nothing() {
+        let source = MssqlSource::new(1, test_config(), None);
+        *source.state.blocking_lock() = saved_state();
+
+        let batch = block_on(source.state_only_batch()).expect("empty batch");
+
+        assert!(batch.state.is_none());
+        assert!(matches!(
+            *source.candidate.blocking_lock(),
+            Some(Candidate::Batch {
+                state: None,
+                behind: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn given_matching_identity_should_pass() {
+        assert!(check_identity(&saved_state(), &identity(1), Some(lsn(5))).is_ok());
+        assert!(check_identity(&State::default(), &identity(1), None).is_ok());
+    }
+
+    #[test]
+    fn given_batch_policy_should_have_no_nack_limit() {
+        let source = MssqlSource::new(1, test_config(), None);
+
+        assert_eq!(source.batch_policy().max_consecutive_nacks(), None);
+    }
+
+    #[test]
+    fn given_unchanged_state_should_stage_nothing() {
+        let source = MssqlSource::new(1, test_config(), None);
+        let state = saved_state();
+
+        let candidate = source.batch_candidate(&state, state.clone(), 0, false);
+
+        assert!(matches!(candidate, Candidate::Batch { state: None, .. }));
+    }
+
+    #[test]
+    fn given_open_changes_pending_should_stage_unchanged_state() {
+        let source = MssqlSource::new(1, test_config(), None);
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+        let state = saved_state();
+
+        let candidate = source.batch_candidate(&state, state.clone(), 0, false);
+
+        assert!(
+            matches!(candidate, Candidate::Batch { state: Some(staged), .. } if staged == saved_state())
+        );
+    }
+
+    #[test]
+    fn given_payload_at_iggy_limit_should_be_accepted() {
+        let table = TableName::new("dbo", "orders");
+
+        assert!(check_payload_size(&table, position(5, 1, 1), MAX_PAYLOAD_SIZE as usize).is_ok());
+    }
+
+    #[test]
+    fn given_payload_one_byte_over_iggy_limit_should_hold_progress() {
+        let table = TableName::new("dbo", "orders");
+
+        let error = check_payload_size(&table, position(5, 1, 1), MAX_PAYLOAD_SIZE as usize + 1)
+            .expect_err("over the limit");
+
+        assert!(matches!(error, MssqlError::PayloadTooLarge { .. }));
+        assert_eq!(error.stuck_position(), Some(position(5, 1, 1)));
+    }
+
+    #[test]
+    fn given_batch_cut_by_byte_budget_should_stage_cut_position_and_stay_behind() {
+        let staged = next_checkpoint(
+            Some(position(5, 2, 2)),
+            Some(position(7, 1, 1)),
+            false,
+            Some(position(4, 1, 1)),
+            lsn(9),
+        );
+
+        assert_eq!(staged, (Some(position(5, 2, 2)), true));
+    }
+
+    #[test]
+    fn given_keys_left_behind_should_stage_last_position_of_batch() {
+        let staged = next_checkpoint(None, Some(position(7, 1, 1)), true, None, lsn(9));
+
+        assert_eq!(staged, (Some(position(7, 1, 1)), true));
+    }
+
+    #[test]
+    fn given_every_change_sent_should_stage_idle_watermark() {
+        let staged = next_checkpoint(None, Some(position(7, 1, 1)), false, None, lsn(9));
+
+        assert_eq!(staged, (Some(Position::end_of(lsn(9))), false));
+    }
+
+    #[test]
+    fn given_behind_without_a_position_should_keep_current_checkpoint() {
+        let staged = next_checkpoint(None, None, true, Some(position(4, 1, 1)), lsn(9));
+
+        assert_eq!(staged, (Some(position(4, 1, 1)), true));
+    }
+
+    #[test]
+    fn given_changes_within_budget_should_admit_all() {
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 2, 2), 100));
+        assert_eq!(budget.last, Some(position(5, 2, 2)));
+    }
+
+    #[test]
+    fn given_change_that_crosses_budget_should_cut_before_it() {
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 2, 2), 100));
+        assert!(!budget.admit(position(5, 3, 3), 1));
+        assert_eq!(budget.last, Some(position(5, 2, 2)));
+    }
+
+    #[test]
+    fn given_message_overhead_should_count_it_against_budget() {
+        let mut budget = ByteBudget::new(200 + MESSAGE_OVERHEAD_BYTES);
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(!budget.admit(position(5, 2, 2), 100));
+    }
+
+    #[test]
+    fn given_first_change_above_budget_should_admit_it_alone() {
+        let mut budget = ByteBudget::new(10);
+
+        assert!(budget.admit(position(5, 1, 1), 1000));
+        assert!(!budget.admit(position(5, 2, 2), 1));
+    }
+
+    // A checkpoint between two changes at one position would skip the second.
+    #[test]
+    fn given_delete_and_insert_at_one_position_should_keep_them_together() {
+        let mut budget = ByteBudget::new(100 + MESSAGE_OVERHEAD_BYTES);
+
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(budget.admit(position(5, 1, 1), 100));
+        assert!(!budget.admit(position(5, 2, 2), 1));
+        assert_eq!(budget.last, Some(position(5, 1, 1)));
+    }
+
+    #[test]
+    fn given_commit_time_should_set_origin_timestamp_in_microseconds() {
+        let instances = [users_instance()];
+        let commit_time =
+            chrono::DateTime::parse_from_rfc3339("2026-10-20T22:42:52.530+00:00").expect("time");
+        let rows = vec![encode::ChangeRow {
+            position: position(5, 1, 1),
+            operation: encode::OPERATION_INSERT,
+            update_mask: Vec::new(),
+            commit_time: Some(commit_time),
+            values: vec![serde_json::json!(1)],
+            instance: 0,
+        }];
+        let events = to_events(rows, &instances, "shop").expect("events");
+
+        let message = produced_message(&events[0]).expect("message");
+
+        assert_eq!(message.origin_timestamp, Some(1_792_536_172_530_000));
+    }
+
+    #[test]
+    fn given_latest_with_changes_should_start_after_the_newest_lsn() {
+        assert_eq!(latest_checkpoint(Some(lsn(9))), Position::end_of(lsn(9)));
+    }
+
+    // Leaving the checkpoint empty would apply `latest` again on the next start and skip changes.
+    #[test]
+    fn given_latest_with_no_changes_should_save_a_checkpoint_below_every_floor() {
+        let checkpoint = latest_checkpoint(None);
+
+        assert_eq!(next_needed(Some(checkpoint), lsn(3)), position(3, 0, 0));
+    }
+
+    #[test]
+    fn given_stuck_change_should_wait_before_reading_it_again() {
+        let now = Instant::now();
+
+        assert!(stuck_retry_due(None, now));
+        assert!(!stuck_retry_due(Some(now + Duration::from_secs(30)), now));
+        assert!(stuck_retry_due(Some(now), now));
+    }
+
+    #[test]
+    fn given_new_stuck_position_should_log_at_error() {
+        let now = Instant::now();
+
+        assert!(should_log_stuck(None, position(5, 1, 1), now));
+        assert!(should_log_stuck(
+            Some((position(4, 1, 1), now)),
+            position(5, 1, 1),
+            now
+        ));
+    }
+
+    #[test]
+    fn given_same_stuck_position_should_log_at_error_once_a_minute() {
+        let now = Instant::now();
+        let logged = Some((position(5, 1, 1), now));
+
+        assert!(!should_log_stuck(
+            logged,
+            position(5, 1, 1),
+            now + Duration::from_secs(30)
+        ));
+        assert!(should_log_stuck(
+            logged,
+            position(5, 1, 1),
+            now + STUCK_LOG_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn given_ack_should_commit_candidate() {
+        let source = MssqlSource::new(1, test_config(), None);
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+        stage_batch(&source, false);
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert_eq!(*source.state.blocking_lock(), saved_state());
+        assert!(!source.open_changes_pending.load(Ordering::SeqCst));
+        assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn given_nack_should_drop_candidate_and_keep_open_changes_pending() {
+        let source = MssqlSource::new(1, test_config(), None);
+        source.open_changes_pending.store(true, Ordering::SeqCst);
+        stage_batch(&source, true);
+
+        block_on(source.on_batch_result(SourceBatchResult::Nack)).expect("nack");
+
+        assert_eq!(*source.state.blocking_lock(), State::default());
+        assert!(source.open_changes_pending.load(Ordering::SeqCst));
+        assert!(source.candidate.blocking_lock().is_none());
+        assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 0);
+        assert!(!source.skip_next_sleep.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_ack_of_batch_left_behind_should_skip_next_sleep() {
+        let source = MssqlSource::new(1, test_config(), None);
+        stage_batch(&source, true);
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert!(source.skip_next_sleep.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_ack_of_caught_up_batch_should_sleep_before_next_poll() {
+        let source = MssqlSource::new(1, test_config(), None);
+        source.skip_next_sleep.store(true, Ordering::SeqCst);
+        stage_batch(&source, false);
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert!(!source.skip_next_sleep.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_staged_stop_should_fail_batch_result_on_ack_and_nack() {
+        for result in [SourceBatchResult::Ack, SourceBatchResult::Nack] {
+            let source = MssqlSource::new(1, test_config(), None);
+            let _: ProducedMessages = block_on(source.stage_stop(MssqlError::LsnGap {
+                table: "dbo.users".to_string(),
+                next_needed: lsn(5),
+                min_lsn: lsn(6),
+            }));
+
+            assert!(block_on(source.on_batch_result(result)).is_err());
+        }
+    }
+
+    #[test]
+    fn given_staged_stop_should_return_empty_json_batch_without_state() {
+        let source = MssqlSource::new(1, test_config(), None);
+
+        let batch = block_on(source.stage_stop(MssqlError::DatabaseChanged {
+            reason: "restored".to_string(),
+        }));
+
+        assert!(batch.messages.is_empty());
+        assert!(batch.state.is_none());
+        assert_eq!(batch.schema, Schema::Json);
+    }
+}

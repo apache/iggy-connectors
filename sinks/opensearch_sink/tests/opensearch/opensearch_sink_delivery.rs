@@ -31,6 +31,7 @@ use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const SINK_KEY: &str = "opensearch";
 
@@ -249,6 +250,35 @@ async fn given_one_bulk_request_when_it_repeats_ids_should_write_the_copies_in_o
         .await
         .expect("parse the bulk response");
     assert_eq!(response["errors"], false, "{response}");
+
+    // The sink sends a bulk request again when a later copy of an `_id` has a
+    // `_seq_no` no higher than the copy before it, so check every copy and not
+    // only the final document.
+    let items = response["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("items should be an array: {response}"));
+    assert_eq!(items.len(), lines.len() / 2, "{response}");
+    let mut last_seq_no: HashMap<&str, i64> = HashMap::new();
+    for (position, item) in items.iter().enumerate() {
+        let key = item["index"]["_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("each item should carry its _id: {item}"));
+        // The sink matches results to documents by position.
+        assert_eq!(
+            key,
+            KEYS[position % KEYS.len()],
+            "item {position} is out of place: {item}"
+        );
+        let seq_no = item["index"]["_seq_no"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("each item should carry a _seq_no: {item}"));
+        if let Some(earlier) = last_seq_no.insert(key, seq_no) {
+            assert!(
+                seq_no > earlier,
+                "a copy of {key} got _seq_no {seq_no} after {earlier}: {item}"
+            );
+        }
+    }
 
     let mut shards = Vec::new();
     for key in KEYS {

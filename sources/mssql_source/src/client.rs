@@ -29,6 +29,9 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 
 const ROW_METADATA_COLUMNS: usize = 5;
+// SQL Server takes at most 2,100 parameters per request. These queries bind one per name, and
+// sp_executesql adds @stmt and @params.
+const MAX_NAMES_PER_QUERY: usize = 2000;
 /// The rows of every result set of a batch, in order, moved out of the driver's result sets.
 type BatchRows = std::iter::Flatten<std::vec::IntoIter<Vec<Row>>>;
 // Through the last position of the batch. The seek already ends at @P2, so this only filters
@@ -380,15 +383,24 @@ impl CdcClient {
             .collect())
     }
 
-    /// The minimum of each named instance, in the given order, in one query. `None` when the
-    /// instance is gone, and zero when it is listed but the login cannot read its change data.
+    /// The minimum of each named instance, in the given order. `None` when the instance is gone,
+    /// and zero when it is listed but the login cannot read its change data.
     pub(crate) async fn listed_min_lsns(
         &mut self,
         capture_instances: &[&str],
     ) -> Result<Vec<Option<Lsn>>, MssqlError> {
-        if capture_instances.is_empty() {
-            return Ok(Vec::new());
+        let mut minimums = Vec::with_capacity(capture_instances.len());
+        for chunk in capture_instances.chunks(MAX_NAMES_PER_QUERY) {
+            minimums.extend(self.chunk_min_lsns(chunk).await?);
         }
+        Ok(minimums)
+    }
+
+    /// At most `MAX_NAMES_PER_QUERY` names, in one query.
+    async fn chunk_min_lsns(
+        &mut self,
+        capture_instances: &[&str],
+    ) -> Result<Vec<Option<Lsn>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
         // fn_cdc_get_min_lsn returns NULL for a new instance with no changes yet. Its start_lsn is the minimum.
         let sql = format!(
@@ -553,7 +565,7 @@ impl CdcClient {
         self.all_rows(&batch, &params).await
     }
 
-    /// The captured columns of each named instance, in the given order, in one query.
+    /// The captured columns of each named instance, in the given order.
     ///
     /// The type and length come from the change table, not the source table. SQL Server gives the
     /// change table the new type when a source column is altered, and the change table keeps a
@@ -562,9 +574,18 @@ impl CdcClient {
         &mut self,
         capture_instances: &[&str],
     ) -> Result<Vec<Vec<CapturedColumn>>, MssqlError> {
-        if capture_instances.is_empty() {
-            return Ok(Vec::new());
+        let mut columns = Vec::with_capacity(capture_instances.len());
+        for chunk in capture_instances.chunks(MAX_NAMES_PER_QUERY) {
+            columns.extend(self.chunk_captured_columns(chunk).await?);
         }
+        Ok(columns)
+    }
+
+    /// At most `MAX_NAMES_PER_QUERY` names, in one query.
+    async fn chunk_captured_columns(
+        &mut self,
+        capture_instances: &[&str],
+    ) -> Result<Vec<Vec<CapturedColumn>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
         let sql = format!(
             "SELECT cc.column_name, cc.column_ordinal, TYPE_NAME(c.user_type_id), \

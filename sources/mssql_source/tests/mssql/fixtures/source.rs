@@ -56,6 +56,8 @@ const ALL_TYPES_TABLE: &str = "EXEC('CREATE TYPE dbo.short_code FROM VARCHAR(10)
     EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'types', @role_name = NULL";
 const DEFAULT_TABLES: &str = "[dbo.orders,dbo.customers,sales.order items]";
 const DATABASE_PREFIX: &str = "iggy_test_";
+// `DATABASE_PREFIX` as a LIKE pattern, since a bare `_` matches any character.
+const DATABASE_PREFIX_PATTERN: &str = "iggy[_]test[_]%";
 // Databases left by earlier runs are dropped once they are this old, so a live test is never touched.
 const STALE_DATABASE_MINUTES: u32 = 30;
 const JOB_CONTROL_ATTEMPTS: u32 = 60;
@@ -793,7 +795,7 @@ async fn drop_stale_databases(master: &mut SqlClient) -> Result<(), TestBinaryEr
     let rows = execute(
         master,
         &format!(
-            "SELECT name FROM sys.databases WHERE name LIKE N'{DATABASE_PREFIX}%' \
+            "SELECT name FROM sys.databases WHERE name LIKE N'{DATABASE_PREFIX_PATTERN}' \
              AND create_date < DATEADD(MINUTE, -{STALE_DATABASE_MINUTES}, GETDATE())"
         ),
     )
@@ -810,7 +812,7 @@ async fn drop_stale_databases(master: &mut SqlClient) -> Result<(), TestBinaryEr
     let login_rows = execute(
         master,
         &format!(
-            "SELECT name FROM sys.server_principals WHERE type = 'S' AND name LIKE N'{DATABASE_PREFIX}%' \
+            "SELECT name FROM sys.server_principals WHERE type = 'S' AND name LIKE N'{DATABASE_PREFIX_PATTERN}' \
              AND create_date < DATEADD(MINUTE, -{STALE_DATABASE_MINUTES}, GETDATE())"
         ),
     )

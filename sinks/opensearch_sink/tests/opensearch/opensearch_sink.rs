@@ -293,12 +293,14 @@ async fn given_json_messages_when_sink_consumes_should_index_documents_and_upser
         raw_binary_hit["_source"]["data"],
         general_purpose::STANDARD.encode(&non_json_bytes)
     );
+    // OpenSearch generates an `_id` for a document sent without one, so only
+    // the `iggy_` prefix shows the ID came from the sink.
     assert!(
-        !raw_binary_hit["_id"]
+        raw_binary_hit["_id"]
             .as_str()
-            .unwrap_or_default()
-            .is_empty(),
-        "fallback document must still get a generated ID"
+            .is_some_and(|id| id.starts_with("iggy_")),
+        "fallback document must get the sink's generated ID: {}",
+        raw_binary_hit["_id"]
     );
 
     // `serde_json` can read an object keyed by its private number token as a

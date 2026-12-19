@@ -33,6 +33,7 @@ iggy_connector_sdk = { workspace = true }
 scylla = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
+simd-json = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

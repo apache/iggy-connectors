@@ -109,3 +109,25 @@ The runtime's HTTP API returns the plugin configuration with the password in it,
 The sink splits each call into chunks of `batch_size` messages. It sends the writes of one chunk at the same time and starts the next chunk when the slowest write of the chunk finishes. Each subscribed topic can have up to `batch_size` writes in flight.
 
 Raise `batch_size` when the cluster is far away and writes wait on the network. Lower it when the cluster reports overload or write timeouts.
+
+## Supported payloads
+
+Each message must be one JSON object. The sink sends its JSON text, and Cassandra parses it and converts each field to its column type. Cassandra rejects text that is not a JSON object, such as an array, a number, or invalid JSON.
+
+After the stream decoder and the transforms, the sink handles each payload type as follows.
+
+| Payload | Comes from | What the sink sends |
+| ------- | ---------- | ------------------- |
+| JSON document | `json` streams, and `avro` streams with `avro_schema_json` or `avro_schema_path` | The document as JSON text. Transforms such as `filter_fields` have already run. |
+| Text | `text` streams | The text as is. |
+| Raw bytes | `raw` streams | The bytes as text. Bytes that are not valid UTF-8 fail the message. |
+| Protobuf text | the `proto_convert` transform | The text as is. |
+| Avro or FlatBuffer bytes | format conversion transforms | Nothing. The message fails. |
+
+The `proto` and `flat_buffer` stream decoders give JSON with metadata and base64 bytes, not the message fields, so Cassandra rejects those messages.
+
+### Numbers in JSON streams
+
+In a `json` stream, the runtime parses the numbers before the sink receives them. Integers in the 64-bit range keep every digit. An integer outside that range fails JSON decoding, and the runtime logs the message offset and skips the message. A number with a fraction or an exponent becomes a 64-bit float. Up to 15 significant digits always survive, and longer values are rounded, so `0.123456789012345678901` reaches Cassandra as `0.12345678901234568`.
+
+To keep an exact `decimal` or `varint` value, send it as a JSON string, such as `"price": "0.123456789012345678901"`. Cassandra and ScyllaDB convert a string into these types.

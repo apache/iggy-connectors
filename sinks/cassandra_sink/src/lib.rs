@@ -18,5 +18,6 @@
 //! Writes each JSON message as one row of an existing Apache Cassandra or `ScyllaDB` table.
 
 mod config;
+mod write;
 
 pub use config::{CassandraSinkConfig, CqlName, Credentials, Hosts, WriteConsistency};

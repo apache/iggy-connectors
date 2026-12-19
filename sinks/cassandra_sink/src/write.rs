@@ -16,6 +16,7 @@
 // under the License.
 
 use iggy_connector_sdk::{Error, Payload};
+use scylla::errors::{DbError, ExecutionError, RequestAttemptError};
 use std::borrow::Cow;
 
 /// The JSON text that the INSERT statement binds for one message. Cassandra parses it and
@@ -38,11 +39,106 @@ pub fn json_text(payload: &Payload) -> Result<Cow<'_, str>, Error> {
     }
 }
 
+/// Whether a later attempt of the same write can succeed.
+#[expect(
+    clippy::match_same_arms,
+    reason = "the `_` arm only catches variants added later"
+)]
+pub const fn is_transient(error: &ExecutionError) -> bool {
+    match error {
+        ExecutionError::ConnectionPoolError(_) | ExecutionError::RequestTimeout(_) => true,
+        ExecutionError::LastAttemptError(attempt) => is_transient_attempt(attempt),
+        ExecutionError::BadQuery(_)
+        | ExecutionError::EmptyPlan
+        // Steps that a prepared INSERT does not take.
+        | ExecutionError::PrepareError(_)
+        | ExecutionError::UseKeyspaceError(_)
+        | ExecutionError::SchemaAgreementError(_)
+        | ExecutionError::MetadataError(_) => false,
+        _ => false,
+    }
+}
+
+/// The SDK error for a failed write. With at-least-once delivery, its class decides whether
+/// the runtime delivers the messages again or stops the sink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the write path is not wired into the sink yet")
+)]
+pub fn store_error(error: &ExecutionError) -> Error {
+    if is_transient(error) {
+        Error::CannotStoreData(format!("Cassandra write failed: {error}"))
+    } else {
+        Error::InvalidRecordValue(format!("Cassandra rejected the write: {error}"))
+    }
+}
+
+#[expect(
+    clippy::match_same_arms,
+    reason = "the `_` arm only catches variants added later"
+)]
+const fn is_transient_attempt(error: &RequestAttemptError) -> bool {
+    match error {
+        RequestAttemptError::BrokenConnectionError(_)
+        | RequestAttemptError::UnableToAllocStreamId => true,
+        RequestAttemptError::DbError(db_error, _) => is_transient_db_error(db_error),
+        RequestAttemptError::SerializationError(_)
+        | RequestAttemptError::CqlRequestSerialization(_)
+        | RequestAttemptError::BodyExtensionsParseError(_)
+        | RequestAttemptError::CqlResultParseError(_)
+        | RequestAttemptError::CqlErrorParseError(_)
+        | RequestAttemptError::UnexpectedResponse(_)
+        | RequestAttemptError::RepreparedIdChanged { .. }
+        | RequestAttemptError::RepreparedIdMissingInBatch
+        | RequestAttemptError::NonfinishedPagingState => false,
+        _ => false,
+    }
+}
+
+/// The same classes as the driver's `DbError::can_speculative_retry`, except `ServerError`.
+#[expect(
+    clippy::match_same_arms,
+    reason = "the `_` arm only catches variants added later"
+)]
+const fn is_transient_db_error(error: &DbError) -> bool {
+    match error {
+        DbError::Unavailable { .. }
+        | DbError::Overloaded
+        | DbError::IsBootstrapping
+        | DbError::ReadTimeout { .. }
+        | DbError::WriteTimeout { .. }
+        | DbError::ReadFailure { .. }
+        | DbError::WriteFailure { .. }
+        | DbError::Unprepared { .. }
+        | DbError::RateLimitReached { .. } => true,
+        // Besides internal failures, ScyllaDB reports wrong values and invalid JSON as
+        // `ServerError`, which a retry would repeat.
+        DbError::ServerError
+        | DbError::SyntaxError
+        | DbError::Invalid
+        | DbError::AlreadyExists { .. }
+        | DbError::FunctionFailure { .. }
+        | DbError::AuthenticationError
+        | DbError::Unauthorized
+        | DbError::ConfigError
+        | DbError::TruncateError
+        | DbError::ProtocolError
+        | DbError::Other(_) => false,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use iggy_connector_sdk::json::to_owned_value;
+    use scylla::errors::{
+        BrokenConnectionErrorKind, ConnectionPoolError, OperationType, WriteType,
+    };
+    use scylla::statement::Consistency;
     use simd_json::json;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
 
     #[test]
     fn given_json_payload_when_converting_should_return_object_text() {
@@ -127,5 +223,139 @@ mod tests {
 
             assert_eq!(error, Error::InvalidPayloadType);
         }
+    }
+
+    #[test]
+    fn given_cluster_state_db_errors_when_classifying_should_be_transient() {
+        let errors = [
+            DbError::Unavailable {
+                consistency: Consistency::LocalQuorum,
+                required: 2,
+                alive: 1,
+            },
+            DbError::Overloaded,
+            DbError::IsBootstrapping,
+            DbError::WriteTimeout {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                write_type: WriteType::Simple,
+            },
+            DbError::WriteFailure {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                numfailures: 1,
+                write_type: WriteType::Simple,
+            },
+            DbError::RateLimitReached {
+                op_type: OperationType::Write,
+                rejected_by_coordinator: true,
+            },
+        ]
+        .map(db_error);
+
+        for error in errors {
+            let transient = is_transient(&error);
+
+            assert!(transient, "{error}");
+        }
+    }
+
+    #[test]
+    fn given_connection_or_timeout_errors_when_classifying_should_be_transient() {
+        let errors = [
+            ExecutionError::ConnectionPoolError(ConnectionPoolError::Initializing),
+            ExecutionError::RequestTimeout(Duration::from_secs(30)),
+            ExecutionError::LastAttemptError(RequestAttemptError::BrokenConnectionError(
+                BrokenConnectionErrorKind::KeepaliveTimeout(Ipv4Addr::LOCALHOST.into()).into(),
+            )),
+            ExecutionError::LastAttemptError(RequestAttemptError::UnableToAllocStreamId),
+        ];
+
+        for error in errors {
+            let transient = is_transient(&error);
+
+            assert!(transient, "{error}");
+        }
+    }
+
+    #[test]
+    fn given_read_or_unprepared_db_errors_when_classifying_should_be_transient() {
+        let errors = [
+            DbError::ReadTimeout {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                data_present: false,
+            },
+            DbError::ReadFailure {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                numfailures: 1,
+                data_present: false,
+            },
+            DbError::Unprepared {
+                statement_id: b"id".as_slice().into(),
+            },
+        ]
+        .map(db_error);
+
+        for error in errors {
+            let transient = is_transient(&error);
+
+            assert!(transient, "{error}");
+        }
+    }
+
+    #[test]
+    fn given_rejected_or_unroutable_requests_when_classifying_should_be_permanent() {
+        let errors = [
+            db_error(DbError::Invalid),
+            db_error(DbError::ServerError),
+            db_error(DbError::SyntaxError),
+            db_error(DbError::Unauthorized),
+            db_error(DbError::AuthenticationError),
+            db_error(DbError::ConfigError),
+            db_error(DbError::Other(0x1234)),
+            ExecutionError::EmptyPlan,
+        ];
+
+        for error in errors {
+            let transient = is_transient(&error);
+
+            assert!(!transient, "{error}");
+        }
+    }
+
+    #[test]
+    fn given_transient_error_when_mapping_should_return_cannot_store_data() {
+        let error = db_error(DbError::Overloaded);
+
+        let mapped = store_error(&error);
+
+        assert_eq!(
+            mapped,
+            Error::CannotStoreData(format!("Cassandra write failed: {error}"))
+        );
+        assert!(!mapped.is_permanent());
+    }
+
+    #[test]
+    fn given_permanent_error_when_mapping_should_return_invalid_record_value() {
+        let error = db_error(DbError::ServerError);
+
+        let mapped = store_error(&error);
+
+        assert_eq!(
+            mapped,
+            Error::InvalidRecordValue(format!("Cassandra rejected the write: {error}"))
+        );
+        assert!(mapped.is_permanent());
+    }
+
+    fn db_error(error: DbError) -> ExecutionError {
+        ExecutionError::LastAttemptError(RequestAttemptError::DbError(error, String::new()))
     }
 }

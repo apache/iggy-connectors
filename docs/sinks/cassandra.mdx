@@ -52,7 +52,7 @@ Create the keyspace and the table before you start the sink. The sink fails to s
 | `consistency` | string | `"local_quorum"` | Consistency level of every write. See [Consistency](#consistency). |
 | `tls_ca_file` | path | none | CA certificate in PEM format. When set, the sink connects with TLS and trusts only this CA. Client certificates are not supported. A relative path resolves from the runtime's working directory. |
 | `batch_size` | positive integer | `100` | Messages written at the same time. See [Batch size and throughput](#batch-size-and-throughput). |
-| `max_retries` | positive integer | `3` | Attempts per message, including the first. `1` disables retries. Only transient errors, such as timeouts and unavailable replicas, are retried. |
+| `max_retries` | positive integer | `3` | Attempts per message, including the first. `1` disables retries. Only transient errors, such as timeouts and unavailable replicas, are retried. See [Errors](#errors). |
 | `retry_delay` | duration string | `"1s"` | Wait before the first retry, for example `"250ms"`. Each later retry waits twice as long as the one before. Every wait varies randomly by up to 20%. |
 | `verbose_logging` | bool | `false` | Log the per-call write count at info level instead of debug. |
 
@@ -131,3 +131,16 @@ The `proto` and `flat_buffer` stream decoders give JSON with metadata and base64
 In a `json` stream, the runtime parses the numbers before the sink receives them. Integers in the 64-bit range keep every digit. An integer outside that range fails JSON decoding, and the runtime logs the message offset and skips the message. A number with a fraction or an exponent becomes a 64-bit float. Up to 15 significant digits always survive, and longer values are rounded, so `0.123456789012345678901` reaches Cassandra as `0.12345678901234568`.
 
 To keep an exact `decimal` or `varint` value, send it as a JSON string, such as `"price": "0.123456789012345678901"`. Cassandra and ScyllaDB convert a string into these types.
+
+## Errors
+
+The sink retries a failed write only when a later attempt can succeed:
+
+- The driver has no open connection to the node, a connection breaks, or a connection has no free request slot.
+- The write takes longer than the driver's 30-second request timeout.
+- The node reports too few live replicas for the consistency level, is overloaded, or is still joining the cluster.
+- The replicas do not confirm the write in time, or report that it failed.
+- ScyllaDB rejects the write because its partition is over the rate limit.
+- The node still does not know the prepared statement after the driver prepares it again.
+
+Every other error is permanent, for example a value that does not fit its column type, a field with no matching column, or a missing permission. ScyllaDB reports a wrong value or invalid JSON as a server error (code `0x0000`), where Cassandra reports an invalid request (code `0x2200`). The sink therefore treats every server error from either database as permanent. This includes internal failures that ScyllaDB reports as a server error, such as running out of memory on the node that receives the write.

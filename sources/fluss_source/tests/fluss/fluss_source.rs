@@ -428,6 +428,11 @@ async fn given_every_supported_column_type_should_map_each_to_json(
         "timestamp_ltz_col": "2023-11-14T22:13:20.123456+00:00",
         "bytes_col": "AQID",
         "binary_col": "BAUG",
+        "array_col": [1, null, 3],
+        "map_col": {"a": 1, "b": 2},
+        "int_map_col": {"1": "one"},
+        "row_col": {"city": "Seoul", "zip": 4321},
+        "deep_col": [{"id": 7, "scores": {"math": [10, 20]}}],
     });
     for (column, value) in expected
         .as_object()
@@ -463,6 +468,11 @@ async fn given_every_supported_column_type_should_map_each_to_json(
         "timestamp_ltz_col": "1969-12-31T23:59:59.999+00:00",
         "bytes_col": "",
         "binary_col": "AP+A",
+        "array_col": [],
+        "map_col": {"a": 2},
+        "int_map_col": {},
+        "row_col": {"city": null, "zip": null},
+        "deep_col": [null],
     });
     for (column, value) in expected_extremes
         .as_object()

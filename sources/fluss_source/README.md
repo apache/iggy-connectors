@@ -81,11 +81,15 @@ Bring up a local cluster with the [official Docker compose recipe](https://fluss
 | `CHAR`, `STRING` | string |
 | `DECIMAL` | string without an exponent, to keep the full precision, `0.00000012` |
 | `DATE` | string, `2024-02-29` |
-| `TIME` | string, `12:34:56.789`. A column of more than 3 fractional digits that `columns` selects is rejected at startup, since `fluss-rs` 1.0 reads `TIME` in milliseconds |
+| `TIME` | string, `12:34:56.789`. A column of more than 3 fractional digits that `columns` selects is rejected at startup, also when the `TIME` is inside an `ARRAY`, `MAP` or `ROW`, since `fluss-rs` 1.0 reads `TIME` in milliseconds |
 | `TIMESTAMP` | string without a timezone, `2023-11-14 22:13:20.123456` |
 | `TIMESTAMP_LTZ` | string in UTC, RFC 3339, `2023-11-14T22:13:20.123456+00:00` |
 | `BINARY`, `BYTES` | base64 string |
-| `ARRAY`, `MAP`, `ROW` | not supported. A column of these types that `columns` selects is rejected at startup, and one left out of `columns` is not checked |
+| `ARRAY` | array |
+| `MAP` | object, `{"a": 1}`. A key that is not text is written as the text of its value, `{"7": 1}` or `{"2024-02-29": 1}`, and a number that is not finite as `NaN`, `Infinity` or `-Infinity`. A key that repeats is written once, with its last value. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by an `ARRAY`, `MAP` or `ROW` |
+| `ROW` | object with the field names of the row |
+
+Array elements, map values and row fields are written the same way as columns of their type, at any depth.
 
 Timestamps keep every fractional digit the column holds, so the default `TIMESTAMP(6)` keeps its microseconds. They are formatted the same way the PostgreSQL source formats them: `TIMESTAMP` carries no timezone and is written without one, while `TIMESTAMP_LTZ` is an instant and is written in UTC.
 
@@ -130,7 +134,8 @@ These are limits of this connector, not of the `fluss-rs` client.
   Unless it waits to connect again, the connector asks the cluster what every bucket holds, names the ones outside in the error and sets them aside: it stops fetching them, reads the others on and logs an error for them once per `request_timeout`. The status stays `running`.
 - **A bucket set aside is read again when it holds its offset.** That happens when a table grows up to a `starting_offset` past its end. The connector looks once per `request_timeout`, and not while it waits to connect again. The connector sets a bucket aside because `fluss-rs` 1.0 ends a poll at the first fetch that fails and drops the rows it had collected from other buckets, so a bucket that fails every fetch could keep the rows of the others from ever arriving.
 - **A reconnect fetches a bucket set aside once more.** The new client starts with every bucket, so a poll fails again for each bucket out of range before it is set aside again.
-- **Any other fetch error that repeats on one bucket can hold every bucket back.** Only an offset out of range sets a bucket aside. A bucket whose fetch keeps failing for another reason, such as a corrupt batch or a denied read, fails poll after poll, and with `fluss-rs` 1.0 the rows collected from other buckets in such a poll are dropped and read again.
+- **Any other fetch error that repeats on one bucket can hold every bucket back.** Only an offset out of range sets a bucket aside. A bucket whose fetch keeps failing for another reason, such as a corrupt batch, a denied read or a `MAP` with a null key, fails poll after poll, and with `fluss-rs` 1.0 the rows collected from other buckets in such a poll are dropped and read again.
+  The Fluss Java client writes a null key without an error, and `fluss-rs` 1.0 cannot decode the batch that holds it, even when `columns` leaves that column out. The only way past it is a new start after that batch, as the next point describes.
 - **No setting changes a saved offset.** The connector does not move to the earliest or latest offset on its own. To get past an offset out of range, stop the connector, remove the saved state if one was written, and start again with a `starting_offset` that the table holds. Every bucket then starts from it: `earliest` sends again what was already delivered, and `latest` skips what was not read yet.
 
 ## Build and test

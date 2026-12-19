@@ -2619,13 +2619,13 @@ mod tests {
         )
     }
 
-    /// The mapping cannot write a nested type, but only the columns that `columns` picks are
-    /// read, so such a column is a problem only once it is picked.
+    /// The client cannot read a `TIME` finer than a millisecond, but only the columns that
+    /// `columns` picks are read, so such a column is a problem only once it is picked.
     #[test]
     fn given_unsupported_column_should_be_rejected_only_when_selected() {
         let table = log_table(&[
             ("id", DataTypes::int()),
-            ("tags", DataTypes::array(DataTypes::string())),
+            ("tags", DataTypes::array(DataTypes::time_with_precision(6))),
         ]);
         for (case, columns, accepted) in [
             ("left out", Some(vec!["id".to_owned()]), true),

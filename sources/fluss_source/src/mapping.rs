@@ -18,11 +18,15 @@
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
-use fluss::metadata::{DataField, DataType};
-use fluss::row::InternalRow;
+use fluss::metadata::{ArrayType, DataField, DataType, MapType, RowType};
+use fluss::row::{
+    ArrayView, DataGetters, InternalArray, InternalMap, InternalRow, MapView, RowView,
+};
 use iggy_connector_sdk::Error;
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 const MILLIS_PER_SECOND: i64 = 1_000;
 const NANOS_PER_MILLI: i64 = 1_000_000;
@@ -68,10 +72,11 @@ impl<R: InternalRow> Serialize for JsonRow<'_, R> {
         let mut object =
             serializer.serialize_map(Some(self.columns.len() + self.metadata.len()))?;
         for column in self.columns {
-            let value = JsonField {
-                row: self.row,
+            let value = JsonValue {
+                getters: self.row,
                 position: column.position,
-                field: &column.field,
+                data_type: column.field.data_type(),
+                column: column.field.name(),
             };
             object.serialize_entry(column.field.name(), &value)?;
         }
@@ -86,61 +91,86 @@ impl<R: InternalRow> Serialize for JsonRow<'_, R> {
 /// API hold nothing finer, but an appended Arrow batch can, and those digits would be dropped.
 const MAX_TIME_PRECISION: u32 = 3;
 
-/// Rejects column types with no JSON representation, or one the client cannot read in full,
-/// before the first poll, so a table with such a column fails at startup instead of once per
-/// batch.
+/// Rejects column types that cannot be written in full, so a table with such a column fails at
+/// startup instead of losing digits without an error or skipping every row.
 pub fn ensure_supported_types<'a>(
     fields: impl IntoIterator<Item = &'a DataField>,
 ) -> Result<(), Error> {
     for field in fields {
-        let reason = match field.data_type() {
-            DataType::Array(_) | DataType::Map(_) | DataType::Row(_) => {
-                "which the Apache Fluss source cannot map to JSON"
-            }
-            DataType::Time(time) if time.precision() > MAX_TIME_PRECISION => {
-                "whose digits below a millisecond the Apache Fluss source cannot read yet"
-            }
-            DataType::Boolean(_)
-            | DataType::TinyInt(_)
-            | DataType::SmallInt(_)
-            | DataType::Int(_)
-            | DataType::BigInt(_)
-            | DataType::Float(_)
-            | DataType::Double(_)
-            | DataType::Char(_)
-            | DataType::String(_)
-            | DataType::Decimal(_)
-            | DataType::Date(_)
-            | DataType::Time(_)
-            | DataType::Timestamp(_)
-            | DataType::TimestampLTz(_)
-            | DataType::Bytes(_)
-            | DataType::Binary(_) => continue,
-        };
-        return Err(Error::SchemaMismatch(format!(
-            "column '{}' has type {}, {reason}. Leave it out of columns to read the others",
-            field.name(),
-            field.data_type()
-        )));
+        if let Some((part, reason)) = unsupported_part(field.data_type()) {
+            return Err(Error::SchemaMismatch(format!(
+                "column '{}' of type {} holds a {part}, {reason}. Leave it out of columns to \
+                 read the others",
+                field.name(),
+                field.data_type()
+            )));
+        }
     }
     Ok(())
 }
 
-struct JsonField<'a, R: InternalRow> {
-    row: &'a R,
-    position: usize,
-    field: &'a DataField,
+/// The first part of a type that cannot be mapped, with the reason. Looks inside arrays, maps
+/// and rows too, since a nested `TIME` loses the same digits as a column.
+fn unsupported_part(data_type: &DataType) -> Option<(&DataType, &'static str)> {
+    match data_type {
+        DataType::Time(time) => (time.precision() > MAX_TIME_PRECISION).then_some((
+            data_type,
+            "whose digits below a millisecond the Apache Fluss source cannot read yet",
+        )),
+        DataType::Array(array) => unsupported_part(array.get_element_type()),
+        DataType::Map(map)
+            if matches!(
+                map.key_type(),
+                DataType::Array(_) | DataType::Map(_) | DataType::Row(_)
+            ) =>
+        {
+            Some((
+                data_type,
+                "whose key the Apache Fluss source cannot write as a JSON name",
+            ))
+        }
+        DataType::Map(map) => {
+            unsupported_part(map.key_type()).or_else(|| unsupported_part(map.value_type()))
+        }
+        DataType::Row(row) => row
+            .fields()
+            .iter()
+            .find_map(|field| unsupported_part(field.data_type())),
+        DataType::Boolean(_)
+        | DataType::TinyInt(_)
+        | DataType::SmallInt(_)
+        | DataType::Int(_)
+        | DataType::BigInt(_)
+        | DataType::Float(_)
+        | DataType::Double(_)
+        | DataType::Char(_)
+        | DataType::String(_)
+        | DataType::Decimal(_)
+        | DataType::Date(_)
+        | DataType::Timestamp(_)
+        | DataType::TimestampLTz(_)
+        | DataType::Bytes(_)
+        | DataType::Binary(_) => None,
+    }
 }
 
-impl<R: InternalRow> Serialize for JsonField<'_, R> {
+/// One value, read through `DataGetters`, so the same code reads a column of a row, an element
+/// of an array, a key or value of a map and a field of a nested row.
+struct JsonValue<'a, G: DataGetters + ?Sized> {
+    getters: &'a G,
+    position: usize,
+    data_type: &'a DataType,
+    /// The column the value belongs to, named in errors.
+    column: &'a str,
+}
+
+impl<G: DataGetters + ?Sized> Serialize for JsonValue<'_, G> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let row = self.row;
+        let getters = self.getters;
         let position = self.position;
-        let name = self.field.name();
-        let data_type = self.field.data_type();
-        let read_error = |error: fluss::error::Error| {
-            S::Error::custom(format_args!("failed to read column '{name}': {error}"))
-        };
+        let name = self.column;
+        let data_type = self.data_type;
+        let read_error = |error: fluss::error::Error| read_error::<S::Error>(name, &error);
         let out_of_range = || {
             S::Error::custom(format_args!(
                 "column '{name}' holds a {data_type} value outside the range that can be \
@@ -148,44 +178,40 @@ impl<R: InternalRow> Serialize for JsonField<'_, R> {
             ))
         };
 
-        if row.is_null_at(position).map_err(read_error)? {
+        if getters.is_null_at(position).map_err(read_error)? {
             return serializer.serialize_none();
         }
 
         match data_type {
             DataType::Boolean(_) => {
-                serializer.serialize_bool(row.get_boolean(position).map_err(read_error)?)
+                serializer.serialize_bool(getters.get_boolean(position).map_err(read_error)?)
             }
             DataType::TinyInt(_) => {
-                serializer.serialize_i8(row.get_byte(position).map_err(read_error)?)
+                serializer.serialize_i8(getters.get_byte(position).map_err(read_error)?)
             }
             DataType::SmallInt(_) => {
-                serializer.serialize_i16(row.get_short(position).map_err(read_error)?)
+                serializer.serialize_i16(getters.get_short(position).map_err(read_error)?)
             }
             DataType::Int(_) => {
-                serializer.serialize_i32(row.get_int(position).map_err(read_error)?)
+                serializer.serialize_i32(getters.get_int(position).map_err(read_error)?)
             }
             DataType::BigInt(_) => {
-                serializer.serialize_i64(row.get_long(position).map_err(read_error)?)
+                serializer.serialize_i64(getters.get_long(position).map_err(read_error)?)
             }
             // serde_json writes NaN and infinity as null, since JSON has no encoding for them.
             // A `FLOAT` stays an `f32`, since widened to `f64` its 0.1 is written as
             // 0.10000000149011612.
             DataType::Float(_) => {
-                serializer.serialize_f32(row.get_float(position).map_err(read_error)?)
+                serializer.serialize_f32(getters.get_float(position).map_err(read_error)?)
             }
             DataType::Double(_) => {
-                serializer.serialize_f64(row.get_double(position).map_err(read_error)?)
+                serializer.serialize_f64(getters.get_double(position).map_err(read_error)?)
             }
-            DataType::Char(inner) => serializer.serialize_str(
-                row.get_char(position, inner.length() as usize)
-                    .map_err(read_error)?,
-            ),
-            DataType::String(_) => {
-                serializer.serialize_str(row.get_string(position).map_err(read_error)?)
+            DataType::Char(_) | DataType::String(_) => {
+                serializer.serialize_str(text_at(getters, position, data_type).map_err(read_error)?)
             }
             DataType::Decimal(inner) => {
-                let decimal = row
+                let decimal = getters
                     .get_decimal(position, inner.precision() as usize, inner.scale() as usize)
                     .map_err(read_error)?;
                 // `BigDecimal`'s `Display` writes a value with more than five zeros after the
@@ -193,15 +219,15 @@ impl<R: InternalRow> Serialize for JsonField<'_, R> {
                 serializer.serialize_str(&decimal.to_big_decimal().to_plain_string())
             }
             DataType::Date(_) => {
-                let days = row.get_date(position).map_err(read_error)?.get_inner();
+                let days = getters.get_date(position).map_err(read_error)?.get_inner();
                 serializer.collect_str(&NaiveDate::from_epoch_days(days).ok_or_else(out_of_range)?)
             }
             DataType::Time(_) => {
-                let millis = row.get_time(position).map_err(read_error)?.get_inner();
+                let millis = getters.get_time(position).map_err(read_error)?.get_inner();
                 serializer.collect_str(&time_of_day(millis).ok_or_else(out_of_range)?)
             }
             DataType::Timestamp(inner) => {
-                let timestamp = row
+                let timestamp = getters
                     .get_timestamp_ntz(position, inner.precision())
                     .map_err(read_error)?;
                 let instant = instant(
@@ -212,7 +238,7 @@ impl<R: InternalRow> Serialize for JsonField<'_, R> {
                 serializer.collect_str(&instant.naive_utc())
             }
             DataType::TimestampLTz(inner) => {
-                let timestamp = row
+                let timestamp = getters
                     .get_timestamp_ltz(position, inner.precision())
                     .map_err(read_error)?;
                 let instant = instant(
@@ -226,21 +252,153 @@ impl<R: InternalRow> Serialize for JsonField<'_, R> {
                 serializer.collect_str(&format_args!("{}T{}+00:00", instant.date(), instant.time()))
             }
             DataType::Bytes(_) => serializer.collect_str(&Base64Display::new(
-                row.get_bytes(position).map_err(read_error)?,
+                getters.get_bytes(position).map_err(read_error)?,
                 &BASE64,
             )),
             DataType::Binary(inner) => serializer.collect_str(&Base64Display::new(
-                row.get_binary(position, inner.length())
+                getters
+                    .get_binary(position, inner.length())
                     .map_err(read_error)?,
                 &BASE64,
             )),
-            DataType::Array(_) | DataType::Map(_) | DataType::Row(_) => {
-                Err(S::Error::custom(format_args!(
-                    "column '{name}' has nested type {data_type}, which the Apache Fluss \
-                     source does not support"
-                )))
+            DataType::Array(array) => {
+                serialize_array(serializer, getters.get_array(position), array, name)
             }
+            DataType::Map(map) => serialize_map(serializer, getters.get_map(position), map, name),
+            DataType::Row(row) => serialize_row(serializer, getters.get_row(position), row, name),
         }
+    }
+}
+
+fn serialize_array<S: Serializer>(
+    serializer: S,
+    elements: fluss::error::Result<ArrayView<'_>>,
+    array: &ArrayType,
+    column: &str,
+) -> Result<S::Ok, S::Error> {
+    let elements = elements.map_err(|error| read_error::<S::Error>(column, &error))?;
+    serializer.collect_seq((0..InternalArray::size(&elements)).map(|index| JsonValue {
+        getters: &elements,
+        position: index,
+        data_type: array.get_element_type(),
+        column,
+    }))
+}
+
+fn serialize_row<S: Serializer>(
+    serializer: S,
+    values: fluss::error::Result<RowView<'_>>,
+    row: &RowType,
+    column: &str,
+) -> Result<S::Ok, S::Error> {
+    let values = values.map_err(|error| read_error::<S::Error>(column, &error))?;
+    serializer.collect_map(row.fields().iter().enumerate().map(|(index, field)| {
+        let value = JsonValue {
+            getters: &values,
+            position: index,
+            data_type: field.data_type(),
+            column,
+        };
+        (field.name(), value)
+    }))
+}
+
+/// A map becomes a JSON object, with each key as the text its value form has. Readers disagree
+/// on an object that repeats a name, some keep the first value and some the last, so a repeated
+/// key is written once with its last value. The runtime does the same to every payload, but a
+/// value it would drop has to be written first, and one that cannot be formatted fails the row.
+fn serialize_map<S: Serializer>(
+    serializer: S,
+    entries: fluss::error::Result<MapView<'_>>,
+    map: &MapType,
+    column: &str,
+) -> Result<S::Ok, S::Error> {
+    let entries = entries.map_err(|error| read_error::<S::Error>(column, &error))?;
+    let keys = (0..InternalMap::size(&entries))
+        .map(|index| key_text(entries.key_array(), index, map.key_type(), column))
+        .collect::<Result<Vec<_>, S::Error>>()?;
+    let last_index: HashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_ref(), index))
+        .collect();
+    let last_entries = keys
+        .iter()
+        .enumerate()
+        .filter(|(index, key)| last_index.get(key.as_ref()) == Some(index));
+    serializer.collect_map(last_entries.map(|(index, key)| {
+        let value = JsonValue {
+            getters: entries.value_array(),
+            position: index,
+            data_type: map.value_type(),
+            column,
+        };
+        (key, value)
+    }))
+}
+
+/// The text of a map key. A key that is not text is written as a JSON value first, so it reads
+/// the same as that value does elsewhere. No such value holds a character that JSON escapes, so
+/// the quotes are all there is to take off.
+fn key_text<'a, E: serde::ser::Error>(
+    keys: &'a dyn InternalArray,
+    position: usize,
+    data_type: &DataType,
+    column: &str,
+) -> Result<Cow<'a, str>, E> {
+    let read_error = |error: fluss::error::Error| read_error::<E>(column, &error);
+    if matches!(data_type, DataType::Char(_) | DataType::String(_)) {
+        let text = text_at(keys, position, data_type).map_err(read_error)?;
+        return Ok(Cow::Borrowed(text));
+    }
+    let name = if matches!(data_type, DataType::Float(_)) {
+        non_finite_name(keys.get_float(position).map_err(read_error)?.into())
+    } else if matches!(data_type, DataType::Double(_)) {
+        non_finite_name(keys.get_double(position).map_err(read_error)?)
+    } else {
+        None
+    };
+    if let Some(name) = name {
+        return Ok(Cow::Borrowed(name));
+    }
+    let mut json = serde_json::to_string(&JsonValue {
+        getters: keys,
+        position,
+        data_type,
+        column,
+    })
+    .map_err(E::custom)?;
+    json.retain(|character| character != '"');
+    Ok(Cow::Owned(json))
+}
+
+/// As a value each of these is `null`, since JSON has no such number. As keys they would all
+/// share that one name, and only the last of them would stay.
+fn non_finite_name(value: f64) -> Option<&'static str> {
+    if value.is_nan() {
+        Some("NaN")
+    } else if value == f64::INFINITY {
+        Some("Infinity")
+    } else if value == f64::NEG_INFINITY {
+        Some("-Infinity")
+    } else {
+        None
+    }
+}
+
+fn read_error<E: serde::ser::Error>(column: &str, error: &fluss::error::Error) -> E {
+    E::custom(format_args!("failed to read column '{column}': {error}"))
+}
+
+fn text_at<'a, G: DataGetters + ?Sized>(
+    getters: &'a G,
+    position: usize,
+    data_type: &DataType,
+) -> fluss::error::Result<&'a str> {
+    if let DataType::Char(inner) = data_type {
+        getters.get_char(position, inner.length() as usize)
+    } else {
+        getters.get_string(position)
     }
 }
 
@@ -273,9 +431,14 @@ mod tests {
     use super::*;
     use base64::Engine;
     use fluss::metadata::DataTypes;
-    use fluss::row::{Date, Datum, Decimal, GenericRow, Time, TimestampLtz, TimestampNtz};
+    use fluss::record::{ArrowReader, RowAppendRecordBatchBuilder};
+    use fluss::row::{
+        ColumnarRow, Date, Datum, Decimal, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter,
+        GenericRow, Time, TimestampLtz, TimestampNtz,
+    };
     use serde_json::Value;
     use std::ops::Range;
+    use std::sync::Arc;
 
     fn field(name: &str, data_type: DataType) -> DataField {
         DataField::new(name, data_type, None)
@@ -506,15 +669,469 @@ mod tests {
     }
 
     #[test]
-    fn given_nested_column_when_validated_should_be_rejected() {
+    fn given_nested_columns_when_validated_should_be_accepted() {
         let fields = vec![
-            field("id", DataTypes::int()),
             field("tags", DataTypes::array(DataTypes::string())),
+            field(
+                "attributes",
+                DataTypes::map(DataTypes::string(), DataTypes::time()),
+            ),
+            field(
+                "address",
+                DataTypes::row(vec![field("city", DataTypes::string())]),
+            ),
         ];
 
-        let error = ensure_supported_types(&fields).expect_err("Nested column should be rejected");
+        assert!(ensure_supported_types(&fields).is_ok());
+    }
 
-        assert!(matches!(error, Error::SchemaMismatch(message) if message.contains("tags")));
+    #[test]
+    fn given_time_finer_than_a_millisecond_inside_a_nested_column_should_be_rejected() {
+        let fine = || DataTypes::time_with_precision(MAX_TIME_PRECISION + 1);
+        for data_type in [
+            DataTypes::array(fine()),
+            DataTypes::map(fine(), DataTypes::int()),
+            DataTypes::map(DataTypes::string(), fine()),
+            DataTypes::row(vec![field("at", fine())]),
+            DataTypes::array(DataTypes::row(vec![field("at", fine())])),
+        ] {
+            let fields = vec![field("id", DataTypes::int()), field("nested", data_type)];
+
+            let error = ensure_supported_types(&fields)
+                .expect_err("A nested time finer than a millisecond should be rejected");
+
+            assert!(
+                matches!(&error, Error::SchemaMismatch(message)
+                    if message.contains("'nested'") && message.contains("holds a TIME(4)")),
+                "{}: {error}",
+                fields[1].data_type()
+            );
+        }
+    }
+
+    /// Writes the row into an Arrow batch and reads it back as the scanner hands rows over. The
+    /// nested values of a `GenericRow` are binary, and a binary array cannot read a map or a row
+    /// element through `DataGetters` in fluss-rs 1.0, while the Arrow views read every level.
+    fn columnar(row: &GenericRow, fields: &[DataField]) -> ColumnarRow {
+        let row_type = RowType::new(fields.to_vec());
+        let mut builder =
+            RowAppendRecordBatchBuilder::new(&row_type).expect("Failed to create batch builder");
+        assert!(builder.append(row).expect("Failed to append row"));
+        let batch = builder
+            .build_arrow_record_batch()
+            .expect("Failed to build batch");
+        ArrowReader::new(batch, Arc::new(row_type))
+            .expect("Failed to read batch")
+            .read(0)
+    }
+
+    fn columnar_json(row: &GenericRow, fields: &[DataField]) -> serde_json::Result<String> {
+        serde_json::to_string(&JsonRow::new(&columnar(row, fields), &columns(fields), &[]))
+    }
+
+    #[test]
+    fn given_map_keyed_by_a_nested_type_when_validated_should_be_rejected() {
+        let keyed_by = |key_type| DataTypes::map(key_type, DataTypes::int());
+        for data_type in [
+            keyed_by(DataTypes::array(DataTypes::int())),
+            keyed_by(DataTypes::map(DataTypes::int(), DataTypes::int())),
+            keyed_by(DataTypes::row(vec![field("id", DataTypes::int())])),
+            DataTypes::array(keyed_by(DataTypes::array(DataTypes::int()))),
+        ] {
+            let fields = vec![field("id", DataTypes::int()), field("nested", data_type)];
+
+            let error = ensure_supported_types(&fields)
+                .expect_err("A map keyed by a nested type should be rejected");
+
+            assert!(
+                matches!(&error, Error::SchemaMismatch(message)
+                    if message.contains("'nested'") && message.contains("whose key")),
+                "{}: {error}",
+                fields[1].data_type()
+            );
+        }
+    }
+
+    fn int_array(values: &[Option<i32>]) -> FlussArray {
+        let mut writer = FlussArrayWriter::new(values.len(), &DataTypes::int());
+        for (index, value) in values.iter().enumerate() {
+            match value {
+                Some(value) => writer.write_int(index, *value),
+                None => writer.set_null_at(index),
+            }
+        }
+        writer.complete().expect("Failed to build array")
+    }
+
+    fn map<'a>(
+        key_type: &DataType,
+        value_type: &DataType,
+        entries: Vec<(Datum<'a>, Datum<'a>)>,
+    ) -> FlussMap {
+        let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
+        for (key, value) in entries {
+            writer
+                .write_entry(key, value)
+                .expect("Failed to write entry");
+        }
+        writer.complete().expect("Failed to build map")
+    }
+
+    #[test]
+    fn given_array_map_and_row_columns_when_mapped_should_write_nested_json() {
+        let address_type = DataTypes::row(vec![
+            field("city", DataTypes::string()),
+            field("zip", DataTypes::int()),
+        ]);
+        let fields = vec![
+            field("tags", DataTypes::array(DataTypes::int())),
+            field(
+                "attributes",
+                DataTypes::map(DataTypes::string(), DataTypes::int()),
+            ),
+            field("address", address_type),
+            field("missing", DataTypes::array(DataTypes::int())),
+        ];
+        let mut address = GenericRow::new(2);
+        address.set_field(0, "Seoul");
+        let mut row = GenericRow::new(4);
+        row.set_field(0, int_array(&[Some(1), None, Some(3)]));
+        row.set_field(
+            1,
+            map(
+                &DataTypes::string(),
+                &DataTypes::int(),
+                vec![("a".into(), 1i32.into()), ("b".into(), Datum::Null)],
+            ),
+        );
+        row.set_field(2, Datum::Row(Box::new(address)));
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(
+            payload,
+            r#"{"tags":[1,null,3],"attributes":{"a":1,"b":null},"address":{"city":"Seoul","zip":null},"missing":null}"#
+        );
+    }
+
+    #[test]
+    fn given_map_that_repeats_a_text_key_when_mapped_should_keep_the_last_value() {
+        let fields = vec![
+            field(
+                "labels",
+                DataTypes::map(DataTypes::string(), DataTypes::int()),
+            ),
+            field(
+                "codes",
+                DataTypes::map(DataTypes::char(2), DataTypes::int()),
+            ),
+        ];
+        let mut row = GenericRow::new(2);
+        row.set_field(
+            0,
+            map(
+                &DataTypes::string(),
+                &DataTypes::int(),
+                vec![
+                    ("a".into(), 1i32.into()),
+                    ("b".into(), 2i32.into()),
+                    ("a".into(), 3i32.into()),
+                ],
+            ),
+        );
+        row.set_field(
+            1,
+            map(
+                &DataTypes::char(2),
+                &DataTypes::int(),
+                vec![("kr".into(), 82i32.into())],
+            ),
+        );
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(payload, r#"{"labels":{"b":2,"a":3},"codes":{"kr":82}}"#);
+    }
+
+    /// The runtime keeps the last value of a repeated name too, but only after the row got
+    /// through the mapping, where the value it drops would fail the row.
+    #[test]
+    fn given_repeated_key_whose_first_value_cannot_be_formatted_should_still_map_the_row() {
+        let fields = vec![field(
+            "holidays",
+            DataTypes::map(DataTypes::string(), DataTypes::date()),
+        )];
+        let mut row = GenericRow::new(1);
+        row.set_field(
+            0,
+            map(
+                &DataTypes::string(),
+                &DataTypes::date(),
+                vec![
+                    ("new year".into(), Date::new(i32::MAX).into()),
+                    ("new year".into(), Date::new(0).into()),
+                ],
+            ),
+        );
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(payload, r#"{"holidays":{"new year":"1970-01-01"}}"#);
+    }
+
+    #[test]
+    fn given_map_with_keys_that_are_not_text_when_mapped_should_write_them_as_text() {
+        let decimal = Decimal::from_unscaled_long(12, 10, 8).expect("Failed to build decimal");
+        let timestamp = TimestampLtz::from_millis_nanos(1_700_000_000_123, 456_000)
+            .expect("Failed to build timestamp");
+        for (key_type, key, expected) in [
+            (DataTypes::boolean(), Datum::from(true), "true"),
+            (
+                DataTypes::bigint(),
+                Datum::from(i64::MIN),
+                "-9223372036854775808",
+            ),
+            (DataTypes::float(), Datum::from(0.1f32), "0.1"),
+            (
+                DataTypes::decimal(10, 8),
+                Datum::from(decimal),
+                "0.00000012",
+            ),
+            (
+                DataTypes::date(),
+                Datum::from(Date::new(19_782)),
+                "2024-02-29",
+            ),
+            (
+                DataTypes::time(),
+                Datum::from(Time::new(45_296_000)),
+                "12:34:56",
+            ),
+            (
+                DataTypes::timestamp_ltz(),
+                Datum::from(timestamp),
+                "2023-11-14T22:13:20.123456+00:00",
+            ),
+            (
+                DataTypes::bytes(),
+                Datum::from([1u8, 2, 3].as_slice()),
+                "AQID",
+            ),
+        ] {
+            let fields = vec![field(
+                "by_key",
+                DataTypes::map(key_type.clone(), DataTypes::int()),
+            )];
+            let mut row = GenericRow::new(1);
+            row.set_field(
+                0,
+                map(&key_type, &DataTypes::int(), vec![(key, 7i32.into())]),
+            );
+
+            let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+            assert_eq!(
+                payload,
+                format!(r#"{{"by_key":{{"{expected}":7}}}}"#),
+                "{key_type}"
+            );
+        }
+    }
+
+    /// As values these are all `null`, and one shared name would leave only the last entry.
+    #[test]
+    fn given_map_with_keys_that_are_not_finite_when_mapped_should_keep_every_entry() {
+        let floats: [Datum; 4] = [
+            f32::NAN.into(),
+            f32::INFINITY.into(),
+            f32::NEG_INFINITY.into(),
+            0.5f32.into(),
+        ];
+        let doubles: [Datum; 4] = [
+            f64::NAN.into(),
+            f64::INFINITY.into(),
+            f64::NEG_INFINITY.into(),
+            0.5f64.into(),
+        ];
+        for (key_type, keys) in [(DataTypes::float(), floats), (DataTypes::double(), doubles)] {
+            let fields = vec![field(
+                "by_ratio",
+                DataTypes::map(key_type.clone(), DataTypes::int()),
+            )];
+            let entries = keys.into_iter().zip((1i32..).map(Datum::from)).collect();
+            let mut row = GenericRow::new(1);
+            row.set_field(0, map(&key_type, &DataTypes::int(), entries));
+
+            let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+            assert_eq!(
+                payload, r#"{"by_ratio":{"NaN":1,"Infinity":2,"-Infinity":3,"0.5":4}}"#,
+                "{key_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_text_key_that_needs_escaping_when_mapped_should_come_back_unchanged() {
+        let key = "say \"hi\" \\ \n 한글";
+        let fields = vec![field(
+            "labels",
+            DataTypes::map(DataTypes::string(), DataTypes::int()),
+        )];
+        let mut row = GenericRow::new(1);
+        row.set_field(
+            0,
+            map(
+                &DataTypes::string(),
+                &DataTypes::int(),
+                vec![(key.into(), 1i32.into())],
+            ),
+        );
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+        let object: Value = serde_json::from_str(&payload).expect("The payload should be JSON");
+
+        assert_eq!(
+            object["labels"].get(key),
+            Some(&Value::from(1)),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn given_map_that_repeats_a_number_key_when_mapped_should_keep_the_last_value() {
+        let fields = vec![field(
+            "by_id",
+            DataTypes::map(DataTypes::int(), DataTypes::string()),
+        )];
+        let mut row = GenericRow::new(1);
+        row.set_field(
+            0,
+            map(
+                &DataTypes::int(),
+                &DataTypes::string(),
+                vec![
+                    (1i32.into(), "a".into()),
+                    (1i32.into(), "b".into()),
+                    (2i32.into(), Datum::Null),
+                ],
+            ),
+        );
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(payload, r#"{"by_id":{"1":"b","2":null}}"#);
+    }
+
+    #[test]
+    fn given_map_key_that_cannot_be_formatted_should_fail_naming_the_column() {
+        let fields = vec![field(
+            "by_day",
+            DataTypes::map(DataTypes::date(), DataTypes::int()),
+        )];
+        let mut row = GenericRow::new(1);
+        row.set_field(
+            0,
+            map(
+                &DataTypes::date(),
+                &DataTypes::int(),
+                vec![(Date::new(i32::MAX).into(), 1i32.into())],
+            ),
+        );
+
+        let error = columnar_json(&row, &fields).expect_err("A key chrono cannot hold should fail");
+
+        assert!(error.to_string().contains("'by_day'"), "{error}");
+    }
+
+    #[test]
+    fn given_deeply_nested_column_when_mapped_should_write_every_level() {
+        let scores_type =
+            DataTypes::map(DataTypes::string(), DataTypes::array(DataTypes::bigint()));
+        let student_type = DataTypes::row(vec![
+            field("id", DataTypes::int()),
+            field("scores", scores_type),
+        ]);
+        let fields = vec![field("students", DataTypes::array(student_type.clone()))];
+        let mut marks = FlussArrayWriter::new(2, &DataTypes::bigint());
+        marks.write_long(0, 10);
+        marks.write_long(1, i64::MAX);
+        let marks = marks.complete().expect("Failed to build array");
+        let mut student = GenericRow::new(2);
+        student.set_field(0, 7i32);
+        student.set_field(
+            1,
+            map(
+                &DataTypes::string(),
+                &DataTypes::array(DataTypes::bigint()),
+                vec![("math".into(), marks.into())],
+            ),
+        );
+        let mut students = FlussArrayWriter::new(2, &student_type);
+        students
+            .write_row(0, &student)
+            .expect("Failed to write row");
+        students.set_null_at(1);
+        let mut row = GenericRow::new(1);
+        row.set_field(0, students.complete().expect("Failed to build array"));
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(
+            payload,
+            r#"{"students":[{"id":7,"scores":{"math":[10,9223372036854775807]}},null]}"#
+        );
+    }
+
+    #[test]
+    fn given_nested_scalars_when_mapped_should_format_them_like_columns() {
+        let fields = vec![
+            field("times", DataTypes::array(DataTypes::time_with_precision(3))),
+            field("amounts", DataTypes::array(DataTypes::decimal(10, 8))),
+            field("blobs", DataTypes::array(DataTypes::bytes())),
+            field("ratios", DataTypes::array(DataTypes::float())),
+        ];
+        let mut times = FlussArrayWriter::new(1, &DataTypes::time_with_precision(3));
+        times.write_time(0, Time::new(45_296_789));
+        let mut amounts = FlussArrayWriter::new(1, &DataTypes::decimal(10, 8));
+        amounts.write_decimal(
+            0,
+            &Decimal::from_unscaled_long(12, 10, 8).expect("Failed to build decimal"),
+            10,
+        );
+        let mut blobs = FlussArrayWriter::new(1, &DataTypes::bytes());
+        blobs.write_binary_bytes(0, &[1u8, 2, 3]);
+        let mut ratios = FlussArrayWriter::new(2, &DataTypes::float());
+        ratios.write_float(0, 0.1);
+        ratios.write_float(1, f32::NAN);
+        let mut row = GenericRow::new(4);
+        for (position, writer) in [times, amounts, blobs, ratios].into_iter().enumerate() {
+            row.set_field(position, writer.complete().expect("Failed to build array"));
+        }
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(
+            payload,
+            format!(
+                r#"{{"times":["12:34:56.789"],"amounts":["0.00000012"],"blobs":["{}"],"ratios":[0.1,null]}}"#,
+                BASE64.encode([1u8, 2, 3])
+            )
+        );
+    }
+
+    #[test]
+    fn given_nested_date_beyond_what_can_be_formatted_should_fail_naming_the_column() {
+        let fields = vec![field("holidays", DataTypes::array(DataTypes::date()))];
+        let mut dates = FlussArrayWriter::new(1, &DataTypes::date());
+        dates.write_date(0, Date::new(i32::MAX));
+        let mut row = GenericRow::new(1);
+        row.set_field(0, dates.complete().expect("Failed to build array"));
+
+        let error =
+            columnar_json(&row, &fields).expect_err("A nested date chrono cannot hold should fail");
+
+        assert!(error.to_string().contains("'holidays'"), "{error}");
     }
 
     #[test]

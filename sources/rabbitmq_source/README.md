@@ -2,6 +2,8 @@
 
 The RabbitMQ source connector reads messages from one existing classic or quorum queue and writes them to one Apache Iggy stream and topic. It uses AMQP 0-9-1 and manual acknowledgements.
 
+Never replace the configured queue with a RabbitMQ stream queue, even if you keep the same name. The source does not support stream queues. If the source connects to a replacement stream queue, it can skip messages published before it subscribes.
+
 ## Architecture Overview
 
 ```text
@@ -36,7 +38,7 @@ This can cause message loss. The runtime currently accepts `exactly_once = true`
 | Field | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `amqp_url` | Yes | None | RabbitMQ URL with the `amqp://` or `amqps://` scheme. |
-| `queue` | Yes | None | Name of an existing queue. The name must contain 1 to 255 bytes. |
+| `queue` | Yes | None | Name of an existing classic or quorum queue. The name must contain 1 to 255 bytes. |
 | `batch_size` | No | `100` | Maximum messages in a batch and the RabbitMQ consumer prefetch window. It must be from 1 to 65,535. |
 | `batch_timeout` | No | `"10ms"` | Window for collecting deliveries after the first delivery arrives. It must be greater than zero. |
 | `max_consecutive_nacks` | No | None | Consecutive rejected batches before the SDK stops the source. Omit to retry NACKed batches with capped backoff. It must be greater than zero. |
@@ -62,9 +64,8 @@ The source acknowledges the batch before it collects the next one.
 A batch that Iggy does not accept stays pending and is replayed on the next poll, with
 the retry delay backing off to five seconds. The source retries without a limit by
 default. Set `max_consecutive_nacks` in `[plugin_config]` to a positive integer to stop
-the source after that many consecutive rejections. A stopped source keeps its connection
-and unacknowledged deliveries until the connector is restarted; RabbitMQ requeues them
-only after the connection closes.
+the source after that many consecutive rejections. The source closes its connection
+when it reaches the limit so RabbitMQ can redeliver unacknowledged messages.
 
 Each batch contains at most 64,000,000 bytes of prepared payloads. The source keeps
 one copy for retry and makes another copy for the runtime, for up to 128,000,000
@@ -226,7 +227,11 @@ Metadata mode sets the `json` schema and wraps the body as Base64. The envelope 
 
 The `properties` object contains each AMQP basic property that the publisher set, except `headers`, which has its own envelope field. String properties retain their values. `delivery_mode` and `priority` are JSON numbers. `timestamp` is a decimal string representing seconds since the Unix epoch. The AMQP message type uses the `type` key. Properties that the publisher did not set are omitted.
 
-When `include_metadata` is enabled, the metadata encoder rejects nested AMQP tables or arrays after 400 levels. This check runs after Lapin has parsed the frame, so it does not bound parser recursion or prevent an oversized content-header frame. Leave `frame_max` unset unless you need an explicit limit; if set, it must accommodate the largest properties and headers frame.
+Lapin's AMQP parser allows up to 64 levels of tables and arrays, including the top-level headers table. This limit applies in both raw and metadata modes. If a message exceeds the limit, Lapin fails to parse the frame before the source receives the delivery. The source cannot acknowledge or reject the message. [RabbitMQ can requeue the unacknowledged message](https://www.rabbitmq.com/docs/confirms#automatic-requeueing) when the connection closes and redeliver it when the source reconnects.
+
+If the same message keeps causing reconnects, stop the source. Use a RabbitMQ client that can read the message to move it out of the queue or reject it without requeuing. If you republish the message, first reduce the header nesting. Restart the source after you remove the original message from the queue.
+
+The metadata encoder also has a 400-level limit that applies after parsing. Leave `frame_max` unset unless you need to set it explicitly. If you set it, make sure that it can accommodate the largest frame that contains message properties and headers. Changing `frame_max` does not change the parser's nesting limit.
 
 ```json
 {
@@ -260,9 +265,15 @@ RabbitMQ → source holds delivery → runtime writes batch to Iggy
 
 The source keeps one batch in flight. If Iggy rejects a batch, the source retries that batch before it reads newer deliveries. RabbitMQ does not receive an acknowledgement for that batch.
 
-By default the source retries a batch that Iggy rejects without a limit, waiting with capped backoff between attempts. Set `max_consecutive_nacks` to a positive integer to stop the source after that many consecutive rejections. Restore the Iggy connection and restart the source or connectors runtime. RabbitMQ can redeliver messages that remain unacknowledged.
+By default the source retries a batch that Iggy rejects without a limit, with capped backoff between attempts. If the source reaches `max_consecutive_nacks`, it closes its RabbitMQ connection so RabbitMQ can redeliver any unacknowledged messages. Restore the Iggy connection and restart the source or connectors runtime.
 
 If the connector stops while a delivery is unacknowledged, RabbitMQ can requeue it. Iggy can receive a duplicate if RabbitMQ redelivers a message after Iggy accepted it but before RabbitMQ received its acknowledgement.
+
+Repeated channel or connection closures can cause unacknowledged messages to exceed a quorum queue's
+[delivery limit](https://www.rabbitmq.com/docs/quorum-queues#poison-message-handling), which defaults to 20 in RabbitMQ 4.0 and later.
+RabbitMQ sends messages that exceed the limit to the configured [dead-letter exchange](https://www.rabbitmq.com/docs/dlx).
+If the queue has no dead-letter exchange, RabbitMQ drops them.
+To retain them, bind a destination queue to the exchange so that it receives those messages.
 
 After Iggy accepts a batch, the source acknowledges the last delivery with `multiple: true`.
 If the acknowledgement fails or times out, the source attempts to close its RabbitMQ

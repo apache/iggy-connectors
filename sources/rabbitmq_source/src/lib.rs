@@ -264,6 +264,7 @@ pub struct RabbitMQSource {
     deferred_rejection: Mutex<Option<Acker>>,
     retry_attempts: AtomicU32,
     consecutive_ack_failures: AtomicU32,
+    consecutive_nacks: AtomicU32,
     ack_retry_deadline: Mutex<Option<Instant>>,
     last_warning: Mutex<BTreeMap<(&'static str, Option<String>), Instant>>,
 }
@@ -354,6 +355,7 @@ impl RabbitMQSource {
             deferred_rejection: Mutex::new(None),
             retry_attempts: AtomicU32::new(0),
             consecutive_ack_failures: AtomicU32::new(0),
+            consecutive_nacks: AtomicU32::new(0),
             ack_retry_deadline: Mutex::new(None),
             last_warning: Mutex::new(BTreeMap::new()),
         }
@@ -453,6 +455,17 @@ impl RabbitMQSource {
         self.close_driver_until(driver, deadline).await;
     }
 
+    async fn release_deliveries(&self) {
+        drop(self.pending.lock().await.take());
+        drop(self.overflow.lock().await.take());
+        drop(self.deferred_rejection.lock().await.take());
+        *self.ack_retry_deadline.lock().await = None;
+        let driver = self.driver.lock().await.take();
+        if let Some(driver) = driver {
+            self.close_driver(driver).await;
+        }
+    }
+
     async fn close_driver_until(&self, driver: RabbitMqDriver, deadline: Instant) {
         match timeout_at(deadline, driver.close()).await {
             Ok(Ok(())) => {}
@@ -489,9 +502,13 @@ impl RabbitMQSource {
         {
             Ok(Ok(true)) => Ok(()),
             Ok(Err(error)) => Err(Failure::lapin("poison_reject", &error)),
-            _ => Err(Failure::simple(
+            Ok(Ok(false)) => Err(Failure::simple(
                 "poison_reject",
-                "RabbitMQ poison rejection failed",
+                "RabbitMQ rejection handle is unusable. The channel closed or failed, or the handle was already used.",
+            )),
+            Err(_) => Err(Failure::simple(
+                "poison_reject",
+                "RabbitMQ rejection timed out",
             )),
         }
     }
@@ -718,7 +735,7 @@ impl Source for RabbitMQSource {
                 "RabbitMQ channel closed before sending the batch",
             );
             self.close_driver(driver).await;
-            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch with a closed channel before sending; deliveries will be requeued");
+            warn!(connector_id = self.id, queue = %self.config.queue, "Discarded RabbitMQ batch before sending because the channel closed. RabbitMQ may requeue unacknowledged deliveries.");
             self.wait_before_retry(&failure).await;
             return Ok(self.empty_batch());
         }
@@ -735,14 +752,21 @@ impl Source for RabbitMQSource {
     }
 
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
-        let mut pending = self.pending.lock().await;
         if result == SourceBatchResult::Nack {
+            // The SDK stops polling after this callback returns at the NACK limit.
+            if let Some(limit) = self.batch_policy().max_consecutive_nacks() {
+                let previous = self.consecutive_nacks.fetch_add(1, Ordering::Relaxed);
+                if previous >= limit.get() - 1 {
+                    self.release_deliveries().await;
+                }
+            }
             return Ok(());
         }
-        let Some(batch) = pending.take() else {
+        self.consecutive_nacks.store(0, Ordering::Relaxed);
+        let batch = self.pending.lock().await.take();
+        let Some(batch) = batch else {
             return Ok(());
         };
-        drop(pending);
         let deadline = self.operation_deadline(Instant::now());
         let acknowledgement_result = timeout_at(deadline, batch.acknowledge())
             .await
@@ -795,13 +819,8 @@ impl Source for RabbitMQSource {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        drop(self.pending.get_mut().take());
-        drop(self.overflow.get_mut().take());
-        drop(self.deferred_rejection.get_mut().take());
-        *self.ack_retry_deadline.get_mut() = None;
-        if let Some(driver) = self.driver.get_mut().take() {
-            self.close_driver(driver).await;
-        }
+        self.release_deliveries().await;
+        *self.consecutive_nacks.get_mut() = 0;
         Ok(())
     }
 }

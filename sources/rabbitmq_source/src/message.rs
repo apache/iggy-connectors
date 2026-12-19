@@ -21,7 +21,7 @@ use std::{
     sync::LazyLock,
 };
 
-use base64::{Engine, encoded_len, engine::general_purpose::STANDARD};
+use base64::{encoded_len, engine::general_purpose::STANDARD, write::EncoderWriter};
 
 use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE};
 use iggy_connector_sdk::{Error, ProducedMessage};
@@ -29,6 +29,7 @@ use lapin::{
     message::Delivery,
     types::{AMQPValue, FieldTable},
 };
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
@@ -79,13 +80,7 @@ fn encode_delivery_with_limit(
 
     let mut output = Vec::with_capacity(body_len + metadata.bytes.len());
     output.extend_from_slice(body_prefix);
-    {
-        let mut encoder = base64::write::EncoderWriter::new(&mut output, &STANDARD);
-        encoder
-            .write_all(&delivery.data)
-            .map_err(serde_json::Error::io)?;
-        let _finished_encoder = encoder.finish().map_err(serde_json::Error::io)?;
-    }
+    write_base64(&mut output, &delivery.data).map_err(serde_json::Error::io)?;
     output.extend_from_slice(&metadata.bytes);
     Ok(Some(output))
 }
@@ -121,13 +116,6 @@ fn write_metadata(delivery: &Delivery, mut writer: impl Write) -> Result<(), ser
         let _: Option<Value> =
             properties.insert("timestamp".to_owned(), Value::String(timestamp.to_string()));
     }
-    let headers = delivery
-        .properties
-        .headers()
-        .as_ref()
-        .map(|table| encode_table(table, 0))
-        .transpose()?
-        .unwrap_or_else(|| Value::Object(Map::new()));
     writer
         .write_all(b"\",\"delivery\":")
         .map_err(serde_json::Error::io)?;
@@ -142,7 +130,11 @@ fn write_metadata(delivery: &Delivery, mut writer: impl Write) -> Result<(), ser
     writer
         .write_all(b",\"headers\":")
         .map_err(serde_json::Error::io)?;
-    serde_json::to_writer(&mut writer, &headers)?;
+    if let Some(headers) = delivery.properties.headers() {
+        write_header_table(&mut writer, headers, 0).map_err(serde_json::Error::io)?;
+    } else {
+        writer.write_all(b"{}").map_err(serde_json::Error::io)?;
+    }
     writer
         .write_all(b",\"properties\":")
         .map_err(serde_json::Error::io)?;
@@ -184,95 +176,113 @@ fn header_key(key: &LazyLock<Option<HeaderKey>>) -> Result<&HeaderKey, Error> {
         .ok_or_else(|| Error::Serialization("invalid AMQP header key constant".into()))
 }
 
-fn encode_table(table: &FieldTable, depth: usize) -> Result<Value, serde_json::Error> {
-    let mut fields = Map::new();
-    for (key, value) in table.inner() {
-        let _: Option<Value> = fields.insert(
-            key.as_str().to_owned(),
-            encode_value_at_depth(value, depth)?,
-        );
+fn write_header_table(writer: &mut impl Write, table: &FieldTable, depth: usize) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    for (index, (key, value)) in table.inner().iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *writer, key.as_str())?;
+        writer.write_all(b":")?;
+        write_header_value(writer, value, depth)?;
     }
-    Ok(Value::Object(fields))
+    writer.write_all(b"}")
 }
 
-#[cfg(test)]
-fn encode_value(value: &AMQPValue) -> Result<Value, serde_json::Error> {
-    encode_value_at_depth(value, 0)
-}
-
-fn encode_value_at_depth(value: &AMQPValue, depth: usize) -> Result<Value, serde_json::Error> {
+fn write_header_value(writer: &mut impl Write, value: &AMQPValue, depth: usize) -> io::Result<()> {
     match value {
-        AMQPValue::Boolean(value) => Ok(json!({"type": "boolean", "value": value})),
+        AMQPValue::Boolean(value) => write_typed_value(writer, "boolean", value),
         AMQPValue::ShortShortInt(value) => {
-            Ok(json!({"type": "short_short_int", "value": value.to_string()}))
+            write_typed_value(writer, "short_short_int", &value.to_string())
         }
         AMQPValue::ShortShortUInt(value) => {
-            Ok(json!({"type": "short_short_uint", "value": value.to_string()}))
+            write_typed_value(writer, "short_short_uint", &value.to_string())
         }
-        AMQPValue::ShortInt(value) => Ok(json!({"type": "short_int", "value": value.to_string()})),
-        AMQPValue::ShortUInt(value) => {
-            Ok(json!({"type": "short_uint", "value": value.to_string()}))
-        }
-        AMQPValue::LongInt(value) => Ok(json!({"type": "long_int", "value": value.to_string()})),
-        AMQPValue::LongUInt(value) => Ok(json!({"type": "long_uint", "value": value.to_string()})),
+        AMQPValue::ShortInt(value) => write_typed_value(writer, "short_int", &value.to_string()),
+        AMQPValue::ShortUInt(value) => write_typed_value(writer, "short_uint", &value.to_string()),
+        AMQPValue::LongInt(value) => write_typed_value(writer, "long_int", &value.to_string()),
+        AMQPValue::LongUInt(value) => write_typed_value(writer, "long_uint", &value.to_string()),
         AMQPValue::LongLongInt(value) => {
-            Ok(json!({"type": "long_long_int", "value": value.to_string()}))
+            write_typed_value(writer, "long_long_int", &value.to_string())
         }
-        AMQPValue::Float(value) => Ok(
-            json!({"type": "float", "value": if value.is_finite() { value.to_string() } else { format_float(f64::from(*value)) }}),
-        ),
-        AMQPValue::Double(value) => Ok(json!({"type": "double", "value": format_float(*value)})),
-        AMQPValue::DecimalValue(value) => Ok(
-            json!({"type": "decimal_value", "value": {"scale": value.scale, "value": value.value.to_string()}}),
-        ),
-        AMQPValue::ShortString(value) => {
-            Ok(json!({"type": "short_string", "value": value.as_str()}))
+        AMQPValue::Float(value) => {
+            let text = if value.is_finite() {
+                value.to_string()
+            } else {
+                format_float(f64::from(*value))
+            };
+            write_typed_value(writer, "float", &text)
         }
-        AMQPValue::LongString(value) => std::str::from_utf8(value.as_bytes()).map_or_else(
-            |_| {
-                Ok(json!({
-                    "type": "long_string",
-                    "value_base64": STANDARD.encode(value.as_bytes())
-                }))
-            },
-            |text| Ok(json!({"type": "long_string", "value": text})),
+        AMQPValue::Double(value) => write_typed_value(writer, "double", &format_float(*value)),
+        AMQPValue::DecimalValue(value) => write!(
+            writer,
+            r#"{{"type":"decimal_value","value":{{"scale":{},"value":"{}"}}}}"#,
+            value.scale, value.value
         ),
+        AMQPValue::ShortString(value) => write_typed_value(writer, "short_string", value.as_str()),
+        AMQPValue::LongString(value) => match std::str::from_utf8(value.as_bytes()) {
+            Ok(text) => write_typed_value(writer, "long_string", text),
+            Err(_) => write_binary_header(writer, "long_string", value.as_bytes()),
+        },
         AMQPValue::FieldArray(values) => {
             let next_depth = next_header_depth(depth)?;
-            let encoded = values
-                .as_slice()
-                .iter()
-                .map(|nested_value| encode_value_at_depth(nested_value, next_depth))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut wrapper = Map::new();
-            let _: Option<Value> =
-                wrapper.insert("type".to_owned(), Value::String("field_array".to_owned()));
-            let _: Option<Value> = wrapper.insert("value".to_owned(), Value::Array(encoded));
-            Ok(Value::Object(wrapper))
+            writer.write_all(br#"{"type":"field_array","value":["#)?;
+            for (index, item) in values.as_slice().iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_header_value(writer, item, next_depth)?;
+            }
+            writer.write_all(b"]}")
         }
-        AMQPValue::Timestamp(value) => Ok(json!({"type": "timestamp", "value": value.to_string()})),
+        AMQPValue::Timestamp(value) => write_typed_value(writer, "timestamp", &value.to_string()),
         AMQPValue::FieldTable(value) => {
             let next_depth = next_header_depth(depth)?;
-            let encoded = encode_table(value, next_depth)?;
-            let mut wrapper = Map::new();
-            let _: Option<Value> =
-                wrapper.insert("type".to_owned(), Value::String("field_table".to_owned()));
-            let _: Option<Value> = wrapper.insert("value".to_owned(), encoded);
-            Ok(Value::Object(wrapper))
+            writer.write_all(br#"{"type":"field_table","value":"#)?;
+            write_header_table(writer, value, next_depth)?;
+            writer.write_all(b"}")
         }
-        AMQPValue::ByteArray(value) => {
-            Ok(json!({"type": "byte_array", "value_base64": STANDARD.encode(value.as_slice())}))
-        }
-        AMQPValue::Void => Ok(json!({"type": "void", "value": null})),
+        AMQPValue::ByteArray(value) => write_binary_header(writer, "byte_array", value.as_slice()),
+        AMQPValue::Void => write_typed_value(writer, "void", &()),
     }
 }
 
-fn next_header_depth(depth: usize) -> Result<usize, serde_json::Error> {
+fn write_typed_value(
+    writer: &mut impl Write,
+    kind: &str,
+    value: &(impl Serialize + ?Sized),
+) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct TypedValue<'a, T: ?Sized> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        value: &'a T,
+    }
+
+    serde_json::to_writer(writer, &TypedValue { kind, value }).map_err(io::Error::from)
+}
+
+fn write_binary_header(writer: &mut impl Write, kind: &str, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(br#"{"type":"#)?;
+    serde_json::to_writer(&mut *writer, kind)?;
+    writer.write_all(br#","value_base64":""#)?;
+    write_base64(writer, bytes)?;
+    writer.write_all(br#""}"#)
+}
+
+fn write_base64(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let mut encoder = EncoderWriter::new(writer, &STANDARD);
+    encoder.write_all(bytes)?;
+    let _finished_writer = encoder.finish()?;
+    Ok(())
+}
+
+fn next_header_depth(depth: usize) -> io::Result<usize> {
     if depth == MAX_HEADER_NESTING_DEPTH {
-        return Err(serde_json::Error::io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             format!("AMQP header nesting exceeds {MAX_HEADER_NESTING_DEPTH} levels"),
-        )));
+        ));
     }
     Ok(depth + 1)
 }
@@ -554,8 +564,8 @@ mod envelope_tests {
     use std::io::ErrorKind;
 
     use super::{
-        MetadataWriter, encode_delivery, encode_delivery_with_limit, encode_value,
-        encode_value_at_depth, write_metadata,
+        MAX_HEADER_NESTING_DEPTH, MetadataWriter, encode_delivery, encode_delivery_with_limit,
+        write_header_table, write_header_value, write_metadata,
     };
     use lapin::{
         BasicProperties,
@@ -563,6 +573,12 @@ mod envelope_tests {
         types::{AMQPValue, DecimalValue, FieldTable},
     };
     use serde_json::json;
+
+    fn encode_value(value: &AMQPValue) -> serde_json::Value {
+        let mut bytes = Vec::new();
+        write_header_value(&mut bytes, value, 0).expect("AMQP value must encode");
+        serde_json::from_slice(&bytes).expect("encoded AMQP value must be valid JSON")
+    }
 
     #[test]
     fn given_escaped_headers_when_metadata_exceeds_the_budget_should_stop_writing() {
@@ -592,6 +608,28 @@ mod envelope_tests {
                 encode_delivery_with_limit(&delivery, limit).expect("size check must succeed");
             assert_eq!(result.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn given_oversized_binary_header_when_encoding_should_skip_later_headers() {
+        let mut headers = FieldTable::default();
+        let _: &mut FieldTable = headers.insert(
+            "binary".into(),
+            AMQPValue::ByteArray(vec![255; 4096].into()),
+        );
+        let _: &mut FieldTable = headers.insert(
+            "nested".into(),
+            AMQPValue::FieldTable(FieldTable::default()),
+        );
+        let mut metadata = MetadataWriter {
+            bytes: Vec::new(),
+            limit: 128,
+        };
+
+        // The later table would fail the nesting check if the encoder reached it.
+        let error = write_header_table(&mut metadata, &headers, MAX_HEADER_NESTING_DEPTH)
+            .expect_err("binary header must exceed the limit");
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge);
     }
 
     #[test]
@@ -662,8 +700,10 @@ mod envelope_tests {
         let mut table = FieldTable::default();
         let _: &mut FieldTable = table.insert("leaf".into(), AMQPValue::Boolean(true));
         let value = AMQPValue::FieldTable(table);
-        assert!(encode_value_at_depth(&value, 399).is_ok());
-        assert!(encode_value_at_depth(&value, 400).is_err());
+        assert!(write_header_value(&mut Vec::new(), &value, 399).is_ok());
+        let error =
+            write_header_value(&mut Vec::new(), &value, 400).expect_err("header is too deep");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -746,25 +786,22 @@ mod envelope_tests {
             (AMQPValue::Void, json!({"type":"void","value":null})),
         ];
         for (input, expected) in vectors {
-            assert_eq!(
-                encode_value(&input).expect("AMQP value must encode"),
-                expected
-            );
+            assert_eq!(encode_value(&input), expected);
         }
     }
 
     #[test]
     fn given_non_finite_floats_should_use_documented_strings() {
         assert_eq!(
-            encode_value(&AMQPValue::Float(f32::NAN)).expect("AMQP value must encode"),
+            encode_value(&AMQPValue::Float(f32::NAN)),
             json!({"type":"float","value":"NaN"})
         );
         assert_eq!(
-            encode_value(&AMQPValue::Double(f64::INFINITY)).expect("AMQP value must encode"),
+            encode_value(&AMQPValue::Double(f64::INFINITY)),
             json!({"type":"double","value":"Infinity"})
         );
         assert_eq!(
-            encode_value(&AMQPValue::Double(f64::NEG_INFINITY)).expect("AMQP value must encode"),
+            encode_value(&AMQPValue::Double(f64::NEG_INFINITY)),
             json!({"type":"double","value":"-Infinity"})
         );
     }

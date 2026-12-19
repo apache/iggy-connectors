@@ -25,15 +25,118 @@ use iggy_common::{
     CommitPolicy, Consumer, HeaderKey, Identifier, IggyMessage, MessageClient, PollOptions,
     PollingStrategy,
 };
+use iggy_connector_rabbitmq_source::RabbitMQSource;
+use iggy_connector_sdk::{Source, source::SourceBatchResult};
+use iggy_connector_testing::rabbitmq::RabbitMqContainer;
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
 use lapin::{
-    BasicProperties,
+    BasicProperties, Connection, ConnectionProperties, Queue,
+    options::{BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions},
     types::{AMQPValue, FieldTable},
 };
 use reqwest::Client;
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
+
+#[tokio::test]
+async fn given_pending_delivery_when_nack_limit_is_reached_should_allow_redelivery() {
+    let broker = RabbitMqContainer::start().await.unwrap();
+    let queue = broker.queue_names[0].as_str();
+    let config = serde_json::from_value(serde_json::json!({
+        "amqp_url": broker.amqp_url,
+        "queue": queue,
+        "max_consecutive_nacks": 2,
+    }))
+    .unwrap();
+    let mut source = RabbitMQSource::new(1, config, None);
+    source.open().await.unwrap();
+
+    let connection = Connection::connect(&broker.amqp_url, ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .unwrap();
+    let payload = b"rabbitmq-nack-limit-redelivery";
+    let confirmation = channel
+        .basic_publish(
+            "".into(),
+            queue.into(),
+            BasicPublishOptions::default(),
+            payload,
+            BasicProperties::default(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(confirmation.is_ack());
+    let batch = source.poll().await.unwrap();
+    assert_eq!(batch.messages.len(), 1);
+
+    source
+        .on_batch_result(SourceBatchResult::Nack)
+        .await
+        .unwrap();
+    let replay = source.poll().await.unwrap();
+    assert_eq!(replay.messages.len(), 1);
+    assert_eq!(replay.messages[0].payload, batch.messages[0].payload);
+
+    source
+        .on_batch_result(SourceBatchResult::Nack)
+        .await
+        .unwrap();
+    let delivery = channel
+        .basic_get(queue.into(), BasicGetOptions { no_ack: true })
+        .await
+        .unwrap()
+        .expect("RabbitMQ must release the delivery before the source is explicitly closed");
+    assert!(delivery.redelivered);
+    assert_eq!(delivery.data, payload);
+
+    source.close().await.unwrap();
+    connection.close(200, "OK".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn given_classic_and_quorum_queues_when_opening_source_should_subscribe() {
+    let broker = RabbitMqContainer::start().await.unwrap();
+    let connection = Connection::connect(&broker.amqp_url, ConnectionProperties::default())
+        .await
+        .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    for queue_type in ["classic", "quorum"] {
+        let queue = format!("queue/{queue_type}");
+        let mut arguments = FieldTable::default();
+        let _: &mut FieldTable = arguments.insert(
+            "x-queue-type".into(),
+            AMQPValue::LongString(queue_type.into()),
+        );
+        let _: Queue = channel
+            .queue_declare(
+                queue.as_str().into(),
+                QueueDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+                arguments,
+            )
+            .await
+            .unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "amqp_url": broker.amqp_url,
+            "queue": queue,
+        }))
+        .unwrap();
+        let mut source = RabbitMQSource::new(1, config, None);
+        source.open().await.unwrap();
+        source.close().await.unwrap();
+    }
+    connection.close(200, "OK".into()).await.unwrap();
+}
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/rabbitmq/source.toml")),
@@ -289,9 +392,7 @@ async fn given_broker_outage_when_reconnect_fails_should_retry_after_recovery(
     timeout(Duration::from_secs(30), async {
         loop {
             let (stdout, stderr) = runtime.collect_logs();
-            if stdout.contains("RabbitMQ connect failed")
-                || stderr.contains("RabbitMQ connect failed")
-            {
+            if stdout.contains("operation=connect,") || stderr.contains("operation=connect,") {
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -330,11 +431,7 @@ async fn given_broker_outage_when_reconnect_fails_should_retry_after_recovery(
 
 #[iggy_harness(
     cluster_nodes = 1,
-    server(
-        // The test must stop the server process, not a Cargo runner.
-        executable_path = "../../target/debug/iggy-server",
-        connectors_runtime(config_path = "tests/rabbitmq/source.toml")
-    ),
+    server(connectors_runtime(config_path = "tests/rabbitmq/source.toml")),
     seed = seeds::connector_stream
 )]
 async fn given_iggy_is_unavailable_when_delivery_arrives_should_redeliver_after_runtime_restart(

@@ -230,7 +230,7 @@ impl RabbitMqSourceFixture {
             ),
             (
                 ENV_SOURCE_PATH.into(),
-                "../../target/debug/libiggy_connector_rabbitmq_source".into(),
+                "libiggy_connector_rabbitmq_source".into(),
             ),
         ])
     }

@@ -3,7 +3,9 @@ title: RabbitMQ Source
 description: "Read messages from a RabbitMQ queue and write them to an Iggy stream."
 ---
 
-The RabbitMQ source reads messages from one existing queue and writes them to one Iggy stream and topic. It uses AMQP 0-9-1 and manual acknowledgements. Create the queue and its bindings in RabbitMQ before you start the connector. The connector does not create RabbitMQ topology.
+The RabbitMQ source reads messages from one existing classic or quorum queue and writes them to one Iggy stream and topic. It uses AMQP 0-9-1 and manual acknowledgements. Create the queue and its bindings in RabbitMQ before you start the connector. The connector does not create RabbitMQ topology.
+
+Never replace the configured queue with a RabbitMQ stream queue, even if you keep the same name. The source does not support stream queues. If the source connects to a replacement stream queue, it can skip messages published before it subscribes.
 
 ## Configuration
 
@@ -35,14 +37,14 @@ timeout_secs = 30
 verbose_logging = false
 ```
 
-Set `amqp_url` to a broker that the runtime can reach. Set `queue` to an existing queue. The URL must use `amqp://` without TLS or `amqps://` with TLS. The default RabbitMQ virtual host is `/`, encoded as `%2f` in the URL path. Encode reserved characters in the username and password. Do not commit real credentials.
+Set `amqp_url` to a broker that the runtime can reach. Set `queue` to an existing classic or quorum queue. The URL must use `amqp://` without TLS or `amqps://` with TLS. The default RabbitMQ virtual host is `/`, encoded as `%2f` in the URL path. Encode reserved characters in the username and password. Do not commit real credentials.
 
 ## Options
 
 | Option | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `amqp_url` | Yes | None | RabbitMQ URL. Use `amqp://` or `amqps://`. |
-| `queue` | Yes | None | Existing queue name. It must contain 1 to 255 bytes. |
+| `queue` | Yes | None | Name of an existing classic or quorum queue. The name must contain 1 to 255 bytes. |
 | `batch_size` | No | `100` | Maximum messages in a batch and the broker prefetch count. It must be from 1 to 65,535. |
 | `batch_timeout` | No | `"10ms"` | Window for collecting deliveries after the first delivery arrives. It must be greater than zero. |
 | `max_consecutive_nacks` | No | None | Stop the source after this many rejected batches. Set a positive integer. Omit it to retry without a limit. |
@@ -79,9 +81,13 @@ In metadata mode, the envelope contains `version`, `body_base64`, `properties`, 
 
 ## Delivery and retries
 
-RabbitMQ keeps deliveries unacknowledged until Iggy accepts the batch. If Iggy rejects a batch, the source retains and retries it before reading newer deliveries. The source retries without a limit by default. Set `max_consecutive_nacks` to stop the source after a chosen number of rejected batches.
+RabbitMQ keeps deliveries unacknowledged until Iggy accepts the batch. If Iggy rejects a batch, the source retains and retries it before reading newer deliveries. The source retries without a limit by default. If the source reaches `max_consecutive_nacks`, it closes its RabbitMQ connection so RabbitMQ can redeliver any unacknowledged messages.
 
 After Iggy accepts a batch, the source acknowledges the last delivery. If the acknowledgement fails, the source reconnects. RabbitMQ can redeliver unacknowledged messages, which can create duplicates in Iggy. A crash after Iggy accepts a batch but before RabbitMQ receives the acknowledgement can also create duplicates.
+
+RabbitMQ 4.0 and later set a default [delivery limit](https://www.rabbitmq.com/docs/quorum-queues#poison-message-handling) of 20 for quorum queues. If a channel or connection closes with several unacknowledged deliveries, RabbitMQ can return them to the queue together. If this happens repeatedly to the same messages, several can exceed the delivery limit together. This broker limit is separate from `max_consecutive_nacks`, which counts batch rejections from Iggy.
+
+RabbitMQ sends messages that exceed the limit to the configured [dead-letter exchange](https://www.rabbitmq.com/docs/dlx#how-dead-lettering-is-configured). If the queue has no dead-letter exchange, RabbitMQ drops them. To retain them, bind a destination queue to the exchange so that it receives those messages.
 
 Keep the runtime setting `exactly_once` set to `false`. This source does not support `exactly_once = true`. It does not persist pending batches. After a restart, RabbitMQ can redeliver unacknowledged messages, but the source cannot reliably restore the same batch. With `exactly_once = true`, the runtime can reuse an earlier producer sequence for new messages. Iggy can treat those messages as duplicates and the source can acknowledge them to RabbitMQ. This can cause message loss. The runtime currently accepts this setting and does not reject it for this source.
 

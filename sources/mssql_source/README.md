@@ -192,6 +192,7 @@ plugin_config_format = "json"
 stream = "cdc"
 topic = "mssql"
 schema = "json"
+partition_id = 0
 batch_length = 1000
 linger_time = "5ms"
 
@@ -235,11 +236,10 @@ The driver uses rustls. It does not link OpenSSL or the platform TLS library.
 
 ## Topic and Ordering
 
-Events are in commit order only on a **one-partition topic**. The runtime producer balances messages across
-partitions, so a topic with more partitions reorders events. A connector config has no partition setting. Let the
-runtime create the topic, which creates one partition. A topic you create yourself needs one partition to keep the
-order, and `durability=persisted`. The runtime refuses to start the source without `durability=persisted`, but it
-does not check the partition count.
+Events are in commit order only within **one partition**. Set `partition_id = 0` on the stream, or use a topic with
+one partition. Without either, the runtime producer balances messages across the partitions of the topic, which
+reorders events. A topic that the runtime creates has one partition. A topic you create yourself needs
+`durability=persisted`: the runtime refuses to start the source without it, but it does not check the partition count.
 
 ---
 
@@ -344,7 +344,7 @@ the save of the first, empty batch keeps failing, no change is sent.
 When the connector is caught up, it moves its checkpoint to the newest LSN in the database, even with no changes for
 its tables. This keeps the checkpoint ahead of retention cleanup on quiet tables.
 
-Delivery is at least once. A transaction larger than `batch_size` is split across batches, so consumers can see part
+Delivery is at least once. A transaction larger than `batch_size` or `max_batch_bytes` is split across batches, so consumers can see part
 of a transaction before the rest. After a crash between two such batches, the first part arrives again.
 
 ---

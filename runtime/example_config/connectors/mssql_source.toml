@@ -25,11 +25,12 @@ plugin_config_format = "json"
 verbose = false
 benchmark = false
 
-# Commit order needs a one-partition, durability=persisted topic. The runtime creates one if missing.
+# Commit order holds within one partition. The topic needs durability=persisted. The runtime creates the topic if missing.
 [[streams]]
 stream = "cdc"
 topic = "mssql"
 schema = "json"
+partition_id = 0
 batch_length = 1000
 linger_time = "5ms"
 

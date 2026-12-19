@@ -26,14 +26,16 @@ use crate::fixtures::{
     MySqlSourceDecimalTrackingFixture, MySqlSourceDeleteFixture, MySqlSourceDescendingQueryFixture,
     MySqlSourceDroppedUniqueKeyFixture, MySqlSourceJsonDirectFixture, MySqlSourceJsonFixture,
     MySqlSourceJsonTrackingFixture, MySqlSourceLateBinaryTrackingFixture,
-    MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
+    MySqlSourceLateForeignKeyFixture, MySqlSourceLateSetTrackingFixture,
+    MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
     MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullKeyDeleteFixture,
-    MySqlSourceNullTrackingFixture, MySqlSourceOps, MySqlSourceRawFixture,
-    MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
-    MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceTextTrackingFixture,
-    MySqlSourceTimeColumnFixture, MySqlSourceTimestampDeleteFixture,
-    MySqlSourceTimestampTrackingFixture, MySqlSourceTinyintTrackingFixture,
+    MySqlSourceNullTrackingFixture, MySqlSourceOps, MySqlSourceQueueSwitchFixture,
+    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
+    MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceRevokedTableFixture,
+    MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
+    MySqlSourceTimestampDeleteFixture, MySqlSourceTimestampTrackingFixture,
+    MySqlSourceTinyintTrackingFixture, MySqlSourceUpdateCascadeFixture,
     MySqlSourceWritingQueryFixture, MySqlSourceWrongProcessedColumnAtPollFixture,
     MySqlSourceWrongProcessedColumnAtStartupFixture,
 };
@@ -42,8 +44,8 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     CommitPolicy, Consumer, Identifier, IggyTimestamp, PollOptions, PollingStrategy,
 };
-use iggy_connector_sdk::Source;
 use iggy_connector_sdk::source::SourceBatchResult;
+use iggy_connector_sdk::{ConnectorState, Error, ProducedMessages, Source};
 use iggy_connector_testing::create_test_messages;
 use integration::harness::{TestFixture, TestHarness, seeds};
 use integration::iggy_harness;
@@ -706,6 +708,72 @@ async fn delete_after_read_stops_the_parent_once_a_late_table_references_it(
     assert!(
         wait_for_log(harness, "Table disabled until restart").await,
         "Expected the parent table to be disabled"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn delete_after_read_rolls_back_once_a_cascade_appears_while_the_parent_is_trusted(
+    harness: &TestHarness,
+    fixture: MySqlSourceLateForeignKeyFixture,
+) {
+    // The first delete verifies the parent and caches that for a minute, so only the
+    // check inside the cleanup transaction sees the foreign key added after it.
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.insert_parent(&pool, 1).await;
+    let mut first_deleted = false;
+    for _ in 0..POLL_ATTEMPTS {
+        if fixture.count_rows(&pool).await == 0 {
+            first_deleted = true;
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    assert!(first_deleted, "Expected the first parent row to be deleted");
+
+    fixture.add_foreign_key(&pool).await;
+    fixture.insert_parent(&pool, 2).await;
+
+    assert!(
+        wait_for_log(
+            harness,
+            "delete_after_read on table 'test_customers' also deletes or changes unread rows \
+             of table 'test_orders'"
+        )
+        .await,
+        "Expected the cleanup to name both tables"
+    );
+    assert!(
+        wait_for_log(harness, "Failed to mark or delete 1 delivered row(s)").await,
+        "Expected the cleanup transaction to fail rather than the cached check"
+    );
+    let remaining = fixture.count_rows(&pool).await;
+    pool.close().await;
+    assert_eq!(remaining, 1, "Expected the second parent row to stay");
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn processed_column_on_a_table_that_cascades_its_updates_fails_startup(
+    harness: &TestHarness,
+    _fixture: MySqlSourceUpdateCascadeFixture,
+) {
+    assert!(
+        wait_for_log(
+            harness,
+            "processed_column 'is_processed' on table 'test_parents' also changes unread rows \
+             of table 'test_children'"
+        )
+        .await,
+        "Expected open() to refuse the update cascade and name both tables"
+    );
+    assert!(
+        wait_for_log(harness, "Plugin initialization failed").await,
+        "Expected the connector to refuse to start"
     );
 }
 
@@ -1664,6 +1732,131 @@ async fn timestamp_tracking_column_resumes_from_the_cursor_it_published(
              every existing deployment already parses, and only the cursor changes"
         );
     }
+}
+
+#[tokio::test]
+async fn row_a_queue_query_skipped_is_read_after_switching_to_the_built_in_query() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_row(&pool, 1, "pending").await;
+    fixture.insert_row(&pool, 2, "ready").await;
+    pool.close().await;
+
+    let queue = "SELECT * FROM $table WHERE status = 'ready' AND is_processed = FALSE \
+                 ORDER BY id LIMIT $limit";
+    let mut source = fixture.source(Some(queue), None);
+    source.open().await.expect("Failed to open source");
+    let first = source.poll().await.expect("Failed to poll");
+    assert_eq!(first.messages.len(), 1, "Expected only the ready row");
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("Failed to acknowledge the batch");
+    // The next poll runs the mark and returns the state without its cleanup.
+    let retired = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+
+    let retired = retired
+        .state
+        .expect("Expected the poll that ran the mark to return the state");
+    let mut restarted = fixture.source(None, Some(retired));
+    restarted.open().await.expect("Failed to reopen source");
+    let second = restarted.poll().await.expect("Failed to poll");
+    restarted.close().await.expect("Failed to close source");
+
+    assert_eq!(
+        second.messages.len(),
+        1,
+        "Expected the row the queue skipped, not a cursor past it"
+    );
+    let second: serde_json::Value = serde_json::from_slice(&second.messages[0].payload).unwrap();
+    assert_eq!(second["data"]["id"], 1);
+}
+
+#[tokio::test]
+async fn pending_cleanup_of_a_table_the_user_cannot_read_is_kept_until_access_returns() {
+    let fixture = MySqlSourceRevokedTableFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table_and_user(&pool).await;
+
+    let mut source = fixture.source(None);
+    source.open().await.expect("Failed to open source");
+    // Not acknowledged, so the state still carries the row's cleanup.
+    let first = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+    assert_eq!(first.messages.len(), 1);
+    let saved = first.state.expect("A staged batch carries its state").0;
+
+    fixture.revoke(&pool).await;
+    let mut hidden = fixture.source(Some(ConnectorState(saved.clone())));
+    let refused = hidden.open().await;
+    assert!(
+        matches!(&refused, Err(Error::InitError(message)) if message.contains("cannot be read")),
+        "Expected startup to keep the cleanup and refuse, got {refused:?}"
+    );
+
+    fixture.grant(&pool).await;
+    let mut restored = fixture.source(Some(ConnectorState(saved)));
+    restored.open().await.expect("Failed to reopen source");
+    // The restored cleanup runs on the Ack of the empty batch the next poll returns.
+    let _: ProducedMessages = restored.poll().await.expect("Failed to poll");
+    restored
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("Failed to run the kept cleanup");
+    restored.close().await.expect("Failed to close source");
+    let processed = fixture.is_processed(&pool).await;
+    pool.close().await;
+    assert!(processed, "Expected the kept cleanup to mark the row");
+}
+
+#[tokio::test]
+async fn pending_cleanup_of_a_table_whose_database_was_dropped_is_dropped() {
+    // MySQL answers 1049 rather than 1146 here, which is still a dropped table.
+    let fixture = MySqlSourceRevokedTableFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    let table = "gone.events";
+    for query in [
+        "CREATE DATABASE gone".to_string(),
+        format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, is_processed BOOLEAN NOT NULL DEFAULT FALSE)"
+        ),
+        format!("INSERT INTO {table} (id) VALUES (1)"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(&pool)
+            .await
+            .expect("Failed to set up the table");
+    }
+
+    let mut source = fixture.root_source(table, None);
+    source.open().await.expect("Failed to open source");
+    // Not acknowledged, so the state still carries the row's cleanup.
+    let first = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+    assert_eq!(first.messages.len(), 1);
+    let saved = first.state.expect("A staged batch carries its state");
+
+    sqlx::query("DROP DATABASE gone")
+        .execute(&pool)
+        .await
+        .expect("Failed to drop the database");
+    pool.close().await;
+
+    let mut restarted = fixture.root_source(table, Some(saved));
+    let reopened = restarted.open().await;
+    assert!(
+        reopened.is_ok(),
+        "Expected the cleanup of the dropped table to be dropped, got {reopened:?}"
+    );
+    restarted.close().await.expect("Failed to close source");
 }
 
 #[tokio::test]

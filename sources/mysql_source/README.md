@@ -51,7 +51,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`) |
 | `batch_size` | u32 | `1000` | Max rows per poll; must be greater than 0, greater than 1 when `custom_query` filters on `$offset`, and at most 65535 when `delete_after_read` or `processed_column` is set (see [Ordering is checked on the rows](#ordering-is-checked-on-the-rows)) |
 | `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing (see [Tracking Column Requirements](#tracking-column-requirements)) |
-| `initial_offset` | string | none | Starting value for tracking column |
+| `initial_offset` | string | none | Starting value for tracking column. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
 | `max_connections` | u32 | `10` | Max database connections |
 | `snake_case_columns` | bool | `false` | Convert column names to snake_case (see [Column names must stay distinct](#column-names-must-stay-distinct)) |
 | `include_metadata` | bool | `true` | Wrap results with metadata envelope |
@@ -60,7 +60,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `delete_after_read` | bool | `false` | Delete rows after reading |
 | `processed_column` | string | none | Boolean column to mark as processed; must exist on every table |
 | `primary_key_column` | string | tracking_column | Key for delete/mark operations; must back a single-column `PRIMARY KEY` or `UNIQUE` index (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)) |
-| `custom_query` | string | none | Custom SQL with parameter substitution; must be a read, and must either filter on `$offset` with an `ORDER BY` or consume its rows (see [What the query has to be](#what-the-query-has-to-be)) |
+| `custom_query` | string | none | Custom SQL with parameter substitution; must be a read with an `ORDER BY`, and must either filter on `$offset` or consume its rows (see [What the query has to be](#what-the-query-has-to-be)) |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
 | `max_retries` | u32 | `3` | Retries after the initial attempt for transient errors (3 = 4 total attempts) |
 | `retry_delay` | string | `1s` | Base delay between retries (e.g., `500ms`, `2s`) |
@@ -288,8 +288,8 @@ The query must also project `tracking_column` under exactly that name, with a no
 Three things are checked at startup, before the connector opens. All three are `InitError`s: the query is substituted as text and re-executed once per configured table on every poll for the life of the process, so a wrong shape does not fail, it repeats.
 
 - **It has to be a read.** The first token, past any leading `--`, `#` or `/* */` comment, must be `SELECT`, `WITH`, `TABLE`, or the `(` of a parenthesized query. A `DELETE` or `UPDATE` typed into this field would re-run on every poll forever. Writes that pass this check, such as `WITH ... DELETE` or a `SELECT` calling a function that writes, are refused by MySQL because polls run read-only. The error is logged on every poll and no row changes. `SELECT ... FOR UPDATE` is refused too.
-- **With `$offset`, it needs an `ORDER BY`.** The next offset is the tracking value of the last row returned, which is only the batch's maximum when the rows arrive ascending. Without one, rows below that value are skipped permanently.
-- **Without `$offset`, it needs `delete_after_read` or `processed_column`.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. The stored offset is written but never read back in this shape, so it cannot catch it either. What makes the query terminate is the rows leaving its result set.
+- **It needs an `ORDER BY`.** The next offset and the cleanup bound are both the tracking value of the last row returned, which is only the batch's maximum when the rows arrive ascending. Startup only checks that `ORDER BY` appears in the text. The order of the rows is checked on every batch.
+- **Without `$offset`, it needs `delete_after_read` or `processed_column`.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. No offset is stored in this shape, and one saved earlier is dropped at startup, so switching to the built-in query or to `$offset` later starts from `initial_offset` instead of skipping rows the queue left behind. What makes the query terminate is the rows leaving its result set.
 
 The `$offset` and no-`$offset` shapes are the two supported ones. A query that filters on `$offset` *and* consumes rows is fine as well.
 
@@ -421,13 +421,21 @@ stops its table until the row is fixed. `primary_key_column`
 defaults to `tracking_column`, so set it explicitly when the tracking column is
 not unique.
 
-`delete_after_read` is refused the same way when deleting from a table would also
-delete or change rows of a configured table, directly or through other tables:
+Both options are refused the same way when the cleanup would also delete or
+change rows of a configured table, directly or through other tables:
 
-- `ON DELETE CASCADE` and `ON DELETE SET NULL` are refused, also when a table
-  references itself. Use `processed_column` instead.
+- With `delete_after_read`, `ON DELETE CASCADE` and `ON DELETE SET NULL` are
+  refused, also when a table references itself or a column set to `NULL` is
+  passed on by `ON UPDATE CASCADE` or `ON UPDATE SET NULL`. Use
+  `processed_column` instead.
+- With `processed_column`, `ON UPDATE CASCADE` and `ON UPDATE SET NULL` are
+  refused when the foreign key includes that column, or a column it changes in
+  turn. A child row marked through its parent is never read.
 - MySQL hides foreign keys of tables the user cannot access, so grant access to
   the tables in between.
+- The foreign keys are read again inside every mark or delete, before it
+  commits. A foreign key added while the connector runs rolls the cleanup back,
+  so it counts as a failed cleanup.
 
 The checks are repeated at most once a minute while rows keep arriving, so a
 unique index dropped while the connector runs is noticed within about a minute.
@@ -473,8 +481,11 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   3 mark/delete statements in a row have failed. The pending cleanup is saved with the batch's offsets, so
   a restart runs it before reading anything new. It refuses to start if
   `delete_after_read`, `processed_column` or `primary_key_column` changed in the
-  meantime, or if `tables` no longer lists the table. Cleanup of a table that no
-  longer exists is dropped with a warning.
+  meantime, if `tables` no longer lists the table, or if the tracking column's
+  type changed between number and text, also under a `custom_query`. Cleanup of a
+  table that no longer exists is dropped with a warning. MySQL hides a table the
+  user lost access to the same way, so a table that cannot be read refuses
+  startup instead: grant access again, or remove the state.
 - **The connector crashes after the send but before the state is saved.** The
   batch is read and sent again on restart.
 - **`tracking_column` changes.** The connector refuses to start. Restore it, or

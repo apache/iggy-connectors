@@ -100,10 +100,17 @@ impl OracleEnv {
             !self.password.contains(['"', '&', '\n']),
             "{PASSWORD} must not hold a double quote, an ampersand or a line break"
         );
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&self.password).is_err(),
-            "{PASSWORD} must not read as a JSON value (a number, true, false or null): the runtime test passes it through an environment variable that the runtime parses as JSON, and the configuration then rejects a number"
-        );
+        let runtime_settings = [
+            (CONNECT, &self.connect_string),
+            (USER, &self.user),
+            (PASSWORD, &self.password),
+        ];
+        for (name, value) in runtime_settings {
+            assert!(
+                configs::parse_env_value_to_json(value) == serde_json::Value::String(value.clone()),
+                "{name} must stay a string when the runtime reads it from an environment variable, but the runtime reads it as a number, a boolean or a list (for example `TRUE` or `00123`). The runtime test passes it that way and the source would fail to load"
+            );
+        }
     }
 
     fn read() -> Result<Self, &'static str> {

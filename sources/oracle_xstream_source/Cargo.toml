@@ -54,6 +54,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+configs = { workspace = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 integration = { workspace = true }

@@ -156,22 +156,7 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         .expect("connectors runtime")
         .state_path()
         .join(STATE_FILE);
-    let acknowledged = timeout(DELIVERY_DEADLINE, async {
-        loop {
-            if let Ok(bytes) = fs::read(&state_file)
-                && let Some(state) = SavedState::decode(&ConnectorState(bytes))
-                && state.messages_produced == ROW_COUNT as u64
-                && let Some(position) = state.last_acked_position
-            {
-                return position;
-            }
-            sleep(RETRY_INTERVAL).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("state file {state_file:?} did not record {ROW_COUNT} acknowledged rows")
-    });
+    let acknowledged = wait_for_checkpoint(&state_file, ROW_COUNT).await;
 
     // The runtime saves the checkpoint before it calls the plugin, so the state file alone does not show that Oracle
     // received the acknowledgement.
@@ -185,10 +170,9 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     runtime.start().expect("start the runtime");
 
     let first_new = ROW_COUNT + 1;
-    fixture.oracle.sql(&insert_script(
-        &table,
-        first_new..=ROW_COUNT + ROWS_AFTER_RESTART,
-    ));
+    for id in first_new..=ROW_COUNT + ROWS_AFTER_RESTART {
+        fixture.oracle.sql(&insert_script(&table, id..=id));
+    }
     let resumed = poll_events(&client, ROWS_AFTER_RESTART).await;
     let ids: Vec<u64> = resumed
         .iter()
@@ -197,8 +181,39 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     let expected: Vec<u64> = (first_new as u64..).take(ROWS_AFTER_RESTART).collect();
     assert_eq!(
         ids, expected,
-        "after the restart the source must continue behind the saved position, without a replay"
+        "after the restart the source must continue behind the saved position, without a replay, in commit order"
     );
+
+    let covering_both_commits =
+        wait_for_checkpoint(&state_file, ROW_COUNT + ROWS_AFTER_RESTART).await;
+    assert_ne!(
+        covering_both_commits, acknowledged,
+        "the checkpoint did not move behind the commit of the last row"
+    );
+    fixture.oracle.wait_until_processed(&covering_both_commits);
+}
+
+/// Waits until the state file of the runtime records `produced` rows, and returns the position of its last commit.
+async fn wait_for_checkpoint(state_file: &std::path::Path, produced: usize) -> Vec<u8> {
+    timeout(DELIVERY_DEADLINE, async {
+        loop {
+            if let Ok(bytes) = fs::read(state_file)
+                && let Some(state) = SavedState::decode(&ConnectorState(bytes))
+                && state.messages_produced == produced as u64
+                && let Some(position) = state.last_acked_position
+            {
+                return position;
+            }
+            sleep(RETRY_INTERVAL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "state file {} did not record {produced} acknowledged rows",
+            state_file.display()
+        )
+    })
 }
 
 fn insert_script(table: &str, ids: std::ops::RangeInclusive<usize>) -> String {

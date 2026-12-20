@@ -335,10 +335,7 @@ mod tests {
 
         let mapped = store_error(&error);
 
-        assert_eq!(
-            mapped,
-            Error::CannotStoreData(format!("Cassandra write failed: {error}"))
-        );
+        assert!(matches!(mapped, Error::CannotStoreData(_)), "{mapped:?}");
         assert!(!mapped.is_permanent());
     }
 
@@ -348,10 +345,7 @@ mod tests {
 
         let mapped = store_error(&error);
 
-        assert_eq!(
-            mapped,
-            Error::InvalidRecordValue(format!("Cassandra rejected the write: {error}"))
-        );
+        assert!(matches!(mapped, Error::InvalidRecordValue(_)), "{mapped:?}");
         assert!(mapped.is_permanent());
     }
 

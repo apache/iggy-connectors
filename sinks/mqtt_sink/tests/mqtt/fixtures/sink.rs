@@ -16,12 +16,14 @@
 // under the License.
 
 use async_trait::async_trait;
+use iggy::prelude::Consumer;
+use iggy_common::{ConsumerOffsetClient, Identifier};
 use iggy_connector_sdk::Schema;
 use iggy_connector_testing::mqtt::{
     DEFAULT_IGGY_TOPIC, DEFAULT_TEST_STREAM, INVALID_MQTT_PASSWORD, MQTT_PASSWORD, MQTT_USERNAME,
     MqttBrokerContainer,
 };
-use integration::harness::{TestBinaryError, TestFixture};
+use integration::harness::{TestBinaryError, TestFixture, TestHarness};
 use rumqttc_v4::{
     AsyncClient as Mqtt311Client, Broker as Mqtt311Broker, Event as Mqtt311Event,
     EventLoop as Mqtt311EventLoop, Incoming as Mqtt311Incoming, MqttOptions as Mqtt311Options,
@@ -43,11 +45,12 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, oneshot},
     task::JoinHandle,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use url::Url;
 
 const DEFAULT_SINK_TOPIC: &str = "iggy.messages";
+const SINK_CONSUMER_GROUP: &str = "mqtt_sink_test_cg";
 const SINK_CLIENT_ID: &str = "iggy-mqtt-integration-sink";
 const SUBSCRIBER_CLIENT_ID: &str = "iggy-mqtt-integration-sink-subscriber";
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,11 +225,12 @@ impl MqttSinkFixture {
     pub async fn receive_until_payloads(
         &self,
         expected_payloads: &[Vec<u8>],
+        forbidden_payload: Option<&[u8]>,
     ) -> Result<(), TestBinaryError> {
         self.subscriber
             .lock()
             .await
-            .receive_until_payloads(expected_payloads)
+            .receive_until_payloads(expected_payloads, forbidden_payload)
             .await
     }
 
@@ -291,7 +295,7 @@ impl TestFixture for MqttSinkFixture {
             ),
             (
                 ENV_SINK_STREAMS_0_CONSUMER_GROUP.to_string(),
-                "mqtt_sink_test_cg".to_string(),
+                SINK_CONSUMER_GROUP.to_string(),
             ),
             (
                 ENV_SINK_PATH.to_string(),
@@ -426,8 +430,15 @@ mqtt_sink_fixture!(MqttSinkQosTwoFixture, MqttProtocol::Mqtt5, 2, 3);
 pub type MqttSinkRestartFixture = MqttSinkInterruptedFixture<true, false>;
 pub type MqttSinkResumedSessionFixture = MqttSinkInterruptedFixture<false, true>;
 pub type MqttSinkNewSessionFixture = MqttSinkInterruptedFixture<false, false>;
+pub const INTERRUPTED_MESSAGE_EXPIRY_SECS: u64 = 5;
+pub type MqttSinkExpiredPublicationFixture =
+    MqttSinkInterruptedFixture<false, false, INTERRUPTED_MESSAGE_EXPIRY_SECS>;
 
-pub struct MqttSinkInterruptedFixture<const RESTART: bool, const RESUME: bool> {
+pub struct MqttSinkInterruptedFixture<
+    const RESTART: bool,
+    const RESUME: bool,
+    const EXPIRY_SECS: u64 = 0,
+> {
     inner: MqttSinkFixture,
     proxy_url: String,
     interrupted: Mutex<Option<oneshot::Receiver<()>>>,
@@ -435,10 +446,12 @@ pub struct MqttSinkInterruptedFixture<const RESTART: bool, const RESUME: bool> {
     proxy_task: JoinHandle<io::Result<()>>,
 }
 
-impl<const RESTART: bool, const RESUME: bool> MqttSinkInterruptedFixture<RESTART, RESUME> {
+impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64>
+    MqttSinkInterruptedFixture<RESTART, RESUME, EXPIRY_SECS>
+{
     pub async fn receive_baseline(&self, payload: Vec<u8>) {
         self.inner
-            .receive_until_payloads(&[payload])
+            .receive_until_payloads(&[payload], None)
             .await
             .expect("the broker must receive the baseline publication before interruption");
     }
@@ -456,7 +469,7 @@ impl<const RESTART: bool, const RESUME: bool> MqttSinkInterruptedFixture<RESTART
             .expect("the proxy must intercept the PUBLISH before it reaches the broker");
     }
 
-    pub async fn assert_recovery(&self, payloads: &[Vec<u8>]) {
+    pub async fn assert_recovery(&self, payloads: &[Vec<u8>], forbidden_payload: Option<&[u8]>) {
         let session_present = self
             .session_present
             .lock()
@@ -471,24 +484,69 @@ impl<const RESTART: bool, const RESUME: bool> MqttSinkInterruptedFixture<RESTART
             RESUME
         );
         self.inner
-            .receive_until_payloads(payloads)
+            .receive_until_payloads(payloads, forbidden_payload)
             .await
             .expect("every original publication must reach the broker after interruption");
     }
+
+    pub async fn assert_recovery_and_stored_offset(
+        &self,
+        harness: &TestHarness,
+        payloads: &[Vec<u8>],
+        expected_offset: u64,
+    ) {
+        self.assert_recovery(payloads, None).await;
+        self.wait_for_stored_offset(harness, expected_offset).await;
+    }
+
+    pub async fn wait_for_stored_offset(&self, harness: &TestHarness, expected_offset: u64) {
+        let client = harness
+            .root_client()
+            .await
+            .expect("root client must connect");
+        let consumer =
+            Consumer::group(Identifier::named(SINK_CONSUMER_GROUP).expect("valid consumer group"));
+        let stream = Identifier::named(DEFAULT_TEST_STREAM).expect("valid stream name");
+        let topic = Identifier::named(DEFAULT_IGGY_TOPIC).expect("valid topic name");
+
+        let stored = timeout(RECEIVE_TIMEOUT, async {
+            loop {
+                let offset = client
+                    .get_consumer_offset(&consumer, &stream, &topic, Some(0))
+                    .await
+                    .expect("consumer offset lookup must succeed");
+                if offset.is_some_and(|offset| offset.stored_offset == expected_offset) {
+                    return;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            stored.is_ok(),
+            "Iggy must store consumer offset {expected_offset}"
+        );
+    }
 }
 
-impl<const RESTART: bool, const RESUME: bool> Drop for MqttSinkInterruptedFixture<RESTART, RESUME> {
+impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> Drop
+    for MqttSinkInterruptedFixture<RESTART, RESUME, EXPIRY_SECS>
+{
     fn drop(&mut self) {
         self.proxy_task.abort();
     }
 }
 
 #[async_trait]
-impl<const RESTART: bool, const RESUME: bool> TestFixture
-    for MqttSinkInterruptedFixture<RESTART, RESUME>
+impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> TestFixture
+    for MqttSinkInterruptedFixture<RESTART, RESUME, EXPIRY_SECS>
 {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let inner = MqttSinkFixture::start(MqttProtocol::Mqtt5, 1, Schema::Json, 3).await?;
+        let mut inner = MqttSinkFixture::start(MqttProtocol::Mqtt5, 1, Schema::Json, 3).await?;
+        if EXPIRY_SECS > 0 {
+            inner.topic_mode = MqttTopicMode::Dynamic;
+            inner.fallback_topic = inner.topic.take();
+        }
         let broker_url = Url::parse(&inner.broker.broker_url).expect("broker URL must parse");
         let broker_address = (
             broker_url
@@ -543,6 +601,9 @@ impl<const RESTART: bool, const RESUME: bool> TestFixture
                         // Keep the connection open without forwarding any PUBLISH until
                         // the sink closes it. The restart must recover from Iggy's offset.
                         let _: u64 = tokio::io::copy(&mut sink, &mut tokio::io::sink()).await?;
+                    } else if EXPIRY_SECS > 0 {
+                        // Hold the initial PUBLISH past its expiry before forcing a reconnect.
+                        sleep(Duration::from_secs(EXPIRY_SECS)).await;
                     }
                 } else {
                     if let Some(session_tx) = session_tx.take() {
@@ -569,22 +630,33 @@ impl<const RESTART: bool, const RESUME: bool> TestFixture
             (ENV_SINK_BROKER_URL.to_owned(), self.proxy_url.clone()),
             (ENV_SINK_CLEAN_START.to_owned(), "false".to_owned()),
             (
+                "IGGY_CONNECTORS_SINK_MQTT_DELIVERY_GUARANTEE".to_owned(),
+                "at_least_once".to_owned(),
+            ),
+            (
                 "IGGY_CONNECTORS_SINK_MQTT_PLUGIN_CONFIG_SESSION_EXPIRY_INTERVAL".to_owned(),
-                if RESUME { "3600" } else { "0" }.to_owned(),
+                if RESUME || EXPIRY_SECS > 0 {
+                    "3600"
+                } else {
+                    "0"
+                }
+                .to_owned(),
             ),
         ]);
         if RESTART {
             envs.extend([
-                (
-                    "IGGY_CONNECTORS_SINK_MQTT_DELIVERY_GUARANTEE".to_owned(),
-                    "at_least_once".to_owned(),
-                ),
                 (
                     "IGGY_CONNECTORS_SINK_MQTT_PLUGIN_CONFIG_PUBLISH_TIMEOUT".to_owned(),
                     "3s".to_owned(),
                 ),
                 (ENV_SINK_MAX_RETRIES.to_owned(), "0".to_owned()),
             ]);
+        }
+        if EXPIRY_SECS > 0 {
+            let _: Option<String> = envs.insert(
+                "IGGY_CONNECTORS_SINK_MQTT_PLUGIN_CONFIG_SKIP_UNDELIVERABLE_RECORDS".to_owned(),
+                "true".to_owned(),
+            );
         }
         envs
     }
@@ -976,6 +1048,7 @@ impl MqttSubscriber {
     async fn receive_until_payloads(
         &mut self,
         expected_payloads: &[Vec<u8>],
+        forbidden_payload: Option<&[u8]>,
     ) -> Result<(), TestBinaryError> {
         let mut remaining = expected_payloads.iter().cloned().collect::<HashSet<_>>();
 
@@ -986,6 +1059,11 @@ impl MqttSubscriber {
                     .await?
                     .pop()
                     .expect("one requested MQTT publication must be returned");
+                assert_ne!(
+                    Some(publication.payload.as_slice()),
+                    forbidden_payload,
+                    "the sink replayed a publication that must not be delivered after interruption"
+                );
                 let _: bool = remaining.remove(&publication.payload);
             }
             Ok(())

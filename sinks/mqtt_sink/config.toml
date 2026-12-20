@@ -55,7 +55,9 @@ topic_mode = "static"
 
 # Dynamic routing reads mqtt.topic from Iggy headers or an MQTT 5 envelope.
 # It uses fallback_topic when the record topic is absent or blank.
-# The sink skips records with invalid MQTT topics.
+# In at-most-once mode, the sink skips records with invalid MQTT topics.
+# In at-least-once mode, an invalid MQTT topic fails the batch by default.
+# Set skip_undeliverable_records = true to skip those records in at-least-once mode.
 # To select it, comment the active static topic and topic_mode lines above.
 # topic_mode = "dynamic"
 # fallback_topic = "{stream}/{topic}"

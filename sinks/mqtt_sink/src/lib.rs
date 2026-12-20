@@ -583,13 +583,13 @@ impl MqttSink {
         offset: u64,
         reason: std::fmt::Arguments<'_>,
     ) -> Result<(), Error> {
-        let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
         if self.at_least_once && !self.config.skip_undeliverable_records {
             return Err(Error::InvalidRecordValue(format!(
                 "Cannot publish MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
                 self.id, topic_metadata.stream, topic_metadata.topic
             )));
         }
+        let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
         warn!(
             "Skipping MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
             self.id, topic_metadata.stream, topic_metadata.topic
@@ -638,7 +638,7 @@ impl MqttSink {
         let mut publications = Vec::with_capacity(messages.len());
         for message in messages {
             let offset = message.offset;
-            match prepare_publication_with_batch_topic(
+            let outcome = match prepare_publication_with_batch_topic(
                 message,
                 self.config.topic_mode,
                 batch_topic.as_ref(),
@@ -649,28 +649,28 @@ impl MqttSink {
                     qos: self.config.qos,
                 },
             ) {
-                Ok(publication) => {
-                    if publication.packet_size > self.max_packet_size {
-                        self.handle_undeliverable_record(
-                            topic_metadata,
-                            offset,
-                            format_args!(
-                                "oversized packet: packet_size: {}, max_packet_size: {}",
-                                publication.packet_size, self.max_packet_size
-                            ),
-                        )?;
-                    } else {
-                        publications.push(publication);
-                    }
+                Ok(publication) if publication.packet_size <= self.max_packet_size => {
+                    publications.push(publication);
+                    Ok(())
                 }
-                Err(error) => {
-                    self.handle_undeliverable_record(
-                        topic_metadata,
-                        offset,
-                        format_args!("invalid record: {error}"),
-                    )?;
-                }
-            }
+                Ok(publication) => self.handle_undeliverable_record(
+                    topic_metadata,
+                    offset,
+                    format_args!(
+                        "oversized packet: packet_size: {}, max_packet_size: {}",
+                        publication.packet_size, self.max_packet_size
+                    ),
+                ),
+                Err(error) => self.handle_undeliverable_record(
+                    topic_metadata,
+                    offset,
+                    format_args!("invalid record: {error}"),
+                ),
+            };
+            // Batch cleanup only counts records after preparation succeeds.
+            outcome.inspect_err(|_| {
+                let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
         }
         Ok(publications)
     }
@@ -888,7 +888,14 @@ impl MqttSink {
                             if !window_error.retryable || batch_retries >= self.max_retries {
                                 return Err(window_error.error);
                             }
-                            if window_error.requires_requeue {
+                            // rumqttc replays its saved PUBLISH packets with the same expiry
+                            // interval. Requeue expiring records so enqueue_window can check
+                            // their absolute deadlines and write the remaining lifetime.
+                            let has_unconfirmed_expiry = window_indices.iter().any(|&index| {
+                                !accounting.confirmed[index]
+                                    && publications[index].expiry_deadline.is_some()
+                            });
+                            if window_error.requires_requeue || has_unconfirmed_expiry {
                                 let requeued_confirmed = Self::requeue_confirmed_window_suffix(
                                     &mut accounting.confirmed,
                                     &skipped_publications,
@@ -913,6 +920,7 @@ impl MqttSink {
                                     batch_retries + 1,
                                     self.max_retry_delay,
                                 );
+                                drop(active_driver);
                                 tokio::time::sleep(delay).await;
                                 batch_retries += 1;
                                 continue 'publish;

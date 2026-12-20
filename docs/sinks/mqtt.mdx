@@ -65,7 +65,11 @@ topic_mode = "dynamic"
 fallback_topic = "{stream}/{topic}"
 ```
 
-Dynamic mode reads `mqtt.topic` from Iggy message headers. With MQTT 5 and `schema = "json"`, a supported JSON envelope topic takes precedence. If no topic is present, or its value is blank, `fallback_topic` selects the topic.
+In dynamic mode, the sink ignores missing, empty, or whitespace-only envelope and header topics. It uses the first available topic in this order.
+
+1. The `topic` field in a supported JSON envelope, with MQTT 5 and `schema = "json"`.
+2. The `mqtt.topic` header on the Iggy message.
+3. The topic rendered from `fallback_topic`.
 
 For an MQTT 5 envelope, set `topic_mode = "dynamic"`, `protocol = "mqtt5"` and `schema = "json"` on each stream that carries envelopes. The sink decodes `payload_base64` and publishes the decoded payload. If an object has both `version` and `payload_base64` keys but does not match the envelope format, the sink treats it as a malformed envelope.
 
@@ -85,7 +89,9 @@ By default, the runtime uses at-most-once delivery and saves Iggy offsets when i
 
 In at-least-once mode, a permanent broker rejection, malformed or expired envelope, invalid topic, or oversized packet fails the batch. If you want to skip these records, set `skip_undeliverable_records = true` in `[plugin_config]`. The sink logs each skipped offset so the runtime can advance past it without delivering that record.
 
-`max_retries` sets the retry limit for initial connection and publication recovery. The first wait uses `retry_delay`. Later waits use backoff up to `max_retry_delay`. While the sink is idle, it keeps trying to reconnect with capped backoff until the broker accepts the connection. A successful CONNACK resets that backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. These retries can duplicate messages whose delivery result was uncertain.
+If a retry is needed while an MQTT 5 publication with an expiry deadline is still unconfirmed, the sink starts a new session. It checks the remaining lifetime before it queues the publication again. If the record expired, the sink applies the delivery policy for expired envelopes.
+
+`max_retries` sets the retry limit for initial connection and publication recovery. The first wait uses `retry_delay`. Later waits use backoff up to `max_retry_delay`. While the sink is idle, it keeps trying to reconnect with capped backoff until the broker accepts the connection. If a batch starts during an idle reconnect wait, the sink caps the remaining wait at `retry_delay`. A successful CONNACK resets the backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. These retries can duplicate messages whose delivery result was uncertain.
 
 ## Configuration reference
 

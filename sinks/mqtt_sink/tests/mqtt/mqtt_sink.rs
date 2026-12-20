@@ -16,8 +16,9 @@
 // under the License.
 
 use crate::fixtures::{
-    Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture, Mqtt311SinkQosZeroFixture,
-    MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture, MqttSinkFixture, MqttSinkIdleFixture,
+    INTERRUPTED_MESSAGE_EXPIRY_SECS, Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture,
+    Mqtt311SinkQosZeroFixture, MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture,
+    MqttSinkExpiredPublicationFixture, MqttSinkFixture, MqttSinkIdleFixture,
     MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkQosTwoFixture,
     MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture, MqttSinkRestartFixture,
     MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture, MqttSinkTemplateTopicFixture,
@@ -36,6 +37,7 @@ use tokio::time::{sleep, timeout};
 
 const SINK_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const MQTT_SINK_KEY: &str = "mqtt";
+const INTERRUPTED_BATCH_SIZE: u64 = 10;
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
@@ -328,14 +330,15 @@ async fn mqtt5_sink_restart_publishes_pipelined_messages(
     harness: &TestHarness,
     fixture: MqttSinkRestartFixture,
 ) {
-    let baseline = br#"{"sequence":"before-restart"}"#.to_vec();
+    let baseline = br#"{"sequence":"before-restart"}"#;
     let message = IggyMessage::builder()
         .id(100)
-        .payload(Bytes::copy_from_slice(&baseline))
+        .payload(Bytes::from_static(baseline))
         .build()
         .expect("baseline message must build");
     send_messages(harness, vec![message]).await;
-    fixture.receive_baseline(baseline).await;
+    fixture.receive_baseline(baseline.to_vec()).await;
+    fixture.wait_for_stored_offset(harness, 0).await;
 
     let payloads = send_interrupted_batch(harness).await;
     fixture.wait_for_interruption().await;
@@ -350,7 +353,7 @@ async fn mqtt5_sink_restart_publishes_pipelined_messages(
         .expect("sink restart request must complete");
     assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
     let _: Value = wait_for_sink_status(harness, "running").await;
-    fixture.assert_recovery(&payloads).await;
+    fixture.assert_recovery(&payloads, Some(baseline)).await;
 }
 
 #[iggy_harness(
@@ -363,7 +366,9 @@ async fn mqtt5_sink_replays_interrupted_batch_after_session_resume(
 ) {
     let payloads = send_interrupted_batch(harness).await;
     fixture.wait_for_interruption().await;
-    fixture.assert_recovery(&payloads).await;
+    fixture
+        .assert_recovery_and_stored_offset(harness, &payloads, INTERRUPTED_BATCH_SIZE - 1)
+        .await;
 }
 
 #[iggy_harness(
@@ -376,11 +381,45 @@ async fn mqtt5_sink_requeues_interrupted_batch_after_new_session(
 ) {
     let payloads = send_interrupted_batch(harness).await;
     fixture.wait_for_interruption().await;
-    fixture.assert_recovery(&payloads).await;
+    fixture
+        .assert_recovery_and_stored_offset(harness, &payloads, INTERRUPTED_BATCH_SIZE - 1)
+        .await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_interrupted_mqtt5_batch_when_envelope_expires_should_skip_its_publication(
+    harness: &TestHarness,
+    fixture: MqttSinkExpiredPublicationFixture,
+) {
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    let expired_payload = b"expired before reconnect";
+    let live = serde_json::json!({"message": "still deliverable"});
+    let expected = serde_json::to_vec(&live).expect("test payload must serialize");
+    send_json_messages(
+        harness,
+        vec![
+            serde_json::json!({
+                "version": 1,
+                "payload_base64": STANDARD.encode(expired_payload),
+                "properties": { "message_expiry_interval": INTERRUPTED_MESSAGE_EXPIRY_SECS }
+            }),
+            live,
+        ],
+    )
+    .await;
+
+    fixture.wait_for_interruption().await;
+    fixture
+        .assert_recovery(&[expected], Some(expired_payload))
+        .await;
+    fixture.wait_for_stored_offset(harness, 1).await;
 }
 
 async fn send_interrupted_batch(harness: &TestHarness) -> Vec<Vec<u8>> {
-    let payloads = (0..10)
+    let payloads = (0..INTERRUPTED_BATCH_SIZE)
         .map(|sequence| serde_json::json!({"sequence": sequence}))
         .collect::<Vec<_>>();
     let expected = payloads

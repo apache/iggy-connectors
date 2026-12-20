@@ -4,7 +4,7 @@ The **MQTT Sink Connector** is a dynamically loaded shared library plugin
 (`.so` / `.dylib` / `.dll`) for Apache Iggy. It reads Iggy messages and
 publishes them to MQTT brokers such as **EMQX** or Mosquitto.
 
-See the [MQTT sink documentation](/docs/connectors/sinks/mqtt) for setup,
+See the [MQTT sink documentation](https://iggy.apache.org/docs/connectors/sinks/mqtt/) for setup,
 routing, security, and delivery behavior.
 
 ---
@@ -165,6 +165,9 @@ forward Iggy headers to MQTT, including `mqtt.topic`.
 
 For `message_expiry_interval`, the connector subtracts the time that the
 record spent in Iggy. The record expires when the remaining lifetime is zero.
+If a retry is needed while a publication with an expiry deadline is still
+unconfirmed, the sink starts a new session. It checks the remaining lifetime
+again and applies the delivery policy if the record expired.
 The connector ignores `topic_alias` because an alias belongs to the MQTT
 connection that created it.
 

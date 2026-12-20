@@ -903,6 +903,9 @@ impl MqttEventLoopTask {
                     Some(DriverCommand::BeginBatch { result_sender }) => {
                         pending_event = None;
                         batch_active = true;
+                        if retry_result.is_none() && let Some(deadline) = &mut retry_at {
+                            *deadline = (*deadline).min(tokio::time::Instant::now() + self.retry_delay);
+                        }
                         let _: Option<()> = result_sender.send(()).ok();
                     }
                     Some(DriverCommand::EndBatch { result_sender }) => {
@@ -1618,7 +1621,7 @@ mod tests {
     };
     use crate::routing::{PreparedPublication, PublicationTopic};
     use crate::tests::{test_config, test_messages};
-    use crate::{MqttSink, WindowOutcomeAccounting};
+    use crate::{MqttSink, PublicationAccounting, WindowOutcomeAccounting};
 
     #[test]
     fn given_publications_when_calculating_packet_size_should_match_rumqttc() {
@@ -1910,7 +1913,11 @@ mod tests {
                 .prepare_publications(&metadata, test_messages())
                 .unwrap();
             sink.in_flight_publications.store(2, Ordering::Relaxed);
-            let mut confirmed = [false; 2];
+            let mut accounting = PublicationAccounting {
+                sink: &sink,
+                confirmed: vec![false; 2],
+                armed: true,
+            };
             let mut skipped_publications = [false; 2];
             let mut skipped = 0;
 
@@ -1918,7 +1925,7 @@ mod tests {
                 &mut WindowOutcomeAccounting {
                     topic_metadata: &metadata,
                     publications: &publications,
-                    confirmed: &mut confirmed,
+                    confirmed: &mut accounting.confirmed,
                     skipped_publications: &mut skipped_publications,
                     skipped: &mut skipped,
                     window_indices: &[0, 1],
@@ -1929,14 +1936,18 @@ mod tests {
             if skip_undeliverable_records {
                 result.unwrap();
                 assert_eq!(skipped, 1);
+                accounting.disarm();
             } else {
                 assert!(matches!(
                     result,
                     Err(Error::InvalidRecordValue(message)) if message.contains("offset: 11")
                 ));
             }
-            assert_eq!(confirmed, [true, skip_undeliverable_records]);
+            assert_eq!(accounting.confirmed, [true, skip_undeliverable_records]);
             assert_eq!(skipped_publications, [false, skip_undeliverable_records]);
+            drop(accounting);
+            assert_eq!(sink.in_flight_publications.load(Ordering::Relaxed), 0);
+            assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
         }
     }
 

@@ -1791,14 +1791,24 @@ async fn receive(client: &IggyClient, consumer: &str, want: usize) -> Vec<Receiv
     received
 }
 
-/// Reads until an empty poll. A failed poll is retried, so an error cannot end the drain early and hide a duplicate.
+/// Reads until an empty poll, for at most `DELIVERY_TIMEOUT`. A failed poll is retried, so an error
+/// cannot end the drain early and hide a duplicate.
 async fn drain(client: &IggyClient, consumer: &str) -> Vec<Received> {
     let deadline = Instant::now() + DELIVERY_TIMEOUT;
     let mut received = Vec::new();
     loop {
         match poll_once(client, consumer).await {
             Ok(polled) if polled.is_empty() => return received,
-            Ok(polled) => received.extend(polled),
+            Ok(polled) => {
+                received.extend(polled);
+                // A source that sends the same rows again and again never drains.
+                assert!(
+                    Instant::now() < deadline,
+                    "the stream did not drain after {DELIVERY_TIMEOUT:?}, {} changes received so far: {:?}",
+                    received.len(),
+                    count_by_table_and_op(&received)
+                );
+            }
             Err(error) => {
                 assert!(
                     Instant::now() < deadline,

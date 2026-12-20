@@ -486,7 +486,7 @@ impl MssqlSource {
         let Some(to) = max_lsn else {
             return Ok((
                 Vec::new(),
-                self.batch_candidate(&state, state.clone(), 0, false),
+                self.batch_candidate(state.checkpoint, state, 0, false),
             ));
         };
         if let Err(error) = check_checkpoint(state.checkpoint, to) {
@@ -566,12 +566,10 @@ impl MssqlSource {
             state.checkpoint,
             to,
         );
-        let mut candidate = state.clone();
-        candidate.checkpoint = checkpoint;
         let count = encoded.messages.len() as u64;
         Ok((
             encoded.messages,
-            self.batch_candidate(&state, candidate, count, behind),
+            self.batch_candidate(checkpoint, state, count, behind),
         ))
     }
 
@@ -794,17 +792,21 @@ impl MssqlSource {
         })
     }
 
-    /// Carries the new state only when it differs from the committed one or `open()` changes are pending.
+    /// Carries `state` with the new checkpoint when the checkpoint moved or `open()` changes are
+    /// pending. Only the checkpoints are compared: only `open()` changes the other fields, and it
+    /// raises `open_changes_pending`.
     fn batch_candidate(
         &self,
-        state: &State,
-        candidate: State,
+        checkpoint: Option<Position>,
+        mut state: State,
         messages: u64,
         behind: bool,
     ) -> Candidate {
-        let changed = candidate != *state || self.open_changes_pending.load(Ordering::SeqCst);
+        let changed =
+            checkpoint != state.checkpoint || self.open_changes_pending.load(Ordering::SeqCst);
+        state.checkpoint = checkpoint;
         Candidate::Batch {
-            state: changed.then_some(candidate),
+            state: changed.then_some(state),
             messages,
             behind,
         }
@@ -884,7 +886,7 @@ impl MssqlSource {
     async fn state_only_batch(&self) -> Result<ProducedMessages, Error> {
         let committed = self.state.lock().await.clone();
         let pending = self.open_changes_pending.load(Ordering::SeqCst);
-        let candidate = self.batch_candidate(&committed, committed.clone(), 0, pending);
+        let candidate = self.batch_candidate(committed.checkpoint, committed, 0, pending);
         let serialized = match &candidate {
             Candidate::Batch {
                 state: Some(state), ..
@@ -2803,11 +2805,11 @@ mod tests {
     }
 
     #[test]
-    fn given_unchanged_state_should_stage_nothing() {
+    fn given_unchanged_checkpoint_should_stage_nothing() {
         let source = MssqlSource::new(1, test_config(), None);
         let state = saved_state();
 
-        let candidate = source.batch_candidate(&state, state.clone(), 0, false);
+        let candidate = source.batch_candidate(state.checkpoint, state, 0, false);
 
         assert!(matches!(candidate, Candidate::Batch { state: None, .. }));
     }
@@ -2818,11 +2820,27 @@ mod tests {
         source.open_changes_pending.store(true, Ordering::SeqCst);
         let state = saved_state();
 
-        let candidate = source.batch_candidate(&state, state.clone(), 0, false);
+        let candidate = source.batch_candidate(state.checkpoint, state, 0, false);
 
         assert!(
             matches!(candidate, Candidate::Batch { state: Some(staged), .. } if staged == saved_state())
         );
+    }
+
+    #[test]
+    fn given_moved_checkpoint_should_stage_new_checkpoint() {
+        let source = MssqlSource::new(1, test_config(), None);
+        let moved = Some(position(9, 1, 1));
+        let mut expected = saved_state();
+        assert_ne!(expected.checkpoint, moved);
+        expected.checkpoint = moved;
+
+        let candidate = source.batch_candidate(moved, saved_state(), 3, true);
+
+        assert!(matches!(
+            candidate,
+            Candidate::Batch { state: Some(staged), messages: 3, behind: true } if staged == expected
+        ));
     }
 
     #[test]

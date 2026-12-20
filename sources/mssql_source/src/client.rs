@@ -431,8 +431,15 @@ impl CdcClient {
 
     /// `None` on a CDC database that has no changes yet.
     pub(crate) async fn max_lsn(&mut self) -> Result<Option<Lsn>, MssqlError> {
-        self.single_lsn("SELECT sys.fn_cdc_get_max_lsn()", &[])
-            .await
+        let Some(row) = self
+            .single_row("SELECT sys.fn_cdc_get_max_lsn()", &[])
+            .await?
+        else {
+            return Ok(None);
+        };
+        row.try_get::<&[u8], _>(0)?
+            .map(|bytes| Lsn::try_from(bytes).map_err(MssqlError::from))
+            .transpose()
     }
 
     /// Seconds since the transaction at `lsn` committed, by the server's clock.
@@ -613,19 +620,6 @@ impl CdcClient {
             }
         }
         Ok(columns)
-    }
-
-    async fn single_lsn(
-        &mut self,
-        sql: &str,
-        params: &[&dyn ToSql],
-    ) -> Result<Option<Lsn>, MssqlError> {
-        let Some(row) = self.single_row(sql, params).await? else {
-            return Ok(None);
-        };
-        row.try_get::<&[u8], _>(0)?
-            .map(|bytes| Lsn::try_from(bytes).map_err(MssqlError::from))
-            .transpose()
     }
 
     async fn single_row(

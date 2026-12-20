@@ -20,6 +20,7 @@ use crate::error::{ConversionError, MssqlError};
 use crate::lsn::{Lsn, Position};
 use crate::table::{TableName, quote_identifier};
 use chrono::{DateTime, FixedOffset};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::Duration;
 use tiberius::{Client, Config, Row, ToSql};
@@ -409,13 +410,14 @@ impl CdcClient {
         );
         let rows = self.rows(&sql, &name_params(capture_instances)).await?;
         let mut minimums = vec![None; capture_instances.len()];
+        let indexes = index_by_name(capture_instances);
         for row in &rows {
             let name = row
                 .try_get::<&str, _>(0)?
                 .ok_or(MssqlError::MissingMetadata(
                     "cdc.change_tables.capture_instance",
                 ))?;
-            let Some(index) = capture_instances.iter().position(|wanted| *wanted == name) else {
+            let Some(&index) = indexes.get(name) else {
                 continue;
             };
             minimums[index] = Some(match row.try_get::<&[u8], _>(1)? {
@@ -598,13 +600,14 @@ impl CdcClient {
         );
         let rows = self.rows(&sql, &name_params(capture_instances)).await?;
         let mut columns = vec![Vec::new(); capture_instances.len()];
+        let indexes = index_by_name(capture_instances);
         for row in &rows {
             let name = row
                 .try_get::<&str, _>(4)?
                 .ok_or(MssqlError::MissingMetadata(
                     "cdc.change_tables.capture_instance",
                 ))?;
-            if let Some(index) = capture_instances.iter().position(|wanted| *wanted == name) {
+            if let Some(&index) = indexes.get(name) {
                 columns[index].push(CapturedColumn::try_from(row)?);
             }
         }
@@ -667,6 +670,15 @@ fn placeholders(count: usize) -> String {
 /// The names as query parameters, in their order.
 fn name_params<'a>(names: &'a [&'a str]) -> Vec<&'a dyn ToSql> {
     names.iter().map(|name| name as &dyn ToSql).collect()
+}
+
+/// The index of each name. A repeated name keeps its first index.
+fn index_by_name<'a>(names: &[&'a str]) -> HashMap<&'a str, usize> {
+    let mut indexes = HashMap::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let _: &mut usize = indexes.entry(*name).or_insert(index);
+    }
+    indexes
 }
 
 /// One piece of the positions after `from`, in position order.
@@ -817,6 +829,15 @@ mod tests {
 
     fn column(sql_type: &str, max_length: i16) -> CapturedColumn {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
+    }
+
+    #[test]
+    fn given_repeated_name_should_keep_its_first_index() {
+        let indexes = index_by_name(&["dbo_users", "dbo_orders", "dbo_users"]);
+
+        assert_eq!(indexes.get("dbo_users"), Some(&0));
+        assert_eq!(indexes.get("dbo_orders"), Some(&1));
+        assert_eq!(indexes.get("dbo_missing"), None);
     }
 
     #[test]

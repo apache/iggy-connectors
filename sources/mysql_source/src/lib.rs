@@ -1447,7 +1447,7 @@ impl MySqlSource {
             ))
         })?;
 
-        self.judge_tracking_column(
+        let column = self.judge_tracking_column(
             table,
             &TrackingColumnSchema {
                 is_nullable,
@@ -1455,8 +1455,43 @@ impl MySqlSource {
                 column_type,
                 collation_name,
             },
-        )
-        .map(TrackingColumnProbe::Resolved)
+        )?;
+        self.warn_if_tracking_column_not_unique(pool, table).await?;
+        Ok(TrackingColumnProbe::Resolved(column))
+    }
+
+    /// A batch that ends inside a run of equal tracking values stores that value as the
+    /// cursor, so `> offset` skips the rest of the run.
+    async fn warn_if_tracking_column_not_unique(
+        &self,
+        pool: &Pool<MySql>,
+        table: &str,
+    ) -> Result<(), ProbeError> {
+        let tracking_column = self.tracking_column();
+        // The cleanup key check already refuses to start on this column.
+        if self
+            .cleanup_target()
+            .is_some_and(|target| target.key_column.eq_ignore_ascii_case(tracking_column))
+        {
+            return Ok(());
+        }
+        let check = cleanup_key_check(pool, table, tracking_column, tracking_column)
+            .await
+            .map_err(|e| {
+                ProbeError::Query(format!(
+                    "failed to check uniqueness of tracking_column '{tracking_column}' on \
+                     table '{table}': {e}"
+                ))
+            })?;
+        if matches!(check, CleanupKeyCheck::NotUnique) {
+            warn!(
+                "tracking_column '{tracking_column}' on table '{table}' is not backed by a \
+                 single-column PRIMARY KEY or UNIQUE index; rows sharing a value are skipped \
+                 when a batch ends inside them. Track a unique column such as an \
+                 auto-increment primary key."
+            );
+        }
+        Ok(())
     }
 
     async fn ensure_required_columns(

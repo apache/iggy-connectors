@@ -62,7 +62,7 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `primary_key_column` | string | tracking_column | Key for delete/mark operations; must back a single-column `PRIMARY KEY` or `UNIQUE` index (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)) |
 | `custom_query` | string | none | Custom SQL with parameter substitution; must be a read with an `ORDER BY`, and must either filter on `$offset` or consume its rows (see [What the query has to be](#what-the-query-has-to-be)) |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
-| `max_retries` | u32 | `3` | Retries after the initial attempt for transient errors (3 = 4 total attempts) |
+| `max_retries` | u32 | `3` | Total attempts for transient errors, including the first. `0` still makes one attempt |
 | `retry_delay` | string | `1s` | Base delay between retries (e.g., `500ms`, `2s`) |
 
 ## Tracking Column Requirements

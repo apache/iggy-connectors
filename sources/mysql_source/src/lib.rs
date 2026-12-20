@@ -56,6 +56,7 @@ const DEFAULT_BATCH_SIZE: u32 = 1000;
 const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
+const DEFAULT_POLL_INTERVAL: &str = "10s";
 
 /// Fixed namespace so a given (source, table, key) always hashes to the same message id
 /// across restarts. This is what makes a replayed row idempotent for downstream
@@ -154,7 +155,7 @@ pub struct MySqlSourceConfig {
     pub payload_format: Option<String>,
     /// Log per-batch progress at info level instead of debug.
     pub verbose_logging: Option<bool>,
-    /// Retry limit for transient database failures.
+    /// Total attempts for a transient database failure, including the first.
     pub max_retries: Option<u32>,
     /// Base delay multiplied by the number of failed attempts.
     pub retry_delay: Option<String>,
@@ -1158,10 +1159,15 @@ impl MySqlSource {
                 );
             });
 
+        // `new` cannot fail, so the fallbacks only hold until `validate_config` refuses
+        // an unparsable value at open.
         let delay_str = config.retry_delay.as_deref().unwrap_or(DEFAULT_RETRY_DELAY);
         let retry_delay =
             HumanDuration::from_str(delay_str).map_or_else(|_| Duration::from_secs(1), Into::into);
-        let interval_str = config.poll_interval.as_deref().unwrap_or("10s");
+        let interval_str = config
+            .poll_interval
+            .as_deref()
+            .unwrap_or(DEFAULT_POLL_INTERVAL);
         let poll_interval = HumanDuration::from_str(interval_str)
             .map_or_else(|_| Duration::from_secs(10), Into::into);
         let state = restored_state.unwrap_or_else(|| State {
@@ -1214,6 +1220,20 @@ impl MySqlSource {
                 "batch_size must be greater than 0; omit it to use the default of \
                  {DEFAULT_BATCH_SIZE}"
             )));
+        }
+
+        for (field, value) in [
+            ("retry_delay", &self.config.retry_delay),
+            ("poll_interval", &self.config.poll_interval),
+        ] {
+            if let Some(value) = value
+                && let Err(error) = HumanDuration::from_str(value)
+            {
+                return Err(Error::InitError(format!(
+                    "{field} '{value}' is not a valid duration ({error}), use a value such as \
+                     '500ms' or '10s'"
+                )));
+            }
         }
 
         // sqlx panics on an empty pool, and a panic in `open()` aborts the whole runtime.
@@ -3962,7 +3982,8 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
-    let max_attempts = max_retries.saturating_add(1);
+    // Counted as total attempts, like postgres_source, so zero still runs it once.
+    let max_attempts = max_retries.max(1);
     let mut attempts = 0;
     loop {
         match operation().await {
@@ -5736,6 +5757,25 @@ mod tests {
     }
 
     #[test]
+    fn given_unparsable_durations_should_fail_open_naming_the_field() {
+        let mut bad_delay = test_config();
+        bad_delay.retry_delay = Some("500".to_string());
+        let mut bad_interval = test_config();
+        bad_interval.poll_interval = Some("ten seconds".to_string());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for (field, config) in [("retry_delay", bad_delay), ("poll_interval", bad_interval)] {
+            let mut source = MySqlSource::new(1, config, None);
+
+            let result = runtime.block_on(source.open());
+            assert!(
+                matches!(result, Err(Error::InitError(ref message)) if message.contains(field)),
+                "expected an InitError naming {field}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn given_zero_batch_size_should_fail_open() {
         // Zero would make every fetch count as a full batch, so poll would never
         // sleep again and would spin on empty `LIMIT 0` queries.
@@ -5899,8 +5939,8 @@ mod tests {
 
     #[test]
     fn given_invalid_or_missing_cadence_should_fall_back_to_defaults() {
-        // Unparsable or absent values fall back to the documented defaults
-        // (10s poll interval, 1s retry delay) so the connector still runs.
+        // `new` cannot fail, so it falls back to the defaults and `open` refuses the
+        // unparsable value.
         let mut config = test_config();
         config.poll_interval = Some("not-a-duration".to_string());
         config.retry_delay = None;
@@ -5928,6 +5968,30 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn given_max_retries_should_cap_total_attempts_at_least_once() {
+        for (max_retries, expected_calls) in [(0, 1), (1, 1), (3, 3)] {
+            let calls = AtomicU32::new(0);
+
+            let result: Result<(), Error> = with_retry(
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err(sqlx::Error::PoolTimedOut)
+                },
+                max_retries,
+                Duration::ZERO,
+            )
+            .await;
+
+            assert!(matches!(result, Err(Error::Connection(_))));
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                expected_calls,
+                "max_retries = {max_retries}"
+            );
+        }
     }
 
     #[test]

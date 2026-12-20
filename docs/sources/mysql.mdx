@@ -88,7 +88,7 @@ docker exec iggy iggy -u iggy -p iggy message poll --offset 0 database_changes o
 | `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`). A `timezone` parameter is ignored: sessions always use UTC, also for `NOW()` in a `custom_query` |
 | `tables` | array | required | Tables to poll, one after another each cycle. An empty list, or the same table listed twice, fails startup |
 | `tracking_column` | string | required | Column used by the strict `>` polling cursor. Must be unique and increase in MySQL's sort order for its type |
-| `poll_interval` | string | `10s` | Delay between polling cycles |
+| `poll_interval` | string | `10s` | Delay between polling cycles. An invalid duration fails startup |
 | `batch_size` | u32 | `1000` | Rows per table per poll. Must be greater than 0, greater than 1 when `custom_query` uses `$offset`, and at most 65535 with `delete_after_read` or `processed_column` |
 | `initial_offset` | string | none | Exclusive starting value when a table has no saved offset. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
 | `max_connections` | u32 | `10` | Max database connections |
@@ -101,8 +101,8 @@ docker exec iggy iggy -u iggy -p iggy message poll --offset 0 database_changes o
 | `primary_key_column` | string | `tracking_column` | Key for delete and mark. Must back a single-column `PRIMARY KEY` or `UNIQUE` index |
 | `custom_query` | string | none | Custom SQL with parameter substitution |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
-| `max_retries` | u32 | `3` | Retries after the first attempt for transient errors, so `3` makes 4 attempts |
-| `retry_delay` | string | `1s` | Linear delay: this duration times the failed attempt number |
+| `max_retries` | u32 | `3` | Total attempts for transient errors, including the first. `0` still makes one attempt |
+| `retry_delay` | string | `1s` | Linear delay: this duration times the failed attempt number. An invalid duration fails startup |
 
 ## Polling and Delivery
 

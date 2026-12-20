@@ -504,15 +504,18 @@ impl MssqlSource {
             })
             .collect();
 
-        let key_scan = self
-            .read_keys(client, readable, &needed, to, validated.batch_size)
-            .await?;
-        let batch = cut(key_scan.keys, validated.batch_size);
         let names: Vec<&str> = self
             .instances
             .iter()
             .map(|instance| instance.name.as_str())
             .collect();
+        if let Some(error) = self.gap_behind_stuck(client, &names, &needed).await? {
+            return Ok((Vec::new(), Candidate::Stop(error)));
+        }
+        let key_scan = self
+            .read_keys(client, readable, &needed, to, validated.batch_size)
+            .await?;
+        let batch = cut(key_scan.keys, validated.batch_size);
         let row_scan = if key_scan.query_error.is_none() {
             match self.read_rows(client, &batch, &needed).await {
                 Ok(row_scan) => row_scan,
@@ -566,6 +569,21 @@ impl MssqlSource {
             encoded.messages,
             self.batch_candidate(&state, candidate, count, behind),
         ))
+    }
+
+    /// A retried stuck change can fail again before the minimum check after the reads, and a
+    /// cleanup past it would then stay hidden, so the minimums are checked first.
+    async fn gap_behind_stuck(
+        &self,
+        client: &mut CdcClient,
+        names: &[&str],
+        needed: &[Position],
+    ) -> Result<Option<MssqlError>, MssqlError> {
+        if self.stuck.lock().await.retry_at.is_none() {
+            return Ok(None);
+        }
+        let minimums = client.min_lsns(names).await?;
+        Ok(self.first_gap(&minimums, needed))
     }
 
     /// Reads the change keys of each instance, up to a full batch from each.

@@ -46,6 +46,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(180);
 // Time for a duplicate or a late row to show up after the expected count is reached.
 const SETTLE_TIME: Duration = Duration::from_secs(2);
+// A stuck change is read again once a minute.
+const STUCK_RETRY_TIMEOUT: Duration = Duration::from_secs(150);
 const STATE_FILE: &str = "source_mssql.state";
 const DATABASE_CHANGED_MARKER: &str = "restored, re-created or replaced";
 const RECONNECT_IDENTITY_MARKER: &str = "but the connection reaches";
@@ -202,6 +204,35 @@ async fn cleanup_past_undelivered_changes_stops_running_source(
 
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_log(runtime, LSN_GAP_MARKER).await;
+    wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+}
+
+// The retry fails on the second bad change before it reaches the minimum check of a normal poll.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn cleanup_past_stuck_change_stops_source_while_another_is_undecodable(
+    harness: &TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount, note) VALUES (1, 1.00, NCHAR(0xD800))")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount, note) VALUES (2, 2.00, NCHAR(0xD800))")
+        .await;
+    fixture.wait_for_change_rows(MSSQL_ORDERS_INSTANCE, 2).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_log(runtime, STUCK_MARKER).await;
+
+    let second_change = fixture.change_lsn(MSSQL_ORDERS_INSTANCE, 2).await;
+    fixture
+        .cleanup_below(MSSQL_ORDERS_INSTANCE, &second_change)
+        .await;
+
+    wait_for_log_within(runtime, LSN_GAP_MARKER, STUCK_RETRY_TIMEOUT).await;
     wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
 }
 
@@ -1797,7 +1828,11 @@ async fn wait_for_status(
 }
 
 async fn wait_for_log(runtime: &ConnectorsRuntimeHandle, marker: &str) {
-    let deadline = Instant::now() + STATUS_TIMEOUT;
+    wait_for_log_within(runtime, marker, STATUS_TIMEOUT).await;
+}
+
+async fn wait_for_log_within(runtime: &ConnectorsRuntimeHandle, marker: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let (stdout, stderr) = runtime.collect_logs();
         if stdout.contains(marker) || stderr.contains(marker) {

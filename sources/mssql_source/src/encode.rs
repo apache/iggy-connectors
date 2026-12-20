@@ -75,13 +75,18 @@ pub struct ChangeEvent<'a> {
     unavailable_columns: Vec<&'a str>,
 }
 
+impl ChangeEvent<'_> {
+    pub(crate) fn commit_time(&self) -> Option<&str> {
+        self.commit_time.as_deref()
+    }
+}
+
 /// One event ready to send, with its deterministic message id.
 #[derive(Debug)]
 pub struct EncodedEvent<'a> {
     pub(crate) id: u128,
     pub(crate) table: &'a TableName,
     pub(crate) position: Position,
-    pub(crate) commit_time: Option<DateTime<FixedOffset>>,
     pub(crate) event: ChangeEvent<'a>,
 }
 
@@ -310,7 +315,6 @@ fn build_event<'a>(
         ),
         table: &instance.table,
         position: identity.position,
-        commit_time: identity.commit_time,
         event: ChangeEvent {
             source: SourceInfo {
                 database,

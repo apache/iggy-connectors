@@ -167,9 +167,9 @@ its `message_bus.max_message_size` (64 MiB by default). Changes that each fit ca
 that would take it past `max_batch_bytes`. The changes left out are read again by the next poll, which starts without
 waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read twice.
 
-The count covers the JSON the connector produces plus Iggy's fixed cost per message. It does not cover a transform
-that makes payloads larger. The default leaves half of the server's default limit for that. If the server runs with a
-lower `message_bus.max_message_size`, set `max_batch_bytes` below it.
+The count covers the JSON the connector produces, its `mssql.commit_time` header and Iggy's fixed cost per message.
+It does not cover a transform that makes messages larger. The default leaves half of the server's default limit for
+that. If the server runs with a lower `message_bus.max_message_size`, set `max_batch_bytes` below it.
 
 A batch always holds at least one change, so one change above `max_batch_bytes` is sent alone.
 
@@ -279,7 +279,10 @@ Each message payload is one JSON object (`schema = "json"`):
   `image`) that the update did not change. SQL Server stores NULL for them.
 - in every before image and every delete, `text`, `ntext` and `image` columns.
 
-NULL column values are explicit in the images. The connector sets no message headers.
+NULL column values are explicit in the images.
+
+Each message carries one string header, `mssql.commit_time`, with the same text as the payload field `commit_time`,
+unless that field is `null`. The message's origin timestamp is the time the runtime sent it, not the commit time.
 
 The message id is a hash of the database, the table's `object_id`, commit LSN, command id, sequence value and operation. Consumers can use it to
 drop duplicates after a redelivery.
@@ -438,8 +441,8 @@ restarts.
 - SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector
   attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed
   in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the
-  DST difference. The message's origin timestamp is set from `commit_time` and has the same error. Run the server in
-  UTC to avoid this. Messages arrive in commit order, so do not order changes by `commit_time`.
+  DST difference. The `mssql.commit_time` header has the same error. Run the server in UTC to avoid this. Messages
+  arrive in commit order, so do not order changes by `commit_time`.
 - On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST
   difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - One database per connector. Use one connector per database.

@@ -28,7 +28,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use iggy::prelude::IggyClient;
 use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
-use iggy_common::{CommitPolicy, Consumer, Identifier, IggyError, PollOptions, PollingStrategy};
+use iggy_common::{
+    CommitPolicy, Consumer, HeaderKey, Identifier, IggyError, PollOptions, PollingStrategy,
+};
 use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStats, ConnectorStatus};
 use integration::harness::{ConnectorsRuntimeHandle, TestHarness, seeds};
 use integration::iggy_harness;
@@ -48,6 +50,7 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(180);
 const SETTLE_TIME: Duration = Duration::from_secs(2);
 // A stuck change is read again once a minute.
 const STUCK_RETRY_TIMEOUT: Duration = Duration::from_secs(150);
+const HEADER_COMMIT_TIME: &str = "mssql.commit_time";
 const STATE_FILE: &str = "source_mssql.state";
 const DATABASE_CHANGED_MARKER: &str = "restored, re-created or replaced";
 const RECONNECT_IDENTITY_MARKER: &str = "but the connection reaches";
@@ -81,6 +84,7 @@ const POLL_FAILURE_MARKER: &str = "Failed to poll messages";
 struct Received {
     id: u128,
     event: Value,
+    commit_time_header: Option<String>,
 }
 
 impl Received {
@@ -480,6 +484,11 @@ async fn insert_update_delete_are_persisted_to_iggy(
         assert_eq!(message.event["source"]["schema"], json!("dbo"));
         assert_eq!(message.table(), "orders");
         assert!(message.event["commit_time"].is_string());
+        // The runtime sends its own origin timestamp, so the header is how the commit time arrives.
+        assert_eq!(
+            message.commit_time_header.as_deref(),
+            message.event["commit_time"].as_str()
+        );
     }
 }
 
@@ -1768,6 +1777,7 @@ async fn poll_once(client: &IggyClient, consumer: &str) -> Result<Vec<Received>,
     let stream: Identifier = seeds::names::STREAM.try_into().expect("stream id");
     let topic: Identifier = seeds::names::TOPIC.try_into().expect("topic id");
     let consumer: Identifier = consumer.try_into().expect("consumer id");
+    let commit_time_key = HeaderKey::try_from(HEADER_COMMIT_TIME).expect("header key");
     let polled = client
         .poll_messages(
             &stream,
@@ -1788,6 +1798,10 @@ async fn poll_once(client: &IggyClient, consumer: &str) -> Result<Vec<Received>,
         .map(|message| Received {
             id: message.header.id,
             event: serde_json::from_slice(&message.payload).expect("change event JSON"),
+            commit_time_header: message
+                .get_user_header(&commit_time_key)
+                .expect("user headers")
+                .and_then(|value| value.as_str().ok().map(str::to_string)),
         })
         .collect())
 }

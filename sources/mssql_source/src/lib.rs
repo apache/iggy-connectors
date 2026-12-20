@@ -28,7 +28,7 @@ use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredIn
 use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
-use iggy_common::{IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
+use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::{BatchPolicy, SourceBatchResult},
@@ -58,6 +58,10 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 const DEFAULT_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Iggy's header and index entry per message.
 const MESSAGE_OVERHEAD_BYTES: usize = IGGY_MESSAGE_HEADER_SIZE + INDEX_SIZE;
+/// The runtime sends the time of the send as the origin timestamp, so the commit time rides here.
+const HEADER_COMMIT_TIME: &str = "mssql.commit_time";
+/// A user header is a kind byte and a four-byte length for its key, and the same for its value.
+const HEADER_FRAMING_BYTES: usize = 10;
 const STUCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Runtime configuration for the SQL Server CDC source.
@@ -763,8 +767,9 @@ impl MssqlSource {
         for event in events {
             let message = produced_message(&event)
                 .map_err(|error| MssqlError::Encoding(error.to_string()))?;
+            let content_bytes = message.payload.len() + header_bytes(&event);
             // Admit before check_payload_size, so the changes ahead of an oversized one are still sent.
-            if !budget.admit(event.position, message.payload.len()) {
+            if !budget.admit(event.position, content_bytes) {
                 debug!(
                     "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {} to stay within max_batch_bytes",
                     self.id,
@@ -911,8 +916,8 @@ impl ByteBudget {
 
     /// False when the change waits for the next batch. The first change always fits, and changes
     /// at one position stay together, as the checkpoint cannot stand between them.
-    fn admit(&mut self, position: Position, payload_bytes: usize) -> bool {
-        let bytes = payload_bytes.saturating_add(MESSAGE_OVERHEAD_BYTES);
+    fn admit(&mut self, position: Position, content_bytes: usize) -> bool {
+        let bytes = content_bytes.saturating_add(MESSAGE_OVERHEAD_BYTES);
         let over = self.used.saturating_add(bytes) > self.limit;
         if over && self.last.is_some_and(|last| last != position) {
             return false;
@@ -1631,11 +1636,23 @@ fn produced_message(event: &EncodedEvent<'_>) -> Result<ProducedMessage, serde_j
         id: Some(event.id),
         checksum: None,
         timestamp: None,
-        origin_timestamp: event
-            .commit_time
-            .and_then(|time| u64::try_from(time.timestamp_micros()).ok()),
-        headers: None,
+        origin_timestamp: None,
+        headers: commit_time_header(event),
         payload: serde_json::to_vec(&event.event)?,
+    })
+}
+
+/// The commit time as the payload gives it. Left out when SQL Server has no time for the LSN.
+fn commit_time_header(event: &EncodedEvent<'_>) -> Option<BTreeMap<HeaderKey, HeaderValue>> {
+    let key = HeaderKey::try_from(HEADER_COMMIT_TIME).ok()?;
+    let value = HeaderValue::try_from(event.event.commit_time()?).ok()?;
+    Some(BTreeMap::from([(key, value)]))
+}
+
+/// The bytes that `commit_time_header` adds to the message.
+fn header_bytes(event: &EncodedEvent<'_>) -> usize {
+    event.event.commit_time().map_or(0, |commit_time| {
+        HEADER_FRAMING_BYTES + HEADER_COMMIT_TIME.len() + commit_time.len()
     })
 }
 
@@ -2906,24 +2923,44 @@ mod tests {
         assert_eq!(budget.last, Some(position(5, 1, 1)));
     }
 
-    #[test]
-    fn given_commit_time_should_set_origin_timestamp_in_microseconds() {
-        let instances = [users_instance()];
-        let commit_time =
-            chrono::DateTime::parse_from_rfc3339("2026-10-20T22:42:52.530+00:00").expect("time");
-        let rows = vec![encode::ChangeRow {
+    fn insert_row(commit_time: Option<&str>) -> encode::ChangeRow {
+        encode::ChangeRow {
             position: position(5, 1, 1),
             operation: encode::OPERATION_INSERT,
             update_mask: Vec::new(),
-            commit_time: Some(commit_time),
+            commit_time: commit_time
+                .map(|time| chrono::DateTime::parse_from_rfc3339(time).expect("time")),
             values: vec![serde_json::json!(1)],
             instance: 0,
-        }];
+        }
+    }
+
+    #[test]
+    fn given_commit_time_should_send_it_in_a_header() {
+        let instances = [users_instance()];
+        let rows = vec![insert_row(Some("2026-10-20T22:42:52.530+00:00"))];
         let events = to_events(rows, &instances, "shop").expect("events");
 
         let message = produced_message(&events[0]).expect("message");
 
-        assert_eq!(message.origin_timestamp, Some(1_792_536_172_530_000));
+        let key = HeaderKey::try_from(HEADER_COMMIT_TIME).expect("key");
+        let headers = message.headers.expect("headers");
+        let header = headers.get(&key).expect("commit time header");
+        let payload: serde_json::Value = serde_json::from_slice(&message.payload).expect("json");
+        assert_eq!(header.as_str().ok(), payload["commit_time"].as_str());
+        assert_eq!(header.as_str().ok(), Some("2026-10-20T22:42:52.530+00:00"));
+        assert_eq!(header_bytes(&events[0]), 56);
+    }
+
+    #[test]
+    fn given_no_commit_time_should_send_no_header() {
+        let instances = [users_instance()];
+        let events = to_events(vec![insert_row(None)], &instances, "shop").expect("events");
+
+        let message = produced_message(&events[0]).expect("message");
+
+        assert!(message.headers.is_none());
+        assert_eq!(header_bytes(&events[0]), 0);
     }
 
     #[test]

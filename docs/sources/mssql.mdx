@@ -87,7 +87,7 @@ Events are in commit order only within one partition. Set `partition_id = 0` on 
 | `tables` | list | **required** | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`, without brackets. Each table must already be enabled for CDC |
 | `poll_interval` | string | `1s` | Delay between polls. Also the reconnect backoff |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change |
-| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch as JSON, in bytes. A batch always holds at least one change, so one change above it is sent alone |
+| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes: the JSON, the `mssql.commit_time` header and Iggy's fixed cost per message. A batch always holds at least one change, so one change above it is sent alone |
 | `query_timeout` | string | `30s` | Upper bound for connecting and for each query. The connection is dropped when it expires |
 | `start_position` | string | `earliest` | Where to start when no checkpoint is saved. `earliest` reads every change that CDC still retains. `latest` skips the changes captured before the first start |
 | `verbose_logging` | bool | `false` | Log every batch at `info` instead of `debug` |
@@ -96,7 +96,7 @@ Without a port the connection uses 1433. A named instance (`Server=host\instance
 
 TLS is set in the connection string. `Encrypt=true` encrypts the connection and verifies the server certificate, and `Encrypt=strict` uses TDS 8.0 strict encryption. `TrustServerCertificate=true` turns off certificate verification, so use it only for local development.
 
-Keep `max_batch_bytes` below the server's `message_bus.max_message_size` (64 MiB by default). That limit applies to one request, and a request carries up to `batch_length` messages of a batch. The server rejects a larger request on every attempt, so the connector ends a batch before the change that would take it past `max_batch_bytes`. The default leaves half of the server's default limit for transforms that make payloads larger.
+Keep `max_batch_bytes` below the server's `message_bus.max_message_size` (64 MiB by default). That limit applies to one request, and a request carries up to `batch_length` messages of a batch. The server rejects a larger request on every attempt, so the connector ends a batch before the change that would take it past `max_batch_bytes`. The default leaves half of the server's default limit for transforms that make messages larger.
 
 Every option can be set through an environment variable. Use this for the connection string, so the password stays out of configuration files:
 
@@ -106,7 +106,7 @@ export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_CONNECTION_STRING="Server=tcp:
 
 ## Messages
 
-The connector produces one Iggy message per row change and sets no message headers. The payload is one JSON object:
+The connector produces one Iggy message per row change. The payload is one JSON object:
 
 ```json
 {
@@ -133,6 +133,8 @@ The connector produces one Iggy message per row change and sets no message heade
 | `before` | Row before the change. `null` for inserts |
 | `after` | Row after the change. `null` for deletes |
 | `unavailable_columns` | Columns of `before` that SQL Server did not record. They are left out of `before` instead of being reported as `null` |
+
+Each message carries one string header, `mssql.commit_time`, with the same text as the payload field `commit_time`, unless that field is `null`. The message's origin timestamp is the time the runtime sent it, not the commit time.
 
 The before and after images of an update become one event. A primary key update stays a delete plus an insert, as SQL Server records it.
 
@@ -199,7 +201,7 @@ A change that cannot be converted to JSON, or whose JSON is larger than Iggy's p
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
 - A schema or table name that contains a dot cannot be configured.
 - A batch holds up to `batch_size` full rows in memory. Lower `batch_size` for tables with wide `(max)` columns.
-- SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the DST difference. The message's origin timestamp is set from `commit_time` and has the same error. Run the server in UTC to avoid this. Messages arrive in commit order, so do not order changes by `commit_time`.
+- SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the DST difference. The `mssql.commit_time` header has the same error. Run the server in UTC to avoid this. Messages arrive in commit order, so do not order changes by `commit_time`.
 - On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - Azure SQL Database redirects are not supported.
 - Availability groups: point `Server=` at the listener, and add the CDC capture and cleanup jobs on every replica that can become primary. The integration tests do not cover availability groups.

@@ -113,6 +113,8 @@ pub struct MySqlSource {
     deferred_tracking_checks: Mutex<HashSet<String>>,
     polls: AtomicU64,
     cursor_regressions: Mutex<HashMap<String, u32>>,
+    /// (table, column, MySQL type) already warned about, so a schema change warns again.
+    reported_fallback_columns: Mutex<HashSet<(String, String, String)>>,
 }
 
 /// Runtime configuration of the polling source.
@@ -551,6 +553,8 @@ struct ResultColumns {
     observed_kind: Option<OffsetKind>,
     /// False for `_bin` text, which reports a binary type name and sorts by bytes.
     collated_text: bool,
+    /// Decoded columns that fall back to text or bytes, as (column, MySQL type).
+    fallback_columns: Vec<(String, String)>,
 }
 
 fn inspect_result_columns(
@@ -586,11 +590,28 @@ fn inspect_result_columns(
     if let Some(column) = tracking {
         ensure_tracking_type_usable(column)?;
     }
+    // Payload mode decodes only the cursor and the key, the payload has its own format.
+    let fallback_columns = columns
+        .iter()
+        .filter(|column| {
+            config.payload_col.is_empty()
+                || column.name().eq_ignore_ascii_case(config.tracking_column)
+                || column.name().eq_ignore_ascii_case(config.pk_column)
+        })
+        .filter(|column| !has_native_decoder(column.type_info().name()))
+        .map(|column| {
+            (
+                column.name().to_string(),
+                column.type_info().name().to_string(),
+            )
+        })
+        .collect();
     Ok(ResultColumns {
         published_names,
         observed_kind: tracking.and_then(result_column_kind),
         collated_text: tracking
             .is_some_and(|column| is_collation_ordered(column.type_info().name())),
+        fallback_columns,
     })
 }
 
@@ -1175,6 +1196,7 @@ impl MySqlSource {
             deferred_tracking_checks: Mutex::new(HashSet::new()),
             polls: AtomicU64::new(0),
             cursor_regressions: Mutex::new(HashMap::new()),
+            reported_fallback_columns: Mutex::new(HashSet::new()),
         }
     }
 
@@ -2846,6 +2868,8 @@ impl MySqlSource {
             .map(|first| inspect_result_columns(first, table_config))
             .transpose()?
             .unwrap_or_default();
+        self.report_fallback_columns(table, &result_columns.fallback_columns)
+            .await;
 
         let resume_from = if self.cursor_gates_query() {
             self.effective_offset(last_offset).map(str::to_string)
@@ -2920,6 +2944,25 @@ impl MySqlSource {
         batch.max_offset = ordering.into_cursor();
 
         Ok(batch)
+    }
+
+    /// Warns once per run and type instead of once per row, which at a large batch size
+    /// and a short poll interval would flood the log with the same line.
+    async fn report_fallback_columns(&self, table: &str, fallback_columns: &[(String, String)]) {
+        if fallback_columns.is_empty() {
+            return;
+        }
+        let mut reported = self.reported_fallback_columns.lock().await;
+        for (column, type_name) in fallback_columns {
+            if reported.insert((table.to_string(), column.clone(), type_name.clone())) {
+                warn!(
+                    "Column '{column}' of table '{table}' has MySQL type '{type_name}' without \
+                     a dedicated decoder for {CONNECTOR_NAME} connector ID: {}, reading it as \
+                     text or base64 bytes, a value that is neither fails the batch",
+                    self.id
+                );
+            }
+        }
     }
 
     fn process_row(
@@ -3155,11 +3198,6 @@ fn extract_column_value(row: &MySqlRow, column_index: usize) -> Result<serde_jso
         "JSON" => decode_column::<serde_json::Value>(row, column_index)?.into(),
         "NULL" => serde_json::Value::Null,
         _ => {
-            let column_name = column.name();
-            warn!(
-                "Column '{column_name}' has unrecognized MySQL type '{type_name}', \
-                 attempting text extraction"
-            );
             if let Ok(text) = row.try_get::<Option<String>, _>(column_index) {
                 return Ok(text.into());
             }
@@ -3170,12 +3208,57 @@ fn extract_column_value(row: &MySqlRow, column_index: usize) -> Result<serde_jso
             }
             // Publishing null here would advance the cursor past a value that was
             // never delivered, and delete_after_read would then drop the source row.
+            let column_name = column.name();
             return Err(Error::InvalidRecordValue(format!(
                 "column '{column_name}' has unsupported MySQL type '{type_name}' \
                  that decodes as neither text nor bytes"
             )));
         }
     })
+}
+
+/// The type names with their own arm in `extract_column_value`. Any other type, such as
+/// GEOMETRY or VECTOR, is tried as text, then as base64 bytes.
+fn has_native_decoder(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "BOOLEAN"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "TINYINT UNSIGNED"
+            | "SMALLINT UNSIGNED"
+            | "YEAR"
+            | "MEDIUMINT UNSIGNED"
+            | "INT UNSIGNED"
+            | "BIGINT UNSIGNED"
+            | "BIT"
+            | "FLOAT"
+            | "DOUBLE"
+            | "DECIMAL"
+            | "DATE"
+            | "TIME"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "BINARY"
+            | "VARBINARY"
+            | "TINYBLOB"
+            | "BLOB"
+            | "MEDIUMBLOB"
+            | "LONGBLOB"
+            | "CHAR"
+            | "VARCHAR"
+            | "TINYTEXT"
+            | "TEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "ENUM"
+            | "SET"
+            | "JSON"
+            | "NULL"
+    )
 }
 
 /// Best-effort primary-key value for diagnostics when a row fails to decode.
@@ -6318,6 +6401,59 @@ mod tests {
                 "{unknown} should not claim an order"
             );
         }
+    }
+
+    #[test]
+    fn given_spatial_or_vector_type_should_have_no_native_decoder() {
+        for fallback in ["GEOMETRY", "VECTOR"] {
+            assert!(!has_native_decoder(fallback), "{fallback}");
+        }
+        for native in [
+            "INT",
+            "BIGINT UNSIGNED",
+            "VARCHAR",
+            "BLOB",
+            "JSON",
+            "TIMESTAMP",
+        ] {
+            assert!(has_native_decoder(native), "{native}");
+        }
+    }
+
+    fn fallback(column: &str, type_name: &str) -> (String, String) {
+        (column.to_string(), type_name.to_string())
+    }
+
+    #[tokio::test]
+    async fn given_same_fallback_column_in_every_batch_should_report_it_once() {
+        let source = MySqlSource::new(1, test_config(), None);
+        let columns = [fallback("location", "GEOMETRY")];
+
+        source.report_fallback_columns("users", &columns).await;
+        source.report_fallback_columns("users", &columns).await;
+        source.report_fallback_columns("orders", &columns).await;
+
+        assert_eq!(source.reported_fallback_columns.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn given_fallback_column_whose_type_changed_should_report_it_again() {
+        let source = MySqlSource::new(1, test_config(), None);
+
+        source
+            .report_fallback_columns("users", &[fallback("location", "GEOMETRY")])
+            .await;
+        source
+            .report_fallback_columns("users", &[fallback("location", "VECTOR")])
+            .await;
+
+        let reported = source.reported_fallback_columns.lock().await.clone();
+        assert_eq!(reported.len(), 2);
+        assert!(reported.contains(&(
+            "users".to_string(),
+            "location".to_string(),
+            "VECTOR".to_string()
+        )));
     }
 
     #[test]

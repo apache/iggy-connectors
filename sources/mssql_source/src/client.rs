@@ -821,6 +821,7 @@ fn read_change_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsn::test_support::{lsn, position};
 
     fn column(sql_type: &str, max_length: i16) -> CapturedColumn {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
@@ -898,27 +899,22 @@ mod tests {
 
     #[test]
     fn given_key_position_should_name_range_that_holds_it() {
-        let lsn = |byte: u8| {
-            let mut bytes = [0u8; 10];
-            bytes[9] = byte;
-            Lsn::try_from(bytes.as_slice()).expect("lsn")
-        };
-        let from = Position::new(lsn(5), 3, lsn(4));
+        let from = position(5, 3, 4);
 
         assert_eq!(
-            AfterRange::holding(from, Position::new(lsn(5), 3, lsn(6))),
+            AfterRange::holding(from, position(5, 3, 6)),
             AfterRange::SameCommand
         );
         assert_eq!(
-            AfterRange::holding(from, Position::new(lsn(5), 4, lsn(1))),
+            AfterRange::holding(from, position(5, 4, 1)),
             AfterRange::LaterCommand
         );
         assert_eq!(
-            AfterRange::holding(from, Position::new(lsn(6), 1, lsn(1))),
+            AfterRange::holding(from, position(6, 1, 1)),
             AfterRange::LaterLsn
         );
         assert_eq!(
-            AfterRange::holding(Position::start_of(lsn(5)), Position::new(lsn(5), 1, lsn(1))),
+            AfterRange::holding(Position::start_of(lsn(5)), position(5, 1, 1)),
             AfterRange::LaterCommand
         );
     }

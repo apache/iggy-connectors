@@ -87,8 +87,8 @@ const CLEANUP_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const ER_NO_SUCH_TABLE: u16 = 1146;
 const ER_BAD_DB_ERROR: u16 = 1049;
 
-/// How many mark/delete statements in a row may fail before the connector stops. The
-/// operations stay in the persisted state and run again on restart.
+/// How many Acks in a row may leave mark/delete operations behind before the connector
+/// stops. The operations stay in the persisted state and run again on restart.
 const MAX_CONSECUTIVE_CLEANUP_FAILURES: u32 = 3;
 
 /// Stages `MySQL` rows and advances the cursor once the batch is acknowledged.
@@ -2348,51 +2348,60 @@ impl MySqlSource {
             })
             .await;
             match result {
-                Ok(Ok(())) => {
-                    self.consecutive_cleanup_failures
-                        .store(0, Ordering::Relaxed);
-                }
+                Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    self.record_cleanup_failure(&operation, &error)?;
+                    self.log_cleanup_failure(&operation, &error);
                     failed_operations.push(operation);
                 }
                 Err(_) => {
-                    self.record_cleanup_failure(
+                    self.log_cleanup_failure(
                         &operation,
                         "cleanup exceeded the 10s budget for one Ack",
-                    )?;
+                    );
                     failed_operations.push(operation);
                 }
             }
         }
+        self.record_cleanup_round(&failed_operations)?;
         Ok(failed_operations)
     }
 
-    fn record_cleanup_failure(
-        &self,
-        operation: &PendingOperation,
-        error: impl std::fmt::Display,
-    ) -> Result<(), Error> {
-        let consecutive_failures = self
-            .consecutive_cleanup_failures
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
+    fn log_cleanup_failure(&self, operation: &PendingOperation, error: impl std::fmt::Display) {
         error!(
             "Failed to mark or delete {} delivered row(s) in table '{}' for {CONNECTOR_NAME} \
-             connector ID: {}, retrying on the next poll ({consecutive_failures} consecutive \
-             failures): {error}",
+             connector ID: {}: {error}",
             operation.ids.len(),
             operation.table,
             self.id
         );
+    }
+
+    /// Counts one failure per Ack, however many tables it left behind, so a brief
+    /// outage still gets its retry polls when several tables are configured.
+    fn record_cleanup_round(&self, failed_operations: &[PendingOperation]) -> Result<(), Error> {
+        if failed_operations.is_empty() {
+            self.consecutive_cleanup_failures
+                .store(0, Ordering::Relaxed);
+            return Ok(());
+        }
+        let consecutive_failures = self
+            .consecutive_cleanup_failures
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         if consecutive_failures >= MAX_CONSECUTIVE_CLEANUP_FAILURES {
             return Err(Error::Connection(format!(
                 "stopping {CONNECTOR_NAME} connector ID {} after {consecutive_failures} \
-                 consecutive mark/delete failures; the cleanup stays in the saved state and \
-                 runs again on restart",
+                 consecutive Acks left mark/delete operations behind; the cleanup stays in \
+                 the saved state and runs again on restart",
                 self.id
             )));
         }
+        warn!(
+            "{} mark/delete operation(s) left for {CONNECTOR_NAME} connector ID: {}, retrying \
+             on the next poll ({consecutive_failures} consecutive failed Acks)",
+            failed_operations.len(),
+            self.id
+        );
         Ok(())
     }
 
@@ -4107,6 +4116,74 @@ mod tests {
 
         assert!(reason.contains("'users'"));
         assert!(reason.contains("hit 2 row(s) for 1 key(s)"));
+    }
+
+    fn failing_operations(tables: &[&str]) -> Vec<PendingOperation> {
+        tables
+            .iter()
+            .map(|table| delete_operation(table, vec![PkValue::Text("1".to_string())]))
+            .collect()
+    }
+
+    fn ack_deadline() -> Instant {
+        Instant::now() + ACK_BATCH_TIMEOUT
+    }
+
+    #[tokio::test]
+    async fn given_one_ack_failing_on_every_table_should_count_one_failure_and_keep_running() {
+        let source = MySqlSource::new(1, test_config(), None);
+        let tables = ["orders", "users", "payments", "invoices"];
+
+        let failed = source
+            .apply_pending_operations(failing_operations(&tables), ack_deadline())
+            .await
+            .expect("one failed Ack should not stop the connector");
+
+        assert_eq!(failed.len(), tables.len());
+        assert_eq!(
+            source.consecutive_cleanup_failures.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn given_consecutive_failed_acks_should_stop_at_the_limit() {
+        let source = MySqlSource::new(1, test_config(), None);
+        let tables = ["orders", "users"];
+
+        for _ in 1..MAX_CONSECUTIVE_CLEANUP_FAILURES {
+            source
+                .apply_pending_operations(failing_operations(&tables), ack_deadline())
+                .await
+                .expect("failed Acks below the limit should be retried");
+        }
+        let result = source
+            .apply_pending_operations(failing_operations(&tables), ack_deadline())
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::Connection(_))),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_ack_with_nothing_left_behind_should_reset_the_failure_count() {
+        let source = MySqlSource::new(1, test_config(), None);
+        source
+            .apply_pending_operations(failing_operations(&["users"]), ack_deadline())
+            .await
+            .expect("one failed Ack should not stop the connector");
+
+        source
+            .apply_pending_operations(Vec::new(), ack_deadline())
+            .await
+            .expect("a clean Ack should succeed");
+
+        assert_eq!(
+            source.consecutive_cleanup_failures.load(Ordering::Relaxed),
+            0
+        );
     }
 
     #[tokio::test]

@@ -56,9 +56,9 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `snake_case_columns` | bool | `false` | Convert column names to snake_case (see [Column names must stay distinct](#column-names-must-stay-distinct)) |
 | `include_metadata` | bool | `true` | Wrap results with metadata envelope |
 | `payload_column` | string | none | Column to extract directly as payload |
-| `payload_format` | string | `json` (invalid if `payload_column` is set — `payload_format` is required in that case) | Format of payload_column: `bytea`, `text`, or `json_direct` |
+| `payload_format` | string | none | Format of payload_column: `bytea`, `text`, or `json_direct`. Required when `payload_column` is set |
 | `delete_after_read` | bool | `false` | Delete rows after reading |
-| `processed_column` | string | none | Boolean column to mark as processed; must exist on every table |
+| `processed_column` | string | none | Boolean column to mark as processed; must exist on every table. A row where it is `NULL` is never read, so declare it `NOT NULL DEFAULT FALSE` |
 | `primary_key_column` | string | tracking_column | Key for delete/mark operations; must back a single-column `PRIMARY KEY` or `UNIQUE` index (see [Delete After Read / Mark as Processed](#delete-after-read--mark-as-processed)) |
 | `custom_query` | string | none | Custom SQL with parameter substitution; must be a read with an `ORDER BY`, and must either filter on `$offset` or consume its rows (see [What the query has to be](#what-the-query-has-to-be)) |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
@@ -186,6 +186,8 @@ When `payload_column` is set, the connector extracts that column directly as the
 | `text` | `TEXT`, `VARCHAR` | `text` | UTF-8 text |
 | `json_direct` / `jsonb` | `JSON` | `json` | JSON object serialized to bytes |
 
+A `NULL` payload is published as an empty message under `bytea` and `text`, and as `null` under `json_direct`.
+
 The column must be present in every polled result set. If it is missing (a typo, a dropped column, or a `custom_query` that does not project it), the connector fails that table each cycle and logs the table and column instead of falling back to whole-row JSON, which would publish bytes contradicting the configured schema. The rows stay in MySQL and are picked up once the config is corrected.
 
 ## Payload Format Examples
@@ -285,15 +287,15 @@ The query must also project `tracking_column` under exactly that name, with a no
 
 ### What the query has to be
 
-Three things are checked at startup, before the connector opens. All three are `InitError`s: the query is substituted as text and re-executed once per configured table on every poll for the life of the process, so a wrong shape does not fail, it repeats.
+Three things are checked at startup, before the connector opens. Each refuses startup with `InvalidConfigValue`: the query is substituted as text and re-executed once per configured table on every poll for the life of the process, so a wrong shape does not fail, it repeats.
 
 - **It has to be a read.** The first token, past any leading `--`, `#` or `/* */` comment, must be `SELECT`, `WITH`, `TABLE`, or the `(` of a parenthesized query. A `DELETE` or `UPDATE` typed into this field would re-run on every poll forever. Writes that pass this check, such as `WITH ... DELETE` or a `SELECT` calling a function that writes, are refused by MySQL because polls run read-only. The error is logged on every poll and no row changes. `SELECT ... FOR UPDATE` is refused too.
 - **It needs an `ORDER BY`.** The next offset and the cleanup bound are both the tracking value of the last row returned, which is only the batch's maximum when the rows arrive ascending. Startup only checks that `ORDER BY` appears in the text. The order of the rows is checked on every batch.
-- **Without `$offset`, it needs `delete_after_read` or `processed_column`.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. No offset is stored in this shape, and one saved earlier is dropped at startup, so switching to the built-in query or to `$offset` later starts from `initial_offset` instead of skipping rows the queue left behind. What makes the query terminate is the rows leaving its result set.
+- **Without `$offset`, it needs `delete_after_read`, or a `processed_column` the query names.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. No offset is stored in this shape, and one saved earlier is dropped at startup, so switching to the built-in query or to `$offset` later starts from `initial_offset` instead of skipping rows the queue left behind. What makes the query terminate is the rows leaving its result set.
 
 The `$offset` and no-`$offset` shapes are the two supported ones. A query that filters on `$offset` *and* consumes rows is fine as well.
 
-The third check verifies that a consuming mode is configured, not that it works. `delete_after_read` deletes the rows, so a query cannot return them twice. `processed_column` only marks them: **the connector does not add `WHERE <processed_column> = FALSE` to a `custom_query`**, it never parses one, so the query has to carry that predicate itself. Set `processed_column` without filtering on it and the shape the check exists to reject is exactly what you get.
+`delete_after_read` deletes the rows, so a query cannot return them twice. `processed_column` only marks them: **the connector does not add `WHERE <processed_column> = FALSE` to a `custom_query`**, so the query has to carry that predicate itself. Startup only checks that the query text names the column, not that it filters on it.
 
 ### Ordering is checked on the rows
 
@@ -407,7 +409,7 @@ primary_key_column = "id"
 Your table needs the boolean column:
 
 ```sql
-ALTER TABLE users ADD COLUMN is_processed BOOLEAN DEFAULT false;
+ALTER TABLE users ADD COLUMN is_processed BOOLEAN NOT NULL DEFAULT false;
 ```
 
 Both options mark or delete with `WHERE primary_key_column IN (...)`, so that

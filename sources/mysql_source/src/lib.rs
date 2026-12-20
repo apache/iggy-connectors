@@ -73,8 +73,8 @@ const DISABLED_TABLES_LOG_INTERVAL: u64 = 60;
 /// is a stall the operator has to see.
 const CURSOR_REGRESSION_ERROR_THRESHOLD: u32 = 3;
 
-/// Upper bound on applying a batch's staged mark/delete after its Ack. The SDK waits
-/// `BATCH_RESULT_TIMEOUT` (30s) for the result, so this has to finish well inside it.
+/// Upper bound on applying a batch's staged mark/delete after its Ack. Keeps the Ack
+/// inside the SDK's `BATCH_RESULT_TIMEOUT` (30s), past which it logs a warning.
 const ACK_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// MySQL rejects a prepared statement with more placeholders than this (error 1390), and
@@ -777,10 +777,12 @@ enum PkValue {
 }
 
 impl PkValue {
-    fn as_key(&self) -> String {
+    fn as_key(&self) -> Cow<'_, str> {
         match self {
-            Self::Text(text) => text.clone(),
-            Self::Bytes(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Bytes(bytes) => {
+                Cow::Owned(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
         }
     }
 }
@@ -1209,14 +1211,14 @@ impl MySqlSource {
     /// Everything that can be judged before connecting.
     fn validate_config(&self) -> Result<(), Error> {
         if self.config.tables.is_empty() {
-            return Err(Error::InitError(
+            return Err(Error::InvalidConfigValue(
                 "tables must not be empty, list the table even when custom_query hardcodes it"
                     .to_string(),
             ));
         }
 
         if self.config.batch_size == Some(0) {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "batch_size must be greater than 0; omit it to use the default of \
                  {DEFAULT_BATCH_SIZE}"
             )));
@@ -1229,7 +1231,7 @@ impl MySqlSource {
             if let Some(value) = value
                 && let Err(error) = HumanDuration::from_str(value)
             {
-                return Err(Error::InitError(format!(
+                return Err(Error::InvalidConfigValue(format!(
                     "{field} '{value}' is not a valid duration ({error}), use a value such as \
                      '500ms' or '10s'"
                 )));
@@ -1238,7 +1240,7 @@ impl MySqlSource {
 
         // sqlx panics on an empty pool, and a panic in `open()` aborts the whole runtime.
         if self.config.max_connections == Some(0) {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "max_connections must be greater than 0; omit it to use the default of \
                  {DEFAULT_MAX_CONNECTIONS}"
             )));
@@ -1248,7 +1250,7 @@ impl MySqlSource {
             && batch_size > MAX_CLEANUP_BATCH_SIZE
             && self.cleanup_target().is_some()
         {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "batch_size {batch_size} exceeds {MAX_CLEANUP_BATCH_SIZE} with delete_after_read or \
                  processed_column set, MySQL allows at most {MAX_CLEANUP_BATCH_SIZE} placeholders \
                  in the statement that marks or deletes a batch"
@@ -1262,7 +1264,7 @@ impl MySqlSource {
                 .as_deref()
                 .is_some_and(|query| query.contains("$offset"))
         {
-            return Err(Error::InitError(
+            return Err(Error::InvalidConfigValue(
                 "batch_size must be greater than 1 when custom_query filters on $offset"
                     .to_string(),
             ));
@@ -1279,20 +1281,30 @@ impl MySqlSource {
             } else {
                 "use a unique, monotonically increasing column"
             };
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "tracking_column must be set, {guidance}"
             )));
         }
 
-        if let Some(ref col) = self.config.payload_column
-            && !col.is_empty()
-            && PayloadFormat::from_config(self.config.payload_format.as_deref())
-                == PayloadFormat::Json
+        let payload_format = self.config.payload_format.as_deref();
+        if self
+            .config
+            .payload_column
+            .as_deref()
+            .is_none_or(str::is_empty)
         {
-            return Err(Error::InitError(
-                "payload_format must be 'bytea', 'text', or 'json_direct' when payload_column is set"
-                    .to_string(),
-            ));
+            if let Some(format) = payload_format {
+                warn!("payload_format '{format}' is ignored because payload_column is not set");
+            }
+        } else if PayloadFormat::from_config(payload_format) == PayloadFormat::Json {
+            let received = payload_format.map_or_else(
+                || "it is not set".to_string(),
+                |format| format!("got '{format}'"),
+            );
+            return Err(Error::InvalidConfigValue(format!(
+                "payload_format must be 'bytea', 'text', or 'json_direct' when payload_column is \
+                 set, {received}"
+            )));
         }
 
         // custom_query never changes after startup, so validate it once here
@@ -2209,15 +2221,15 @@ impl MySqlSource {
 
         match leading_statement_token(query) {
             None => {
-                return Err(Error::InitError(
+                return Err(Error::InvalidConfigValue(
                     "custom_query has no statement: it is empty, or nothing but comments"
                         .to_string(),
                 ));
             }
             Some(token) if !READ_STATEMENT_STARTS.contains(&token.as_str()) => {
-                return Err(Error::InitError(format!(
-                    "custom_query must be a read starting with SELECT, WITH or TABLE, found \
-                     '{token}'"
+                return Err(Error::InvalidConfigValue(format!(
+                    "custom_query must be a read starting with SELECT, WITH, TABLE or a \
+                     parenthesized query, found '{token}'"
                 )));
             }
             Some(_) => {}
@@ -2235,9 +2247,23 @@ impl MySqlSource {
             && !self.config.delete_after_read.unwrap_or(false)
             && self.config.processed_column.is_none()
         {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "custom_query must filter with $offset (`WHERE {tracking_column} > $offset`), or \
                  set delete_after_read or processed_column"
+            )));
+        }
+        // The connector never adds the processed_column filter to a custom_query, so a
+        // queue query that does not filter on it republishes the same rows every poll.
+        // Text only, like the ORDER BY check.
+        if !query.contains("$offset")
+            && !self.config.delete_after_read.unwrap_or(false)
+            && let Some(column) = &self.config.processed_column
+            && !query.to_lowercase().contains(&column.to_lowercase())
+        {
+            return Err(Error::InvalidConfigValue(format!(
+                "custom_query has no $offset and never names processed_column '{column}', so \
+                 it would publish the same rows on every poll, filter with \
+                 `WHERE {column} = FALSE`"
             )));
         }
         // The next offset and the cleanup bound are both the last row's tracking value,
@@ -2245,7 +2271,7 @@ impl MySqlSource {
         // prove the order, so the check on the rows stays the real one; this only fails
         // the query that cannot be ordered at all.
         if !normalized.contains("ORDER BY") {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "custom_query has no ORDER BY, add `ORDER BY {tracking_column}`"
             )));
         }
@@ -2255,7 +2281,7 @@ impl MySqlSource {
         // message ID, and tracking offset. Table identity is not recoverable from a
         // static query, so reject the combination instead of guessing one.
         if !query.contains("$table") && self.config.tables.len() > 1 {
-            return Err(Error::InitError(format!(
+            return Err(Error::InvalidConfigValue(format!(
                 "custom_query has no $table placeholder but {} tables are configured ({}), use \
                  $table in the query or configure a single table",
                 self.config.tables.len(),
@@ -2540,7 +2566,7 @@ impl MySqlSource {
         )
         .await?;
 
-        rejection.map_or(Ok(()), |reason| Err(Error::InvalidRecordValue(reason)))
+        rejection.map_or(Ok(()), |reason| Err(Error::Storage(reason)))
     }
 
     async fn poll_tables(&self) -> Result<PolledBatch, Error> {
@@ -2926,7 +2952,7 @@ impl MySqlSource {
         let mut batch = TableBatch {
             table: table.to_string(),
             messages: Vec::with_capacity(rows.len()),
-            processed_ids: Vec::new(),
+            processed_ids: Vec::with_capacity(if table_config.cleanup { rows.len() } else { 0 }),
             max_offset: None,
         };
         let check_order = !result_columns.collated_text || known.verifiable_collation;
@@ -3391,11 +3417,14 @@ fn message_id(source: &SourceIdentity, table: &str, key: &[&str]) -> u128 {
         return Uuid::new_v4().as_u128();
     }
     // Length-prefixed because a text key can contain any separator byte.
-    let mut name = Vec::new();
-    for part in [source.server_uuid.as_str(), source.database.as_str(), table]
+    let parts = [source.server_uuid.as_str(), source.database.as_str(), table];
+    let capacity = parts
         .iter()
         .chain(key)
-    {
+        .map(|part| size_of::<u64>() + part.len())
+        .sum();
+    let mut name = Vec::with_capacity(capacity);
+    for part in parts.iter().chain(key) {
         name.extend_from_slice(&(part.len() as u64).to_be_bytes());
         name.extend_from_slice(part.as_bytes());
     }
@@ -3998,7 +4027,7 @@ where
                         Error::Connection(format!("after {attempts} attempts: {e}"))
                     } else {
                         // DB rejected the operation itself (syntax, missing table, ...)
-                        Error::InvalidRecordValue(format!("{e}"))
+                        Error::Storage(e.to_string())
                     });
                 }
                 warn!(
@@ -5542,10 +5571,10 @@ mod tests {
         config.tables = vec!["users".to_string(), "orders".to_string()];
         let source = MySqlSource::new(1, config, None);
         match source.validate_custom_query("SELECT * FROM events WHERE id > $offset ORDER BY id") {
-            Err(Error::InitError(message)) => {
+            Err(Error::InvalidConfigValue(message)) => {
                 assert!(message.contains("users, orders"), "message was: {message}");
             }
-            other => panic!("expected InitError, got {other:?}"),
+            other => panic!("expected InvalidConfigValue, got {other:?}"),
         }
     }
 
@@ -5751,8 +5780,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("max_connections")),
-            "expected an InitError naming max_connections, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("max_connections")),
+            "expected an InvalidConfigValue naming max_connections, got {result:?}"
         );
     }
 
@@ -5769,8 +5798,8 @@ mod tests {
 
             let result = runtime.block_on(source.open());
             assert!(
-                matches!(result, Err(Error::InitError(ref message)) if message.contains(field)),
-                "expected an InitError naming {field}, got {result:?}"
+                matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains(field)),
+                "expected an InvalidConfigValue naming {field}, got {result:?}"
             );
         }
     }
@@ -5786,8 +5815,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("batch_size")),
-            "expected an InitError naming batch_size, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("batch_size")),
+            "expected an InvalidConfigValue naming batch_size, got {result:?}"
         );
     }
 
@@ -5805,8 +5834,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("batch_size")),
-            "expected an InitError naming batch_size, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("batch_size")),
+            "expected an InvalidConfigValue naming batch_size, got {result:?}"
         );
     }
 
@@ -5823,7 +5852,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("payload_format")),
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("payload_format")),
             "batch_size 1 must survive the gate without an $offset custom_query, got {result:?}"
         );
     }
@@ -5839,8 +5868,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("tables")),
-            "expected an InitError naming tables, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("tables")),
+            "expected an InvalidConfigValue naming tables, got {result:?}"
         );
     }
 
@@ -5901,8 +5930,8 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let result = runtime.block_on(source.open());
             assert!(
-                matches!(result, Err(Error::InitError(ref message)) if message.contains("tracking_column must be set")),
-                "expected an InitError naming tracking_column for {unset:?}, got {result:?}"
+                matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("tracking_column must be set")),
+                "expected an InvalidConfigValue naming tracking_column for {unset:?}, got {result:?}"
             );
         }
     }
@@ -5920,8 +5949,8 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(source.open());
-        let Err(Error::InitError(message)) = result else {
-            panic!("expected an InitError, got {result:?}");
+        let Err(Error::InvalidConfigValue(message)) = result else {
+            panic!("expected an InvalidConfigValue, got {result:?}");
         };
         assert!(message.contains("custom_query orders by"), "{message}");
     }
@@ -6641,8 +6670,8 @@ mod tests {
         let result =
             source.validate_custom_query("SELECT * FROM $table WHERE id > $offset LIMIT $limit");
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("ORDER BY")),
-            "expected an InitError naming ORDER BY, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("ORDER BY")),
+            "expected an InvalidConfigValue naming ORDER BY, got {result:?}"
         );
     }
 
@@ -6664,8 +6693,8 @@ mod tests {
         let source = MySqlSource::new(1, test_config(), None);
         let result = source.validate_custom_query("SELECT * FROM $table WHERE status = 'new'");
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("$offset")),
-            "expected an InitError naming $offset, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("$offset")),
+            "expected an InvalidConfigValue naming $offset, got {result:?}"
         );
     }
 
@@ -6673,18 +6702,41 @@ mod tests {
     fn given_custom_query_without_offset_should_pass_when_rows_are_consumed() {
         // delete_after_read and processed_column both take the rows out of the next
         // poll's result set, which is what $offset would otherwise have done.
-        for consuming in [0, 1] {
-            let mut config = test_config();
-            if consuming == 0 {
-                config.delete_after_read = Some(true);
-            } else {
-                config.processed_column = Some("is_processed".to_string());
-            }
+        let mut deleting = test_config();
+        deleting.delete_after_read = Some(true);
+        let mut marking = test_config();
+        marking.processed_column = Some("is_processed".to_string());
+
+        for (config, query) in [
+            (
+                deleting,
+                "SELECT * FROM $table WHERE status = 'new' ORDER BY id",
+            ),
+            (
+                marking,
+                "SELECT * FROM $table WHERE IS_PROCESSED = FALSE ORDER BY id",
+            ),
+        ] {
             let source = MySqlSource::new(1, config, None);
-            let result = source
-                .validate_custom_query("SELECT * FROM $table WHERE status = 'new' ORDER BY id");
+            let result = source.validate_custom_query(query);
             assert!(result.is_ok(), "got {result:?}");
         }
+    }
+
+    #[test]
+    fn given_queue_custom_query_that_never_names_processed_column_should_fail_open() {
+        // The connector adds no processed_column filter to a custom_query, so this
+        // one would publish the same rows on every poll.
+        let mut config = test_config();
+        config.processed_column = Some("is_processed".to_string());
+        let source = MySqlSource::new(1, config, None);
+
+        let result =
+            source.validate_custom_query("SELECT * FROM $table WHERE status = 'new' ORDER BY id");
+        assert!(
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("is_processed")),
+            "expected an InvalidConfigValue naming is_processed, got {result:?}"
+        );
     }
 
     #[test]
@@ -6694,10 +6746,11 @@ mod tests {
         let mut config = test_config();
         config.processed_column = Some("is_processed".to_string());
         let source = MySqlSource::new(1, config, None);
-        let result = source.validate_custom_query("SELECT * FROM $table LIMIT $limit");
+        let result = source
+            .validate_custom_query("SELECT * FROM $table WHERE NOT is_processed LIMIT $limit");
         assert!(
-            matches!(result, Err(Error::InitError(ref message)) if message.contains("ORDER BY")),
-            "expected an InitError naming ORDER BY, got {result:?}"
+            matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("ORDER BY")),
+            "expected an InvalidConfigValue naming ORDER BY, got {result:?}"
         );
     }
 
@@ -6713,8 +6766,8 @@ mod tests {
         ] {
             let result = source.validate_custom_query(query);
             assert!(
-                matches!(result, Err(Error::InitError(ref message)) if message.contains("must be a read")),
-                "expected an InitError for {query}, got {result:?}"
+                matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("must be a read")),
+                "expected an InvalidConfigValue for {query}, got {result:?}"
             );
         }
     }
@@ -6747,8 +6800,8 @@ mod tests {
         for query in ["   ", "-- nothing here", "/* never closed"] {
             let result = source.validate_custom_query(query);
             assert!(
-                matches!(result, Err(Error::InitError(ref message)) if message.contains("no statement")),
-                "expected an InitError for {query:?}, got {result:?}"
+                matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains("no statement")),
+                "expected an InvalidConfigValue for {query:?}, got {result:?}"
             );
         }
     }

@@ -5962,13 +5962,23 @@ dependencies = [
 name = "iggy_connector_cassandra_sink"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "ctor 1.0.14",
+ "dtor 1.0.7",
+ "futures",
  "humantime",
  "iggy_connector_sdk",
+ "iggy_connector_testing",
+ "integration",
+ "rustls",
  "scylla",
  "secrecy",
  "serde",
  "serde_json",
  "simd-json",
+ "testcontainers-modules",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -15,16 +15,44 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_connector_sdk::{Error, Payload};
+use iggy_connector_sdk::{ConsumedMessage, Error, Payload};
+use scylla::client::session::Session;
 use scylla::errors::{DbError, ExecutionError, RequestAttemptError};
+use scylla::statement::prepared::PreparedStatement;
 use std::borrow::Cow;
+
+/// A session to the cluster and the INSERT statement prepared on it.
+#[derive(Debug)]
+pub struct Writer {
+    session: Session,
+    insert: PreparedStatement,
+}
+
+impl Writer {
+    pub const fn new(session: Session, insert: PreparedStatement) -> Self {
+        Self { session, insert }
+    }
+
+    /// Writes the message as one row. The message's broker timestamp is the write timestamp,
+    /// so Cassandra keeps the newest message for a key, whatever the order of arrival.
+    pub async fn write(&self, message: &ConsumedMessage) -> Result<(), Error> {
+        let text = json_text(&message.payload)?;
+        let timestamp = i64::try_from(message.timestamp).map_err(|_| {
+            Error::InvalidRecordValue(format!(
+                "timestamp {} does not fit a CQL bigint",
+                message.timestamp
+            ))
+        })?;
+        self.session
+            .execute_unpaged(&self.insert, (text.as_ref(), timestamp))
+            .await
+            .map(|_| ())
+            .map_err(|error| store_error(&error))
+    }
+}
 
 /// The JSON text that the INSERT statement binds for one message. Cassandra parses it and
 /// converts each field to its column type, so the sink checks only that the text is UTF-8.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the write path is not wired into the sink yet")
-)]
 pub fn json_text(payload: &Payload) -> Result<Cow<'_, str>, Error> {
     match payload {
         Payload::Json(value) => simd_json::to_string(value)
@@ -61,10 +89,6 @@ pub const fn is_transient(error: &ExecutionError) -> bool {
 
 /// The SDK error for a failed write. With at-least-once delivery, its class decides whether
 /// the runtime delivers the messages again or stops the sink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the write path is not wired into the sink yet")
-)]
 pub fn store_error(error: &ExecutionError) -> Error {
     if is_transient(error) {
         Error::CannotStoreData(format!("Cassandra write failed: {error}"))

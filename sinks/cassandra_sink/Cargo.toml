@@ -28,15 +28,25 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
 humantime = { workspace = true }
 iggy_connector_sdk = { workspace = true }
+rustls = { workspace = true }
 scylla = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 simd-json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
+ctor = { workspace = true }
+dtor = { workspace = true }
+iggy_connector_testing = { workspace = true }
+integration = { workspace = true }
 serde_json = { workspace = true }
+testcontainers-modules = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

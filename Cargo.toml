@@ -216,6 +216,8 @@ testcontainers = { version = "0.28.0", features = ["reusable-containers"] }
 testcontainers-modules = { git = "https://github.com/testcontainers/testcontainers-rs-modules-community", rev = "d69e3a09397532accea9d9e907fecc280b1513a8", features = [
     "postgres",
     "http_wait",
+    "cassandra",
+    "scylladb",
 ] }
 thiserror = "2.0.21"
 token-source = "1.0.0"

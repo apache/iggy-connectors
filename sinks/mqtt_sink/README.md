@@ -21,7 +21,7 @@ routing, security, and delivery behavior.
 * **MQTT 5 Properties**: Publishes supported envelope properties with the decoded payload.
 * **TLS and Mutual TLS**: Supports system roots, custom CA files, client certificates, and client private keys through Rustls.
 * **Session Control**: Supports `clean_start` and MQTT 5 `session_expiry_interval`.
-* **Bounded Shutdown Cleanup**: Limits lock acquisition and MQTT disconnect cleanup with `shutdown_timeout` after publication work returns.
+* **Bounded Shutdown Cleanup**: Uses `shutdown_timeout` to limit MQTT disconnect cleanup after the active batch finishes.
 
 ---
 
@@ -205,7 +205,7 @@ connection that created it.
 | `keep_alive` | All modes | `"30s"` | Sets the MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or at least `"1s"`. MQTT 5 needs at least `"5s"`. The maximum is `"65535s"`. |
 | `request_capacity` | All modes | `32` | Limits queued MQTT client requests. Set a value greater than zero. |
 | `publish_timeout` | All modes | `"30s"` | Limits the wait for broker connection and publication acknowledgments. The maximum value is `"1h"`. |
-| `shutdown_timeout` | All modes | `"30s"` | Limits how long `close()` waits for active `consume()` work and MQTT disconnect cleanup. It does not cancel active publication or reconnect work. |
+| `shutdown_timeout` | All modes | `"30s"` | Limits MQTT disconnect cleanup. The timer starts after the active batch finishes and the sink begins closing. |
 | `max_retries` | All modes | `3` | Sets the number of retries after the initial connection attempt. Publish windows share one retry budget for the whole batch. The budget covers retries after uncertain publication attempts, so earlier windows can use retries that later windows need. |
 | `retry_delay` | All modes | `"1s"` | Sets the first retry delay. |
 | `max_retry_delay` | All modes | `"30s"` | Limits the retry delay. |
@@ -216,11 +216,9 @@ connection that created it.
 | `tls.client_cert_file` | Mutual TLS | None | Sets the PEM client certificate for mutual TLS. Set `tls.client_key_file` with this field. |
 | `tls.client_key_file` | Mutual TLS | None | Sets the PEM client key for mutual TLS. Set `tls.client_cert_file` with this field. |
 
-Use `broker_url` only for the broker address. Set `client_id`, `keep_alive`,
-`clean_start`, and `max_in_flight` as separate fields. The connector rejects
-these URL options: `client_id`, `keep_alive_secs`, `clean_session`,
-`clean_start`, `request_channel_capacity_num`, `inflight_num`,
-`max_incoming_packet_size_bytes`, and `max_outgoing_packet_size_bytes`.
+Use `broker_url` only for the broker address. The connector rejects URL query
+strings. Set MQTT options such as `client_id`, `keep_alive`, `clean_start`,
+and `max_in_flight` in separate fields.
 
 ## TLS and Multiple Routes
 
@@ -236,9 +234,10 @@ each connector TOML file from its configured `config_dir`.
 
 ## Publication and Acknowledgement Mechanism
 
-For QoS 0, the sink confirms a publication after it queues the request. For
-QoS 1, it waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`. If the result
-is uncertain, the sink reconnects and retries. This can publish duplicates.
+For QoS 0, the sink completes a publication when the MQTT client emits its
+`Outgoing::Publish` event. QoS 0 has no broker acknowledgment. For QoS 1, the
+sink waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`. If the result is
+uncertain, the sink reconnects and retries. This can publish duplicates.
 In at-most-once mode, an MQTT 5 permanent broker rejection skips and counts only that record. The sink
 continues with later records. Retries preserve order within one Iggy partition
 and MQTT topic, but not across partitions or topics.
@@ -269,7 +268,7 @@ The sink logs each skipped offset so the runtime can advance past it.
 | :--- | :--- | :--- |
 | Invalid configuration | Validation fails before connection | The connector reports an invalid configuration error. |
 | MQTT 5 broker capability mismatch | Connection initialization rejects a configured QoS or retained publication mode that the broker does not support. | The connector does not publish records or retry the mismatch. |
-| QoS 0 publication | The sink confirms after it queues the local request. | A connection failure before broker delivery can lose the record. |
+| QoS 0 publication | The sink completes the publication when the MQTT client emits `Outgoing::Publish`. | A connection failure before broker delivery can lose the record. |
 | Malformed record envelope | The connector logs and skips the malformed record. | The skipped record is lost from this sink. Valid records in the batch are published. |
 | Oversized MQTT record | The connector logs and skips a record that exceeds `max_packet_size` or the broker MQTT 5 limit. | The skipped record is lost from this sink. Valid records in the batch are published. |
 | Expired MQTT 5 envelope | The connector logs and skips the expired record. | The skipped record is lost from this sink. Other valid records in the batch are published. |

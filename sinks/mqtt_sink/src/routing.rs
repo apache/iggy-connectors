@@ -39,7 +39,7 @@ const MAX_MQTT_STRING_BYTES: usize = u16::MAX as usize;
 const MAX_MQTT_PROPERTIES_BYTES: usize = 268_435_455;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedPublication {
     pub offset: u64,
     pub topic: PublicationTopic,
@@ -61,7 +61,7 @@ pub struct PublicationOptions {
     pub(crate) qos: u8,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PublicationTopic {
     Shared(Arc<str>),
     Owned(String),
@@ -210,17 +210,17 @@ pub fn prepare_batch_topic(
     configured_topic: Option<&str>,
     topic_template: Option<&str>,
     fallback_topic: Option<&str>,
-) -> Result<Option<Arc<str>>, Error> {
+) -> Result<Arc<str>, Error> {
     let template = topic_template.unwrap_or(DEFAULT_TOPIC_TEMPLATE);
     let fallback = fallback_topic.unwrap_or(template);
     let topic = match mode {
         TopicMode::Static => configured_topic.unwrap_or(DEFAULT_TOPIC).to_string(),
         TopicMode::Template => render_template(template, metadata),
-        TopicMode::Dynamic => return Ok(Some(Arc::from(render_template(fallback, metadata)))),
+        TopicMode::Dynamic => return Ok(Arc::from(render_template(fallback, metadata))),
     };
     validate_topic(&topic, "resolved topic")
         .map_err(|error| Error::InvalidRecordValue(error.to_string()))?;
-    Ok(Some(Arc::from(topic)))
+    Ok(Arc::from(topic))
 }
 
 #[cfg(test)]
@@ -243,9 +243,7 @@ pub fn prepare_publication(
     prepare_publication_with_batch_topic(
         message,
         mode,
-        batch_topic.as_ref(),
-        topic_template,
-        fallback_topic,
+        &batch_topic,
         PublicationOptions { protocol, qos: 1 },
     )
 }
@@ -253,25 +251,18 @@ pub fn prepare_publication(
 pub fn prepare_publication_with_batch_topic(
     message: ConsumedMessage,
     mode: TopicMode,
-    batch_topic: Option<&Arc<str>>,
-    topic_template: Option<&str>,
-    fallback_topic: Option<&str>,
+    batch_topic: &Arc<str>,
     options: PublicationOptions,
 ) -> Result<PreparedPublication, Error> {
     // Routing is explicit rather than a precedence chain: static and template
     // modes treat the Iggy message as opaque, while dynamic mode opts into
     // source-topic/header and MQTT 5 envelope interpretation.
-    let template = topic_template.unwrap_or(DEFAULT_TOPIC_TEMPLATE);
-    let fallback = fallback_topic.unwrap_or(template);
     let offset = message.offset;
     match mode {
         TopicMode::Static | TopicMode::Template => {
-            let topic = batch_topic.ok_or_else(|| {
-                Error::InvalidConfigValue("missing static or template batch topic".to_string())
-            })?;
             let mut publication = PreparedPublication {
                 offset,
-                topic: PublicationTopic::Shared(Arc::clone(topic)),
+                topic: PublicationTopic::Shared(Arc::clone(batch_topic)),
                 payload: message.payload.try_into_vec()?.into(),
                 packet_size: 0,
                 properties: None,
@@ -283,7 +274,7 @@ pub fn prepare_publication_with_batch_topic(
         }
         TopicMode::Dynamic => {
             let (topic, payload, properties, expiry_deadline) =
-                prepare_dynamic(message, batch_topic, fallback, options.protocol)?;
+                prepare_dynamic(message, batch_topic, options.protocol)?;
             validate_topic(topic.as_str(), "resolved topic")
                 .map_err(|error| Error::InvalidRecordValue(error.to_string()))?;
             let mut publication = PreparedPublication {
@@ -307,8 +298,7 @@ pub fn prepare_publication_with_batch_topic(
 )]
 fn prepare_dynamic(
     message: ConsumedMessage,
-    batch_topic: Option<&Arc<str>>,
-    fallback: &str,
+    batch_topic: &Arc<str>,
     protocol: MqttProtocol,
 ) -> Result<
     (
@@ -333,13 +323,6 @@ fn prepare_dynamic(
         .map(iggy_common::HeaderField::to_string_value)
         .filter(|topic| !topic.trim().is_empty());
     match payload {
-        payload @ Payload::Raw(_) => {
-            let topic = header_topic.map_or_else(
-                || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
-                PublicationTopic::Owned,
-            );
-            Ok((topic, payload.try_into_vec()?.into(), None, None))
-        }
         Payload::Json(value)
             if matches!(
                 &value,
@@ -369,7 +352,7 @@ fn prepare_dynamic(
                 .filter(|topic| !topic.trim().is_empty())
                 .or(header_topic)
                 .map_or_else(
-                    || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
+                    || PublicationTopic::Shared(Arc::clone(batch_topic)),
                     PublicationTopic::Owned,
                 );
             let decoded_payload =
@@ -391,7 +374,7 @@ fn prepare_dynamic(
         }
         payload => Ok((
             header_topic.map_or_else(
-                || PublicationTopic::Shared(shared_fallback(batch_topic, fallback)),
+                || PublicationTopic::Shared(Arc::clone(batch_topic)),
                 PublicationTopic::Owned,
             ),
             payload.try_into_vec()?.into(),
@@ -399,10 +382,6 @@ fn prepare_dynamic(
             None,
         )),
     }
-}
-
-fn shared_fallback(batch_topic: Option<&Arc<str>>, fallback: &str) -> Arc<str> {
-    batch_topic.map_or_else(|| Arc::from(fallback), Arc::clone)
 }
 
 impl PreparedPublication {
@@ -519,9 +498,23 @@ fn mqtt_properties_length(
 }
 
 fn render_template(template: &str, metadata: &TopicMetadata) -> String {
-    template
-        .replace("{stream}", &metadata.stream)
-        .replace("{topic}", &metadata.topic)
+    let mut rendered = String::with_capacity(template.len());
+    let mut remaining = template;
+    while let Some((literal, placeholder)) = remaining.split_once('{') {
+        rendered.push_str(literal);
+        if let Some(rest) = placeholder.strip_prefix("stream}") {
+            rendered.push_str(&metadata.stream);
+            remaining = rest;
+        } else if let Some(rest) = placeholder.strip_prefix("topic}") {
+            rendered.push_str(&metadata.topic);
+            remaining = rest;
+        } else {
+            rendered.push('{');
+            remaining = placeholder;
+        }
+    }
+    rendered.push_str(remaining);
+    rendered
 }
 
 #[cfg(test)]
@@ -617,6 +610,32 @@ mod tests {
         assert!(
             matches!(error, Error::InvalidRecordValue(reason) if reason.contains("must not start"))
         );
+    }
+
+    #[test]
+    fn given_placeholder_text_in_names_when_preparing_should_preserve_it() {
+        let metadata = TopicMetadata {
+            stream: "site{topic}".into(),
+            topic: "events{stream}".into(),
+        };
+
+        for mode in [TopicMode::Template, TopicMode::Dynamic] {
+            let publication = prepare_publication(
+                message(Payload::Raw(vec![1])),
+                &metadata,
+                mode,
+                None,
+                Some("iggy/{stream}/{topic}"),
+                None,
+                MqttProtocol::Mqtt5,
+            )
+            .unwrap();
+
+            assert_eq!(
+                publication.topic.as_str(),
+                "iggy/site{topic}/events{stream}"
+            );
+        }
     }
 
     #[test]

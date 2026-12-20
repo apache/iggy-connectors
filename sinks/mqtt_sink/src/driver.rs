@@ -22,16 +22,17 @@ use rumqttc_v4::tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 use rumqttc_v4::{
-    AsyncClient as Mqtt311Client, ConnectionError as Mqtt311ConnectionError, Event as Mqtt311Event,
+    AsyncClient as Mqtt311Client, Broker as Mqtt311Broker,
+    ConnectionError as Mqtt311ConnectionError, Event as Mqtt311Event,
     EventLoop as Mqtt311EventLoop, Incoming as Mqtt311Incoming, MqttOptions as Mqtt311Options,
     NetworkOptions as Mqtt311NetworkOptions, Outgoing as Mqtt311Outgoing,
     PublishOptions as Mqtt311PublishOptions, TlsConfiguration as Mqtt311TlsConfiguration,
     Transport as Mqtt311Transport,
 };
 use rumqttc_v5::{
-    AsyncClient as Mqtt5Client, ConnectionError as Mqtt5ConnectionError, Event as Mqtt5Event,
-    EventLoop as Mqtt5EventLoop, Incoming as Mqtt5Incoming, MqttOptions as Mqtt5Options,
-    NetworkOptions as Mqtt5NetworkOptions, Outgoing as Mqtt5Outgoing,
+    AsyncClient as Mqtt5Client, Broker as Mqtt5Broker, ConnectionError as Mqtt5ConnectionError,
+    Event as Mqtt5Event, EventLoop as Mqtt5EventLoop, Incoming as Mqtt5Incoming,
+    MqttOptions as Mqtt5Options, NetworkOptions as Mqtt5NetworkOptions, Outgoing as Mqtt5Outgoing,
     PublishOptions as Mqtt5PublishOptions, StateError as Mqtt5StateError,
     mqttbytes::v5::{
         ConnectReturnCode as Mqtt5ConnectReturnCode, DisconnectReasonCode, PubAckReason,
@@ -45,10 +46,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     io::{BufReader, Cursor},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -59,7 +57,7 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
-    MqttProtocol, MqttSinkConfig, MqttTlsConfig,
+    DEFAULT_RETRY_DELAY, MqttProtocol, MqttSinkConfig, MqttTlsConfig,
     routing::{ExpiryStatus, PreparedPublication},
 };
 
@@ -73,7 +71,6 @@ pub struct MqttDriver {
     events: mpsc::Receiver<DriverEvent>,
     commands: mpsc::Sender<DriverCommand>,
     task: Option<JoinHandle<()>>,
-    max_packet_size: Arc<AtomicUsize>,
 }
 
 pub struct PublishWindowError {
@@ -85,12 +82,14 @@ pub struct PublishWindowError {
 
 pub enum PublishWindowProgress {
     Complete,
+    Expired(usize),
     SessionPresent(bool),
 }
 
 enum DriverEvent {
     ConnectionError(iggy_connector_sdk::Error),
     SessionPresent(bool),
+    ExpiredPublication,
     OutgoingPublish(u16),
     PubAck(u16),
     PubComp(u16),
@@ -243,21 +242,19 @@ impl PublishWindowState {
                 if self.qos == rumqttc::QoS::ExactlyOnce =>
             {
                 if let Some(index) = self.packet_to_index.remove(&packet_id) {
-                    if matches!(
-                        reason,
-                        PubCompReason::Success | PubCompReason::PacketIdentifierNotFound
-                    ) {
-                        self.confirm(index);
-                    } else {
-                        self.reject(
-                            index,
-                            format!("MQTT 5 PUBCOMP rejected packet ID {packet_id}: {reason:?}"),
-                        );
+                    match reason {
+                        PubCompReason::Success => self.confirm(index),
+                        PubCompReason::PacketIdentifierNotFound => {
+                            return Err(PublishWindowFailure::TransientBrokerRejected(format!(
+                                "MQTT 5 PUBCOMP rejected packet ID {packet_id}: {reason:?}"
+                            )));
+                        }
                     }
                 }
             }
             DriverEvent::ConnectionError(_)
             | DriverEvent::SessionPresent(_)
+            | DriverEvent::ExpiredPublication
             | DriverEvent::PubAck(_)
             | DriverEvent::PubComp(_)
             | DriverEvent::Mqtt5PubAck { .. }
@@ -296,6 +293,8 @@ pub type TlsClientConfig = Arc<ClientConfig>;
 pub struct MqttDriverConnectOptions<'a> {
     pub(crate) id: u32,
     pub(crate) config: &'a MqttSinkConfig,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
     pub(crate) tls_config: Option<TlsClientConfig>,
     pub(crate) client_id: String,
     pub(crate) keep_alive: u16,
@@ -320,8 +319,9 @@ enum DriverCommand {
         result_sender: oneshot::Sender<()>,
     },
     BeginBatch {
-        result_sender: oneshot::Sender<()>,
+        result_sender: oneshot::Sender<Result<usize, iggy_connector_sdk::Error>>,
     },
+    PublishWindow(VecDeque<PreparedPublication>),
     EndBatch {
         result_sender: oneshot::Sender<()>,
     },
@@ -337,7 +337,7 @@ struct MqttEventLoopTask {
     qos: u8,
     retain: bool,
     configured_max_packet_size: usize,
-    max_packet_size: Arc<AtomicUsize>,
+    max_packet_size: usize,
     event_sender: mpsc::Sender<DriverEvent>,
     commands: mpsc::Receiver<DriverCommand>,
     retry_delay: Duration,
@@ -467,6 +467,8 @@ impl MqttDriver {
         let MqttDriverConnectOptions {
             id,
             config,
+            host,
+            port,
             tls_config,
             client_id,
             keep_alive,
@@ -481,16 +483,12 @@ impl MqttDriver {
         let configured_max_packet_size = max_packet_size;
 
         // Each publish is queued separately, so avoid Nagle delaying the rest of a window.
-        let options_url = broker_url_with_client_id(&config.broker_url, &client_id)?;
         let (connection, broker_max_packet_size) = match config.protocol {
             MqttProtocol::Mqtt311 => {
-                let mut options = Mqtt311Options::parse_url(options_url).map_err(|error| {
-                    iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
-                })?;
+                let mut options = Mqtt311Options::new(client_id, Mqtt311Broker::tcp(host, port));
                 let mut network_options = Mqtt311NetworkOptions::new();
                 network_options.set_tcp_nodelay(true);
                 let _: &mut _ = options
-                    .set_client_id(client_id)
                     .set_keep_alive(keep_alive)
                     .set_request_channel_capacity(request_capacity)
                     .set_inflight(max_in_flight)
@@ -535,14 +533,11 @@ impl MqttDriver {
                 (connection, None)
             }
             MqttProtocol::Mqtt5 => {
-                let mut options = Mqtt5Options::parse_url(options_url).map_err(|error| {
-                    iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url: {error}"))
-                })?;
+                let mut options = Mqtt5Options::new(client_id, Mqtt5Broker::tcp(host, port));
                 let mut network_options = Mqtt5NetworkOptions::new();
                 network_options.set_tcp_nodelay(true);
                 let _: &mut _ = options.set_network_options(network_options);
                 let _: &mut _ = options
-                    .set_client_id(client_id)
                     .set_keep_alive(keep_alive)
                     .set_request_channel_capacity(request_capacity)
                     .set_outgoing_inflight_upper_limit(max_in_flight)
@@ -593,7 +588,6 @@ impl MqttDriver {
                 .map_or(max_packet_size, |size| max_packet_size.min(size as usize)),
         };
         let client = connection.client();
-        let max_packet_size = Arc::new(AtomicUsize::new(max_packet_size));
         let (event_sender, events) = mpsc::channel(request_capacity);
         let (commands, command_receiver) = mpsc::channel(2);
         let task = tokio::spawn(
@@ -603,7 +597,7 @@ impl MqttDriver {
                 qos: config.qos,
                 retain: config.retain,
                 configured_max_packet_size,
-                max_packet_size: Arc::clone(&max_packet_size),
+                max_packet_size,
                 event_sender,
                 commands: command_receiver,
                 retry_delay,
@@ -616,12 +610,7 @@ impl MqttDriver {
             events,
             commands,
             task: Some(task),
-            max_packet_size,
         })
-    }
-
-    pub(crate) fn max_packet_size(&self) -> usize {
-        self.max_packet_size.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn enqueue_window(
@@ -630,25 +619,35 @@ impl MqttDriver {
         qos: rumqttc::QoS,
         retain: bool,
         state: &mut PublishWindowState,
-    ) -> Result<Vec<usize>, iggy_connector_sdk::Error> {
-        let mut expired = Vec::new();
+    ) -> Result<(), iggy_connector_sdk::Error> {
+        if publications
+            .iter()
+            .any(|publication| publication.expiry_deadline.is_some())
+        {
+            // Keep the whole window in order while the event loop waits for send capacity.
+            let window = publications
+                .iter()
+                .map(|&publication| publication.clone())
+                .collect();
+            self.commands
+                .send(DriverCommand::PublishWindow(window))
+                .await
+                .map_err(|_| {
+                    iggy_connector_sdk::Error::Connection(
+                        "MQTT event loop stopped before it could publish the window".to_string(),
+                    )
+                })?;
+            state.submitted_indexes.extend(0..publications.len());
+            return Ok(());
+        }
+
         for (index, &publication) in publications.iter().enumerate() {
-            let remaining_expiry = match publication.remaining_expiry() {
-                ExpiryStatus::NoExpiry => None,
-                ExpiryStatus::ExpiresIn(seconds) => Some(seconds),
-                ExpiryStatus::Expired => {
-                    state.confirm(index);
-                    expired.push(index);
-                    continue;
-                }
-            };
-            self.enqueue_publication(publication, qos, retain, remaining_expiry)
-                .await?;
+            self.enqueue_publication(publication, qos, retain).await?;
             // AsyncClient queues requests in order but does not return packet
             // identifiers. The matching Outgoing::Publish event uses this order.
             state.submitted(index);
         }
-        Ok(expired)
+        Ok(())
     }
 
     pub(crate) async fn drive_window(
@@ -701,6 +700,20 @@ impl MqttDriver {
                 DriverEvent::SessionPresent(session_present) => {
                     return Ok(PublishWindowProgress::SessionPresent(session_present));
                 }
+                DriverEvent::ExpiredPublication => {
+                    let Some(index) = state.submitted_indexes.pop_front() else {
+                        return Err(PublishWindowError {
+                            error: iggy_connector_sdk::Error::Connection(
+                                "received an unexpected MQTT publication expiry".to_string(),
+                            ),
+                            retryable: false,
+                            requires_clean: false,
+                            requires_requeue: false,
+                        });
+                    };
+                    state.confirm(index);
+                    return Ok(PublishWindowProgress::Expired(index));
+                }
                 event @ (DriverEvent::OutgoingPublish(_)
                 | DriverEvent::PubAck(_)
                 | DriverEvent::PubComp(_)
@@ -752,7 +765,7 @@ impl MqttDriver {
         })
     }
 
-    pub(crate) async fn begin_batch(&mut self) -> Result<(), iggy_connector_sdk::Error> {
+    pub(crate) async fn begin_batch(&mut self) -> Result<usize, iggy_connector_sdk::Error> {
         discard_queued_events(&mut self.events);
         let (result_sender, result_receiver) = oneshot::channel();
         self.commands
@@ -767,8 +780,7 @@ impl MqttDriver {
             iggy_connector_sdk::Error::Connection(
                 "MQTT event loop stopped before it could start the batch".to_string(),
             )
-        })?;
-        Ok(())
+        })?
     }
 
     pub(crate) async fn end_batch(&self) -> Result<(), iggy_connector_sdk::Error> {
@@ -793,7 +805,6 @@ impl MqttDriver {
         publication: &PreparedPublication,
         qos: rumqttc::QoS,
         retain: bool,
-        remaining_expiry: Option<u32>,
     ) -> Result<(), iggy_connector_sdk::Error> {
         match &self.client {
             MqttClient::Mqtt311(client) => client
@@ -806,8 +817,7 @@ impl MqttDriver {
                 .map_err(|error| iggy_connector_sdk::Error::Connection(error.to_string())),
             MqttClient::Mqtt5(client) => {
                 let mut options = Mqtt5PublishOptions::new(mqtt5_qos(qos)).retain(retain);
-                if let Some(mut properties) = publication.properties.clone() {
-                    properties.message_expiry_interval = remaining_expiry;
+                if let Some(properties) = publication.properties.clone() {
                     options = options.properties(properties);
                 }
                 client
@@ -826,7 +836,13 @@ impl MqttDriver {
         &mut self,
         disconnect_timeout: Duration,
     ) -> Result<(), iggy_connector_sdk::Error> {
-        let deadline = tokio::time::Instant::now() + disconnect_timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(disconnect_timeout)
+            .ok_or_else(|| {
+                iggy_connector_sdk::Error::InvalidConfigValue(
+                    "shutdown_timeout is too large".to_string(),
+                )
+            })?;
         let (result_sender, result_receiver) = oneshot::channel();
         let result = match timeout_at(
             deadline,
@@ -881,7 +897,10 @@ impl MqttEventLoopTask {
     )]
     async fn run(mut self) {
         let mut pending_event = None;
+        let mut publications = VecDeque::new();
         let mut batch_active = false;
+        let mut connected = true;
+        let mut batch_start_result = None;
         let mut paused = false;
         let mut idle_connection_error_logged = false;
         let mut idle_connection_retries = 0_u32;
@@ -893,26 +912,32 @@ impl MqttEventLoopTask {
                 command = self.commands.recv() => match command {
                     Some(DriverCommand::Clean) => {
                         self.connection.clean();
+                        connected = false;
                         paused = true;
                     }
                     Some(DriverCommand::Retry { delay, result_sender }) => {
                         paused = true;
-                        retry_at = Some(tokio::time::Instant::now() + delay);
+                        retry_at = Some(retry_deadline(delay));
                         retry_result = Some(result_sender);
                     }
                     Some(DriverCommand::BeginBatch { result_sender }) => {
                         pending_event = None;
                         batch_active = true;
-                        if retry_result.is_none() && let Some(deadline) = &mut retry_at {
-                            *deadline = (*deadline).min(tokio::time::Instant::now() + self.retry_delay);
+                        if retry_result.is_none() && retry_at.take().is_some() {
+                            paused = false;
                         }
-                        let _: Option<()> = result_sender.send(()).ok();
+                        if connected {
+                            drop(result_sender.send(Ok(self.max_packet_size)));
+                        } else {
+                            batch_start_result = Some(result_sender);
+                        }
                     }
+                    Some(DriverCommand::PublishWindow(window)) => publications = window,
                     Some(DriverCommand::EndBatch { result_sender }) => {
                         batch_active = false;
                         pending_event = None;
                         if paused && retry_at.is_none() {
-                            retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
+                            retry_at = Some(retry_deadline(self.retry_delay));
                         }
                         let _: Option<()> = result_sender.send(()).ok();
                     }
@@ -950,13 +975,18 @@ impl MqttEventLoopTask {
                     self.qos,
                     self.retain,
                     self.configured_max_packet_size,
-                    &self.max_packet_size,
+                    &mut self.max_packet_size,
+                    &mut publications,
                 ), if pending_event.is_none() && !paused => match result {
                     Ok(DriverEvent::Other) => {}
                     Ok(event @ DriverEvent::SessionPresent(_)) => {
+                        connected = true;
                         idle_connection_error_logged = false;
                         idle_connection_retries = 0;
-                        if batch_active {
+                        if let Some(result_sender) = batch_start_result.take() {
+                            // No window is in flight yet, so there is no session to recover.
+                            drop(result_sender.send(Ok(self.max_packet_size)));
+                        } else if batch_active {
                             pending_event = Some(event);
                         }
                     }
@@ -966,8 +996,12 @@ impl MqttEventLoopTask {
                     }
                     Err(error) => {
                         self.connection.clean();
+                        connected = false;
                         paused = true;
-                        if batch_active {
+                        if let Some(result_sender) = batch_start_result.take() {
+                            drop(result_sender.send(Err(error)));
+                            return;
+                        } else if batch_active {
                             pending_event = Some(DriverEvent::ConnectionError(error));
                         } else {
                             if !idle_connection_error_logged {
@@ -983,13 +1017,20 @@ impl MqttEventLoopTask {
                                 idle_connection_retries,
                                 self.max_retry_delay,
                             );
-                            retry_at = Some(tokio::time::Instant::now() + delay);
+                            retry_at = Some(retry_deadline(delay));
                         }
                     }
                 },
             }
         }
     }
+}
+
+fn retry_deadline(delay: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(delay)
+        .or_else(|| now.checked_add(DEFAULT_RETRY_DELAY))
+        .unwrap_or(now)
 }
 
 fn discard_queued_events(events: &mut mpsc::Receiver<DriverEvent>) {
@@ -1002,7 +1043,8 @@ async fn poll_connection_event(
     qos: u8,
     retain: bool,
     configured_max_packet_size: usize,
-    max_packet_size: &AtomicUsize,
+    max_packet_size: &mut usize,
+    publications: &mut VecDeque<PreparedPublication>,
 ) -> Result<DriverEvent, iggy_connector_sdk::Error> {
     match connection {
         MqttConnection::Mqtt311 { event_loop, .. } => match event_loop
@@ -1024,42 +1066,83 @@ async fn poll_connection_event(
             }
             Mqtt311Event::Incoming(_) | Mqtt311Event::Outgoing(_) => Ok(DriverEvent::Other),
         },
-        MqttConnection::Mqtt5 { event_loop, .. } => match event_loop
-            .poll()
-            .await
-            .map_err(|error| mqtt5_connection_error(error, id))?
-        {
-            Mqtt5Event::Outgoing(Mqtt5Outgoing::Publish(packet_id)) => {
-                Ok(DriverEvent::OutgoingPublish(packet_id))
+        MqttConnection::Mqtt5 { client, event_loop } => {
+            if !publications.is_empty() && event_loop.state.events.is_empty() {
+                let diagnostics = event_loop.diagnostics();
+                // Only admit a request that the next poll can write without waiting for an ACK.
+                if diagnostics.connected
+                    && diagnostics.queues.pending_len == 0
+                    && diagnostics.queues.requests_rx_len == 0
+                    && (qos == 0
+                        || (!diagnostics.outbound.publish_window_full
+                            && !diagnostics.outbound.collision
+                            && diagnostics.outbound.packet_identifiers_in_use
+                                < usize::from(diagnostics.outbound.max_inflight)))
+                    && let Some(publication) = publications.pop_front()
+                {
+                    let remaining_expiry = match publication.remaining_expiry() {
+                        ExpiryStatus::NoExpiry => None,
+                        ExpiryStatus::ExpiresIn(seconds) => Some(seconds),
+                        ExpiryStatus::Expired => return Ok(DriverEvent::ExpiredPublication),
+                    };
+                    let qos = rumqttc_v5::mqttbytes::qos(qos).map_err(|error| {
+                        iggy_connector_sdk::Error::InvalidConfigValue(error.to_string())
+                    })?;
+                    let mut options = Mqtt5PublishOptions::new(qos).retain(retain);
+                    if let Some(mut properties) = publication.properties {
+                        properties.message_expiry_interval = remaining_expiry;
+                        options = options.properties(properties);
+                    }
+                    client
+                        .try_publish(publication.topic.as_str(), publication.payload, options)
+                        .map_err(|error| {
+                            iggy_connector_sdk::Error::Connection(error.to_string())
+                        })?;
+                }
             }
-            Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) => {
-                validate_mqtt5_connack_capabilities(connack.properties.as_ref(), qos, retain, id)?;
-                let packet_size = connack
-                    .properties
-                    .as_ref()
-                    .and_then(|properties| properties.max_packet_size)
-                    .map_or(configured_max_packet_size, |size| {
-                        configured_max_packet_size.min(size as usize)
-                    });
-                max_packet_size.store(packet_size, Ordering::Relaxed);
-                Ok(DriverEvent::SessionPresent(connack.session_present))
+            match event_loop
+                .poll()
+                .await
+                .map_err(|error| mqtt5_connection_error(error, id))?
+            {
+                Mqtt5Event::Outgoing(Mqtt5Outgoing::Publish(packet_id)) => {
+                    Ok(DriverEvent::OutgoingPublish(packet_id))
+                }
+                Mqtt5Event::Incoming(Mqtt5Incoming::ConnAck(connack)) => {
+                    validate_mqtt5_connack_capabilities(
+                        connack.properties.as_ref(),
+                        qos,
+                        retain,
+                        id,
+                    )?;
+                    *max_packet_size = connack
+                        .properties
+                        .as_ref()
+                        .and_then(|properties| properties.max_packet_size)
+                        .map_or(configured_max_packet_size, |size| {
+                            configured_max_packet_size.min(size as usize)
+                        });
+                    Ok(DriverEvent::SessionPresent(connack.session_present))
+                }
+                Mqtt5Event::Incoming(Mqtt5Incoming::PubAck(ack)) => Ok(DriverEvent::Mqtt5PubAck {
+                    packet_id: ack.pkid,
+                    reason: ack.reason,
+                }),
+                Mqtt5Event::Incoming(Mqtt5Incoming::PubRec(rec)) => Ok(DriverEvent::Mqtt5PubRec {
+                    packet_id: rec.pkid,
+                    reason: rec.reason,
+                }),
+                Mqtt5Event::Incoming(Mqtt5Incoming::PubComp(comp)) => {
+                    Ok(DriverEvent::Mqtt5PubComp {
+                        packet_id: comp.pkid,
+                        reason: comp.reason,
+                    })
+                }
+                Mqtt5Event::Auth(_) | Mqtt5Event::Incoming(_) | Mqtt5Event::Outgoing(_) => {
+                    Ok(DriverEvent::Other)
+                }
             }
-            Mqtt5Event::Incoming(Mqtt5Incoming::PubAck(ack)) => Ok(DriverEvent::Mqtt5PubAck {
-                packet_id: ack.pkid,
-                reason: ack.reason,
-            }),
-            Mqtt5Event::Incoming(Mqtt5Incoming::PubRec(rec)) => Ok(DriverEvent::Mqtt5PubRec {
-                packet_id: rec.pkid,
-                reason: rec.reason,
-            }),
-            Mqtt5Event::Incoming(Mqtt5Incoming::PubComp(comp)) => Ok(DriverEvent::Mqtt5PubComp {
-                packet_id: comp.pkid,
-                reason: comp.reason,
-            }),
-            Mqtt5Event::Auth(_) | Mqtt5Event::Incoming(_) | Mqtt5Event::Outgoing(_) => {
-                Ok(DriverEvent::Other)
-            }
-        },
+        }
     }
 }
 
@@ -1121,13 +1204,13 @@ const fn variable_integer_size(value: usize) -> usize {
 }
 
 pub fn validate_tls_config(
-    broker_url: &url::Url,
+    use_tls: bool,
     tls: Option<&MqttTlsConfig>,
 ) -> Result<(), iggy_connector_sdk::Error> {
     let Some(tls) = tls else {
         return Ok(());
     };
-    if !matches!(broker_url.scheme(), "mqtts" | "ssl") {
+    if !use_tls {
         return Err(iggy_connector_sdk::Error::InvalidConfigValue(
             "tls requires an mqtts:// or ssl:// broker_url".to_string(),
         ));
@@ -1141,11 +1224,11 @@ pub fn validate_tls_config(
 }
 
 pub fn build_tls_config(
-    broker_url: &url::Url,
+    use_tls: bool,
     tls: Option<&MqttTlsConfig>,
 ) -> Result<Option<TlsClientConfig>, iggy_connector_sdk::Error> {
     install_rustls_provider();
-    if !matches!(broker_url.scheme(), "mqtts" | "ssl") {
+    if !use_tls {
         return Ok(None);
     }
     let ca = tls
@@ -1170,42 +1253,6 @@ fn tls_transport_v4(config: &TlsClientConfig) -> Mqtt311Transport {
 
 fn tls_transport_v5(config: &TlsClientConfig) -> rumqttc_v5::Transport {
     rumqttc_v5::Transport::tls_with_config(rumqttc_v5::TlsConfiguration::Rustls(Arc::clone(config)))
-}
-
-fn broker_url_with_client_id(
-    broker_url: &str,
-    client_id: &str,
-) -> Result<String, iggy_connector_sdk::Error> {
-    let mut url = url::Url::parse(broker_url).map_err(|error| {
-        iggy_connector_sdk::Error::InvalidConfigValue(format!("broker_url is invalid: {error}"))
-    })?;
-    if matches!(url.scheme(), "mqtts" | "ssl") {
-        let port = url.port().unwrap_or(8883);
-        url.set_scheme("mqtt").map_err(|()| {
-            iggy_connector_sdk::Error::InvalidConfigValue(
-                "broker_url TLS scheme could not be normalized".to_string(),
-            )
-        })?;
-        url.set_port(Some(port)).map_err(|()| {
-            iggy_connector_sdk::Error::InvalidConfigValue(
-                "broker_url TLS port could not be preserved".to_string(),
-            )
-        })?;
-    }
-    let query_pairs = url
-        .query_pairs()
-        .filter(|(key, _)| key != "client_id")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    let mut query = url.query_pairs_mut();
-    let _: &mut _ = query.clear();
-    for (key, value) in &query_pairs {
-        let _: &mut _ = query.append_pair(key, value);
-    }
-    let _: &mut _ = query.append_pair("client_id", client_id);
-    drop(query);
-
-    Ok(url.into())
 }
 
 fn install_rustls_provider() {
@@ -1333,6 +1380,7 @@ fn mqtt5_puback_rejection(packet_id: u16, reason: PubAckReason) -> PublishWindow
     match reason {
         PubAckReason::UnspecifiedError
         | PubAckReason::ImplementationSpecificError
+        | PubAckReason::PacketIdentifierInUse
         | PubAckReason::QuotaExceeded => PublishWindowFailure::TransientBrokerRejected(message),
         _ => PublishWindowFailure::BrokerRejected(message),
     }
@@ -1605,19 +1653,25 @@ fn mqtt5_connack_error(code: Mqtt5ConnectReturnCode, id: u32) -> iggy_connector_
 mod tests {
     use std::fs;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use bytes::Bytes;
+    use iggy_common::IggyTimestamp;
     use iggy_connector_sdk::{Error, Sink, TopicMetadata};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
 
     use rumqttc::v5::mqttbytes::v5::{
         ConnectReturnCode, DisconnectReasonCode, PubAckReason, PubCompReason, PubRecReason,
     };
 
     use super::{
-        DriverEvent, Mqtt311Options, PublishWindowFailure, PublishWindowState,
-        broker_url_with_client_id, mqtt5_connack_error, mqtt5_connection_error,
-        mqtt311_connection_error, read_certificate_file, read_private_key_file, rumqttc,
-        validate_mqtt5_broker_capabilities,
+        DriverEvent, PublishWindowFailure, PublishWindowProgress, PublishWindowState,
+        mqtt5_connack_error, mqtt5_connection_error, mqtt311_connection_error,
+        read_certificate_file, read_private_key_file, rumqttc, validate_mqtt5_broker_capabilities,
     };
     use crate::routing::{PreparedPublication, PublicationTopic};
     use crate::tests::{test_config, test_messages};
@@ -2005,6 +2059,24 @@ mod tests {
     }
 
     #[test]
+    fn given_mqtt_five_packet_identifier_in_use_puback_when_applied_should_request_retry() {
+        let mut state = PublishWindowState::new(1, rumqttc::QoS::AtLeastOnce);
+        state.submitted(0);
+        state.apply(&DriverEvent::OutgoingPublish(64)).unwrap();
+
+        let error = state
+            .apply(&DriverEvent::Mqtt5PubAck {
+                packet_id: 64,
+                reason: PubAckReason::PacketIdentifierInUse,
+            })
+            .unwrap_err();
+
+        assert!(error.retryable());
+        assert_eq!(state.confirmed_indexes(), [] as [usize; 0]);
+        assert!(state.rejected_publications().next().is_none());
+    }
+
+    #[test]
     fn given_mqtt_five_rejected_pubrec_when_applied_should_record_rejection_and_continue_window() {
         let mut state = PublishWindowState::new(2, rumqttc::QoS::ExactlyOnce);
         state.submitted(0);
@@ -2087,19 +2159,22 @@ mod tests {
     }
 
     #[test]
-    fn given_mqtt_five_recovery_pubcomp_when_packet_id_is_tracked_should_confirm_publication() {
+    fn given_mqtt_five_packet_identifier_not_found_pubcomp_when_applied_should_request_retry() {
         let mut state = PublishWindowState::new(1, rumqttc::QoS::ExactlyOnce);
         state.submitted(0);
         state.apply(&DriverEvent::OutgoingPublish(63)).unwrap();
 
-        state
+        let error = state
             .apply(&DriverEvent::Mqtt5PubComp {
                 packet_id: 63,
                 reason: PubCompReason::PacketIdentifierNotFound,
             })
-            .unwrap();
+            .unwrap_err();
 
-        assert!(state.is_complete());
+        assert!(error.retryable());
+        assert!(!state.is_complete());
+        assert_eq!(state.confirmed_indexes(), [] as [usize; 0]);
+        assert!(state.rejected_publications().next().is_none());
     }
 
     #[test]
@@ -2176,30 +2251,6 @@ mod tests {
     }
 
     #[test]
-    fn given_broker_url_without_client_id_when_building_driver_options_should_add_client_id() {
-        let broker_url = broker_url_with_client_id("mqtt://localhost:1883", "sink-client")
-            .expect("broker URL must accept a client identifier");
-
-        let options =
-            Mqtt311Options::parse_url(broker_url).expect("driver options must parse broker URL");
-
-        assert_eq!(options.client_id(), "sink-client");
-    }
-
-    #[test]
-    fn given_mqtts_broker_url_when_building_driver_options_should_preserve_tls_port() {
-        let broker_url = broker_url_with_client_id("mqtts://broker.example", "sink-client")
-            .expect("broker URL must accept a client identifier");
-
-        assert_eq!(
-            url::Url::parse(&broker_url)
-                .expect("broker URL must parse")
-                .port(),
-            Some(8883)
-        );
-    }
-
-    #[test]
     fn given_idle_reconnect_events_when_starting_window_should_discard_them() {
         let (sender, mut events) = tokio::sync::mpsc::channel(2);
         sender
@@ -2217,5 +2268,161 @@ mod tests {
             events.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn given_idle_disconnect_when_starting_batch_should_use_reconnected_packet_limit() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = test_config();
+                config.broker_url = format!("mqtt://{}", listener.local_addr().unwrap());
+                let mut sink = MqttSink::new(1, config);
+                sink.retry_delay = Duration::from_millis(1);
+
+                let (driver, first_socket) = tokio::join!(sink.connect_driver(), async {
+                    let mut socket = accept_mqtt_connect(&listener).await;
+                    send_mqtt5_connack(&mut socket, 4096).await;
+                    socket
+                });
+                let mut driver = driver.unwrap();
+                assert_eq!(driver.begin_batch().await.unwrap(), 4096);
+                driver.end_batch().await.unwrap();
+                drop(first_socket);
+
+                let socket = accept_mqtt_connect(&listener).await;
+                let batch_start = driver.begin_batch();
+                tokio::pin!(batch_start);
+                assert!(
+                    timeout(Duration::from_millis(50), &mut batch_start)
+                        .await
+                        .is_err(),
+                    "batch start must wait for the reconnect CONNACK"
+                );
+                // The batch command can interrupt an idle CONNECT before it receives CONNACK.
+                let mut socket = match socket.try_read(&mut [0]) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => socket,
+                    Ok(0) => accept_mqtt_connect(&listener).await,
+                    result => panic!("unexpected data from the reconnecting client: {result:?}"),
+                };
+                send_mqtt5_connack(&mut socket, 16_384).await;
+                assert_eq!(batch_start.await.unwrap(), 16_384);
+            })
+            .await
+            .expect("MQTT batch must start after reconnect");
+        });
+    }
+
+    #[test]
+    fn given_mqtt_five_receive_maximum_when_waiting_to_publish_should_skip_expired_envelope() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = test_config();
+                config.broker_url = format!("mqtt://{}", listener.local_addr().unwrap());
+                config.clean_start = true;
+                config.max_in_flight = Some(3);
+                let sink = MqttSink::new(1, config);
+                let (driver, socket) = tokio::join!(sink.connect_driver(), async {
+                    let mut socket = accept_mqtt_connect(&listener).await;
+                    // CONNACK with Receive Maximum = 1.
+                    socket
+                        .write_all(&[0x20, 6, 0, 0, 3, 0x21, 0, 1])
+                        .await
+                        .unwrap();
+                    socket
+                });
+                let mut driver = driver.unwrap();
+                let mut socket = socket;
+                let _: usize = driver.begin_batch().await.unwrap();
+
+                let now = u128::from(IggyTimestamp::now().as_micros());
+                let publication =
+                    |payload: &'static [u8], expiry_deadline: Option<u128>| PreparedPublication {
+                        offset: 0,
+                        topic: PublicationTopic::Owned("t".to_string()),
+                        payload: Bytes::from_static(payload),
+                        packet_size: 0,
+                        properties: expiry_deadline.map(|_| {
+                            rumqttc::v5::mqttbytes::v5::PublishProperties {
+                                message_expiry_interval: Some(42),
+                                ..Default::default()
+                            }
+                        }),
+                        expiry_deadline,
+                    };
+                let first = publication(b"a", None);
+                let expired = publication(b"b", Some(now + 500_000));
+                let live = publication(b"c", Some(now + 8_000_000));
+                let qos = rumqttc::QoS::AtLeastOnce;
+                let mut state = PublishWindowState::new(3, qos);
+                driver
+                    .enqueue_window(&[&first, &expired, &live], qos, false, &mut state)
+                    .await
+                    .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+
+                let broker = async {
+                    let mut first_packet = [0; 9];
+                    let _: usize = socket.read_exact(&mut first_packet).await.unwrap();
+                    assert_eq!(&first_packet[..5], &[0x32, 7, 0, 1, b't']);
+                    assert_eq!(first_packet[8], b'a');
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    socket
+                        .write_all(&[0x40, 2, first_packet[5], first_packet[6]])
+                        .await
+                        .unwrap();
+
+                    let mut last = [0; 14];
+                    let _: usize = socket.read_exact(&mut last).await.unwrap();
+                    assert_eq!(&last[..5], &[0x32, 12, 0, 1, b't']);
+                    assert_eq!(&last[7..9], &[5, 0x02]);
+                    let interval = u32::from_be_bytes(last[9..13].try_into().unwrap());
+                    assert!((1..=8).contains(&interval));
+                    assert_eq!(last[13], b'c');
+                    socket
+                        .write_all(&[0x40, 2, last[5], last[6]])
+                        .await
+                        .unwrap();
+                };
+                let delivery = async {
+                    assert!(matches!(
+                        driver.drive_window(&mut state, deadline).await,
+                        Ok(PublishWindowProgress::Expired(1))
+                    ));
+                    assert!(matches!(
+                        driver.drive_window(&mut state, deadline).await,
+                        Ok(PublishWindowProgress::Complete)
+                    ));
+                };
+                tokio::join!(broker, delivery);
+            })
+            .await
+            .expect("MQTT window must finish");
+        });
+    }
+
+    async fn accept_mqtt_connect(listener: &TcpListener) -> TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 0x10);
+        let len = socket.read_u8().await.unwrap();
+        assert!(
+            len < 128,
+            "test CONNECT must use a one-byte remaining length"
+        );
+        let _: usize = socket
+            .read_exact(&mut vec![0; usize::from(len)])
+            .await
+            .unwrap();
+        socket
+    }
+
+    async fn send_mqtt5_connack(socket: &mut TcpStream, max_packet_size: u32) {
+        // CONNACK with a single Maximum Packet Size property.
+        let mut packet = [0x20, 8, 0, 0, 5, 0x27, 0, 0, 0, 0];
+        packet[6..].copy_from_slice(&max_packet_size.to_be_bytes());
+        socket.write_all(&packet).await.unwrap();
     }
 }

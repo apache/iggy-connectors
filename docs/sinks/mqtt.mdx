@@ -56,7 +56,7 @@ topic_mode = "template"
 topic_template = "iggy/{stream}/{topic}"
 ```
 
-Templates accept only `{stream}` and `{topic}`. The rendered topic cannot begin with `$` or contain `+` or `#`.
+Templates accept only `{stream}` and `{topic}`. The sink copies the names as written, including any braces in the names. The rendered topic cannot begin with `$` or contain `+` or `#`.
 
 Use dynamic mode to select the topic for each message:
 
@@ -83,21 +83,22 @@ For TLS, use an `mqtts://` or `ssl://` broker URL. The client validates the brok
 
 ## Delivery behavior
 
-For QoS 0, the sink confirms a message after it queues the local MQTT request. For QoS 1, it waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`.
+For QoS 0, the sink completes a publication when the MQTT client emits its `Outgoing::Publish` event. QoS 0 has no broker acknowledgment. For QoS 1, the sink waits for `PUBACK`. For QoS 2, it waits for `PUBCOMP`. If an MQTT 5 `PUBACK` or `PUBREC` reports `PacketIdentifierInUse`, the sink retries the publication in a new session. It also starts a new session for the retry if a `PUBCOMP` reports `PacketIdentifierNotFound`.
 
 By default, the runtime uses at-most-once delivery and saves Iggy offsets when it polls. To save offsets after MQTT acknowledges publication, set `guarantee = "at_least_once"` in the connector's `[delivery]` table and use QoS 1 or 2. A retry can publish a message again if the broker accepted it before Iggy saved the offset.
 
 In at-least-once mode, a permanent broker rejection, malformed or expired envelope, invalid topic, or oversized packet fails the batch. If you want to skip these records, set `skip_undeliverable_records = true` in `[plugin_config]`. The sink logs each skipped offset so the runtime can advance past it without delivering that record.
 
-If a retry is needed while an MQTT 5 publication with an expiry deadline is still unconfirmed, the sink starts a new session. It checks the remaining lifetime before it queues the publication again. If the record expired, the sink applies the delivery policy for expired envelopes.
+The sink calculates the remaining lifetime when the MQTT client can send the publication. If the record expired, the sink applies the delivery policy for expired envelopes. If a retry is needed while an MQTT 5 publication with an expiry deadline is still unconfirmed, the sink starts a new session and calculates the remaining lifetime again before it sends the publication.
 
-`max_retries` sets the retry limit for initial connection and publication recovery. The first wait uses `retry_delay`. Later waits use backoff up to `max_retry_delay`. While the sink is idle, it keeps trying to reconnect with capped backoff until the broker accepts the connection. If a batch starts during an idle reconnect wait, the sink caps the remaining wait at `retry_delay`. A successful CONNACK resets the backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. These retries can duplicate messages whose delivery result was uncertain.
+`max_retries` sets the retry limit for initial connection and publication recovery. The first wait uses `retry_delay`. Later waits use backoff up to `max_retry_delay`. While the sink is idle, it keeps trying to reconnect with capped backoff until the broker accepts the connection.
+If a batch starts during an idle reconnect wait, the sink tries to reconnect immediately. A successful CONNACK resets the backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. These retries can duplicate messages whose delivery result was uncertain.
 
 ## Configuration reference
 
 | Field | Default | Description |
 | :--- | :--- | :--- |
-| `broker_url` | Required | MQTT broker URL. Accepts `mqtt://`, `mqtts://` or `ssl://`. Do not add credentials or MQTT options to the URL. |
+| `broker_url` | Required | MQTT broker URL. Accepts `mqtt://`, `mqtts://` or `ssl://`. The connector rejects credentials and query strings in the URL. |
 | `protocol` | `"mqtt5"` | Selects `"mqtt5"` or `"mqtt311"`. |
 | `client_id` | Generated for clean sessions | MQTT client identifier. Persistent sessions need a stable, non-empty value. |
 | `username`, `password` | None | Broker credentials. Supply both values or omit both. |
@@ -110,14 +111,14 @@ If a retry is needed while an MQTT 5 publication with an expiry deadline is stil
 | `qos` | `1` | Publication quality of service. Use `0`, `1` or `2`. |
 | `retain` | `false` | Sets the MQTT retained-message flag. |
 | `keep_alive` | `"30s"` | MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or at least `"1s"`. MQTT 5 needs at least `"5s"`. Maximum: `"65535s"`. |
-| `request_capacity` | `32` | Maximum number of queued MQTT client requests. Must be greater than zero. |
+| `request_capacity` | `32` | Maximum number of queued MQTT client requests. The allowed range is 1 through Tokio's `tokio::sync::Semaphore::MAX_PERMITS`, inclusive. |
 | `publish_timeout` | `"30s"` | Maximum wait for broker connection and publication acknowledgments. Maximum: `"1h"`. |
-| `shutdown_timeout` | `"30s"` | Maximum wait for active publication work and MQTT disconnect cleanup during close. |
+| `shutdown_timeout` | `"30s"` | Maximum time for MQTT disconnect cleanup. The timer starts after the active batch finishes and the sink begins closing. The sink rejects values outside the system clock's range for a shutdown deadline. |
 | `max_retries` | `3` | Retry limit after the initial connection attempt. Publish windows share one retry budget for the batch. |
-| `retry_delay` | `"1s"` | Initial retry delay. |
-| `max_retry_delay` | `"30s"` | Maximum retry delay. |
+| `retry_delay` | `"1s"` | Initial retry delay. The sink rejects values outside the system clock's range for a retry deadline. |
+| `max_retry_delay` | `"30s"` | Maximum retry delay. The sink rejects values outside the system clock's range for a retry deadline. |
 | `max_in_flight` | `10` | Maximum number of publications waiting for acknowledgment. Must be greater than zero and no greater than `request_capacity`. |
-| `max_packet_size` | `1048576` | Maximum encoded MQTT PUBLISH packet size in bytes. The broker can set a lower limit for MQTT 5. |
+| `max_packet_size` | `1048576` | Maximum encoded MQTT PUBLISH packet size in bytes. The broker can set a lower limit for MQTT 5. After a disconnect, the sink waits for the broker's connection acknowledgment before it applies the broker's limit to a new batch. |
 | `verbose_logging` | `false` | Enables extra plugin log records. |
 | `tls.ca_file` | None | PEM file with custom CA certificates. The system trust store is used when omitted. |
 | `tls.client_cert_file` | None | PEM client certificate for mutual TLS. Set it with `tls.client_key_file`. |

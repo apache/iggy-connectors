@@ -340,7 +340,7 @@ async fn mqtt5_sink_restart_publishes_pipelined_messages(
     fixture.receive_baseline(baseline.to_vec()).await;
     fixture.wait_for_stored_offset(harness, 0).await;
 
-    let payloads = send_interrupted_batch(harness).await;
+    let mut payloads = send_interrupted_batch(harness).await;
     fixture.wait_for_interruption().await;
 
     let runtime = harness
@@ -353,6 +353,10 @@ async fn mqtt5_sink_restart_publishes_pipelined_messages(
         .expect("sink restart request must complete");
     assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
     let _: Value = wait_for_sink_status(harness, "running").await;
+    fixture
+        .wait_for_stored_offset(harness, INTERRUPTED_BATCH_SIZE)
+        .await;
+    payloads.push(send_recovery_marker(harness).await);
     fixture.assert_recovery(&payloads, Some(baseline)).await;
 }
 
@@ -412,10 +416,23 @@ async fn given_interrupted_mqtt5_batch_when_envelope_expires_should_skip_its_pub
     .await;
 
     fixture.wait_for_interruption().await;
-    fixture
-        .assert_recovery(&[expected], Some(expired_payload))
-        .await;
     fixture.wait_for_stored_offset(harness, 1).await;
+    let marker = send_recovery_marker(harness).await;
+    fixture
+        .assert_recovery(&[expected, marker], Some(expired_payload))
+        .await;
+}
+
+async fn send_recovery_marker(harness: &TestHarness) -> Vec<u8> {
+    // Send after the recovery offset is stored so the subscriber reads past the recovered batch.
+    let payload = br#"{"sequence":"after-recovery"}"#;
+    let message = IggyMessage::builder()
+        .id(101)
+        .payload(Bytes::from_static(payload))
+        .build()
+        .expect("recovery marker must build");
+    send_messages(harness, vec![message]).await;
+    payload.to_vec()
 }
 
 async fn send_interrupted_batch(harness: &TestHarness) -> Vec<Vec<u8>> {

@@ -40,7 +40,7 @@ use std::{
     str::FromStr,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -96,7 +96,7 @@ const CONNECTOR_NAME: &str = "MQTT sink";
 const DEFAULT_KEEP_ALIVE: u16 = 30;
 const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 struct ValidatedConfig {
-    broker_url: Url,
+    use_tls: bool,
     keep_alive: u16,
     publish_timeout: Duration,
     shutdown_timeout: Duration,
@@ -168,7 +168,7 @@ pub struct MqttSinkConfig {
     pub request_capacity: Option<usize>,
     /// Maximum time to wait for message acknowledgements.
     pub publish_timeout: Option<String>,
-    /// Maximum time to wait for publishing to finish during shutdown.
+    /// Maximum time for MQTT disconnect cleanup after the active batch finishes.
     pub shutdown_timeout: Option<String>,
     /// Number of retries after the initial connection or publish attempt.
     pub max_retries: Option<u32>,
@@ -220,8 +220,20 @@ const fn default_clean_start() -> bool {
     true
 }
 
-fn validate_broker_url(config: &MqttSinkConfig) -> Result<Url, Error> {
-    let url = Url::parse(&config.broker_url)
+#[derive(Debug)]
+struct BrokerAddress {
+    host: String,
+    port: u16,
+    use_tls: bool,
+}
+
+fn validate_broker_url(broker_url: &str) -> Result<BrokerAddress, Error> {
+    if broker_url.trim().is_empty() {
+        return Err(Error::InvalidConfigValue(
+            "broker_url must not be empty".to_string(),
+        ));
+    }
+    let url = Url::parse(broker_url)
         .map_err(|error| Error::InvalidConfigValue(format!("broker_url: {error}")))?;
 
     if !url.username().is_empty() || url.password().is_some() {
@@ -231,24 +243,30 @@ fn validate_broker_url(config: &MqttSinkConfig) -> Result<Url, Error> {
         ));
     }
 
-    for (option, field) in [
-        ("keep_alive_secs", "keep_alive"),
-        ("inflight_num", "max_in_flight"),
-        ("clean_session", "clean_start"),
-        ("clean_start", "clean_start"),
-        ("request_channel_capacity_num", "request_capacity"),
-        ("client_id", "client_id"),
-        ("max_incoming_packet_size_bytes", "max_packet_size"),
-        ("max_outgoing_packet_size_bytes", "max_packet_size"),
-    ] {
-        if url.query_pairs().any(|(key, _)| key == option) {
-            return Err(Error::InvalidConfigValue(format!(
-                "broker_url must not contain {option}; configure {field} separately"
-            )));
-        }
+    if url.query().is_some() {
+        return Err(Error::InvalidConfigValue(
+            "broker_url must not contain a query string. Set MQTT options in separate fields."
+                .to_string(),
+        ));
     }
 
-    Ok(url)
+    let use_tls = match url.scheme() {
+        "mqtt" | "tcp" => false,
+        "mqtts" | "ssl" => true,
+        _ => {
+            return Err(Error::InvalidConfigValue(
+                "broker_url must use mqtt://, tcp://, mqtts://, or ssl://".to_string(),
+            ));
+        }
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidConfigValue("broker_url must contain a host".to_string()))?;
+    Ok(BrokerAddress {
+        host: host.to_owned(),
+        port: url.port().unwrap_or(if use_tls { 8883 } else { 1883 }),
+        use_tls,
+    })
 }
 
 /// Publishes Iggy messages to an MQTT broker.
@@ -256,6 +274,7 @@ fn validate_broker_url(config: &MqttSinkConfig) -> Result<Url, Error> {
 pub struct MqttSink {
     id: u32,
     config: MqttSinkConfig,
+    broker_address: Result<BrokerAddress, Error>,
     validated_qos: Option<MqttQos>,
     at_least_once: bool,
     client_id: String,
@@ -320,6 +339,7 @@ impl MqttSink {
             id,
             verbose: config.verbose_logging.unwrap_or(false),
             request_capacity: config.request_capacity.unwrap_or(DEFAULT_REQUEST_CAPACITY),
+            broker_address: validate_broker_url(&config.broker_url),
             config,
             validated_qos,
             at_least_once: false,
@@ -355,18 +375,13 @@ impl MqttSink {
         reason = "Keep related configuration checks together"
     )]
     fn validate_config(&self) -> Result<ValidatedConfig, Error> {
-        if self.config.broker_url.trim().is_empty() {
-            return Err(Error::InvalidConfigValue(
-                "broker_url must not be empty".to_string(),
-            ));
-        }
+        let broker_address = self.broker_address.as_ref().map_err(Clone::clone)?;
         if self.config.username.is_some() != self.config.password.is_some() {
             return Err(Error::InvalidConfigValue(
                 "username and password must be configured together".to_string(),
             ));
         }
-        let broker_url = validate_broker_url(&self.config)?;
-        validate_tls_config(&broker_url, self.config.tls.as_ref())?;
+        validate_tls_config(broker_address.use_tls, self.config.tls.as_ref())?;
         let keep_alive = parse_duration(
             self.config.keep_alive.as_deref(),
             Duration::from_secs(u64::from(DEFAULT_KEEP_ALIVE)),
@@ -384,6 +399,11 @@ impl MqttSink {
             DEFAULT_SHUTDOWN_TIMEOUT,
             "shutdown_timeout",
         )?;
+        if Instant::now().checked_add(shutdown_timeout).is_none() {
+            return Err(Error::InvalidConfigValue(
+                "shutdown_timeout is too large".to_string(),
+            ));
+        }
         let mut retry_delay = parse_duration(
             self.config.retry_delay.as_deref(),
             DEFAULT_RETRY_DELAY,
@@ -394,6 +414,15 @@ impl MqttSink {
             DEFAULT_MAX_RETRY_DELAY,
             "max_retry_delay",
         )?;
+        let now = Instant::now();
+        for (field, delay) in [
+            ("retry_delay", retry_delay),
+            ("max_retry_delay", max_retry_delay),
+        ] {
+            if now.checked_add(delay).is_none() {
+                return Err(Error::InvalidConfigValue(format!("{field} is too large")));
+            }
+        }
         if retry_delay > max_retry_delay {
             warn!(
                 "MQTT sink connector with ID {} retry_delay ({:?}) exceeds max_retry_delay ({:?}); swapping values",
@@ -434,6 +463,12 @@ impl MqttSink {
                 "request_capacity must be greater than zero".to_string(),
             ));
         }
+        if self.request_capacity > Semaphore::MAX_PERMITS {
+            return Err(Error::InvalidConfigValue(format!(
+                "request_capacity must not exceed {}",
+                Semaphore::MAX_PERMITS
+            )));
+        }
         if self.max_packet_size == 0 {
             return Err(Error::InvalidConfigValue(
                 "max_packet_size must be greater than zero".to_string(),
@@ -462,7 +497,7 @@ impl MqttSink {
             ));
         }
         Ok(ValidatedConfig {
-            broker_url,
+            use_tls: broker_address.use_tls,
             keep_alive,
             publish_timeout,
             shutdown_timeout,
@@ -491,9 +526,12 @@ impl MqttSink {
     }
 
     async fn connect_driver(&self) -> Result<MqttDriver, Error> {
+        let broker_address = self.broker_address.as_ref().map_err(Clone::clone)?;
         MqttDriver::connect(MqttDriverConnectOptions {
             id: self.id,
             config: &self.config,
+            host: &broker_address.host,
+            port: broker_address.port,
             tls_config: self.tls_config.clone(),
             client_id: self.client_id().to_owned(),
             keep_alive: self.keep_alive,
@@ -641,9 +679,7 @@ impl MqttSink {
             let outcome = match prepare_publication_with_batch_topic(
                 message,
                 self.config.topic_mode,
-                batch_topic.as_ref(),
-                self.config.topic_template.as_deref(),
-                self.config.fallback_topic.as_deref(),
+                &batch_topic,
                 PublicationOptions {
                     protocol: self.config.protocol,
                     qos: self.config.qos,
@@ -710,34 +746,35 @@ impl MqttSink {
         let mut connection_retries = 0;
         let mut batch_retries = 0;
         'publish: loop {
-            let mut active_driver = match driver.take() {
-                Some(driver) => driver,
-                None => match self.connect_driver().await {
-                    Ok(reconnected) => reconnected,
-                    Err(Error::Connection(error)) if connection_retries < self.max_retries => {
-                        warn!(
-                            "Retrying MQTT connection for connector with ID {} (retry {}/{}): {error}",
-                            self.id,
-                            connection_retries + 1,
-                            self.max_retries
-                        );
-                        let delay = retry_backoff(
-                            self.retry_delay,
-                            connection_retries + 1,
-                            self.max_retry_delay,
-                        );
-                        tokio::time::sleep(delay).await;
-                        connection_retries += 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(error);
-                    }
-                },
+            let batch_start = async {
+                let mut driver = match driver.take() {
+                    Some(driver) => driver,
+                    None => self.connect_driver().await?,
+                };
+                let max_packet_size = driver.begin_batch().await?;
+                Ok((driver, max_packet_size))
+            };
+            let (mut active_driver, max_packet_size) = match batch_start.await {
+                Ok(batch) => batch,
+                Err(Error::Connection(error)) if connection_retries < self.max_retries => {
+                    warn!(
+                        "Retrying MQTT connection for connector with ID {} (retry {}/{}): {error}",
+                        self.id,
+                        connection_retries + 1,
+                        self.max_retries
+                    );
+                    let delay = retry_backoff(
+                        self.retry_delay,
+                        connection_retries + 1,
+                        self.max_retry_delay,
+                    );
+                    tokio::time::sleep(delay).await;
+                    connection_retries += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             connection_retries = 0;
-            active_driver.begin_batch().await?;
-            let max_packet_size = active_driver.max_packet_size();
             if max_packet_size < self.max_packet_size {
                 for (index, publication) in publications.iter().enumerate() {
                     if accounting.confirmed[index] || publication.packet_size <= max_packet_size {
@@ -765,34 +802,11 @@ impl MqttSink {
                     .collect();
                 let mut window_state = PublishWindowState::new(window.len(), qos);
                 let mut retry_in_progress = false;
-                let expired_indexes = match active_driver
+                active_driver
                     .enqueue_window(&window, qos, self.config.retain, &mut window_state)
-                    .await
-                {
-                    Ok(expired_indexes) => expired_indexes,
-                    Err(error) => {
-                        return Err(error);
-                    }
-                };
-                for index in expired_indexes {
-                    let publication_index = window_indices[index];
-                    self.handle_undeliverable_record(
-                        topic_metadata,
-                        publications[publication_index].offset,
-                        format_args!("expired envelope"),
-                    )?;
-                    accounting.confirmed[publication_index] = true;
-                    skipped_publications[publication_index] = true;
-                    skipped += 1;
-                    let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
-                }
+                    .await?;
+                let mut window_deadline = self.publish_window_deadline()?;
                 loop {
-                    let window_deadline = match self.publish_window_deadline() {
-                        Ok(deadline) => deadline,
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    };
                     match active_driver
                         .drive_window(&mut window_state, window_deadline)
                         .await
@@ -810,6 +824,20 @@ impl MqttSink {
                                 &window_state,
                             )?;
                             break;
+                        }
+                        Ok(PublishWindowProgress::Expired(index)) => {
+                            let publication_index = window_indices[index];
+                            self.handle_undeliverable_record(
+                                topic_metadata,
+                                publications[publication_index].offset,
+                                format_args!("expired envelope"),
+                            )?;
+                            accounting.confirmed[publication_index] = true;
+                            skipped_publications[publication_index] = true;
+                            skipped += 1;
+                            let _: u64 =
+                                self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
+                            continue;
                         }
                         // rumqttc retains unacknowledged requests only when the broker resumes
                         // the previous session. A fresh session clears its pending queue.
@@ -889,7 +917,7 @@ impl MqttSink {
                                 return Err(window_error.error);
                             }
                             // rumqttc replays its saved PUBLISH packets with the same expiry
-                            // interval. Requeue expiring records so enqueue_window can check
+                            // interval. Requeue expiring records so the send path can check
                             // their absolute deadlines and write the remaining lifetime.
                             let has_unconfirmed_expiry = window_indices.iter().any(|&index| {
                                 !accounting.confirmed[index]
@@ -947,6 +975,7 @@ impl MqttSink {
                             retry_in_progress = true;
                         }
                     }
+                    window_deadline = self.publish_window_deadline()?;
                 }
             }
             if let Err(error) = active_driver.end_batch().await {
@@ -997,15 +1026,14 @@ impl Sink for MqttSink {
         self.retry_delay = validated_config.retry_delay;
         self.max_retry_delay = validated_config.max_retry_delay;
         let qos = validated_config.qos;
-        let broker_url = validated_config.broker_url;
+        let use_tls = validated_config.use_tls;
         let tls = self.config.tls.clone();
-        self.tls_config = tokio::task::spawn_blocking(move || {
-            driver::build_tls_config(&broker_url, tls.as_ref())
-        })
-        .await
-        .map_err(|error| {
-            Error::InitError(format!("failed to build MQTT TLS configuration: {error}"))
-        })??;
+        self.tls_config =
+            tokio::task::spawn_blocking(move || driver::build_tls_config(use_tls, tls.as_ref()))
+                .await
+                .map_err(|error| {
+                    Error::InitError(format!("failed to build MQTT TLS configuration: {error}"))
+                })??;
         // Connection establishment waits for CONNACK, so a successful open
         // means the broker accepted the session rather than only queueing a
         // local rumqttc request.
@@ -1329,6 +1357,34 @@ mod tests {
     }
 
     #[test]
+    fn given_oversized_retry_delay_when_validating_should_return_configuration_error() {
+        let oversized_delay = format!("{}s", u64::MAX);
+        let configs = [
+            (
+                MqttSinkConfig {
+                    retry_delay: Some(oversized_delay.clone()),
+                    ..test_config()
+                },
+                "retry_delay is too large",
+            ),
+            (
+                MqttSinkConfig {
+                    max_retry_delay: Some(oversized_delay),
+                    ..test_config()
+                },
+                "max_retry_delay is too large",
+            ),
+        ];
+        for (config, expected_message) in configs {
+            let sink = MqttSink::new(1, config);
+            assert!(matches!(
+                sink.validate_config(),
+                Err(Error::InvalidConfigValue(message)) if message == expected_message
+            ));
+        }
+    }
+
+    #[test]
     fn given_unparsable_keep_alive_should_reject_configuration() {
         let mut config = test_config();
         config.keep_alive = Some("not a duration".to_string());
@@ -1349,6 +1405,19 @@ mod tests {
     }
 
     #[test]
+    fn given_request_capacity_above_tokio_limit_when_validating_should_return_configuration_error()
+    {
+        let mut config = test_config();
+        config.request_capacity = Some(Semaphore::MAX_PERMITS + 1);
+        let sink = MqttSink::new(1, config);
+
+        assert!(matches!(
+            sink.validate_config(),
+            Err(Error::InvalidConfigValue(message)) if message.contains("request_capacity")
+        ));
+    }
+
+    #[test]
     fn given_max_in_flight_above_request_capacity_when_validating_should_return_configuration_error()
      {
         let mut config = test_config();
@@ -1359,6 +1428,18 @@ mod tests {
         assert!(matches!(
             sink.validate_config(),
             Err(Error::InvalidConfigValue(_))
+        ));
+    }
+
+    #[test]
+    fn given_shutdown_timeout_that_overflows_when_validating_should_return_configuration_error() {
+        let mut config = test_config();
+        config.shutdown_timeout = Some("18446744073709551615s".to_string());
+        let sink = MqttSink::new(1, config);
+
+        assert!(matches!(
+            sink.validate_config(),
+            Err(Error::InvalidConfigValue(message)) if message == "shutdown_timeout is too large"
         ));
     }
 
@@ -1437,28 +1518,38 @@ mod tests {
     }
 
     #[test]
-    fn given_broker_url_transport_option_when_validating_should_return_configuration_error() {
-        for (option, field) in [
-            ("keep_alive_secs", "keep_alive"),
-            ("inflight_num", "max_in_flight"),
-            ("clean_session", "clean_start"),
-            ("clean_start", "clean_start"),
-            ("request_channel_capacity_num", "request_capacity"),
-            ("client_id", "client_id"),
-            ("max_incoming_packet_size_bytes", "max_packet_size"),
-            ("max_outgoing_packet_size_bytes", "max_packet_size"),
-        ] {
+    fn given_broker_url_with_query_when_validating_should_return_configuration_error() {
+        for query in ["client_id=override", "pending_throttle_usecs=1000", ""] {
             let mut config = test_config();
-            config.broker_url = format!("mqtt://localhost:1883?{option}=value");
+            config.broker_url = format!("mqtt://localhost:1883?{query}");
             let sink = MqttSink::new(1, config);
 
             assert!(matches!(
                 sink.validate_config(),
                 Err(Error::InvalidConfigValue(message))
-                    if message == format!(
-                        "broker_url must not contain {option}; configure {field} separately"
-                    )
+                    if message.contains("broker_url must not contain a query string")
             ));
+        }
+    }
+
+    #[test]
+    fn given_broker_url_when_validating_should_resolve_host_port_and_tls() {
+        for (url, host, port, use_tls) in [
+            ("mqtt://localhost", "localhost", 1883, false),
+            ("tcp://localhost:1884", "localhost", 1884, false),
+            ("mqtts://broker.example", "broker.example", 8883, true),
+            ("ssl://[::1]:8884", "[::1]", 8884, true),
+        ] {
+            let mut config = test_config();
+            config.broker_url = url.to_string();
+            let sink = MqttSink::new(1, config);
+
+            assert!(sink.validate_config().is_ok());
+            let address = sink.broker_address.expect("broker address must be valid");
+            assert_eq!(
+                (address.host.as_str(), address.port, address.use_tls),
+                (host, port, use_tls)
+            );
         }
     }
 

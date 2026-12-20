@@ -284,8 +284,10 @@ NULL column values are explicit in the images.
 Each message carries one string header, `mssql.commit_time`, with the same text as the payload field `commit_time`,
 unless that field is `null`. The message's origin timestamp is the time the runtime sent it, not the commit time.
 
-The message id is a hash of the database, the table's `object_id`, commit LSN, command id, sequence value and operation. Consumers can use it to
-drop duplicates after a redelivery.
+The message id is a hash of the database name, its recovery fork, the table's `object_id`, commit LSN, command id,
+sequence value and operation. Consumers can use it to drop duplicates after a redelivery. The recovery fork is
+`sys.database_recovery_status.recovery_fork_guid`. It keeps a restored copy of a database from reusing the ids of the
+original, since both can record different changes at the same LSN.
 
 ### Value mapping
 
@@ -390,7 +392,10 @@ A stop for a column altered to another supported type only needs a restart. The 
 
 A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
 state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =
-"earliest"`, the connector then reads all retained history again, so consumers see changes they already have.
+"earliest"`, the connector then reads all retained history again, so consumers see changes they already have. After a
+restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those changes carry new message ids, so
+consumers cannot drop them by id. A rollback that keeps the fork, such as a storage or VM snapshot, is the opposite
+case: new changes can reuse ids that were already sent, so do not deduplicate by message id across it.
 
 ### A change that cannot be converted
 

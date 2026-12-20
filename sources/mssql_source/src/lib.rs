@@ -467,14 +467,14 @@ impl MssqlSource {
         validated: &ValidatedConfig,
     ) -> Result<(Vec<ProducedMessage>, Candidate), MssqlError> {
         let state = self.state.lock().await.clone();
-        let database = state
-            .database
-            .as_ref()
-            .map_or("", |identity| identity.name.as_str());
+        // `open()` saves the identity.
+        let Some(database) = state.database.as_ref() else {
+            return Err(MssqlError::MissingMetadata("the saved database identity"));
+        };
         // A disabled database has no cdc.lsn_time_mapping, so the maximum fails with error 208.
         let max_lsn = match client.max_lsn().await {
             Err(error) if error.is_missing_object() => {
-                return match client.check_cdc_enabled(database).await {
+                return match client.check_cdc_enabled(&database.name).await {
                     Err(disabled @ MssqlError::CdcNotEnabled { .. }) => {
                         Ok((Vec::new(), Candidate::Stop(disabled)))
                     }
@@ -752,10 +752,15 @@ impl MssqlSource {
         &self,
         client: &mut CdcClient,
         rows: Vec<ChangeRow>,
-        database: &str,
+        database: &DatabaseIdentity,
         max_batch_bytes: usize,
     ) -> Result<EncodedBatch, MssqlError> {
-        let events = match to_events(rows, &self.instances, database) {
+        let events = match to_events(
+            rows,
+            &self.instances,
+            &database.name,
+            database.recovery_fork_guid,
+        ) {
             Ok(events) => events,
             Err(error) => return Err(self.log_stuck(client, error).await),
         };
@@ -1667,6 +1672,7 @@ mod tests {
     use super::*;
     use lsn::test_support::{lsn, position};
 
+    const FORK: Uuid = Uuid::from_u128(1);
     const CONNECTION_STRING: &str = "Server=tcp:localhost,1433;Database=shop;User Id=sa;Password=Secret_Passw0rd;TrustServerCertificate=true";
 
     fn test_config() -> MssqlSourceConfig {
@@ -2957,7 +2963,7 @@ mod tests {
     fn given_commit_time_should_send_it_in_a_header() {
         let instances = [users_instance()];
         let rows = vec![insert_row(Some("2026-10-20T22:42:52.530+00:00"))];
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let message = produced_message(&events[0]).expect("message");
 
@@ -2973,7 +2979,7 @@ mod tests {
     #[test]
     fn given_no_commit_time_should_send_no_header() {
         let instances = [users_instance()];
-        let events = to_events(vec![insert_row(None)], &instances, "shop").expect("events");
+        let events = to_events(vec![insert_row(None)], &instances, "shop", FORK).expect("events");
 
         let message = produced_message(&events[0]).expect("message");
 

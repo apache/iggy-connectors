@@ -140,7 +140,7 @@ The before and after images of an update become one event. A primary key update 
 
 `unavailable_columns` lists every LOB column (`(max)` types, `xml`, `geography`, `geometry`, `text`, `ntext`, `image`) that an update did not change, and `text`, `ntext` and `image` columns in every before image and every delete.
 
-The message id is a hash of the database, the table's `object_id`, the commit LSN, the command id, the sequence value and the operation. A change that is sent again carries the same id, also after the table was renamed, so a consumer can deduplicate by message id.
+The message id is a hash of the database name, its recovery fork, the table's `object_id`, the commit LSN, the command id, the sequence value and the operation. The recovery fork is `recovery_fork_guid` in `sys.database_recovery_status`. It keeps a restored copy of a database from reusing the ids of the original, since both can record different changes at the same LSN. A change that is sent again carries the same id, also after the table was renamed, so a consumer can deduplicate by message id.
 
 ### Value mapping
 
@@ -187,7 +187,7 @@ The connector stops instead of skipping changes. Either startup fails, or a runn
 | Saved state cannot be decoded | Reset the saved state and restart |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state follows the table |
 
-With the file state backend, resetting the state means deleting `source_<key>.state` in the runtime state directory. With `start_position = "earliest"`, the connector then reads all retained history again, so consumers see changes they already have.
+With the file state backend, resetting the state means deleting `source_<key>.state` in the runtime state directory. With `start_position = "earliest"`, the connector then reads all retained history again, so consumers see changes they already have. After a restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those changes carry new message ids, so consumers cannot drop them by id. A rollback that keeps the fork, such as a storage or VM snapshot, is the opposite case: new changes can reuse ids that were already sent, so do not deduplicate by message id across it.
 
 A lost connection or a query timeout does not stop the source: the next poll reconnects after `poll_interval`.
 

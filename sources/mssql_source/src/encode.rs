@@ -30,6 +30,7 @@ use serde_json::{Number, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use tiberius::{ColumnData, FromSql};
+use uuid::Uuid;
 
 pub const OPERATION_DELETE: u8 = 1;
 pub const OPERATION_INSERT: u8 = 2;
@@ -162,6 +163,7 @@ pub fn to_events<'a>(
     mut rows: Vec<ChangeRow>,
     instances: &'a [CaptureInstance],
     database: &'a str,
+    recovery_fork_guid: Uuid,
 ) -> Result<Vec<EncodedEvent<'a>>, MssqlError> {
     rows.sort_by_key(|row| (row.position, row.operation));
     let mut events = Vec::with_capacity(rows.len());
@@ -169,12 +171,22 @@ pub fn to_events<'a>(
     while let Some(row) = rows.next() {
         let instance = &instances[row.instance];
         let event = match row.operation {
-            OPERATION_INSERT => {
-                build_event(database, instance, Identity::from(&row), None, Some(row))
-            }
-            OPERATION_DELETE => {
-                build_event(database, instance, Identity::from(&row), Some(row), None)
-            }
+            OPERATION_INSERT => build_event(
+                database,
+                recovery_fork_guid,
+                instance,
+                Identity::from(&row),
+                None,
+                Some(row),
+            ),
+            OPERATION_DELETE => build_event(
+                database,
+                recovery_fork_guid,
+                instance,
+                Identity::from(&row),
+                Some(row),
+                None,
+            ),
             OPERATION_UPDATE_BEFORE => {
                 let after = rows.next_if(|next| {
                     next.operation == OPERATION_UPDATE_AFTER
@@ -186,6 +198,7 @@ pub fn to_events<'a>(
                 };
                 build_event(
                     database,
+                    recovery_fork_guid,
                     instance,
                     Identity::from(&after),
                     Some(row),
@@ -258,8 +271,11 @@ pub fn column_value(data: ColumnData<'static>) -> Result<Value, ConversionError>
 
 /// The first 16 bytes of a BLAKE3 hash, never 0, because 0 tells the server to assign an id.
 /// It hashes the table's `object_id`, not its name, so a change replayed after a rename keeps its id.
+/// The recovery fork tells a restored copy of the database apart: both can record different
+/// changes at the same LSN.
 pub fn message_id(
     database: &str,
+    recovery_fork_guid: Uuid,
     source_object_id: i32,
     position: Position,
     operation: u8,
@@ -268,6 +284,7 @@ pub fn message_id(
     let _: &mut blake3::Hasher = hasher
         .update(database.as_bytes())
         .update(&[0])
+        .update(recovery_fork_guid.as_bytes())
         .update(&source_object_id.to_be_bytes())
         .update(position.start_lsn.as_bytes())
         .update(&position.command_id.to_be_bytes())
@@ -298,6 +315,7 @@ impl From<&ChangeRow> for Identity {
 
 fn build_event<'a>(
     database: &'a str,
+    recovery_fork_guid: Uuid,
     instance: &'a CaptureInstance,
     identity: Identity,
     before: Option<ChangeRow>,
@@ -327,6 +345,7 @@ fn build_event<'a>(
     EncodedEvent {
         id: message_id(
             database,
+            recovery_fork_guid,
             instance.source_object_id,
             identity.position,
             identity.operation,
@@ -445,11 +464,13 @@ mod tests {
     use crate::lsn::test_support::position;
     use serde_json::json;
     use std::borrow::Cow;
+    use tiberius::IntoSql;
     use tiberius::numeric::Numeric;
     use tiberius::xml::XmlData;
-    use tiberius::{IntoSql, Uuid};
 
     const USERS_OBJECT_ID: i32 = 7;
+    const FORK: Uuid = Uuid::from_u128(1);
+    const OTHER_FORK: Uuid = Uuid::from_u128(2);
 
     fn key(start_lsn: u8, seqval: u8, instance: usize) -> ChangeKey {
         ChangeKey {
@@ -721,7 +742,7 @@ mod tests {
             row(7, 1, 1, 0x07, vec![json!(1), json!("11.00"), json!("a")], 0),
         ];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let ops: Vec<_> = events.iter().map(|event| event.event.op).collect();
         assert_eq!(ops, ["insert", "update", "delete"]);
@@ -738,7 +759,7 @@ mod tests {
         );
         assert_eq!(
             events[1].id,
-            message_id("shop", USERS_OBJECT_ID, position(6, 1, 1), 4)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(6, 1, 1), 4)
         );
     }
 
@@ -753,7 +774,7 @@ mod tests {
             command_row(4, 4, 2, 3),
         ];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let ops: Vec<_> = events.iter().map(|event| event.event.op).collect();
         assert_eq!(ops, ["delete", "delete", "insert", "insert"]);
@@ -769,7 +790,7 @@ mod tests {
             row(6, 1, 4, 0x04, vec![json!(1), json!("1"), json!("new")], 0),
         ];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let update = serde_json::to_value(&events[0].event).expect("json");
         assert_eq!(update["before"]["note"], json!("old"));
@@ -790,7 +811,7 @@ mod tests {
             row(6, 1, 4, 0x01, vec![json!(2), json!("W0A=")], 0),
         ];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let update = serde_json::to_value(&events[0].event).expect("json");
         assert_eq!(update["before"]["node"], json!("W0A="));
@@ -804,7 +825,7 @@ mod tests {
         )];
         let rows = vec![row(7, 1, 1, 0x03, vec![json!(1), Value::Null], 0)];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let delete = serde_json::to_value(&events[0].event).expect("json");
         assert_eq!(delete["before"], json!({"id": 1}));
@@ -820,7 +841,7 @@ mod tests {
             row(6, 1, 1, 0x07, vec![json!(1), json!("1"), json!("a")], 0),
         ];
 
-        let events = to_events(rows, &instances, "shop").expect("events");
+        let events = to_events(rows, &instances, "shop", FORK).expect("events");
 
         let ops: Vec<_> = events.iter().map(|event| event.event.op).collect();
         assert_eq!(ops, ["delete", "insert"]);
@@ -835,12 +856,12 @@ mod tests {
             row(6, 1, 1, 0x07, vec![json!(1), json!("1"), json!("a")], 0),
         ];
 
-        let first: Vec<_> = to_events(rows.clone(), &instances, "shop")
+        let first: Vec<_> = to_events(rows.clone(), &instances, "shop", FORK)
             .expect("events")
             .iter()
             .map(|event| event.id)
             .collect();
-        let second: Vec<_> = to_events(rows, &instances, "shop")
+        let second: Vec<_> = to_events(rows, &instances, "shop", FORK)
             .expect("events")
             .iter()
             .map(|event| event.id)
@@ -861,7 +882,7 @@ mod tests {
             0,
         )];
 
-        let error = to_events(rows, &instances, "shop").expect_err("unpaired");
+        let error = to_events(rows, &instances, "shop", FORK).expect_err("unpaired");
 
         assert!(matches!(
             error,
@@ -884,7 +905,7 @@ mod tests {
             0,
         )];
 
-        let error = to_events(rows, &instances, "shop").expect_err("unpaired");
+        let error = to_events(rows, &instances, "shop", FORK).expect_err("unpaired");
 
         assert!(matches!(
             error,
@@ -1041,29 +1062,57 @@ mod tests {
     #[test]
     fn given_same_change_should_hash_to_same_message_id() {
         assert_eq!(
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2)
         );
         assert_ne!(
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 1)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 1)
         );
     }
 
     #[test]
     fn given_same_seqval_and_operation_with_different_command_id_should_hash_to_different_ids() {
         assert_ne!(
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 3), 2),
-            message_id("shop", USERS_OBJECT_ID, position(5, 2, 3), 2)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 3), 2),
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 2, 3), 2)
         );
     }
 
     #[test]
     fn given_two_tables_with_same_position_should_hash_to_different_ids() {
         assert_ne!(
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
-            message_id("shop", USERS_OBJECT_ID + 1, position(5, 1, 1), 2)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", FORK, USERS_OBJECT_ID + 1, position(5, 1, 1), 2)
         );
+    }
+
+    #[test]
+    fn given_same_position_on_two_recovery_forks_should_hash_to_different_ids() {
+        assert_ne!(
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("shop", OTHER_FORK, USERS_OBJECT_ID, position(5, 1, 1), 2)
+        );
+    }
+
+    #[test]
+    fn given_same_rows_on_two_recovery_forks_should_build_events_with_different_ids() {
+        let instances = [users()];
+        let rows = || {
+            vec![row(
+                5,
+                1,
+                2,
+                0x07,
+                vec![json!(1), json!("1.00"), json!("a")],
+                0,
+            )]
+        };
+
+        let original = to_events(rows(), &instances, "shop", FORK).expect("events");
+        let restored = to_events(rows(), &instances, "shop", OTHER_FORK).expect("events");
+
+        assert_ne!(original[0].id, restored[0].id);
     }
 
     #[test]
@@ -1082,8 +1131,8 @@ mod tests {
         };
         let (before_rename, after_rename) = ([users()], [customers]);
 
-        let before = to_events(rows(), &before_rename, "shop").expect("events");
-        let after = to_events(rows(), &after_rename, "shop").expect("events");
+        let before = to_events(rows(), &before_rename, "shop", FORK).expect("events");
+        let after = to_events(rows(), &after_rename, "shop", FORK).expect("events");
 
         assert_eq!(after[0].event.source.table, "customers");
         assert_eq!(before[0].id, after[0].id);
@@ -1092,8 +1141,8 @@ mod tests {
     #[test]
     fn given_two_databases_with_same_lsn_should_hash_to_different_ids() {
         assert_ne!(
-            message_id("shop", USERS_OBJECT_ID, position(5, 1, 1), 2),
-            message_id("billing", USERS_OBJECT_ID, position(5, 1, 1), 2)
+            message_id("shop", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2),
+            message_id("billing", FORK, USERS_OBJECT_ID, position(5, 1, 1), 2)
         );
     }
 }

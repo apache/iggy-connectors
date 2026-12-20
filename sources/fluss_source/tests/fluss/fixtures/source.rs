@@ -1716,8 +1716,6 @@ fn map<'a>(
     entries: Vec<(Datum<'a>, Datum<'a>)>,
 ) -> fluss::error::Result<FlussMap> {
     let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
-    for (key, value) in entries {
-        writer.write_entry(key, value)?;
-    }
+    writer.extend(entries)?;
     writer.complete()
 }

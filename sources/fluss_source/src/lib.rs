@@ -2619,8 +2619,8 @@ mod tests {
         )
     }
 
-    /// The client cannot read a `TIME` finer than a millisecond, but only the columns that
-    /// `columns` picks are read, so such a column is a problem only once it is picked.
+    /// The client drops the digits of a `TIME` below a millisecond, but only the columns that
+    /// `columns` picks are written, so such a column is a problem only once it is picked.
     #[test]
     fn given_unsupported_column_should_be_rejected_only_when_selected() {
         let table = log_table(&[

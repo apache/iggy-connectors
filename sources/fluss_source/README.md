@@ -89,7 +89,7 @@ Bring up a local cluster with the [official Docker compose recipe](https://fluss
 | `MAP` | object, `{"a": 1}`. A key that is not text is written as the text of its value, `{"7": 1}` or `{"2024-02-29": 1}`, and a number that is not finite as `NaN`, `Infinity` or `-Infinity`. A key that repeats is written once, with its last value. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by an `ARRAY`, `MAP` or `ROW` |
 | `ROW` | object with the field names of the row |
 
-Array elements, map values and row fields are written the same way as columns of their type, at any depth.
+Array elements, map values and row fields are written the same way as columns of their type, at any depth. A null `ARRAY`, `MAP` or `ROW` is written as `null`, and an empty array or map as `[]` or `{}`.
 
 Timestamps keep every fractional digit the column holds, so the default `TIMESTAMP(6)` keeps its microseconds. They are formatted the same way the PostgreSQL source formats them: `TIMESTAMP` carries no timezone and is written without one, while `TIMESTAMP_LTZ` is an instant and is written in UTC.
 
@@ -107,7 +107,7 @@ The connector also hands the runtime the Fluss record timestamp as `origin_times
 
 ## Limitations
 
-These are limits of this connector, not of the `fluss-rs` client.
+These are the limits of this connector. Some of them come from the `fluss-rs` 1.0 client.
 
 - **Primary-key tables are not supported yet.** `fluss-rs` 1.0 reads their changelog, but mapping its insert, update and delete records onto messages is left for a follow-up, so `table_type = "primary_key"` is rejected at startup.
 - **`payload_format = "arrow_ipc"` is not implemented yet.** The client does expose an Arrow `RecordBatch` scanner, but it uses a different offset-tracking path, so it is left for a follow-up.

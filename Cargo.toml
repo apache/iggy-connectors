@@ -30,6 +30,7 @@ members = [
     "sinks/influxdb_sink",
     "sinks/meilisearch_sink",
     "sinks/mongodb_sink",
+    "sinks/opensearch_sink",
     "sinks/otlp_sink",
     "sinks/postgres_sink",
     "sinks/questdb_sink",
@@ -49,6 +50,7 @@ members = [
     "sources/opensearch_source",
     "sources/oracle_xstream_source",
     "sources/postgres_source",
+    "sources/rabbitmq_source",
     "sources/random_source",
     "testing",
 ]

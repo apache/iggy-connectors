@@ -72,7 +72,8 @@ const COMPUTED_ONLY_MARKER: &str =
 const UNSUPPORTED_TYPE_MARKER: &str = "columns of unsupported types";
 const UNSUPPORTED_TYPE_AT_OPEN_MARKER: &str = "Failed to open MSSQL source connector with ID 1: table dbo.types has columns of unsupported types";
 const CDC_NOT_ENABLED_MARKER: &str = "CDC is not enabled";
-const STUCK_MARKER: &str = "is stuck at start_lsn";
+// An undecodable change is reported by the position its table needs next.
+const STUCK_MARKER: &str = "is stuck on a change at or after start_lsn";
 // The SDK logs this for every poll that returns an error.
 const POLL_FAILURE_MARKER: &str = "Failed to poll messages";
 

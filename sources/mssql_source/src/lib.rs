@@ -830,21 +830,20 @@ impl MssqlSource {
 
     /// Logs at `error` once a minute per stuck position, and at `debug` in between.
     async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
-        let age =
-            age_seconds.map_or_else(|| "unknown".to_string(), |seconds| format!("{seconds}s"));
+        let location = stuck_location(error, position, age_seconds);
         let mut stuck = self.stuck.lock().await;
         let now = Instant::now();
         if should_log_stuck(stuck.last_log, position, now) {
             error!(
-                "{CONNECTOR_NAME} connector with ID {} is stuck at start_lsn {} (committed {age} ago). Rows are lost once CDC retention passes it. {error}",
-                self.id, position.start_lsn
+                "{CONNECTOR_NAME} connector with ID {} is stuck {location}. Rows are lost once CDC retention passes it. {error}",
+                self.id
             );
             stuck.last_log = Some((position, now));
             drop(stuck);
         } else {
             debug!(
-                "{CONNECTOR_NAME} connector with ID {} is still stuck at start_lsn {}: {error}",
-                self.id, position.start_lsn
+                "{CONNECTOR_NAME} connector with ID {} is still stuck {location}: {error}",
+                self.id
             );
         }
     }
@@ -1552,6 +1551,23 @@ fn next_checkpoint(
 /// No checkpoint yet under `latest`. A NULL maximum means no change exists, so every table reads from its floor.
 fn latest_checkpoint(max_lsn: Option<Lsn>) -> Position {
     max_lsn.map_or_else(|| Position::start_of(Lsn::ZERO), Position::end_of)
+}
+
+/// Where a stuck change is. An undecodable change is only known to come after `position`, the
+/// one its table needs next. It can share that start LSN, and the commit time is not known.
+fn stuck_location(error: &MssqlError, position: Position, age_seconds: Option<i64>) -> String {
+    if matches!(error, MssqlError::Undecodable { .. }) {
+        return format!("on a change at or after start_lsn {}", position.start_lsn);
+    }
+    age_seconds.map_or_else(
+        || format!("at start_lsn {}", position.start_lsn),
+        |seconds| {
+            format!(
+                "at start_lsn {} (committed {seconds}s ago)",
+                position.start_lsn
+            )
+        },
+    )
 }
 
 /// True when no change is stuck, or the wait before reading a stuck change again is over.
@@ -2843,6 +2859,41 @@ mod tests {
         let checkpoint = latest_checkpoint(None);
 
         assert_eq!(next_needed(Some(checkpoint), lsn(3)), position(3, 0, 0));
+    }
+
+    #[test]
+    fn given_undecodable_change_should_report_lower_bound_without_age() {
+        let error = MssqlError::Undecodable {
+            table: "dbo.users".to_string(),
+            after: position(5, 1, 1),
+            message: "bad value".to_string(),
+        };
+
+        let location = stuck_location(&error, position(5, 1, 1), Some(30));
+
+        assert_eq!(
+            location,
+            format!("on a change at or after start_lsn {}", lsn(5))
+        );
+    }
+
+    #[test]
+    fn given_change_at_known_position_should_report_it_with_its_age() {
+        let error = MssqlError::PayloadTooLarge {
+            table: "dbo.users".to_string(),
+            position: position(5, 1, 1),
+            bytes: 2,
+            limit: 1,
+        };
+
+        assert_eq!(
+            stuck_location(&error, position(5, 1, 1), Some(30)),
+            format!("at start_lsn {} (committed 30s ago)", lsn(5))
+        );
+        assert_eq!(
+            stuck_location(&error, position(5, 1, 1), None),
+            format!("at start_lsn {}", lsn(5))
+        );
     }
 
     #[test]

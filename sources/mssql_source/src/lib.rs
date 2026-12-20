@@ -25,7 +25,7 @@ mod table;
 
 use async_trait::async_trait;
 use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance};
-use encode::{ChangeRow, Cut, EncodedEvent, cut, to_events};
+use encode::{ChangeRow, Cut, EncodedEvent, cut, keep_first_batch, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
 use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
@@ -189,8 +189,9 @@ enum Candidate {
 #[derive(Debug, Default)]
 struct KeyScan {
     keys: Vec<ChangeKey>,
-    /// One instance filled a batch, so the source is not caught up.
-    any_full: bool,
+    /// The keys filled a batch, so later keys may have been dropped or not read. The source is
+    /// treated as not caught up.
+    full: bool,
     query_error: Option<MssqlError>,
 }
 
@@ -562,7 +563,7 @@ impl MssqlSource {
         let (checkpoint, behind) = next_checkpoint(
             encoded.cut_at,
             batch.last,
-            key_scan.any_full || batch.left_behind,
+            key_scan.full || batch.left_behind,
             state.checkpoint,
             to,
         );
@@ -588,7 +589,7 @@ impl MssqlSource {
         Ok(self.first_gap(&minimums, needed))
     }
 
-    /// Reads the change keys of each instance, up to a full batch from each.
+    /// Reads the change keys of each instance and keeps the first batch of them all.
     async fn read_keys(
         &self,
         client: &mut CdcClient,
@@ -598,7 +599,8 @@ impl MssqlSource {
         batch_size: usize,
     ) -> Result<KeyScan, MssqlError> {
         let mut scan = KeyScan::default();
-        // Once one instance fills a batch, keys above its last start LSN cannot make the cut.
+        // Once the keys fill a batch, keys above its last start LSN cannot make the cut. Each query
+        // still asks for a whole batch, because a later instance can hold earlier keys.
         let mut upper = to;
         for (index, instance) in readable.iter().enumerate() {
             match client
@@ -606,13 +608,11 @@ impl MssqlSource {
                 .await
             {
                 Ok(instance_keys) => {
-                    if instance_keys.len() >= batch_size {
-                        scan.any_full = true;
-                        upper = instance_keys
-                            .last()
-                            .map_or(upper, |last| upper.min(last.position.start_lsn));
-                    }
                     scan.keys.extend(instance_keys);
+                    if let Some(last) = keep_first_batch(&mut scan.keys, batch_size) {
+                        scan.full = true;
+                        upper = upper.min(last.start_lsn);
+                    }
                 }
                 Err(error) if error.is_missing_object() => {
                     scan.query_error = Some(error);

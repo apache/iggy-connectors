@@ -111,13 +111,7 @@ pub struct InstanceRows {
 /// Whole groups are kept, so the order inside a group cannot change the cut.
 pub fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
     keys.sort_unstable_by_key(|key| key.position);
-    let mut end = limit.min(keys.len());
-    if end > 0 {
-        let last = keys[end - 1].position;
-        while end < keys.len() && keys[end].position == last {
-            end += 1;
-        }
-    }
+    let end = batch_end(&keys, limit);
     let mut instances = BTreeMap::new();
     for key in &keys[..end] {
         instances
@@ -133,6 +127,30 @@ pub fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
         last: end.checked_sub(1).map(|index| keys[index].position),
         left_behind: end < keys.len(),
     }
+}
+
+/// Drops the keys that `cut` would leave behind, so the keys of many tables are never all held at
+/// once. `None` below `limit` keys. Otherwise the last position kept, also when nothing was
+/// dropped. The batch cannot end after it, whatever keys are added later.
+pub fn keep_first_batch(keys: &mut Vec<ChangeKey>, limit: usize) -> Option<Position> {
+    if limit == 0 || keys.len() < limit {
+        return None;
+    }
+    keys.sort_unstable_by_key(|key| key.position);
+    keys.truncate(batch_end(keys, limit));
+    keys.last().map(|key| key.position)
+}
+
+/// Where a batch of `limit` sorted keys ends: after the whole group at its last position.
+fn batch_end(keys: &[ChangeKey], limit: usize) -> usize {
+    let mut end = limit.min(keys.len());
+    if end > 0 {
+        let last = keys[end - 1].position;
+        while end < keys.len() && keys[end].position == last {
+            end += 1;
+        }
+    }
+    end
 }
 
 fn serialize_display<S: Serializer>(value: &Lsn, serializer: S) -> Result<S::Ok, S::Error> {
@@ -597,6 +615,74 @@ mod tests {
         assert_eq!(result.last, None);
         assert!(result.instances.is_empty());
         assert!(!result.left_behind);
+    }
+
+    #[test]
+    fn given_fewer_keys_than_limit_keep_first_batch_should_keep_them_all() {
+        let mut keys = vec![key(9, 1, 0), key(5, 1, 1)];
+
+        assert_eq!(keep_first_batch(&mut keys, 3), None);
+        assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn given_more_keys_than_limit_keep_first_batch_should_keep_batch_and_its_ties() {
+        // Two keys share position (6, 2), the last one inside a batch of three.
+        let mut keys = vec![
+            key(9, 1, 0),
+            key(6, 2, 1),
+            key(5, 1, 0),
+            key(6, 2, 0),
+            key(6, 1, 1),
+            key(7, 1, 2),
+        ];
+
+        let last = keep_first_batch(&mut keys, 3);
+
+        assert_eq!(last, Some(position(6, 2, 2)));
+        assert_eq!(
+            keys.iter().map(|key| key.position).collect::<Vec<_>>(),
+            [
+                position(5, 1, 1),
+                position(6, 1, 1),
+                position(6, 2, 2),
+                position(6, 2, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn given_keep_first_batch_after_each_table_should_cut_like_all_keys_at_once() {
+        let tables = [
+            vec![key(5, 1, 0), key(8, 1, 0), key(9, 1, 0)],
+            vec![key(4, 1, 1), key(6, 1, 1), key(6, 2, 1)],
+            vec![key(6, 2, 2), key(7, 1, 2), key(3, 1, 2)],
+        ];
+        for limit in 1..=9 {
+            let all: Vec<ChangeKey> = tables.iter().flatten().copied().collect();
+            let mut trimmed = Vec::new();
+            let mut full = false;
+            for table in &tables {
+                trimmed.extend(table.iter().copied());
+                full |= keep_first_batch(&mut trimmed, limit).is_some();
+            }
+
+            let expected = cut(all, limit);
+            let result = cut(trimmed, limit);
+
+            assert_eq!(result.instances, expected.instances, "limit {limit}");
+            assert_eq!(result.last, expected.last, "limit {limit}");
+            // The dropped keys are behind the checkpoint only if the caller knows the batch was full.
+            assert!(!expected.left_behind || full, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn given_exactly_limit_keys_keep_first_batch_should_drop_nothing_and_report_last() {
+        let mut keys = vec![key(6, 1, 0), key(5, 1, 1)];
+
+        assert_eq!(keep_first_batch(&mut keys, 2), Some(position(6, 1, 1)));
+        assert_eq!(keys.len(), 2);
     }
 
     #[test]

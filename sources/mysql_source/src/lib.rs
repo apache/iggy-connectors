@@ -1008,10 +1008,11 @@ impl Source for MySqlSource {
                     return Err(Error::InvalidState);
                 }
                 // An empty batch whose Ack retries the cleanup the last one left behind.
+                // Saved, so cleanup settled in memory is not run again after a restart.
                 return Ok(ProducedMessages {
                     schema,
                     messages: Vec::new(),
-                    state: None,
+                    state: Some(self.serialize_pending_state(&pending.state)?),
                 });
             }
         }
@@ -5105,7 +5106,12 @@ mod tests {
             .expect("cleanup retry poll should succeed");
 
         assert!(produced.messages.is_empty());
-        assert!(produced.state.is_none());
+        let saved = produced
+            .state
+            .and_then(|state| state.deserialize::<State>(CONNECTOR_NAME, 1))
+            .expect("cleanup retry poll should save the pending state");
+        assert_eq!(saved.pending_operations.len(), 1);
+        assert_eq!(saved.pending_operations[0].table, "users");
     }
 
     #[test]

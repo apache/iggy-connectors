@@ -268,7 +268,7 @@ Each message payload is one JSON object (`schema = "json"`):
 | `lsn` | Commit LSN. Every change in one transaction shares it. |
 | `command_id` | Order of the change inside its transaction, across tables. |
 | `seqval` | Log sequence of the change. The delete and insert of one row in a deferred update can share it. |
-| `commit_time` | Commit time from `cdc.lsn_time_mapping`, with the UTC offset in effect at commit time. `null` when that table has no row for the LSN. |
+| `commit_time` | Commit time from `cdc.lsn_time_mapping`, with a UTC offset. See [Limitations](#limitations) for servers not running in UTC. `null` when that table has no row for the LSN. |
 | `before` | Row before the change. `null` for inserts. |
 | `after` | Row after the change. `null` for deletes. |
 | `unavailable_columns` | Columns SQL Server did not record. They are left out of `before`. |
@@ -435,9 +435,13 @@ restarts.
   `unavailable_columns`, although its before image holds the value. For a column narrowed from `(max)`, such an
   update shows the column as NULL in `before` and does not list it.
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
+- SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector
+  attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed
+  in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the
+  DST difference. The message's origin timestamp is set from `commit_time` and has the same error. Run the server in
+  UTC to avoid this. Messages arrive in commit order, so do not order changes by `commit_time`.
 - On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST
-  difference for a change committed on the other side of a DST switch. SQL Server 2022 applies the offset in effect
-  at commit time. Run older servers in UTC to avoid this.
+  difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - One database per connector. Use one connector per database.
 - A schema or table name that contains a dot cannot be configured, because `tables` splits `schema.table` on the dot.
 - A batch holds up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. Lower

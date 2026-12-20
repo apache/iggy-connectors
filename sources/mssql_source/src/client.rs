@@ -43,7 +43,8 @@ const UP_TO_THROUGH: &str = "(changes.__$start_lsn < @P2 OR \
 /// `change_keys` selects `__$command_id` after the start LSN and seqval.
 const KEY_COMMAND_ID_COLUMN: usize = 2;
 const UNKNOWN_BUILT_IN_FUNCTION: u32 = 195;
-// From the `times` join, with the offset in effect at commit time so changes before a DST switch stay correct.
+// From the `times` join, with the offset of that local time, so changes before a DST switch stay correct.
+// In the hour that repeats when clocks go back, both occurrences get the pre-switch offset.
 const COMMIT_TIME_BY_ZONE: &str = "times.tran_end_time AT TIME ZONE CURRENT_TIMEZONE_ID()";
 // Pre-2022 servers lack CURRENT_TIMEZONE_ID() and get today's offset. Untested: the tests run SQL Server 2022.
 const COMMIT_TIME_BY_CURRENT_OFFSET: &str =
@@ -265,7 +266,7 @@ impl CdcClient {
         Ok(connected)
     }
 
-    /// False when the server cannot convert commit times with the offset in effect at commit time.
+    /// False when the server lacks `CURRENT_TIMEZONE_ID()`, so commit times get today's offset.
     pub(crate) fn has_time_zone_support(&self) -> bool {
         self.commit_time == COMMIT_TIME_BY_ZONE
     }

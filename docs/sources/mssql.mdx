@@ -128,8 +128,8 @@ The connector produces one Iggy message per row change and sets no message heade
 | `op` | `insert`, `update` or `delete` |
 | `lsn` | Commit LSN. Every change in one transaction shares it |
 | `command_id` | Order of the change inside its transaction, across tables |
-| `seqval` | Log sequence of the change |
-| `commit_time` | Commit time with its UTC offset. `null` when SQL Server has no time for the LSN |
+| `seqval` | Log sequence of the change. The delete and insert of one row in a deferred update can share it |
+| `commit_time` | Commit time with a UTC offset. See [Limits](#limits) for servers not running in UTC. `null` when SQL Server has no time for the LSN |
 | `before` | Row before the change. `null` for inserts |
 | `after` | Row after the change. `null` for deletes |
 | `unavailable_columns` | Columns of `before` that SQL Server did not record. They are left out of `before` instead of being reported as `null` |
@@ -199,6 +199,7 @@ A change that cannot be converted to JSON, or whose JSON is larger than Iggy's p
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
 - A schema or table name that contains a dot cannot be configured.
 - A batch holds up to `batch_size` full rows in memory. Lower `batch_size` for tables with wide `(max)` columns.
+- SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the DST difference. The message's origin timestamp is set from `commit_time` and has the same error. Run the server in UTC to avoid this. Messages arrive in commit order, so do not order changes by `commit_time`.
 - On SQL Server 2019 and older, `commit_time` uses today's UTC offset for every change, so it is off by the DST difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - Azure SQL Database redirects are not supported.
 - Availability groups: point `Server=` at the listener, and add the CDC capture and cleanup jobs on every replica that can become primary. The integration tests do not cover availability groups.

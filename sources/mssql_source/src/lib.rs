@@ -1144,6 +1144,13 @@ fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error>
                 .to_string(),
         ));
     }
+    if names_no_database(config.connection_string.expose_secret()) {
+        return Err(Error::InvalidConfigValue(
+            "connection_string names no database, so the login's default database would be read. Set \
+             Database=<name>"
+                .to_string(),
+        ));
+    }
     Ok(ValidatedConfig {
         tiberius_config,
         poll_interval,
@@ -1176,6 +1183,28 @@ fn effective_server(connection_string: &str) -> Option<String> {
         }
     }
     server.or(data_source)
+}
+
+/// An absent or empty database leaves the login in its default database.
+fn names_no_database(connection_string: &str) -> bool {
+    effective_database(connection_string).is_none_or(|name| name.is_empty())
+}
+
+/// The database tiberius 0.13 connects to: `Database`, else `Initial Catalog`, else `DatabaseName`,
+/// each by its last value.
+fn effective_database(connection_string: &str) -> Option<String> {
+    let mut database = None;
+    let mut initial_catalog = None;
+    let mut database_name = None;
+    for (key, value) in ado_pairs(connection_string) {
+        match key.as_str() {
+            "database" => database = Some(value),
+            "initial catalog" => initial_catalog = Some(value),
+            "databasename" => database_name = Some(value),
+            _ => {}
+        }
+    }
+    database.or(initial_catalog).or(database_name)
 }
 
 /// Key and value pairs by the tokenizer rules of tiberius 0.13: `;` separates pairs, keys are trimmed
@@ -1986,6 +2015,55 @@ mod tests {
         };
 
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn given_connection_string_without_database_should_reject_configuration() {
+        for connection_string in [
+            "Server=tcp:sql,1433;User Id=sa;Password=x",
+            "Server=tcp:sql,1433;Database=;User Id=sa;Password=x",
+            "Server=tcp:sql,1433;Database='';User Id=sa;Password=x",
+            "Server=tcp:sql,1433;Database={};User Id=sa;Password=x",
+            // `Database` wins over the aliases, also when it is empty.
+            "Server=tcp:sql,1433;Initial Catalog=shop;Database=;User Id=sa;Password=x",
+        ] {
+            let config = with_connection_string(connection_string);
+
+            assert!(
+                rejected(&config).contains("names no database"),
+                "{connection_string}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_database_alias_should_accept_configuration() {
+        for connection_string in [
+            "Server=tcp:sql,1433;Initial Catalog=shop;User Id=sa;Password=x",
+            "Server=tcp:sql,1433;DatabaseName=shop;User Id=sa;Password=x",
+            // An empty lower-ranked alias does not hide a database.
+            "Server=tcp:sql,1433;DatabaseName=;Initial Catalog=shop;User Id=sa;Password=x",
+        ] {
+            let config = with_connection_string(connection_string);
+
+            assert!(validate_config(&config).is_ok(), "{connection_string}");
+        }
+    }
+
+    #[test]
+    fn given_several_database_keys_should_follow_tiberius_precedence() {
+        assert_eq!(
+            effective_database("DatabaseName=c;Initial Catalog=b;Database=a").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            effective_database("DatabaseName=c;Initial Catalog=b").as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            effective_database("Database=a;Database=z").as_deref(),
+            Some("z")
+        );
     }
 
     fn with_connection_string(connection_string: &str) -> MssqlSourceConfig {

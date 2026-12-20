@@ -83,7 +83,7 @@ Events are in commit order only within one partition. Set `partition_id = 0` on 
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `connection_string` | string | **required** | ADO.NET connection string, including `Database=`. Secret. Not logged |
+| `connection_string` | string | **required** | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Secret. Not logged |
 | `tables` | list | **required** | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`, without brackets. Each table must already be enabled for CDC |
 | `poll_interval` | string | `1s` | Delay between polls. Also the reconnect backoff |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change |

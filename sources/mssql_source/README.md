@@ -131,7 +131,7 @@ grants, denied `VIEW ANY DATABASE`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `connection_string` | string | required | ADO.NET connection string, including `Database=`. Never logged. |
+| `connection_string` | string | required | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Never logged. |
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |

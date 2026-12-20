@@ -75,7 +75,7 @@ The saved state names the table it was read from, with its id and creation time.
 | `MAP` | object with every key as text, where a repeated key keeps its last value. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by an `ARRAY`, `MAP` or `ROW` |
 | `ROW` | object with the field names of the row |
 
-Array elements, map values and row fields follow the same mapping at any depth. A `NaN` or infinite `FLOAT` or `DOUBLE` is written as `null`. A row that the mapping cannot convert, such as a date outside the supported range, is skipped and logged at error level with its bucket and offset.
+Array elements, map values and row fields follow the same mapping at any depth. A `FLOAT` or `DOUBLE` value that is `NaN` or infinite is written as `null`. As a `MAP` key it is written as `NaN`, `Infinity` or `-Infinity`. A row that the mapping cannot convert, such as a date outside the supported range, is skipped and logged at error level with its bucket and offset.
 
 ## Limitations
 

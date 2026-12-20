@@ -98,11 +98,15 @@ pub fn ensure_supported_types<'a>(
 ) -> Result<(), Error> {
     for field in fields {
         if let Some((part, reason)) = unsupported_part(field.data_type()) {
+            let data_type = field.data_type();
+            let found = if part == data_type {
+                format!("has type {part}")
+            } else {
+                format!("of type {data_type} holds a {part}")
+            };
             return Err(Error::SchemaMismatch(format!(
-                "column '{}' of type {} holds a {part}, {reason}. Leave it out of columns to \
-                 read the others",
-                field.name(),
-                field.data_type()
+                "column '{}' {found}, {reason}. Leave it out of columns to read the others",
+                field.name()
             )));
         }
     }
@@ -262,23 +266,29 @@ impl<G: DataGetters + ?Sized> Serialize for JsonValue<'_, G> {
                 &BASE64,
             )),
             DataType::Array(array) => {
-                serialize_array(serializer, getters.get_array(position), array, name)
+                let elements = getters.get_array(position).map_err(read_error)?;
+                serialize_array(serializer, &elements, array, name)
             }
-            DataType::Map(map) => serialize_map(serializer, getters.get_map(position), map, name),
-            DataType::Row(row) => serialize_row(serializer, getters.get_row(position), row, name),
+            DataType::Map(map) => {
+                let entries = getters.get_map(position).map_err(read_error)?;
+                serialize_map(serializer, &entries, map, name)
+            }
+            DataType::Row(row) => {
+                let values = getters.get_row(position).map_err(read_error)?;
+                serialize_row(serializer, &values, row, name)
+            }
         }
     }
 }
 
 fn serialize_array<S: Serializer>(
     serializer: S,
-    elements: fluss::error::Result<ArrayView<'_>>,
+    elements: &ArrayView<'_>,
     array: &ArrayType,
     column: &str,
 ) -> Result<S::Ok, S::Error> {
-    let elements = elements.map_err(|error| read_error::<S::Error>(column, &error))?;
-    serializer.collect_seq((0..InternalArray::size(&elements)).map(|index| JsonValue {
-        getters: &elements,
+    serializer.collect_seq((0..InternalArray::size(elements)).map(|index| JsonValue {
+        getters: elements,
         position: index,
         data_type: array.get_element_type(),
         column,
@@ -287,14 +297,13 @@ fn serialize_array<S: Serializer>(
 
 fn serialize_row<S: Serializer>(
     serializer: S,
-    values: fluss::error::Result<RowView<'_>>,
+    values: &RowView<'_>,
     row: &RowType,
     column: &str,
 ) -> Result<S::Ok, S::Error> {
-    let values = values.map_err(|error| read_error::<S::Error>(column, &error))?;
     serializer.collect_map(row.fields().iter().enumerate().map(|(index, field)| {
         let value = JsonValue {
-            getters: &values,
+            getters: values,
             position: index,
             data_type: field.data_type(),
             column,
@@ -309,37 +318,44 @@ fn serialize_row<S: Serializer>(
 /// value it would drop has to be written first, and one that cannot be formatted fails the row.
 fn serialize_map<S: Serializer>(
     serializer: S,
-    entries: fluss::error::Result<MapView<'_>>,
+    entries: &MapView<'_>,
     map: &MapType,
     column: &str,
 ) -> Result<S::Ok, S::Error> {
-    let entries = entries.map_err(|error| read_error::<S::Error>(column, &error))?;
-    let keys = (0..InternalMap::size(&entries))
-        .map(|index| key_text(entries.key_array(), index, map.key_type(), column))
+    let size = InternalMap::size(entries);
+    let key_at = |index| key_text(entries.key_array(), index, map.key_type(), column);
+    let value_at = |index| JsonValue {
+        getters: entries.value_array(),
+        position: index,
+        data_type: map.value_type(),
+        column,
+    };
+    if size < 2 {
+        let entry = (size == 1)
+            .then(|| key_at(0).map(|key| (key, value_at(0))))
+            .transpose()?;
+        return serializer.collect_map(entry);
+    }
+    let keys = (0..size)
+        .map(key_at)
         .collect::<Result<Vec<_>, S::Error>>()?;
     let last_index: HashMap<&str, usize> = keys
         .iter()
         .enumerate()
         .map(|(index, key)| (key.as_ref(), index))
         .collect();
+    let repeats = last_index.len() < size;
     let last_entries = keys
         .iter()
         .enumerate()
-        .filter(|(index, key)| last_index.get(key.as_ref()) == Some(index));
-    serializer.collect_map(last_entries.map(|(index, key)| {
-        let value = JsonValue {
-            getters: entries.value_array(),
-            position: index,
-            data_type: map.value_type(),
-            column,
-        };
-        (key, value)
-    }))
+        .filter(|(index, key)| !repeats || last_index.get(key.as_ref()) == Some(index));
+    serializer.collect_map(last_entries.map(|(index, key)| (key, value_at(index))))
 }
 
 /// The text of a map key. A key that is not text is written as a JSON value first, so it reads
 /// the same as that value does elsewhere. No such value holds a character that JSON escapes, so
-/// the quotes are all there is to take off.
+/// the quotes are all there is to take off. A null key has no text, and `null` would read as the
+/// key of that name.
 fn key_text<'a, E: serde::ser::Error>(
     keys: &'a dyn InternalArray,
     position: usize,
@@ -347,19 +363,20 @@ fn key_text<'a, E: serde::ser::Error>(
     column: &str,
 ) -> Result<Cow<'a, str>, E> {
     let read_error = |error: fluss::error::Error| read_error::<E>(column, &error);
+    if keys.is_null_at(position).map_err(read_error)? {
+        return Err(E::custom(format_args!(
+            "column '{column}' holds a map with a null key"
+        )));
+    }
     if matches!(data_type, DataType::Char(_) | DataType::String(_)) {
         let text = text_at(keys, position, data_type).map_err(read_error)?;
         return Ok(Cow::Borrowed(text));
     }
-    let name = if matches!(data_type, DataType::Float(_)) {
-        non_finite_name(keys.get_float(position).map_err(read_error)?.into())
-    } else if matches!(data_type, DataType::Double(_)) {
-        non_finite_name(keys.get_double(position).map_err(read_error)?)
-    } else {
-        None
-    };
-    if let Some(name) = name {
-        return Ok(Cow::Borrowed(name));
+    if matches!(data_type, DataType::Float(_)) {
+        return number_text(keys.get_float(position).map_err(read_error)?);
+    }
+    if matches!(data_type, DataType::Double(_)) {
+        return number_text(keys.get_double(position).map_err(read_error)?);
     }
     let mut json = serde_json::to_string(&JsonValue {
         getters: keys,
@@ -372,17 +389,24 @@ fn key_text<'a, E: serde::ser::Error>(
     Ok(Cow::Owned(json))
 }
 
-/// As a value each of these is `null`, since JSON has no such number. As keys they would all
-/// share that one name, and only the last of them would stay.
-fn non_finite_name(value: f64) -> Option<&'static str> {
-    if value.is_nan() {
-        Some("NaN")
-    } else if value == f64::INFINITY {
-        Some("Infinity")
-    } else if value == f64::NEG_INFINITY {
-        Some("-Infinity")
+/// The text of a `FLOAT` or `DOUBLE` key. As a value `NaN` and both infinities are `null`, since
+/// JSON has no such number. As keys they would all share that one name, and only the last of them
+/// would stay.
+fn number_text<'a, E: serde::ser::Error>(
+    number: impl Copy + Into<f64> + Serialize,
+) -> Result<Cow<'a, str>, E> {
+    let wide: f64 = number.into();
+    if wide.is_nan() {
+        Ok(Cow::Borrowed("NaN"))
+    } else if wide == f64::INFINITY {
+        Ok(Cow::Borrowed("Infinity"))
+    } else if wide == f64::NEG_INFINITY {
+        Ok(Cow::Borrowed("-Infinity"))
     } else {
-        None
+        // Written from `number`, since an `f32` widened to `f64` has more digits.
+        serde_json::to_string(&number)
+            .map(Cow::Owned)
+            .map_err(E::custom)
     }
 }
 
@@ -709,6 +733,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn given_column_of_an_unsupported_type_when_rejected_should_name_the_type_once() {
+        for data_type in [
+            DataTypes::time_with_precision(MAX_TIME_PRECISION + 1),
+            DataTypes::map(DataTypes::array(DataTypes::int()), DataTypes::int()),
+        ] {
+            let expected = format!("column 'at' has type {data_type}, whose ");
+
+            let error = ensure_supported_types(&[field("at", data_type)])
+                .expect_err("The type should be rejected");
+
+            assert!(
+                matches!(&error, Error::SchemaMismatch(message) if message.starts_with(&expected)),
+                "{error}"
+            );
+        }
+    }
+
     /// Writes the row into an Arrow batch and reads it back as the scanner hands rows over. The
     /// nested values of a `GenericRow` are binary, and a binary array cannot read a map or a row
     /// element through `DataGetters` in fluss-rs 1.0, while the Arrow views read every level.
@@ -811,6 +853,33 @@ mod tests {
         assert_eq!(
             payload,
             r#"{"tags":[1,null,3],"attributes":{"a":1,"b":null},"address":{"city":"Seoul","zip":null},"missing":null}"#
+        );
+    }
+
+    #[test]
+    fn given_empty_and_null_nested_columns_when_mapped_should_tell_them_apart() {
+        let map_type = DataTypes::map(DataTypes::string(), DataTypes::int());
+        let row_type = DataTypes::row(vec![
+            field("city", DataTypes::string()),
+            field("zip", DataTypes::int()),
+        ]);
+        let fields = vec![
+            field("empty_array", DataTypes::array(DataTypes::int())),
+            field("empty_map", map_type.clone()),
+            field("null_map", map_type),
+            field("null_row", row_type.clone()),
+            field("row_of_nulls", row_type),
+        ];
+        let mut row = GenericRow::new(5);
+        row.set_field(0, int_array(&[]));
+        row.set_field(1, map(&DataTypes::string(), &DataTypes::int(), vec![]));
+        row.set_field(4, Datum::Row(Box::new(GenericRow::new(2))));
+
+        let payload = columnar_json(&row, &fields).expect("Failed to map row");
+
+        assert_eq!(
+            payload,
+            r#"{"empty_array":[],"empty_map":{},"null_map":null,"null_row":null,"row_of_nulls":{"city":null,"zip":null}}"#
         );
     }
 
@@ -1044,6 +1113,32 @@ mod tests {
         assert!(error.to_string().contains("'by_day'"), "{error}");
     }
 
+    /// Neither the map writer nor the Arrow decoder of fluss-rs 1.0 lets a null key through, so
+    /// the key is read from an array.
+    #[test]
+    fn given_null_map_key_should_fail_naming_the_column() {
+        for key_type in [
+            DataTypes::string(),
+            DataTypes::char(3),
+            DataTypes::int(),
+            DataTypes::float(),
+            DataTypes::double(),
+        ] {
+            let mut keys = FlussArrayWriter::new(1, &key_type);
+            keys.set_null_at(0);
+            let keys = keys.complete().expect("Failed to build array");
+
+            let error = key_text::<serde_json::Error>(&keys, 0, &key_type, "by_id")
+                .expect_err("A null key should fail");
+
+            assert_eq!(
+                error.to_string(),
+                "column 'by_id' holds a map with a null key",
+                "{key_type}"
+            );
+        }
+    }
+
     #[test]
     fn given_deeply_nested_column_when_mapped_should_write_every_level() {
         let scores_type =
@@ -1122,16 +1217,49 @@ mod tests {
 
     #[test]
     fn given_nested_date_beyond_what_can_be_formatted_should_fail_naming_the_column() {
-        let fields = vec![field("holidays", DataTypes::array(DataTypes::date()))];
+        let too_late = || Date::new(i32::MAX);
+        let dates_by_name = |entries| map(&DataTypes::string(), &DataTypes::date(), entries);
         let mut dates = FlussArrayWriter::new(1, &DataTypes::date());
-        dates.write_date(0, Date::new(i32::MAX));
-        let mut row = GenericRow::new(1);
-        row.set_field(0, dates.complete().expect("Failed to build array"));
+        dates.write_date(0, too_late());
+        let mut date_row = GenericRow::new(1);
+        date_row.set_field(0, too_late());
+        let map_type = DataTypes::map(DataTypes::string(), DataTypes::date());
+        let cases: [(DataType, Datum); 4] = [
+            (
+                DataTypes::array(DataTypes::date()),
+                dates.complete().expect("Failed to build array").into(),
+            ),
+            (
+                map_type.clone(),
+                dates_by_name(vec![("new year".into(), too_late().into())]).into(),
+            ),
+            (
+                map_type,
+                dates_by_name(vec![
+                    ("new year".into(), Date::new(0).into()),
+                    ("new year".into(), too_late().into()),
+                ])
+                .into(),
+            ),
+            (
+                DataTypes::row(vec![field("new_year", DataTypes::date())]),
+                Datum::Row(Box::new(date_row)),
+            ),
+        ];
+        for (data_type, value) in cases {
+            let fields = vec![field("holidays", data_type)];
+            let mut row = GenericRow::new(1);
+            row.set_field(0, value);
 
-        let error =
-            columnar_json(&row, &fields).expect_err("A nested date chrono cannot hold should fail");
+            let error = columnar_json(&row, &fields)
+                .expect_err("A nested date chrono cannot hold should fail");
 
-        assert!(error.to_string().contains("'holidays'"), "{error}");
+            assert!(
+                error.to_string().contains("'holidays'"),
+                "{}: {error}",
+                fields[0].data_type()
+            );
+        }
     }
 
     #[test]

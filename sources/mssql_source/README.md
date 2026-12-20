@@ -344,8 +344,15 @@ the save of the first, empty batch keeps failing, no change is sent.
 When the connector is caught up, it moves its checkpoint to the newest LSN in the database, even with no changes for
 its tables. This keeps the checkpoint ahead of retention cleanup on quiet tables.
 
-Delivery is at least once. A transaction larger than `batch_size` or `max_batch_bytes` is split across batches, so consumers can see part
-of a transaction before the rest. After a crash between two such batches, the first part arrives again.
+Delivery is at least once. A transaction larger than `batch_size` or `max_batch_bytes` is split across batches, so
+consumers can see part of a transaction before the rest. A restart resumes after the last saved checkpoint, which can
+be inside a transaction. Changes that reached Iggy before their checkpoint was saved, for example because the runtime
+crashed in between, are sent again with the same message ids.
+
+`exactly_once = true` does not remove these duplicates. The runtime then polls the connector again after a crash and
+expects the same batch. The poll can return more changes than the first time, because more were captured in between.
+The runtime then moves to a new epoch, and the unsaved batch can land twice. Deduplicate by message id instead. The
+integration tests do not run this source with `exactly_once`.
 
 ---
 

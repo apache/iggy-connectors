@@ -35,10 +35,11 @@ use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStats, ConnectorSt
 use integration::harness::{ConnectorsRuntimeHandle, TestHarness, seeds};
 use integration::iggy_harness;
 use reqwest::Client;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 const API_KEY: &str = "test-api-key";
@@ -95,7 +96,35 @@ impl Received {
     fn op(&self) -> &str {
         self.event["op"].as_str().unwrap_or_default()
     }
+
+    /// Where the change is in commit order, in the shape of a saved checkpoint.
+    fn position(&self) -> SavedPosition {
+        let hex = |field: &str| {
+            let text = self.event[field]
+                .as_str()
+                .unwrap_or_else(|| panic!("{field} is not text"));
+            let digits = text
+                .strip_prefix("0x")
+                .unwrap_or_else(|| panic!("{field} has no 0x prefix: {text}"));
+            (0..digits.len())
+                .step_by(2)
+                .map(|index| {
+                    u8::from_str_radix(&digits[index..index + 2], 16)
+                        .unwrap_or_else(|_| panic!("{field} is not hex: {text}"))
+                })
+                .collect::<Vec<u8>>()
+        };
+        let command_id = self.event["command_id"].as_i64().expect("command_id");
+        (
+            hex("lsn"),
+            i32::try_from(command_id).expect("command_id as i32"),
+            hex("seqval"),
+        )
+    }
 }
+
+/// Start LSN, command id and seqval. A tuple orders the way the connector's positions do.
+type SavedPosition = (Vec<u8>, i32, Vec<u8>);
 
 // The idle watermark must not skip rows the capture job has not written yet, under concurrent load.
 #[iggy_harness(
@@ -849,13 +878,11 @@ async fn second_capture_instance_is_read_after_restart_without_loss(
 ) {
     let mut received = deliver_three_orders(harness, &fixture, "mssql_rotation").await;
     fixture.add_orders_instance("dbo_orders_v2").await;
-    let runtime = harness.connectors_runtime().expect("connectors runtime");
-    let saved_before = modified(&runtime.state_path().join(STATE_FILE));
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (4, 4.00)")
         .await;
     received.extend(receive_from(harness, "mssql_rotation", 1).await);
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &received).await;
 
     harness
         .server_mut()
@@ -899,24 +926,20 @@ async fn transaction_open_across_rotation_is_read_from_second_instance(
     let blocked = fixture.try_add_orders_instance("dbo_orders_v2").await;
     let error = blocked.expect_err("_v2 must wait for the open write to dbo.orders");
     assert!(error.contains(LOCK_TIMEOUT_MARKER), "{error}");
-    let runtime = harness.connectors_runtime().expect("connectors runtime");
-    let state_file = runtime.state_path().join(STATE_FILE);
-    let saved_before_writer = modified(&state_file);
     writer.commit().await;
     received.extend(receive_from(harness, "mssql_rotation_open", 1).await);
-    wait_for_checkpoint_save(harness, saved_before_writer).await;
+    wait_for_checkpoint_covering(harness, &received).await;
 
     // A transaction is in the log, and so older than _v2, only once it has written something.
     let mut older = fixture
         .begin_transaction("INSERT INTO dbo.uncaptured (id) VALUES (1)")
         .await;
     fixture.add_orders_instance("dbo_orders_v2").await;
-    let saved_before_marker = modified(&state_file);
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (5, 5.00)")
         .await;
     received.extend(receive_from(harness, "mssql_rotation_open", 1).await);
-    wait_for_checkpoint_save(harness, saved_before_marker).await;
+    wait_for_checkpoint_covering(harness, &received).await;
     harness
         .server_mut()
         .stop_dependents()
@@ -1095,14 +1118,12 @@ async fn money_column_widened_while_running_stops_source_until_restart(
 ) {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
-    let state_file = runtime.state_path().join(STATE_FILE);
-    wait_for_checkpoint_save(harness, None).await;
-    let saved_before = modified(&state_file);
+    wait_for_first_state_save(harness).await;
     fixture
         .execute("INSERT INTO dbo.types (id, c_money) VALUES (1, 1.2345)")
         .await;
     let mut received = receive_from(harness, "mssql_type_change", 1).await;
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &received).await;
 
     fixture
         .execute("ALTER TABLE dbo.types ALTER COLUMN c_money DECIMAL(24, 5)")
@@ -1203,9 +1224,7 @@ async fn swapped_table_names_keep_their_state_after_restart(
 ) {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
-    let state_file = runtime.state_path().join(STATE_FILE);
-    wait_for_checkpoint_save(harness, None).await;
-    let saved_before = modified(&state_file);
+    wait_for_first_state_save(harness).await;
     fixture
         .execute(
             "INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00); \
@@ -1213,7 +1232,7 @@ async fn swapped_table_names_keep_their_state_after_restart(
         )
         .await;
     let mut received = receive_from(harness, "mssql_name_swap", 2).await;
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &received).await;
     harness
         .server_mut()
         .stop_dependents()
@@ -1276,9 +1295,8 @@ async fn changes_replayed_after_table_rename_keep_their_message_ids(
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
     let state_file = runtime.state_path().join(STATE_FILE);
-    wait_for_checkpoint_save(harness, None).await;
+    wait_for_first_state_save(harness).await;
     let state_before_changes = std::fs::read(&state_file).expect("read state file");
-    let saved_before = modified(&state_file);
     fixture
         .execute(
             "INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00); \
@@ -1286,7 +1304,7 @@ async fn changes_replayed_after_table_rename_keep_their_message_ids(
         )
         .await;
     let first = receive_from(harness, "mssql_rename_replay", 2).await;
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &first).await;
     harness
         .server_mut()
         .stop_dependents()
@@ -1468,14 +1486,12 @@ async fn latest_start_position_is_not_applied_again_after_restart(
 ) {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
-    let state_file = runtime.state_path().join(STATE_FILE);
-    wait_for_checkpoint_save(harness, None).await;
-    let saved_before = modified(&state_file);
+    wait_for_first_state_save(harness).await;
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (100, 1.00)")
         .await;
     let mut received = receive_from(harness, "mssql_latest_restart", 1).await;
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &received).await;
 
     harness
         .server_mut()
@@ -1631,14 +1647,12 @@ async fn losing_access_to_saved_instance_fails_source_initialization(
     let first = receive_from(harness, "mssql_lost_access", 1).await;
     assert_eq!(first.len(), 1);
     fixture.add_gated_instance("dbo_gated_v2").await;
-    let runtime = harness.connectors_runtime().expect("connectors runtime");
-    let saved_before = modified(&runtime.state_path().join(STATE_FILE));
     fixture
         .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (2, 2, NULL)")
         .await;
     let second = receive_from(harness, "mssql_lost_access", 1).await;
     assert_eq!(second.len(), 1);
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &second).await;
 
     harness
         .server_mut()
@@ -1672,35 +1686,58 @@ async fn deliver_three_orders(
 ) -> Vec<Received> {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
-    let state_file = runtime.state_path().join(STATE_FILE);
-    // A fresh start saves its open() changes on the first poll, so wait for it before the save below.
-    wait_for_checkpoint_save(harness, None).await;
-    let saved_before = modified(&state_file);
+    // A fresh start saves its open() changes on the first poll, before it reads any change.
+    wait_for_first_state_save(harness).await;
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00), (2, 2.00), (3, 3.00)")
         .await;
     let client = harness.root_client().await.expect("root client");
     let received = receive(&client, consumer, 3).await;
     assert_eq!(received.len(), 3, "three inserts should arrive");
-    wait_for_checkpoint_save(harness, saved_before).await;
+    wait_for_checkpoint_covering(harness, &received).await;
     received
 }
 
-/// The runtime saves state after the send, so a test that stops the runtime waits for the save first.
-async fn wait_for_checkpoint_save(harness: &TestHarness, saved_before: Option<SystemTime>) {
+/// Waits for the state file of a fresh start to exist.
+async fn wait_for_first_state_save(harness: &TestHarness) {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     let state_file = runtime.state_path().join(STATE_FILE);
     let deadline = Instant::now() + STATUS_TIMEOUT;
-    while modified(&state_file) == saved_before {
-        assert!(Instant::now() < deadline, "the checkpoint was not saved");
+    while !state_file.exists() {
+        assert!(Instant::now() < deadline, "the first state was not saved");
         sleep(POLL_INTERVAL).await;
     }
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
+/// The runtime saves state after the send, so a test that stops the runtime waits until the saved
+/// checkpoint is at or past the last received change. Any other save, such as an idle watermark,
+/// could come first, so a changed file is not enough.
+async fn wait_for_checkpoint_covering(harness: &TestHarness, received: &[Received]) {
+    let last = received
+        .iter()
+        .map(Received::position)
+        .max()
+        .expect("a received change");
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let state_file = runtime.state_path().join(STATE_FILE);
+    let deadline = Instant::now() + STATUS_TIMEOUT;
+    while saved_checkpoint(&state_file).is_none_or(|checkpoint| checkpoint < last) {
+        assert!(
+            Instant::now() < deadline,
+            "the saved checkpoint did not reach {last:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The checkpoint in the state file, or `None` while the file does not exist. The state is
+/// `MessagePack` with the fields in order: database, checkpoint, tables.
+fn saved_checkpoint(state_file: &Path) -> Option<SavedPosition> {
+    let bytes = std::fs::read(state_file).ok()?;
+    let (_database, checkpoint, _tables): (IgnoredAny, Option<SavedPosition>, IgnoredAny) =
+        rmp_serde::from_slice(&bytes)
+            .expect("the state file no longer has the layout this test decodes");
+    checkpoint
 }
 
 async fn receive_from(harness: &TestHarness, consumer: &str, want: usize) -> Vec<Received> {

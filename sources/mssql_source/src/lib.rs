@@ -1357,15 +1357,27 @@ fn check_identity(
     identity: &DatabaseIdentity,
     max_lsn: Option<Lsn>,
 ) -> Result<(), MssqlError> {
-    if let Some(saved) = &state.database
-        && saved != identity
-    {
-        return Err(MssqlError::DatabaseChanged {
-            reason: format!(
-                "the checkpoint belongs to database {} (fork {}), but the connection reaches {} (fork {}). It was restored, re-created or replaced",
-                saved.name, saved.recovery_fork_guid, identity.name, identity.recovery_fork_guid
-            ),
-        });
+    match &state.database {
+        Some(saved) if saved != identity => {
+            return Err(MssqlError::DatabaseChanged {
+                reason: format!(
+                    "the checkpoint belongs to database {} (fork {}), but the connection reaches {} (fork {}). It was restored, re-created or replaced",
+                    saved.name,
+                    saved.recovery_fork_guid,
+                    identity.name,
+                    identity.recovery_fork_guid
+                ),
+            });
+        }
+        // Only a state without progress is a fresh start. A position of an unknown database
+        // would be applied to this one.
+        None if state.checkpoint.is_some() || !state.tables.is_empty() => {
+            return Err(MssqlError::DatabaseChanged {
+                reason: "the saved state has a checkpoint or tables but names no database, so it cannot be matched to this one"
+                    .to_string(),
+            });
+        }
+        _ => {}
     }
     max_lsn.map_or(Ok(()), |max_lsn| {
         check_checkpoint(state.checkpoint, max_lsn)
@@ -2798,9 +2810,42 @@ mod tests {
     }
 
     #[test]
+    fn given_checkpoint_without_database_identity_should_report_database_changed() {
+        let state = State {
+            database: None,
+            tables: BTreeMap::new(),
+            ..saved_state()
+        };
+
+        let error = check_identity(&state, &identity(1), Some(lsn(9)));
+
+        assert!(matches!(
+            error,
+            Err(MssqlError::DatabaseChanged { reason }) if reason.contains("names no database")
+        ));
+    }
+
+    #[test]
+    fn given_tables_without_database_identity_should_report_database_changed() {
+        let state = State {
+            database: None,
+            checkpoint: None,
+            ..saved_state()
+        };
+
+        let error = check_identity(&state, &identity(1), Some(lsn(9)));
+
+        assert!(matches!(
+            error,
+            Err(MssqlError::DatabaseChanged { reason }) if reason.contains("names no database")
+        ));
+    }
+
+    #[test]
     fn given_matching_identity_should_pass() {
         assert!(check_identity(&saved_state(), &identity(1), Some(lsn(5))).is_ok());
         assert!(check_identity(&State::default(), &identity(1), None).is_ok());
+        assert!(check_identity(&State::default(), &identity(1), Some(lsn(9))).is_ok());
     }
 
     #[test]

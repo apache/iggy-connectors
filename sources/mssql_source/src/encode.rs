@@ -746,6 +746,10 @@ mod tests {
 
         let ops: Vec<_> = events.iter().map(|event| event.event.op).collect();
         assert_eq!(ops, ["insert", "update", "delete"]);
+        // Indexing a missing key also reads as null, so check the key is there.
+        let insert = serde_json::to_value(&events[0].event).expect("json");
+        assert_eq!(insert.get("before"), Some(&Value::Null));
+        assert_eq!(insert.get("commit_time"), Some(&Value::Null));
         let update = serde_json::to_value(&events[1].event).expect("json");
         assert_eq!(update["before"], json!({"id": 1, "balance": "10.50"}));
         assert_eq!(
@@ -829,7 +833,7 @@ mod tests {
 
         let delete = serde_json::to_value(&events[0].event).expect("json");
         assert_eq!(delete["before"], json!({"id": 1}));
-        assert_eq!(delete["after"], Value::Null);
+        assert_eq!(delete.get("after"), Some(&Value::Null));
         assert_eq!(delete["unavailable_columns"], json!(["body"]));
     }
 

@@ -505,6 +505,25 @@ impl MssqlSourceFixture {
         panic!("capture job wrote {seen} of {count} change rows for {capture_instance}");
     }
 
+    /// Waits until the capture job has processed the drop of the instance's table, which removes
+    /// the instance from `cdc.change_tables`.
+    pub async fn wait_until_instance_is_gone(&self, capture_instance: &str) {
+        let mut client = self.client().await.expect("connect to test database");
+        let sql = format!(
+            "SELECT COUNT(*) FROM cdc.change_tables WHERE capture_instance = N'{capture_instance}'"
+        );
+        for _ in 0..JOB_CONTROL_ATTEMPTS * 4 {
+            let rows = execute(&mut client, &sql)
+                .await
+                .expect("count capture instances");
+            if rows.first().and_then(|row| row.get::<i32, _>(0)) == Some(0) {
+                return;
+            }
+            sleep(JOB_CONTROL_INTERVAL).await;
+        }
+        panic!("capture instance {capture_instance} is still listed after its table was dropped");
+    }
+
     /// Kills every other session on the test database, which drops the connector's connection.
     pub async fn kill_other_sessions(&self) -> usize {
         let mut client = self.client().await.expect("connect to test database");

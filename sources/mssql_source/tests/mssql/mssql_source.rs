@@ -70,6 +70,8 @@ const INSTANCE_UNREADABLE_MARKER: &str =
     "can no longer read the change data of capture instance dbo_gated of dbo.gated";
 const EARLIER_INSTANCE_UNREADABLE_MARKER: &str =
     "capture instance dbo_gated of dbo.gated, which can hold changes that dbo_gated_v2 does not";
+const TABLE_REPLACED_MARKER: &str = "table dbo.orders is not the table its saved state belongs to. That table is now dbo.orders_old";
+const TABLE_NAME_HIDDEN_MARKER: &str = "CDC still lists that table (object_id";
 const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
@@ -1222,6 +1224,204 @@ async fn value_too_wide_for_planned_money_cast_stops_source(
         .await;
 
     assert_stops_with(harness, COLUMN_CHANGED_MARKER).await;
+}
+
+// The renamed table keeps its capture instance and may hold changes the connector has not sent.
+// Starting on the new `dbo.orders` would move the checkpoint past them.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn new_table_under_renamed_tables_name_fails_source_initialization(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let received = receive_from(harness, "mssql_name_reuse", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'orders_old'; \
+             INSERT INTO dbo.orders_old (id, amount) VALUES (2, 2.00); \
+             CREATE TABLE dbo.orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL); \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', \
+             @role_name = NULL, @capture_instance = N'dbo_orders_new'",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, TABLE_REPLACED_MARKER).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    // One of the ways out the error names. It gives up row 2, the change that was not sent.
+    fixture
+        .execute(
+            "EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders_old', \
+             @capture_instance = N'dbo_orders'",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    wait_until_running(harness).await;
+}
+
+// Without a capture instance the new `dbo.orders` would fail as not captured. The renamed table
+// is what the operator has to know about, so the failure names it.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn uncaptured_table_under_renamed_tables_name_fails_with_the_renamed_table(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let received = receive_from(harness, "mssql_uncaptured_name_reuse", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'orders_old'; \
+             CREATE TABLE dbo.orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL)",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, TABLE_REPLACED_MARKER).await;
+}
+
+// With the capture job stopped, the dropped table stays in cdc.change_tables, and the source
+// cannot tell it from a table it may no longer see. The start fails until a scan reads the drop.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn table_recreated_before_capture_reads_the_drop_fails_until_it_does(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceManualScanFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    fixture.scan().await;
+    let received = receive_from(harness, "mssql_unread_drop", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "DROP TABLE dbo.orders; \
+             CREATE TABLE dbo.orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL); \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', \
+             @role_name = NULL, @capture_instance = N'dbo_orders_new'",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    assert_stops_with(harness, TABLE_NAME_HIDDEN_MARKER).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture.scan().await;
+    fixture
+        .wait_until_instance_is_gone(MSSQL_ORDERS_INSTANCE)
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    wait_until_running(harness).await;
+}
+
+// A dropped table stays in cdc.change_tables until the capture job reads the drop. After that, a
+// new table under its name starts without state.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn table_dropped_and_recreated_under_its_name_starts_as_a_new_table(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let mut received = receive_from(harness, "mssql_recreated_table", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture.execute("DROP TABLE dbo.orders").await;
+    fixture
+        .wait_until_instance_is_gone(MSSQL_ORDERS_INSTANCE)
+        .await;
+    fixture
+        .execute(
+            "CREATE TABLE dbo.orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL); \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', \
+             @role_name = NULL",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (2, 2.00)")
+        .await;
+    received.extend(receive_from(harness, "mssql_recreated_table", 1).await);
+    let ids: Vec<_> = received
+        .iter()
+        .map(|message| &message.event["after"]["id"])
+        .collect();
+    assert_eq!(ids, [&json!(1), &json!(2)]);
 }
 
 // sp_rename keeps each table's object_id and capture instance, so the saved state follows the table.

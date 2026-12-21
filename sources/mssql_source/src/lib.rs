@@ -26,6 +26,7 @@ mod table;
 use async_trait::async_trait;
 use client::{
     CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance, ListedLsns,
+    TrackedTable,
 };
 use encode::{ChangeRow, Cut, EncodedEvent, cut, keep_first_batch, to_events};
 use error::MssqlError;
@@ -298,10 +299,25 @@ impl MssqlSource {
 
         let mut instances = Vec::with_capacity(resolved_tables.len());
         for resolved in resolved_tables {
-            let instance = self
+            let selected = self
                 .select_instance(&mut client, &mut state, &mut unclaimed, resolved)
-                .await?;
+                .await;
+            let instance = match selected {
+                Err(MssqlError::TableNotCaptured { table }) => {
+                    return Err(
+                        replaced_or_not_captured(&mut client, &state, &configured, table).await?,
+                    );
+                }
+                selected => selected?,
+            };
             instances.push(instance);
+        }
+        // The table a configured name was saved for may have been renamed, with a new table under
+        // its name. Starting there would move the checkpoint past the changes it has not sent.
+        for (table, source_object_id) in displaced(&unclaimed, &configured) {
+            if let Some(tracked) = client.tracked_table(source_object_id).await? {
+                return Err(table_replaced(table.to_string(), tracked, source_object_id));
+            }
         }
 
         if state != original {
@@ -405,7 +421,7 @@ impl MssqlSource {
             && min_lsn > needed.start_lsn
         {
             warn!(
-                "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it starts at {name} with minimum {min_lsn}",
+                "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it can only start at {name} with minimum {min_lsn}",
                 self.id, needed.start_lsn
             );
         }
@@ -450,7 +466,7 @@ impl MssqlSource {
             let _: Option<TableState> = state.tables.insert(key.to_string(), entry);
         } else if let Some(saved_id) = replaced_id {
             warn!(
-                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so it was re-created and starts as a new table",
+                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so it has no saved state",
                 self.id
             );
         }
@@ -1449,6 +1465,73 @@ fn check_checkpoint(checkpoint: Option<Position>, max_lsn: Lsn) -> Result<(), Ms
     }
 }
 
+/// The error for a configured table that has no capture instance. A new table without CDC can have
+/// taken the name of a renamed one, and then the renamed table is what the operator has to know
+/// about. Not when it is configured under its new name: then this table only lacks CDC.
+async fn replaced_or_not_captured(
+    client: &mut CdcClient,
+    state: &State,
+    configured: &HashSet<String>,
+    table: String,
+) -> Result<MssqlError, MssqlError> {
+    let saved = state
+        .tables
+        .get(&table)
+        .and_then(|entry| entry.source_object_id);
+    let tracked = match saved {
+        Some(source_object_id) => client
+            .tracked_table(source_object_id)
+            .await?
+            .map(|tracked| (source_object_id, tracked)),
+        None => None,
+    };
+    Ok(not_captured_error(table, tracked, configured))
+}
+
+/// `tracked` is the table that the state under this name was saved for, when CDC still lists it.
+fn not_captured_error(
+    table: String,
+    tracked: Option<(i32, TrackedTable)>,
+    configured: &HashSet<String>,
+) -> MssqlError {
+    match tracked {
+        Some((source_object_id, tracked)) if !is_configured(&tracked, configured) => {
+            table_replaced(table, tracked, source_object_id)
+        }
+        _ => MssqlError::TableNotCaptured { table },
+    }
+}
+
+/// False for a table whose name cannot be read.
+fn is_configured(tracked: &TrackedTable, configured: &HashSet<String>) -> bool {
+    tracked
+        .name
+        .as_ref()
+        .is_some_and(|name| configured.contains(&name.to_string()))
+}
+
+fn table_replaced(table: String, tracked: TrackedTable, source_object_id: i32) -> MssqlError {
+    MssqlError::TableReplaced {
+        table,
+        saved_for: tracked.name.map(|name| name.to_string()),
+        capture_instance: tracked.capture_instance,
+        source_object_id,
+    }
+}
+
+/// The saved `object_id` of each configured name that now names another table and whose state no
+/// configured table claimed. State of a table that is no longer configured is not among them.
+fn displaced<'a>(
+    unclaimed: &'a BTreeMap<String, TableState>,
+    configured: &HashSet<String>,
+) -> Vec<(&'a str, i32)> {
+    unclaimed
+        .iter()
+        .filter(|(table, _)| configured.contains(*table))
+        .filter_map(|(table, entry)| Some((table.as_str(), entry.source_object_id?)))
+        .collect()
+}
+
 /// The state of a configured table that is this table under an old name, when two configured
 /// tables swapped names.
 fn take_by_object_id(
@@ -1813,7 +1896,15 @@ mod tests {
         CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
     }
 
-    fn reconciled(mut state: State, tables: &[(&str, i32, &str)]) -> BTreeMap<String, TableState> {
+    fn reconciled(state: State, tables: &[(&str, i32, &str)]) -> BTreeMap<String, TableState> {
+        reconciled_with_unclaimed(state, tables).0
+    }
+
+    /// The table states after every table in `tables` was reconciled, and what no table claimed.
+    fn reconciled_with_unclaimed(
+        mut state: State,
+        tables: &[(&str, i32, &str)],
+    ) -> (BTreeMap<String, TableState>, BTreeMap<String, TableState>) {
         let source = MssqlSource::new(1, test_config(), None);
         let mut unclaimed = BTreeMap::new();
         for (key, source_object_id, capture_instance) in tables {
@@ -1825,7 +1916,11 @@ mod tests {
                 &[capture_instance],
             );
         }
-        state.tables
+        (state.tables, unclaimed)
+    }
+
+    fn configured(tables: &[&str]) -> HashSet<String> {
+        tables.iter().map(ToString::to_string).collect()
     }
 
     fn state_of(tables: &[(&str, TableState)]) -> State {
@@ -2419,6 +2514,137 @@ mod tests {
             Some(&table_state("dbo_orders", Some(8)))
         );
         assert_eq!(tables.get("dbo.users"), None);
+    }
+
+    #[test]
+    fn given_configured_name_on_another_table_should_report_its_saved_object_as_displaced() {
+        let state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+
+        let (_, unclaimed) =
+            reconciled_with_unclaimed(state, &[("dbo.orders", 9, "dbo_orders_new")]);
+
+        assert_eq!(
+            displaced(&unclaimed, &configured(&["dbo.orders"])),
+            [("dbo.orders", 7)]
+        );
+    }
+
+    #[test]
+    fn given_original_table_configured_under_its_new_name_should_report_nothing_displaced() {
+        let state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+
+        let (tables, unclaimed) = reconciled_with_unclaimed(
+            state,
+            &[
+                ("dbo.orders", 9, "dbo_orders_new"),
+                ("dbo.orders_old", 7, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders_old"),
+            Some(&table_state("dbo_orders", Some(7)))
+        );
+        assert_eq!(
+            displaced(&unclaimed, &configured(&["dbo.orders", "dbo.orders_old"])),
+            Vec::<(&str, i32)>::new()
+        );
+    }
+
+    #[test]
+    fn given_original_table_configured_before_the_reused_name_should_report_nothing_displaced() {
+        let state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+
+        let (tables, unclaimed) = reconciled_with_unclaimed(
+            state,
+            &[
+                ("dbo.orders_old", 7, "dbo_orders"),
+                ("dbo.orders", 9, "dbo_orders_new"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders_old"),
+            Some(&table_state("dbo_orders", Some(7)))
+        );
+        assert_eq!(
+            displaced(&unclaimed, &configured(&["dbo.orders", "dbo.orders_old"])),
+            Vec::<(&str, i32)>::new()
+        );
+    }
+
+    #[test]
+    fn given_tracked_table_should_be_configured_only_under_a_configured_name() {
+        let tracked = |name: Option<TableName>| TrackedTable {
+            capture_instance: "dbo_orders".to_string(),
+            name,
+        };
+        let renamed = Some(TableName::new("dbo", "orders_old"));
+
+        assert!(is_configured(
+            &tracked(renamed.clone()),
+            &configured(&["dbo.orders", "dbo.orders_old"])
+        ));
+        assert!(!is_configured(
+            &tracked(renamed),
+            &configured(&["dbo.orders"])
+        ));
+        assert!(!is_configured(&tracked(None), &configured(&["dbo.orders"])));
+    }
+
+    #[test]
+    fn given_uncaptured_table_whose_saved_table_is_not_configured_should_report_it_replaced() {
+        let tracked = TrackedTable {
+            capture_instance: "dbo_orders".to_string(),
+            name: Some(TableName::new("dbo", "orders_old")),
+        };
+
+        let error = not_captured_error(
+            "dbo.orders".to_string(),
+            Some((7, tracked)),
+            &configured(&["dbo.orders"]),
+        );
+
+        assert!(matches!(
+            error,
+            MssqlError::TableReplaced { saved_for: Some(name), source_object_id: 7, .. }
+                if name == "dbo.orders_old"
+        ));
+    }
+
+    #[test]
+    fn given_uncaptured_table_whose_saved_table_is_configured_should_report_it_not_captured() {
+        let tracked = TrackedTable {
+            capture_instance: "dbo_orders".to_string(),
+            name: Some(TableName::new("dbo", "orders_old")),
+        };
+
+        let error = not_captured_error(
+            "dbo.orders".to_string(),
+            Some((7, tracked)),
+            &configured(&["dbo.orders", "dbo.orders_old"]),
+        );
+
+        assert!(matches!(error, MssqlError::TableNotCaptured { table } if table == "dbo.orders"));
+    }
+
+    #[test]
+    fn given_uncaptured_table_without_a_tracked_saved_table_should_report_it_not_captured() {
+        let error =
+            not_captured_error("dbo.orders".to_string(), None, &configured(&["dbo.orders"]));
+
+        assert!(matches!(error, MssqlError::TableNotCaptured { .. }));
+    }
+
+    #[test]
+    fn given_state_of_table_no_longer_configured_should_report_nothing_displaced() {
+        let unclaimed =
+            BTreeMap::from([("dbo.users".to_string(), table_state("dbo_users", Some(7)))]);
+
+        assert_eq!(
+            displaced(&unclaimed, &configured(&["dbo.orders"])),
+            Vec::<(&str, i32)>::new()
+        );
     }
 
     #[test]

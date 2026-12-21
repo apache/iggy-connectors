@@ -56,6 +56,15 @@ pub struct CdcClient {
     commit_time: &'static str,
 }
 
+/// A table that `cdc.change_tables` still lists a capture instance for.
+#[derive(Debug)]
+pub struct TrackedTable {
+    pub(crate) capture_instance: String,
+    /// `None` when the login cannot see the table, or it was dropped and the capture job has not
+    /// read the drop yet. Until then a dropped table stays listed.
+    pub(crate) name: Option<TableName>,
+}
+
 /// A capture instance as listed by `cdc.change_tables`, before its column types are checked.
 #[derive(Debug)]
 pub struct DiscoveredInstance {
@@ -345,6 +354,37 @@ impl CdcClient {
         let schema = row.try_get::<&str, _>(0)?.ok_or_else(not_found)?;
         let name = row.try_get::<&str, _>(1)?.ok_or_else(not_found)?;
         Ok(TableName::new(schema, name))
+    }
+
+    /// The table with this `object_id`, while `cdc.change_tables` lists a capture instance for it.
+    pub(crate) async fn tracked_table(
+        &mut self,
+        source_object_id: i32,
+    ) -> Result<Option<TrackedTable>, MssqlError> {
+        let row = self
+            .single_row(
+                "SELECT TOP (1) capture_instance, OBJECT_SCHEMA_NAME(source_object_id), OBJECT_NAME(source_object_id) \
+                 FROM cdc.change_tables WHERE source_object_id = @P1 ORDER BY create_date",
+                &[&source_object_id],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let capture_instance = row
+            .try_get::<&str, _>(0)?
+            .ok_or(MssqlError::MissingMetadata(
+                "cdc.change_tables.capture_instance",
+            ))?
+            .to_string();
+        let schema = row.try_get::<&str, _>(1)?;
+        let table = row.try_get::<&str, _>(2)?;
+        Ok(Some(TrackedTable {
+            capture_instance,
+            name: schema
+                .zip(table)
+                .map(|(schema, table)| TableName::new(schema, table)),
+        }))
     }
 
     /// Every capture instance of the table, newest first, with its captured columns.

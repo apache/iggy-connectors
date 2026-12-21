@@ -63,6 +63,16 @@ pub enum MssqlError {
     TableNotCaptured {
         table: String,
     },
+    /// The configured name now belongs to another table, and CDC still lists a capture instance for
+    /// the table its state was saved for.
+    TableReplaced {
+        table: String,
+        /// The current name of that table. `None` when the login cannot see it, or it was dropped
+        /// and the capture job has not read the drop yet.
+        saved_for: Option<String>,
+        capture_instance: String,
+        source_object_id: i32,
+    },
     DuplicateTable {
         table: String,
         configured: Vec<String>,
@@ -156,6 +166,7 @@ impl MssqlError {
             | Self::CdcNotEnabled { .. }
             | Self::TableNotFound { .. }
             | Self::TableNotCaptured { .. }
+            | Self::TableReplaced { .. }
             | Self::DuplicateTable { .. }
             | Self::UnsupportedType { .. }
             | Self::OnlyComputedColumns { .. }
@@ -273,6 +284,18 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "table {table} has no CDC capture instance. Run sys.sp_cdc_enable_table"
             ),
+            Self::TableReplaced {
+                table,
+                saved_for,
+                capture_instance,
+                source_object_id,
+            } => write_table_replaced(
+                formatter,
+                table,
+                saved_for.as_deref(),
+                capture_instance,
+                *source_object_id,
+            ),
             Self::DuplicateTable { table, configured } => write!(
                 formatter,
                 "configured tables {} all resolve to {table}",
@@ -388,6 +411,34 @@ fn write_unsupported_types(
     Ok(())
 }
 
+fn write_table_replaced(
+    formatter: &mut fmt::Formatter<'_>,
+    table: &str,
+    saved_for: Option<&str>,
+    capture_instance: &str,
+    source_object_id: i32,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "table {table} is not the table its saved state belongs to. "
+    )?;
+    match saved_for {
+        Some(saved_for) => write!(
+            formatter,
+            "That table is now {saved_for} and is still captured, so it can hold changes that were not sent. Add \
+             {saved_for} to the tables setting to read them. To give them up, disable CDC on {saved_for}, or drop \
+             it and wait until the capture job has processed the drop"
+        ),
+        None => write!(
+            formatter,
+            "CDC still lists that table (object_id {source_object_id}, capture instance {capture_instance}), but \
+             its name cannot be read. If it was dropped, restart once the capture job has processed the drop. If \
+             the login lost access to it, for example through ALTER SCHEMA TRANSFER, it can hold changes that were \
+             not sent: restore access and restart. The error then names the table"
+        ),
+    }
+}
+
 fn write_no_usable_instance(
     formatter: &mut fmt::Formatter<'_>,
     table: &str,
@@ -471,6 +522,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::CdcNotEnabled { .. }
             | MssqlError::TableNotFound { .. }
             | MssqlError::TableNotCaptured { .. }
+            | MssqlError::TableReplaced { .. }
             | MssqlError::DuplicateTable { .. }
             | MssqlError::UnsupportedType { .. }
             | MssqlError::OnlyComputedColumns { .. }
@@ -555,6 +607,45 @@ mod tests {
         assert!(MssqlError::Protocol("bad token".to_string()).breaks_connection());
         assert!(MssqlError::Timeout(Duration::from_secs(30)).breaks_connection());
         assert!(!server(1205).breaks_connection());
+    }
+
+    #[test]
+    fn given_replaced_table_should_name_the_original_and_the_ways_out() {
+        let error = MssqlError::TableReplaced {
+            table: "dbo.orders".to_string(),
+            saved_for: Some("dbo.orders_old".to_string()),
+            capture_instance: "dbo_orders".to_string(),
+            source_object_id: 7,
+        };
+
+        let message = error.to_string();
+        assert!(message.starts_with(
+            "table dbo.orders is not the table its saved state belongs to. That table is now dbo.orders_old"
+        ));
+        assert!(message.contains("Add dbo.orders_old to the tables setting to read them"));
+        assert!(message.ends_with(
+            "disable CDC on dbo.orders_old, or drop it and wait until the capture job has processed the drop"
+        ));
+    }
+
+    #[test]
+    fn given_replaced_table_the_login_cannot_see_should_name_its_instance_and_both_causes() {
+        let error = MssqlError::TableReplaced {
+            table: "dbo.orders".to_string(),
+            saved_for: None,
+            capture_instance: "dbo_orders".to_string(),
+            source_object_id: 7,
+        };
+
+        let message = error.to_string();
+        assert!(message.contains(
+            "CDC still lists that table (object_id 7, capture instance dbo_orders), but its name cannot be read"
+        ));
+        assert!(
+            message
+                .contains("If it was dropped, restart once the capture job has processed the drop")
+        );
+        assert!(message.ends_with("restore access and restart. The error then names the table"));
     }
 
     #[test]

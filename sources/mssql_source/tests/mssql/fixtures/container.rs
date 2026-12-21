@@ -24,7 +24,7 @@ use testcontainers_modules::testcontainers::{
 };
 use tiberius::{AuthMethod, Client, Config, Row};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tracing::info;
 
@@ -99,21 +99,34 @@ impl MssqlContainer {
         let deadline = Instant::now() + READY_TIMEOUT;
         let mut last_error = String::new();
         while Instant::now() < deadline {
-            match self.connect("master").await {
-                Ok(mut client) => {
-                    match timeout(CONNECT_TIMEOUT, execute(&mut client, "SELECT 1")).await {
-                        Ok(Ok(_)) => return Ok(()),
-                        Ok(Err(error)) => last_error = error.to_string(),
-                        Err(_) => last_error = "SELECT 1 timed out".to_string(),
-                    }
+            // A probe that starts just before the deadline must not run past it.
+            match timeout_at(deadline, self.probe()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => last_error = error,
+                Err(_) => {
+                    last_error = format!(
+                        "probe still running at the deadline, previous error: {last_error}"
+                    );
+                    break;
                 }
-                Err(error) => last_error = error.to_string(),
             }
             sleep(READY_INTERVAL).await;
         }
         Err(setup_error(format!(
             "SQL Server was not ready after {READY_TIMEOUT:?}: {last_error}"
         )))
+    }
+
+    async fn probe(&self) -> Result<(), String> {
+        let mut client = self
+            .connect("master")
+            .await
+            .map_err(|error| error.to_string())?;
+        match timeout(CONNECT_TIMEOUT, execute(&mut client, "SELECT 1")).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("SELECT 1 timed out".to_string()),
+        }
     }
 }
 

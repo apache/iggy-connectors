@@ -140,11 +140,31 @@ jobs:
             }
             core.setOutput('enabled', 'true')
 
+      # The Nightlies host runs rsync 3.1.3, which has no --mkpath. Copy the
+      # empty directory tree first, without --delete, so that rsync only adds
+      # the directories that are missing.
+      - name: Stage the Nightlies directories
+        if: steps.nightlies.outputs.enabled == 'true'
+        run: mkdir -p dist/nightlies-dirs/iggy/helm-chart/iggy-connectors
+
+      - name: Create the directories on ASF Nightlies
+        if: steps.nightlies.outputs.enabled == 'true'
+        uses: burnett01/rsync-deployments@b8733f9f81fe2d9c29b756e57cd373429be7bae2 # 9.0.4
+        with:
+          switches: -r
+          path: dist/nightlies-dirs/
+          strict_hostkeys_checking: "true"
+          remote_path: ${{ secrets.NIGHTLIES_RSYNC_PATH }}/
+          remote_host: ${{ secrets.NIGHTLIES_RSYNC_HOST }}
+          remote_port: ${{ secrets.NIGHTLIES_RSYNC_PORT }}
+          remote_user: ${{ secrets.NIGHTLIES_RSYNC_USER }}
+          remote_key: ${{ secrets.NIGHTLIES_RSYNC_KEY }}
+
       - name: Publish the developer index to ASF Nightlies
         if: steps.nightlies.outputs.enabled == 'true'
         uses: burnett01/rsync-deployments@b8733f9f81fe2d9c29b756e57cd373429be7bae2 # 9.0.4
         with:
-          switches: -rtz --mkpath --delay-updates --delete-delay
+          switches: -rtz --delay-updates --delete-delay
           path: dist/helm/
           strict_hostkeys_checking: "true"
           remote_path: ${{ secrets.NIGHTLIES_RSYNC_PATH }}/iggy/helm-chart/iggy-connectors/

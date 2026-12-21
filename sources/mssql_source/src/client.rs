@@ -404,7 +404,8 @@ impl CdcClient {
         capture_instances: &[&str],
     ) -> Result<Vec<Option<Lsn>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
-        // fn_cdc_get_min_lsn returns NULL for a new instance with no changes yet. Its start_lsn is the minimum.
+        // A guard: should fn_cdc_get_min_lsn return NULL, the instance's start_lsn is its minimum.
+        // SQL Server 2022 returns the start_lsn itself for a new instance.
         let sql = format!(
             "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn) \
              FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"

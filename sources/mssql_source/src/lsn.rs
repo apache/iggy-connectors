@@ -47,6 +47,8 @@ impl fmt::Display for InvalidLsnLength {
     }
 }
 
+impl std::error::Error for InvalidLsnLength {}
+
 impl TryFrom<&[u8]> for Lsn {
     type Error = InvalidLsnLength;
 

@@ -402,7 +402,7 @@ case: new changes can reuse ids that were already sent, so do not deduplicate by
 The connector reads it again once a minute and logs it with its age at `error` each time. Change-table rows never
 change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch that
 holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit is
-handled the same way. That check covers the JSON the connector produces, before any transforms. A transform that makes a
+handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector produces, before any transforms. A transform that makes a
 payload larger is not covered. Nothing is lost until CDC retention passes that change (three days by default, set with
 `sys.sp_cdc_change_job @retention`). Then cleanup deletes it, and the next retry, within a minute, stops the source with
 a gap. Fix the data or the connector before the retention deadline.

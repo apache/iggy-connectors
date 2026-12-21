@@ -246,10 +246,10 @@ pub fn column_value(data: ColumnData<'static>) -> Result<Value, ConversionError>
         // datetime ticks are 1/300 s. SQL Server shows them rounded to milliseconds.
         data @ ColumnData::DateTime(_) => from_sql::<NaiveDateTime>(&data, "datetime")?
             .map(|value| Value::String(format_datetime(value.round_subsecs(3)))),
-        data @ (ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_)) => {
-            from_sql::<NaiveDateTime>(&data, "datetime2")?
-                .map(|value| Value::String(format_datetime(value)))
-        }
+        data @ ColumnData::SmallDateTime(_) => from_sql::<NaiveDateTime>(&data, "smalldatetime")?
+            .map(|value| Value::String(format_datetime(value))),
+        data @ ColumnData::DateTime2(_) => from_sql::<NaiveDateTime>(&data, "datetime2")?
+            .map(|value| Value::String(format_datetime(value))),
         data @ ColumnData::Date(_) => from_sql::<NaiveDate>(&data, "date")?
             .map(|value| Value::String(value.format("%Y-%m-%d").to_string())),
         data @ ColumnData::Time(_) => from_sql::<NaiveTime>(&data, "time")?.map(|value| {

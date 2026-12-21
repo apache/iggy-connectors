@@ -45,6 +45,8 @@ impl fmt::Display for TableNameError {
     }
 }
 
+impl std::error::Error for TableNameError {}
+
 impl TableName {
     pub(crate) fn new(schema: impl Into<String>, table: impl Into<String>) -> Self {
         Self {

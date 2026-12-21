@@ -80,7 +80,8 @@ pub enum MssqlError {
     NoUsableInstance {
         table: String,
         instances: Vec<(String, Lsn)>,
-        next_needed: Lsn,
+        /// `None` on a first start with no checkpoint.
+        next_needed: Option<Lsn>,
     },
     /// A captured column changed in a way the select list built at `open()` reads wrong.
     ColumnChanged {
@@ -202,6 +203,10 @@ impl fmt::Display for ConversionError {
         }
     }
 }
+
+impl std::error::Error for ConversionError {}
+
+impl std::error::Error for MssqlError {}
 
 impl fmt::Display for MssqlError {
     #[expect(
@@ -367,12 +372,18 @@ fn write_no_usable_instance(
     formatter: &mut fmt::Formatter<'_>,
     table: &str,
     instances: &[(String, Lsn)],
-    next_needed: Lsn,
+    next_needed: Option<Lsn>,
 ) -> fmt::Result {
-    write!(
-        formatter,
-        "no capture instance of {table} holds every change after {next_needed}. Instances:"
-    )?;
+    match next_needed {
+        Some(next_needed) => write!(
+            formatter,
+            "no capture instance of {table} holds every change after {next_needed}. Instances:"
+        )?,
+        None => write!(
+            formatter,
+            "no capture instance of {table} can be read. Instances:"
+        )?,
+    }
     if instances.is_empty() {
         write!(formatter, " none")?;
     }
@@ -530,10 +541,11 @@ mod tests {
         let error = MssqlError::NoUsableInstance {
             table: "dbo.users".to_string(),
             instances: vec![("dbo_users".to_string(), Lsn::ZERO)],
-            next_needed: Lsn::ZERO,
+            next_needed: None,
         };
 
         let message = error.to_string();
+        assert!(message.starts_with("no capture instance of dbo.users can be read."));
         assert!(message.contains("the login cannot read its change data"));
         assert!(message.contains("membership in the instance's gating role"));
     }

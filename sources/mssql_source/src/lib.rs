@@ -294,7 +294,7 @@ impl MssqlSource {
             self.skip_next_sleep.store(true, Ordering::SeqCst);
         }
         info!(
-            "Opened {CONNECTOR_NAME} connector with ID {} on database {}, instances [{}], checkpoint {}",
+            "Opened {CONNECTOR_NAME} connector with ID {} on database {}, instances [{}], checkpoint {}, start_position {:?}, batch_size {}, max_batch_bytes {}",
             self.id,
             database,
             instances
@@ -303,6 +303,9 @@ impl MssqlSource {
                 .collect::<Vec<_>>()
                 .join(", "),
             describe_checkpoint(state.checkpoint),
+            self.config.start_position,
+            validated.batch_size,
+            validated.max_batch_bytes,
         );
         self.instances = instances;
         *self.state.lock().await = state;
@@ -365,7 +368,7 @@ impl MssqlSource {
                 return Err(MssqlError::NoUsableInstance {
                     table: key,
                     instances: minimums,
-                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+                    next_needed: needed.map(|position| position.start_lsn),
                 });
             }
         };
@@ -770,26 +773,28 @@ impl MssqlSource {
         for event in events {
             let message = produced_message(&event)
                 .map_err(|error| MssqlError::Encoding(error.to_string()))?;
-            let content_bytes = message.payload.len() + header_bytes(&event);
-            // Admit before check_payload_size, so the changes ahead of an oversized one are still sent.
-            if !budget.admit(event.position, content_bytes) {
-                debug!(
-                    "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {} to stay within max_batch_bytes",
-                    self.id,
-                    messages.len(),
-                    describe_checkpoint(budget.last)
-                );
-                return Ok(EncodedBatch {
-                    messages,
-                    cut_at: budget.last,
-                });
+            let placed = budget.place(
+                event.table,
+                event.position,
+                message.payload.len(),
+                header_bytes(&event),
+            );
+            match placed {
+                Ok(true) => messages.push(message),
+                Ok(false) => {
+                    debug!(
+                        "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {}",
+                        self.id,
+                        messages.len(),
+                        describe_checkpoint(budget.last)
+                    );
+                    return Ok(EncodedBatch {
+                        messages,
+                        cut_at: budget.last,
+                    });
+                }
+                Err(error) => return Err(self.log_stuck(client, error).await),
             }
-            if let Err(error) =
-                check_payload_size(event.table, event.position, message.payload.len())
-            {
-                return Err(self.log_stuck(client, error).await);
-            }
-            messages.push(message);
         }
         Ok(EncodedBatch {
             messages,
@@ -919,6 +924,27 @@ impl ByteBudget {
             used: 0,
             last: None,
         }
+    }
+
+    /// Whether the change joins this batch. `Ok(false)` leaves it for the next one. A change over
+    /// the payload limit also ends a batch that holds earlier positions, so they are still sent,
+    /// and it is an error once nothing but its own position is ahead of it.
+    fn place(
+        &mut self,
+        table: &TableName,
+        position: Position,
+        payload_bytes: usize,
+        header_bytes: usize,
+    ) -> Result<bool, MssqlError> {
+        if let Err(error) = check_payload_size(table, position, payload_bytes) {
+            // A cut at the position this change shares would move the checkpoint past it.
+            return if self.last.is_some_and(|last| last != position) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        Ok(self.admit(position, payload_bytes + header_bytes))
     }
 
     /// False when the change waits for the next batch. The first change always fits, and changes
@@ -2971,6 +2997,49 @@ mod tests {
 
         assert!(budget.admit(position(5, 1, 1), 100));
         assert!(!budget.admit(position(5, 2, 2), 100));
+    }
+
+    #[test]
+    fn given_oversized_change_behind_others_should_end_the_batch_before_it() {
+        let table = TableName::new("dbo", "orders");
+        let oversized = MAX_PAYLOAD_SIZE as usize + 1;
+        // A budget above the payload limit, so only the size check can stop the change.
+        let mut budget = ByteBudget::new(4 * oversized);
+
+        assert_eq!(
+            budget.place(&table, position(5, 1, 1), 100, 0).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            budget.place(&table, position(5, 2, 2), oversized, 0).ok(),
+            Some(false)
+        );
+        assert_eq!(budget.last, Some(position(5, 1, 1)));
+    }
+
+    #[test]
+    fn given_oversized_change_at_the_last_admitted_position_should_be_an_error() {
+        let table = TableName::new("dbo", "orders");
+        let oversized = MAX_PAYLOAD_SIZE as usize + 1;
+        let mut budget = ByteBudget::new(4 * oversized);
+
+        assert_eq!(
+            budget.place(&table, position(5, 1, 1), 100, 0).ok(),
+            Some(true)
+        );
+        let placed = budget.place(&table, position(5, 1, 1), oversized, 0);
+
+        assert!(matches!(placed, Err(MssqlError::PayloadTooLarge { .. })));
+    }
+
+    #[test]
+    fn given_oversized_change_first_in_batch_should_be_an_error() {
+        let table = TableName::new("dbo", "orders");
+        let mut budget = ByteBudget::new(usize::MAX);
+
+        let placed = budget.place(&table, position(5, 1, 1), MAX_PAYLOAD_SIZE as usize + 1, 0);
+
+        assert!(matches!(placed, Err(MssqlError::PayloadTooLarge { .. })));
     }
 
     #[test]

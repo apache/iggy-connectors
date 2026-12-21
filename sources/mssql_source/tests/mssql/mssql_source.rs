@@ -1340,6 +1340,57 @@ async fn changes_replayed_after_table_rename_keep_their_message_ids(
     assert_eq!(ids(&first), ids(&replayed));
 }
 
+// The column types are read only at startup, so only a restart reads them again after the drop.
+// They come from the change table, which keeps a dropped column as it was, so an update from
+// before the drop still has its unchanged (max) value marked unavailable.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn update_from_before_lob_column_drop_is_read_after_restart_as_unavailable(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    wait_for_first_state_save(harness).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount, note) VALUES (1, 1.00, N'kept')")
+        .await;
+    fixture
+        .execute("UPDATE dbo.orders SET amount = 2.00 WHERE id = 1")
+        .await;
+    fixture.wait_for_change_rows(MSSQL_ORDERS_INSTANCE, 3).await;
+    fixture
+        .execute("ALTER TABLE dbo.orders DROP COLUMN note")
+        .await;
+
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    let received = receive_from(harness, "mssql_dropped_column_restart", 2).await;
+
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].op(), "insert");
+    assert_eq!(received[0].event["after"]["note"], json!("kept"));
+    let update = &received[1];
+    assert_eq!(update.op(), "update");
+    assert_eq!(update.event["unavailable_columns"], json!(["note"]));
+    assert_eq!(update.event["before"]["amount"], json!("1.00"));
+    assert_eq!(
+        update.event["before"].get("note"),
+        None,
+        "the unchanged (max) value must not be reported as null"
+    );
+    assert_eq!(update.event["after"]["note"], json!("kept"));
+}
+
 // The change table keeps the column, and its rows read as NULL from then on.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mssql/source.toml")),

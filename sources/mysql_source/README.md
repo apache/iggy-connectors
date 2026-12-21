@@ -458,10 +458,20 @@ Two cases are not caught before that check:
 
 Mark/delete only touches rows up to the batch's highest tracking value, so a row
 that reuses a delivered key (for example via `REPLACE INTO`) is never deleted or
-marked before it is read. For this, `tracking_column` must be a real column of
-the table: a computed or aliased tracking column is rejected when either option
-is set. Do not alias a different expression to a column's own name (such as
-`created_at AS seq`), since the connector cannot detect it.
+marked before it is read.
+
+With either option, a `custom_query` must select `primary_key_column` and
+`tracking_column` unchanged and directly from the configured table. Otherwise
+the table is disabled until restart, with nothing published:
+
+- A column of a joined table, an expression, an alias of another column, a
+  `UNION` or a view is refused.
+- A CTE or subquery can be refused too, because MySQL does not always report the
+  table behind it. Filter with `WHERE id IN (SELECT ...)` instead.
+- In a self-join, take both columns from the copy whose rows you read. The
+  connector cannot tell the copies apart.
+- `ORDER BY` the tracking column itself, not a cast of it. The connector cannot
+  detect a cast there, and the cleanup could then hit an unread row.
 
 When `processed_column` is set, the connector adds a `WHERE is_processed = FALSE` filter to **the query it builds itself**, so only unprocessed rows are fetched. It cannot do that for a `custom_query`, which it substitutes as text without parsing: there, marking rows is all it does, and the query has to exclude them itself.
 

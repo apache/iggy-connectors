@@ -85,6 +85,11 @@ const MAX_CLEANUP_BATCH_SIZE: u32 = 65_535;
 /// dropped while the connector runs is caught by the next check after this. In between,
 /// a mark/delete that hits more rows than its keys is rolled back.
 const CLEANUP_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Every how many polls an empty result makes the source ask for the cursor's type. A
+/// type change is otherwise only seen on a returned row, and the stale filter may
+/// return none.
+const IDLE_TYPE_RECHECK_INTERVAL: u64 = 10;
 const ER_NO_SUCH_TABLE: u16 = 1146;
 const ER_BAD_DB_ERROR: u16 = 1049;
 
@@ -190,6 +195,9 @@ enum FetchError {
     /// A name resolves to more than one projected column, so the last match would
     /// silently win. A property of the query, so it cannot clear.
     AmbiguousColumns(String),
+    /// The cleanup key or cursor is not the configured table's own column, so it can
+    /// name another row. A property of the query, so it cannot clear.
+    ForeignCleanupColumn(String),
     /// The result set types the tracking column as something `open()` would have
     /// refused. A property of the query rather than of a row, so it cannot clear.
     UnusableTrackingType(String),
@@ -209,8 +217,6 @@ impl From<Error> for FetchError {
 #[derive(Debug, Clone, Copy)]
 struct TrackingColumn {
     kind: OffsetKind,
-    /// The order of the table column itself, which a `custom_query` cast leaves alone.
-    column_kind: OffsetKind,
     /// Text under a collation `lexically_decreased` reproduces.
     verifiable_collation: bool,
 }
@@ -218,7 +224,6 @@ struct TrackingColumn {
 impl TrackingColumn {
     const UNKNOWN: Self = Self {
         kind: OffsetKind::Unknown,
-        column_kind: OffsetKind::Unknown,
         verifiable_collation: false,
     };
 }
@@ -453,10 +458,6 @@ fn leading_statement_token(query: &str) -> Option<String> {
     Some(word.to_uppercase())
 }
 
-fn observed_tracking_kind(columns: &[MySqlColumn], tracking_column: &str) -> Option<OffsetKind> {
-    find_column(columns, tracking_column).and_then(result_column_kind)
-}
-
 fn result_column_kind(column: &MySqlColumn) -> Option<OffsetKind> {
     let kind = if is_bin_collated_text(column) {
         OffsetKind::Lexical
@@ -474,11 +475,11 @@ fn find_column<'a>(columns: &'a [MySqlColumn], name: &str) -> Option<&'a MySqlCo
 
 /// Preparing reports column types without running the query, so the kind is known
 /// before any rows exist.
-async fn prepared_tracking_kind(
+async fn prepared_tracking_column(
     pool: &Pool<MySql>,
     query: &str,
     tracking_column: &str,
-) -> Option<OffsetKind> {
+) -> Option<MySqlColumn> {
     let mut connection = match pool.acquire().await {
         Ok(connection) => connection,
         Err(error) => {
@@ -494,7 +495,7 @@ async fn prepared_tracking_kind(
         debug!("Could not close the prepared polling query: {error}");
     }
     match prepared {
-        Ok(statement) => observed_tracking_kind(statement.columns(), tracking_column),
+        Ok(statement) => find_column(statement.columns(), tracking_column).cloned(),
         Err(error) => {
             debug!("Could not prepare the polling query to read the tracking column type: {error}");
             None
@@ -561,6 +562,7 @@ struct ResultColumns {
 fn inspect_result_columns(
     first: &MySqlRow,
     config: &RowProcessingConfig,
+    ignore_table_case: bool,
 ) -> Result<ResultColumns, FetchError> {
     let columns = first.columns();
     let projected: Vec<&str> = columns.iter().map(Column::name).collect();
@@ -573,6 +575,26 @@ fn inspect_result_columns(
             ("payload_column", config.payload_col),
         ],
     )?;
+    if config.cleanup {
+        for (option, name) in [
+            ("tracking_column", config.tracking_column),
+            ("primary_key_column", config.pk_column),
+        ] {
+            if let Some(column) = find_column(columns, name) {
+                let origin = column.origin();
+                let source = origin
+                    .table_column()
+                    .map(|source| (&*source.table, &*source.name));
+                ensure_cleanup_column_origin(
+                    option,
+                    name,
+                    source,
+                    config.full_table_name,
+                    ignore_table_case,
+                )?;
+            }
+        }
+    }
     let published_names: Vec<String> = projected
         .iter()
         .map(|name| {
@@ -639,6 +661,39 @@ fn ensure_bound_columns_unique(
         }
     }
     Ok(())
+}
+
+/// A join can return another table's `id` under the key's name, and the cleanup would
+/// then delete or mark an unread row that happens to have that id. A self-join passes,
+/// because sqlx does not expose which alias a column came from. `origin` is the qualified
+/// table and the column name, `None` for a computed column. It must match exactly: through
+/// a CTE MySQL can report an alias or drop the database, which proves nothing.
+fn ensure_cleanup_column_origin(
+    option: &str,
+    column: &str,
+    origin: Option<(&str, &str)>,
+    table: &str,
+    ignore_table_case: bool,
+) -> Result<(), FetchError> {
+    let actual = match origin {
+        Some((origin_table, origin_column)) => {
+            let same_table = if ignore_table_case {
+                origin_table.to_lowercase() == table
+            } else {
+                origin_table == table
+            };
+            if same_table && origin_column.eq_ignore_ascii_case(column) {
+                return Ok(());
+            }
+            format!("column '{origin_column}' of '{origin_table}'")
+        }
+        None => "an expression or a UNION".to_string(),
+    };
+    Err(FetchError::ForeignCleanupColumn(format!(
+        "{option} '{column}' comes from {actual} in the result set, not from that column of \
+         '{table}', so delete_after_read or processed_column could hit rows that were never \
+         read; select the table's own column directly, not through a CTE or subquery"
+    )))
 }
 
 /// A collision would let one value overwrite another in the JSON object. JSON keys
@@ -871,10 +926,6 @@ struct TrackingBound {
     offset: String,
     /// Saved with the bound because text `'2'` is above `'100'` but number 2 is below 100.
     kind: OffsetKind,
-    /// The table column's own order when the bound was saved. A `custom_query` cast
-    /// makes `kind` differ from it, so only a change of this one means the column's
-    /// type changed under the bound.
-    column_kind: OffsetKind,
 }
 
 impl TrackingBound {
@@ -1646,7 +1697,6 @@ impl MySqlSource {
         let kind = offset_kind_for_data_type(data_type);
         Ok(TrackingColumn {
             kind,
-            column_kind: kind,
             verifiable_collation,
         })
     }
@@ -1727,8 +1777,16 @@ impl MySqlSource {
             self.id, state.tracking_offsets
         );
         state.tracking_offsets.clear();
-        if let Some(pending) = self.pending_batch.get_mut() {
+        let pending_batch = self.pending_batch.get_mut();
+        if let Some(pending) = pending_batch {
             pending.state.tracking_offsets.clear();
+        } else {
+            // An empty queue saves nothing, so a restart would bring the offsets back.
+            *pending_batch = Some(PendingBatch {
+                state: state.clone(),
+                acknowledged: false,
+                retiring: true,
+            });
         }
     }
 
@@ -1877,9 +1935,9 @@ impl MySqlSource {
                 continue;
             };
             // `Unknown` means the table is missing, so there is nothing to clean up yet.
-            if current.column_kind != OffsetKind::Unknown
-                && bound.column_kind != OffsetKind::Unknown
-                && current.column_kind != bound.column_kind
+            if current.kind != OffsetKind::Unknown
+                && bound.kind != OffsetKind::Unknown
+                && current.kind != bound.kind
             {
                 return Err(Error::InitError(format!(
                     "tracking_column '{}' on table '{}' changed from {:?} to {:?} order while \
@@ -1887,8 +1945,8 @@ impl MySqlSource {
                      this connector's state to re-read from initial_offset",
                     bound.column,
                     operation.table,
-                    bound.column_kind,
-                    current.column_kind,
+                    bound.kind,
+                    current.kind,
                     operation.ids.len()
                 )));
             }
@@ -2698,6 +2756,7 @@ impl MySqlSource {
             FetchError::Ordering(reason)
             | FetchError::MissingTrackingColumn(reason)
             | FetchError::AmbiguousColumns(reason)
+            | FetchError::ForeignCleanupColumn(reason)
             | FetchError::UnusableTrackingType(reason) => {
                 error!(
                     "Table '{table}' at offset {offset}: {reason}. Table disabled until restart."
@@ -2833,7 +2892,6 @@ impl MySqlSource {
                         column: tracking_column.to_string(),
                         offset,
                         kind: tracking.kind,
-                        column_kind: tracking.column_kind,
                     }),
                 });
             }
@@ -2884,7 +2942,10 @@ impl MySqlSource {
         // An aliased cursor has no information_schema row, and a filter written for an
         // unknown type (`code > 0` on a VARCHAR) may return no rows to learn it from.
         if query_kind == OffsetKind::Unknown
-            && let Some(prepared) = prepared_tracking_kind(pool, &query, tracking_column).await
+            && let Some(prepared) = prepared_tracking_column(pool, &query, tracking_column)
+                .await
+                .as_ref()
+                .and_then(result_column_kind)
         {
             self.set_tracking_kind(table, prepared).await;
             query_kind = prepared;
@@ -2892,26 +2953,20 @@ impl MySqlSource {
                 self.polling_query(table, tracking_column, last_offset, batch_size, query_kind)?;
         }
 
-        // A custom_query may omit LIMIT, and reading its whole result would hold the
-        // backlog in memory and overflow the cleanup's `IN (...)`. Not persistent: the
-        // offset makes every query text unique.
-        let row_limit = batch_size as usize;
-        let rows = with_retry(
-            || {
-                sqlx::query(AssertSqlSafe(query.as_str()))
-                    .persistent(false)
-                    .fetch(pool)
-                    .take(row_limit)
-                    .try_collect::<Vec<_>>()
-            },
-            self.get_max_retries(),
-            self.retry_delay,
-        )
-        .await?;
+        let rows = self.fetch_rows(pool, &query, batch_size).await?;
+        if rows.is_empty()
+            && self
+                .polls
+                .load(Ordering::Relaxed)
+                .is_multiple_of(IDLE_TYPE_RECHECK_INTERVAL)
+        {
+            self.recheck_tracking_type(pool, table_config, &query, query_kind, last_offset)
+                .await?;
+        }
 
         let result_columns = rows
             .first()
-            .map(|first| inspect_result_columns(first, table_config))
+            .map(|first| inspect_result_columns(first, table_config, self.ignore_table_case))
             .transpose()?
             .unwrap_or_default();
         self.report_fallback_columns(table, &result_columns.fallback_columns)
@@ -2990,6 +3045,64 @@ impl MySqlSource {
         batch.max_offset = ordering.into_cursor();
 
         Ok(batch)
+    }
+
+    async fn fetch_rows(
+        &self,
+        pool: &Pool<MySql>,
+        query: &str,
+        batch_size: u32,
+    ) -> Result<Vec<MySqlRow>, Error> {
+        // A custom_query may omit LIMIT, and reading its whole result would hold the
+        // backlog in memory and overflow the cleanup's `IN (...)`. Not persistent: the
+        // offset makes every query text unique.
+        let row_limit = batch_size as usize;
+        with_retry(
+            || {
+                sqlx::query(AssertSqlSafe(query))
+                    .persistent(false)
+                    .fetch(pool)
+                    .take(row_limit)
+                    .try_collect::<Vec<_>>()
+            },
+            self.get_max_retries(),
+            self.retry_delay,
+        )
+        .await
+    }
+
+    /// The next poll filters by the new type. An unusable one disables the table, as it
+    /// would on a returned row.
+    async fn recheck_tracking_type(
+        &self,
+        pool: &Pool<MySql>,
+        table_config: &RowProcessingConfig<'_>,
+        query: &str,
+        query_kind: OffsetKind,
+        last_offset: Option<&str>,
+    ) -> Result<(), FetchError> {
+        let RowProcessingConfig {
+            table,
+            tracking_column,
+            ..
+        } = *table_config;
+        let Some(column) = prepared_tracking_column(pool, query, tracking_column).await else {
+            return Ok(());
+        };
+        ensure_tracking_type_usable(&column)?;
+        let Some(kind) = result_column_kind(&column).filter(|kind| *kind != query_kind) else {
+            return Ok(());
+        };
+        self.set_tracking_kind(table, kind).await;
+        warn!(
+            "tracking_column '{tracking_column}' on table '{table}' changed from {query_kind:?} \
+             to {kind:?} order while {CONNECTOR_NAME} connector ID: {} is running; rows that \
+             sort before the offset '{}' in the new order are never read, remove this \
+             connector's state if new values start below it",
+            self.id,
+            self.effective_offset(last_offset).unwrap_or("<start>")
+        );
+        Ok(())
     }
 
     /// Warns once per run and type instead of once per row, which at a large batch size
@@ -4433,6 +4546,32 @@ mod tests {
         assert_eq!(pending.state.pending_operations.len(), 1);
     }
 
+    #[tokio::test]
+    async fn given_dropped_offsets_when_the_save_fails_should_hand_the_state_over_again() {
+        let saved = candidate_state("2", Vec::new());
+        let connector_state =
+            ConnectorState::serialize(&saved, "test", 1).expect("Failed to serialize state");
+        let mut source = MySqlSource::new(1, queue_source().config, Some(connector_state));
+        source.drop_offsets_unused_by_queue();
+
+        for result in [SourceBatchResult::Nack, SourceBatchResult::Ack] {
+            let polled = source.poll().await.expect("Failed to poll");
+            assert!(polled.messages.is_empty());
+            let state: State = polled
+                .state
+                .expect("the cleared offsets still have to be saved")
+                .deserialize("test", 1)
+                .expect("Failed to deserialize state");
+            assert!(state.tracking_offsets.is_empty());
+            source
+                .on_batch_result(result)
+                .await
+                .expect("Failed to report the result");
+        }
+
+        assert!(source.pending_batch.lock().await.is_none());
+    }
+
     #[test]
     fn given_offset_query_when_opening_should_keep_restored_offsets() {
         let saved = candidate_state("2", Vec::new());
@@ -4470,7 +4609,6 @@ mod tests {
             column: "seq".to_string(),
             offset: "42".to_string(),
             kind: OffsetKind::Numeric,
-            column_kind: OffsetKind::Numeric,
         });
         let state = candidate_state("42", vec![operation]);
         let connector_state =
@@ -4489,7 +4627,6 @@ mod tests {
             column: "code".to_string(),
             offset: "100".to_string(),
             kind: OffsetKind::Lexical,
-            column_kind: OffsetKind::Lexical,
         };
         assert_eq!(bound.filter().unwrap(), "`code` <= '100'");
 
@@ -4530,26 +4667,24 @@ mod tests {
     }
 
     fn source_with_pending_text_bound() -> MySqlSource {
-        source_with_pending_bound(OffsetKind::Lexical, OffsetKind::Lexical)
+        source_with_pending_bound(OffsetKind::Lexical)
     }
 
-    fn source_with_pending_bound(kind: OffsetKind, column_kind: OffsetKind) -> MySqlSource {
+    fn source_with_pending_bound(kind: OffsetKind) -> MySqlSource {
         let mut operation = delete_operation("users", vec![PkValue::Text("7".to_string())]);
         operation.tracking_bound = Some(TrackingBound {
             column: "code".to_string(),
             offset: "100".to_string(),
             kind,
-            column_kind,
         });
         source_with_saved_state(&candidate_state("100", vec![operation]))
     }
 
-    fn tracking_columns(column_kind: OffsetKind) -> HashMap<String, TrackingColumn> {
+    fn tracking_columns(kind: OffsetKind) -> HashMap<String, TrackingColumn> {
         HashMap::from([(
             "users".to_string(),
             TrackingColumn {
-                kind: column_kind,
-                column_kind,
+                kind,
                 verifiable_collation: false,
             },
         )])
@@ -4582,26 +4717,14 @@ mod tests {
     }
 
     #[test]
-    fn given_custom_query_casting_the_column_should_accept_pending_cleanup() {
-        // CAST(code AS UNSIGNED) on a text column saves a numeric bound.
-        let mut source = source_with_pending_bound(OffsetKind::Numeric, OffsetKind::Lexical);
-        source.config.custom_query = Some("SELECT * FROM $table".to_string());
-
-        assert!(
-            source
-                .validate_pending_bounds(&tracking_columns(OffsetKind::Lexical))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn given_custom_query_and_column_type_changed_while_cleanup_pending_should_fail_open() {
-        let mut source = source_with_pending_bound(OffsetKind::Numeric, OffsetKind::Numeric);
+    fn given_numeric_bound_on_a_text_column_should_fail_open() {
+        // MySQL compares text with a number as doubles, which rounds long keys together.
+        let mut source = source_with_pending_bound(OffsetKind::Numeric);
         source.config.custom_query = Some("SELECT * FROM $table".to_string());
 
         let error = source
             .validate_pending_bounds(&tracking_columns(OffsetKind::Lexical))
-            .expect_err("a numeric bound must not be applied to a column that became text");
+            .expect_err("a numeric bound must not be applied to a text column");
 
         assert!(
             matches!(error, Error::InitError(message) if message.contains("'code'") && message.contains("'users'"))
@@ -6086,6 +6209,51 @@ mod tests {
         // The contract-unreachable fallback must return an id rather than
         // panic; it is random, so we only assert it produces a value.
         let _: u128 = message_id(&identity("server-a", "db"), "users", &[]);
+    }
+
+    #[test]
+    fn given_cleanup_column_of_the_configured_table_should_be_accepted() {
+        for (origin, ignore_case) in [
+            (("shop.users", "id"), false),
+            (("shop.users", "ID"), false),
+            (("Shop.Users", "id"), true),
+        ] {
+            let result = ensure_cleanup_column_origin(
+                "primary_key_column",
+                "id",
+                Some(origin),
+                "shop.users",
+                ignore_case,
+            );
+            assert!(result.is_ok(), "{origin:?} is the table's own column");
+        }
+    }
+
+    #[test]
+    fn given_cleanup_column_from_elsewhere_should_be_rejected() {
+        for (origin, named) in [
+            (Some(("shop.customers", "id")), "shop.customers"),
+            (Some(("other.users", "id")), "other.users"),
+            (Some(("users", "id")), "'users'"),
+            (Some(("shop.Users", "id")), "shop.Users"),
+            (Some(("shop.users", "seq")), "column 'seq'"),
+            (None, "an expression"),
+        ] {
+            let result = ensure_cleanup_column_origin(
+                "primary_key_column",
+                "id",
+                origin,
+                "shop.users",
+                false,
+            );
+            assert!(
+                matches!(
+                    &result,
+                    Err(FetchError::ForeignCleanupColumn(reason)) if reason.contains(named)
+                ),
+                "{origin:?} should be rejected and named in the error"
+            );
+        }
     }
 
     #[test]

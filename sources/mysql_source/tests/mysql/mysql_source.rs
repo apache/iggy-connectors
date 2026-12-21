@@ -44,11 +44,13 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     CommitPolicy, Consumer, Identifier, IggyTimestamp, PollOptions, PollingStrategy,
 };
+use iggy_connector_mysql_source::MySqlSource;
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, ProducedMessages, Source};
 use iggy_connector_testing::create_test_messages;
 use integration::harness::{TestFixture, TestHarness, seeds};
 use integration::iggy_harness;
+use sqlx::{MySql, Pool};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -1774,6 +1776,184 @@ async fn row_a_queue_query_skipped_is_read_after_switching_to_the_built_in_query
     );
     let second: serde_json::Value = serde_json::from_slice(&second.messages[0].payload).unwrap();
     assert_eq!(second["data"]["id"], 1);
+}
+
+#[tokio::test]
+async fn offsets_dropped_by_an_idle_queue_query_stay_dropped_after_a_restart() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_row(&pool, 100, "ready").await;
+
+    let queue = "SELECT * FROM $table WHERE status = 'ready' AND is_processed = FALSE \
+                 ORDER BY id LIMIT $limit";
+    let mut saved: Option<ConnectorState> = None;
+    let mut delivered = Vec::new();
+    for query in [None, Some(queue), None] {
+        if query.is_some() {
+            // Below the saved offset, and not ready, so the queue publishes nothing.
+            fixture.insert_row(&pool, 40, "pending").await;
+        }
+        let restored = saved.as_ref().map(|state| ConnectorState(state.0.clone()));
+        let mut source = fixture.source(query, restored);
+        source.open().await.expect("Failed to open source");
+        let mut ids = Vec::new();
+        // The first poll reads or saves the dropped offsets, the second retires a mark.
+        for _ in 0..2 {
+            let polled = source.poll().await.expect("Failed to poll");
+            for message in &polled.messages {
+                let record: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+                ids.push(record["data"]["id"].as_i64().expect("Expected an id"));
+            }
+            // Like the runtime, which keeps the last save when a poll returns no state.
+            saved = polled.state.or(saved);
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("Failed to acknowledge the batch");
+        }
+        source.close().await.expect("Failed to close source");
+        delivered.push(ids);
+    }
+    pool.close().await;
+
+    assert_eq!(
+        delivered,
+        [vec![100], vec![], vec![40]],
+        "Expected the built-in query to read the row below the dropped offset"
+    );
+}
+
+/// Delivers row 100 under a numeric cursor, retypes the cursor column while the source
+/// runs, and inserts `new_row`, which the numeric filter `id > 100` does not return.
+async fn source_with_retyped_cursor(
+    fixture: &MySqlSourceQueueSwitchFixture,
+    pool: &Pool<MySql>,
+    new_type: &str,
+    new_row: &str,
+) -> MySqlSource {
+    fixture.create_table(pool).await;
+    fixture.insert_row(pool, 100, "ready").await;
+    let mut source = fixture.source(None, None);
+    source.open().await.expect("Failed to open source");
+    assert_eq!(poll_idle_source(&source).await, 1, "Expected row 100");
+
+    let table = fixture.table_name();
+    for query in [
+        format!("ALTER TABLE `{table}` MODIFY id {new_type} NOT NULL"),
+        format!("INSERT INTO `{table}` (id, status) VALUES ('{new_row}', 'ready')"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .expect("Failed to retype the cursor column");
+    }
+    source
+}
+
+/// Polls often enough for the idle type recheck to run and its result to be used.
+async fn poll_idle_source(source: &MySqlSource) -> usize {
+    let mut received = 0;
+    for _ in 0..25 {
+        let polled = source.poll().await.expect("Failed to poll");
+        received += polled.messages.len();
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("Failed to acknowledge the batch");
+    }
+    received
+}
+
+#[tokio::test]
+async fn numeric_cursor_retyped_to_text_reads_new_rows_without_a_restart() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    let mut source = source_with_retyped_cursor(&fixture, &pool, "VARCHAR(40)", "ord_001").await;
+
+    let received = poll_idle_source(&source).await;
+    source.close().await.expect("Failed to close source");
+    pool.close().await;
+
+    assert_eq!(received, 1, "Expected the row with the text id");
+}
+
+#[tokio::test]
+async fn numeric_cursor_retyped_to_binary_disables_the_table() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    let mut source = source_with_retyped_cursor(&fixture, &pool, "BINARY(16)", "ord_001").await;
+    assert_eq!(poll_idle_source(&source).await, 0);
+
+    // A table that was only skipped would publish this row once its type is back.
+    let table = fixture.table_name();
+    for query in [
+        format!("TRUNCATE TABLE `{table}`"),
+        format!("ALTER TABLE `{table}` MODIFY id INT NOT NULL"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(&pool)
+            .await
+            .expect("Failed to restore the cursor column");
+    }
+    fixture.insert_row(&pool, 101, "ready").await;
+    let received = poll_idle_source(&source).await;
+    source.close().await.expect("Failed to close source");
+    pool.close().await;
+
+    assert_eq!(received, 0, "Expected the table to stay disabled");
+}
+
+#[tokio::test]
+async fn cleanup_key_from_a_joined_table_publishes_nothing() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    // Customer 7 placed order 50, while order 7 is an unread row with the same id.
+    fixture.insert_row(&pool, 7, "pending").await;
+    fixture.insert_row(&pool, 50, "ready").await;
+    for query in [
+        "CREATE TABLE customers (id INT PRIMARY KEY, order_id INT NOT NULL)",
+        "INSERT INTO customers VALUES (7, 50)",
+    ] {
+        sqlx::query(query)
+            .execute(&pool)
+            .await
+            .expect("Failed to set up customers");
+    }
+    pool.close().await;
+
+    let ready_orders = "FROM $table o JOIN customers c ON c.order_id = o.id \
+                        WHERE o.status = 'ready' AND o.is_processed = FALSE";
+    for (query, expected) in [
+        (
+            format!("SELECT c.id, o.status {ready_orders} ORDER BY c.id LIMIT $limit"),
+            0,
+        ),
+        (
+            format!("SELECT o.id, o.status {ready_orders} ORDER BY o.id LIMIT $limit"),
+            1,
+        ),
+    ] {
+        let mut source = fixture.source(Some(&query), None);
+        source.open().await.expect("Failed to open source");
+        let polled = source.poll().await.expect("Failed to poll");
+        source.close().await.expect("Failed to close source");
+        assert_eq!(polled.messages.len(), expected, "Unexpected batch: {query}");
+        assert_eq!(
+            polled.state.is_some(),
+            expected > 0,
+            "Only a published batch may stage a cleanup: {query}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -39,6 +39,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -80,6 +81,11 @@ const CDC_NOT_ENABLED_MARKER: &str = "CDC is not enabled";
 const STUCK_MARKER: &str = "is stuck on a change at or after start_lsn";
 // The SDK logs this for every poll that returns an error.
 const POLL_FAILURE_MARKER: &str = "Failed to poll messages";
+
+/// The offset each consumer reads next. The tests keep it and the server stores none, so a poll
+/// whose reply is lost is read again from the same place and cannot hide a duplicate. The consumer
+/// name is only the key here. One map is enough because nextest runs each test in its own process.
+static NEXT_OFFSETS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 #[derive(Debug)]
 struct Received {
@@ -1874,22 +1880,25 @@ async fn drain(client: &IggyClient, consumer: &str) -> Vec<Received> {
 async fn poll_once(client: &IggyClient, consumer: &str) -> Result<Vec<Received>, IggyError> {
     let stream: Identifier = seeds::names::STREAM.try_into().expect("stream id");
     let topic: Identifier = seeds::names::TOPIC.try_into().expect("topic id");
-    let consumer: Identifier = consumer.try_into().expect("consumer id");
+    let consumer_id: Identifier = consumer.try_into().expect("consumer id");
     let commit_time_key = HeaderKey::try_from(HEADER_COMMIT_TIME).expect("header key");
     let polled = client
         .poll_messages(
             &stream,
             &topic,
             DEFAULT_PARTITION_ID,
-            &Consumer::new(consumer),
-            &PollingStrategy::next(),
+            &Consumer::new(consumer_id),
+            &PollingStrategy::offset(next_offset(consumer)),
             PollOptions {
                 count: 500,
-                commit: CommitPolicy::OnRead,
+                commit: CommitPolicy::Manual,
                 ..PollOptions::default()
             },
         )
         .await?;
+    if let Some(last) = polled.messages.last() {
+        advance_offset(consumer, last.header.offset + 1);
+    }
     Ok(polled
         .messages
         .into_iter()
@@ -1902,6 +1911,22 @@ async fn poll_once(client: &IggyClient, consumer: &str) -> Result<Vec<Received>,
                 .and_then(|value| value.as_str().ok().map(str::to_string)),
         })
         .collect())
+}
+
+fn next_offset(consumer: &str) -> u64 {
+    NEXT_OFFSETS
+        .lock()
+        .expect("offsets lock")
+        .get(consumer)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn advance_offset(consumer: &str, next: u64) {
+    let _: Option<u64> = NEXT_OFFSETS
+        .lock()
+        .expect("offsets lock")
+        .insert(consumer.to_owned(), next);
 }
 
 async fn source_stats(http: &Client, runtime: &ConnectorsRuntimeHandle) -> Option<ConnectorStats> {

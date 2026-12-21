@@ -197,7 +197,7 @@ A change that cannot be converted to JSON, or whose JSON is larger than Iggy's p
 
 - There is no initial snapshot. Only changes captured by CDC are streamed.
 - One database per connector.
-- Columns outside `@captured_column_list`, and columns added after the capture instance was created, are not captured. A schema change needs a new capture instance, and SQL Server allows two per table. [Capture instance rotation](https://github.com/apache/iggy-connectors/blob/master/sources/mssql_source/README.md#capture-instance-rotation) describes how to switch without loss.
+- Columns outside `@captured_column_list`, and columns added after the capture instance was created, are not captured. A captured column dropped from the table reads as NULL from then on, and a dropped `(max)` column is still listed in `unavailable_columns` of an update. A schema change needs a new capture instance, and SQL Server allows two per table. [Capture instance rotation](https://github.com/apache/iggy-connectors/blob/master/sources/mssql_source/README.md#capture-instance-rotation) describes how to switch without loss.
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
 - A schema or table name that contains a dot cannot be configured.
 - A batch holds up to `batch_size` full rows in memory. Lower `batch_size` for tables with wide `(max)` columns.

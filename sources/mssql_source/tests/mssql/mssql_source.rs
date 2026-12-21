@@ -504,7 +504,8 @@ async fn insert_update_delete_are_persisted_to_iggy(
         unreachable!()
     };
     assert_eq!(insert.op(), "insert");
-    assert_eq!(insert.event["before"], Value::Null);
+    // Indexing a missing key also reads as null, so the key itself is checked.
+    assert_eq!(insert.event.get("before"), Some(&Value::Null));
     assert_eq!(
         insert.event["after"],
         json!({"id": 1, "amount": "10.50", "note": null})
@@ -514,7 +515,8 @@ async fn insert_update_delete_are_persisted_to_iggy(
     assert_eq!(update.event["after"]["amount"], json!("11.00"));
     assert_eq!(delete.op(), "delete");
     assert_eq!(delete.event["before"]["amount"], json!("11.00"));
-    assert_eq!(delete.event["after"], Value::Null);
+    // `unwrap_envelope` with `field = "after"` gives a null payload only when the key is there.
+    assert_eq!(delete.event.get("after"), Some(&Value::Null));
     for message in &received {
         assert_eq!(message.event["source"]["schema"], json!("dbo"));
         assert_eq!(message.table(), "orders");

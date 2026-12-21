@@ -131,7 +131,7 @@ grants, denied `VIEW ANY DATABASE`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `connection_string` | string | required | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Never logged. |
+| `connection_string` | string | required | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Never logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key`. |
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
@@ -167,9 +167,14 @@ its `message_bus.max_message_size` (64 MiB by default). Changes that each fit ca
 that would take it past `max_batch_bytes`. The changes left out are read again by the next poll, which starts without
 waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read twice.
 
+On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
+default, error 7139). Rows much larger than that need several such columns or a raised setting.
+
 The count covers the JSON the connector produces, its `mssql.commit_time` header and Iggy's fixed cost per message.
 It does not cover a transform that makes messages larger. The default leaves half of the server's default limit for
-that. If the server runs with a lower `message_bus.max_message_size`, set `max_batch_bytes` below it.
+that. If the server runs with a lower `message_bus.max_message_size`, set `max_batch_bytes` below it. A batch the
+server still rejects is not counted as an error in `/stats`, and the connector stays `Running`. Only the runtime log
+shows the failed sends.
 
 A batch always holds at least one change, so one change above `max_batch_bytes` is sent alone.
 
@@ -226,11 +231,17 @@ poll_interval = "100ms"
 
 ## TLS
 
-TLS is set in the connection string. `Encrypt=true` encrypts the connection and verifies the server certificate.
-`Encrypt=strict` uses TDS 8.0 strict encryption, which the build supports. `TrustServerCertificate=true` turns off
-certificate verification. Use it only for local development, never in production.
+TLS is set in the connection string. `Encrypt=true` encrypts the connection, and so does a connection string without
+`Encrypt`. `Encrypt=strict` uses TDS 8.0 strict encryption, which the build supports. `Encrypt=false` leaves the
+session unencrypted.
 
-The driver uses rustls. It does not link OpenSSL or the platform TLS library.
+The server certificate is verified whatever `Encrypt` is set to, also with `Encrypt=false`. SQL Server's
+auto-generated certificate is rejected, so the server needs a certificate from a trusted authority.
+`TrustServerCertificate=true` turns off certificate verification. Use it only for local development, never in
+production.
+
+The driver uses rustls and does not link OpenSSL. It reads the trusted roots from the operating system, and on macOS
+that links `Security.framework`.
 
 ---
 
@@ -374,9 +385,9 @@ connector in the `Error` state. The log names the cause.
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
 | Login loses access to the capture instance it reads, for example its gating role | Startup fails, or a running source stops. The connector does not switch to a second instance, because the first still holds the changes. Restore access and restart |
 | Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
-| Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error |
+| Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error. See [Recovering from a stop](#recovering-from-a-stop) |
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
-| Capture instance re-created under the same name | A running source stops with the cleanup error, or with `column <column> of <table> is no longer captured`. Startup then fails with the cleanup error until the saved state is reset |
+| Capture instance re-created under the same name | A running source stops with the cleanup error. Startup then fails with the same error until the saved state is reset |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` uses the new name. The message id does not change, so a change sent again after the rename keeps its id |
@@ -384,11 +395,15 @@ connector in the `Error` state. The log names the cause.
 | CDC disabled on the database | Startup fails, or a running source stops |
 | Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
 | Deadlock, permission error, other server error | Logged. The next poll retries |
-| A value cannot be converted or decoded, for example an unpaired UTF-16 surrogate in an `nvarchar` | Logged with the table and LSN. Progress waits at that change, and the status stays `Running` |
+| A value cannot be converted or decoded, for example an unpaired UTF-16 surrogate in an `nvarchar` | Logged with the table and a start LSN: the change's own, or for a value that cannot be decoded, the LSN the read resumes at. Progress waits at that change, and the status stays `Running` |
 
 ### Recovering from a stop
 
 A stop for a column altered to another supported type only needs a restart. The saved state stays valid.
+
+A column altered to an unsupported type usually cannot be put back. SQL Server refuses to alter a `sql_variant` column
+to another type, and a column dropped from the table keeps its type in the change table. Create a capture instance
+without that column, drop the old one, reset the saved state and restart. Changes not yet delivered are lost.
 
 A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
 state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =
@@ -399,11 +414,12 @@ case: new changes can reuse ids that were already sent, so do not deduplicate by
 
 ### A change that cannot be converted
 
-The connector reads it again once a minute and logs it with its age at `error` each time. Change-table rows never
+The connector reads it again once a minute and logs it at `error` each time, with its age unless the value could not
+be decoded. Change-table rows never
 change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch that
 holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit is
-handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector produces, before any transforms. A transform that makes a
-payload larger is not covered. Nothing is lost until CDC retention passes that change (three days by default, set with
+handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector
+produces, before any transforms. A transform that makes a payload larger is not covered. Nothing is lost until CDC retention passes that change (three days by default, set with
 `sys.sp_cdc_change_job @retention`). Then cleanup deletes it, and the next retry, within a minute, stops the source with
 a gap. Fix the data or the connector before the retention deadline.
 

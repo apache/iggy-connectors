@@ -24,7 +24,9 @@ mod lsn;
 mod table;
 
 use async_trait::async_trait;
-use client::{CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance};
+use client::{
+    CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance, ListedLsns,
+};
 use encode::{ChangeRow, Cut, EncodedEvent, cut, keep_first_batch, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
@@ -219,11 +221,25 @@ struct ByteBudget {
     last: Option<Position>,
 }
 
+/// A capture instance that `cdc.change_tables` lists.
+#[derive(Debug, PartialEq, Eq)]
+struct ListedInstance {
+    name: String,
+    lsns: ListedLsns,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Use(usize),
     Unreadable(usize),
-    Gap { min_lsn: Lsn },
+    /// A listed instance has a zero minimum and starts below the minimum of `chosen`.
+    EarlierUnreadable {
+        unreadable: usize,
+        chosen: usize,
+    },
+    Gap {
+        min_lsn: Lsn,
+    },
     NoUsable,
 }
 
@@ -327,8 +343,8 @@ impl MssqlSource {
             .iter()
             .map(|instance| instance.name.as_str())
             .collect();
-        let listed_minimums = client.listed_min_lsns(&listed_names).await?;
-        let (mut discovered, minimums) = still_listed(discovered, listed_minimums);
+        let listed_lsns = client.listed_lsns(&listed_names).await?;
+        let (mut discovered, listed) = still_listed(discovered, listed_lsns);
         if discovered.is_empty() {
             return Err(MssqlError::TableNotCaptured { table: key });
         }
@@ -345,7 +361,7 @@ impl MssqlSource {
             None => state.checkpoint,
         };
         let choice = choose_instance(
-            &minimums,
+            &listed,
             needed.map(|position| position.start_lsn),
             recorded.map(|entry| entry.capture_instance.as_str()),
         );
@@ -354,7 +370,14 @@ impl MssqlSource {
             Choice::Unreadable(index) => {
                 return Err(MssqlError::InstanceUnreadable {
                     table: key,
-                    capture_instance: minimums[index].0.clone(),
+                    capture_instance: listed[index].name.clone(),
+                });
+            }
+            Choice::EarlierUnreadable { unreadable, chosen } => {
+                return Err(MssqlError::EarlierInstanceUnreadable {
+                    table: key,
+                    capture_instance: listed[unreadable].name.clone(),
+                    chosen: listed[chosen].name.clone(),
                 });
             }
             Choice::Gap { min_lsn } => {
@@ -367,12 +390,15 @@ impl MssqlSource {
             Choice::NoUsable => {
                 return Err(MssqlError::NoUsableInstance {
                     table: key,
-                    instances: minimums,
+                    instances: listed
+                        .into_iter()
+                        .map(|instance| (instance.name, instance.lsns.min_lsn))
+                        .collect(),
                     next_needed: needed.map(|position| position.start_lsn),
                 });
             }
         };
-        let (name, min_lsn) = minimums[index].clone();
+        let (name, min_lsn) = (listed[index].name.clone(), listed[index].lsns.min_lsn);
         if let Some(needed) = needed
             && first_read
             && !needed.start_lsn.is_zero()
@@ -384,7 +410,7 @@ impl MssqlSource {
             );
         }
         self.record_instance(state, &key, name, min_lsn, source_object_id);
-        // `index` comes from `minimums`, built one entry per discovered instance.
+        // `index` comes from `listed`, built one entry per discovered instance.
         let chosen = discovered.swap_remove(index);
         CaptureInstance::new(chosen, resolved)
     }
@@ -1464,22 +1490,25 @@ fn next_needed(checkpoint: Option<Position>, floor: Lsn) -> Position {
     }
 }
 
-/// The instances that still have a minimum, each with its name and minimum. One that was dropped
-/// after it was listed has none. Left in with a zero minimum, it would read as listed without
-/// access, and a recorded instance would then stop the source instead of switching.
+/// The instances that are still listed, and the name, minimum and start of each. One that was
+/// dropped after it was listed has no minimum. Left in with a zero minimum, it would read as listed
+/// without access, and a recorded instance would then stop the source instead of switching.
 fn still_listed(
     discovered: Vec<DiscoveredInstance>,
-    minimums: Vec<Option<Lsn>>,
-) -> (Vec<DiscoveredInstance>, Vec<(String, Lsn)>) {
+    listed_lsns: Vec<Option<ListedLsns>>,
+) -> (Vec<DiscoveredInstance>, Vec<ListedInstance>) {
+    let mut kept = Vec::with_capacity(discovered.len());
     let mut listed = Vec::with_capacity(discovered.len());
-    let mut named_minimums = Vec::with_capacity(discovered.len());
-    for (instance, min_lsn) in discovered.into_iter().zip(minimums) {
-        if let Some(min_lsn) = min_lsn {
-            named_minimums.push((instance.name.clone(), min_lsn));
-            listed.push(instance);
+    for (instance, lsns) in discovered.into_iter().zip(listed_lsns) {
+        if let Some(lsns) = lsns {
+            listed.push(ListedInstance {
+                name: instance.name.clone(),
+                lsns,
+            });
+            kept.push(instance);
         }
     }
-    (listed, named_minimums)
+    (kept, listed)
 }
 
 /// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
@@ -1494,55 +1523,77 @@ fn still_listed(
 ///
 /// Without `next_needed`, an earliest start with no checkpoint, the instance with the lowest
 /// minimum, which retains the most history. A table never read whose `next_needed` is below every
-/// minimum also starts at the lowest minimum, as nothing below it is retained.
+/// minimum also starts at the lowest minimum, as nothing below it is retained. Both are
+/// `EarlierUnreadable` when an instance with a zero minimum starts below that minimum.
 fn choose_instance(
-    instances: &[(String, Lsn)],
+    instances: &[ListedInstance],
     next_needed: Option<Lsn>,
     recorded: Option<&str>,
 ) -> Choice {
-    let usable = |min_lsn: &Lsn| !min_lsn.is_zero();
     let recorded_minimum = recorded.and_then(|recorded| {
         instances
             .iter()
-            .position(|(name, _)| name == recorded)
-            .map(|index| (index, instances[index].1))
+            .position(|instance| instance.name == recorded)
+            .map(|index| (index, instances[index].lsns))
     });
-    if let Some((index, min_lsn)) = recorded_minimum
-        && !usable(&min_lsn)
+    if let Some((index, lsns)) = recorded_minimum
+        && !lsns.is_readable()
     {
         return Choice::Unreadable(index);
     }
     let Some(next_needed) = next_needed else {
         return lowest_minimum(instances);
     };
-    if let Some((index, min_lsn)) = recorded_minimum
-        && min_lsn <= next_needed
+    if let Some((index, lsns)) = recorded_minimum
+        && lsns.min_lsn <= next_needed
     {
         return Choice::Use(index);
     }
     if let Some(index) = instances
         .iter()
-        .rposition(|(_, min_lsn)| usable(min_lsn) && *min_lsn <= next_needed)
+        .rposition(|instance| instance.lsns.is_readable() && instance.lsns.min_lsn <= next_needed)
     {
         return Choice::Use(index);
     }
     match (recorded, recorded_minimum) {
         (None, _) => lowest_minimum(instances),
-        (Some(_), Some((_, min_lsn))) => Choice::Gap { min_lsn },
+        (Some(_), Some((_, lsns))) => Choice::Gap {
+            min_lsn: lsns.min_lsn,
+        },
         (Some(_), None) => Choice::NoUsable,
     }
 }
 
 /// The usable instance with the lowest minimum. The list is newest first, it is walked in reverse,
 /// and `min_by_key` keeps the first of equal minimums, so a tie goes to the oldest instance.
-fn lowest_minimum(instances: &[(String, Lsn)]) -> Choice {
-    instances
+///
+/// An instance that the login cannot read holds changes the chosen one lacks when its change
+/// table starts below the chosen minimum, so the start would skip them. That is normally the
+/// older instance, until cleanup has moved its start up to that minimum. An instance without a
+/// start holds no changes yet.
+fn lowest_minimum(instances: &[ListedInstance]) -> Choice {
+    let Some((chosen, minimum)) = instances
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, (_, min_lsn))| !min_lsn.is_zero())
-        .min_by_key(|(_, (_, min_lsn))| *min_lsn)
-        .map_or(Choice::NoUsable, |(index, _)| Choice::Use(index))
+        .filter(|(_, instance)| instance.lsns.is_readable())
+        .map(|(index, instance)| (index, instance.lsns.min_lsn))
+        .min_by_key(|(_, min_lsn)| *min_lsn)
+    else {
+        return Choice::NoUsable;
+    };
+    instances
+        .iter()
+        .position(|other| {
+            !other.lsns.is_readable()
+                && other
+                    .lsns
+                    .start_lsn
+                    .is_some_and(|start_lsn| start_lsn < minimum)
+        })
+        .map_or(Choice::Use(chosen), |unreadable| {
+            Choice::EarlierUnreadable { unreadable, chosen }
+        })
 }
 
 /// A gap when cleanup moved the minimum past the next needed LSN, or a missing instance when it is zero.
@@ -1807,11 +1858,29 @@ mod tests {
         }
     }
 
-    fn instances(minimums: &[(&str, u8)]) -> Vec<(String, Lsn)> {
+    /// Each readable instance starts at its minimum. An unreadable one, with a zero minimum, has
+    /// no start here, so tests of the start comparison build it with `listed_instance`.
+    fn instances(minimums: &[(&str, u8)]) -> Vec<ListedInstance> {
         minimums
             .iter()
-            .map(|(name, min_lsn)| (name.to_string(), lsn(*min_lsn)))
+            .map(|(name, min_lsn)| {
+                let mut instance = listed_instance(name, *min_lsn, *min_lsn);
+                if *min_lsn == 0 {
+                    instance.lsns.start_lsn = None;
+                }
+                instance
+            })
             .collect()
+    }
+
+    fn listed_instance(name: &str, min_lsn: u8, start_lsn: u8) -> ListedInstance {
+        ListedInstance {
+            name: name.to_string(),
+            lsns: ListedLsns {
+                min_lsn: lsn(min_lsn),
+                start_lsn: Some(lsn(start_lsn)),
+            },
+        }
     }
 
     fn stage_batch(source: &MssqlSource, behind: bool) {
@@ -2527,95 +2596,245 @@ mod tests {
 
     #[test]
     fn given_no_table_state_should_choose_lowest_minimum() {
-        let minimums = instances(&[("dbo_users_v2", 6), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 6), ("dbo_users", 3)]);
 
-        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(1));
+        assert_eq!(choose_instance(&listed, None, None), Choice::Use(1));
     }
 
     #[test]
     fn given_no_table_state_and_equal_minimums_should_choose_oldest() {
-        let minimums = instances(&[("dbo_users_v2", 3), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 3), ("dbo_users", 3)]);
 
-        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(1));
+        assert_eq!(choose_instance(&listed, None, None), Choice::Use(1));
     }
 
     #[test]
     fn given_no_table_state_and_both_covering_checkpoint_should_choose_oldest() {
-        let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 4), ("dbo_users", 3)]);
 
+        assert_eq!(choose_instance(&listed, Some(lsn(5)), None), Choice::Use(1));
+    }
+
+    #[test]
+    fn given_no_table_state_and_only_newest_covering_checkpoint_should_choose_newest() {
+        let listed = instances(&[("dbo_users_v2", 4), ("dbo_users", 6)]);
+
+        assert_eq!(choose_instance(&listed, Some(lsn(5)), None), Choice::Use(0));
+    }
+
+    #[test]
+    fn given_no_table_state_and_checkpoint_below_every_minimum_should_choose_lowest_minimum() {
+        let listed = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
+
+        assert_eq!(choose_instance(&listed, Some(lsn(5)), None), Choice::Use(1));
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), None),
+            choose_instance(&listed, Some(Lsn::ZERO), None),
             Choice::Use(1)
         );
     }
 
     #[test]
-    fn given_no_table_state_and_only_newest_covering_checkpoint_should_choose_newest() {
-        let minimums = instances(&[("dbo_users_v2", 4), ("dbo_users", 6)]);
+    fn given_no_table_state_and_checkpoint_below_newer_should_refuse_unreadable_older() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), None),
+            choose_instance(&listed, Some(lsn(5)), None),
+            Choice::EarlierUnreadable {
+                unreadable: 1,
+                chosen: 0
+            }
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_and_unreadable_older_instance_starting_earlier_should_refuse_newer() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, None, None),
+            Choice::EarlierUnreadable {
+                unreadable: 1,
+                chosen: 0
+            }
+        );
+    }
+
+    #[test]
+    fn given_no_table_state_and_unreadable_older_instance_cleaned_up_should_choose_newer() {
+        let levelled = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 6),
+        ];
+        let past = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 7),
+        ];
+
+        assert_eq!(choose_instance(&levelled, None, None), Choice::Use(0));
+        assert_eq!(choose_instance(&past, None, None), Choice::Use(0));
+        assert_eq!(
+            choose_instance(&levelled, Some(lsn(5)), None),
+            Choice::Use(0)
+        );
+    }
+
+    // The documented state of an instance whose low endpoint SQL Server has not set yet.
+    #[test]
+    fn given_no_table_state_and_zero_minimum_instance_without_start_should_ignore_it() {
+        let listed = instances(&[("dbo_users_v2", 0), ("dbo_users", 3)]);
+        assert_eq!(listed[0].lsns.start_lsn, None);
+
+        assert_eq!(choose_instance(&listed, None, None), Choice::Use(1));
+    }
+
+    // An older instance cleaned up by hand can have a minimum above the start of a newer one.
+    #[test]
+    fn given_no_table_state_and_unreadable_newer_instance_starting_earlier_should_refuse_older() {
+        let listed = [
+            listed_instance("dbo_users_v2", 0, 5),
+            listed_instance("dbo_users", 9, 9),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, None, None),
+            Choice::EarlierUnreadable {
+                unreadable: 0,
+                chosen: 1
+            }
+        );
+    }
+
+    #[test]
+    fn given_unreadable_instances_around_the_chosen_one_should_name_the_one_starting_earlier() {
+        let newer_earlier = [
+            listed_instance("dbo_users_v3", 0, 2),
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 7),
+        ];
+        let older_earlier = [
+            listed_instance("dbo_users_v3", 0, 8),
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
+        let neither = [
+            listed_instance("dbo_users_v3", 0, 8),
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 6),
+        ];
+
+        assert_eq!(
+            choose_instance(&newer_earlier, None, None),
+            Choice::EarlierUnreadable {
+                unreadable: 0,
+                chosen: 1
+            }
+        );
+        assert_eq!(
+            choose_instance(&older_earlier, None, None),
+            Choice::EarlierUnreadable {
+                unreadable: 2,
+                chosen: 1
+            }
+        );
+        assert_eq!(choose_instance(&neither, None, None), Choice::Use(1));
+    }
+
+    // A table with state never reaches the check, so it keeps starting next to an unreadable instance.
+    #[test]
+    fn given_recorded_newer_instance_and_unreadable_older_should_keep_recorded() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(6)), Some("dbo_users_v2")),
             Choice::Use(0)
         );
     }
 
     #[test]
-    fn given_no_table_state_and_checkpoint_below_every_minimum_should_choose_lowest_minimum() {
-        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
+    fn given_recorded_newer_instance_cleaned_up_and_unreadable_older_should_report_gap() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), None),
-            Choice::Use(1)
-        );
-        assert_eq!(
-            choose_instance(&minimums, Some(Lsn::ZERO), None),
-            Choice::Use(1)
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users_v2")),
+            Choice::Gap { min_lsn: lsn(6) }
         );
     }
 
     #[test]
-    fn given_no_table_state_should_skip_zero_minimum() {
-        let minimums = instances(&[("dbo_users_v2", 6), ("dbo_users", 0)]);
+    fn given_no_table_state_and_newer_covering_checkpoint_should_ignore_older_zero_minimum() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
 
-        assert_eq!(choose_instance(&minimums, None, None), Choice::Use(0));
+        assert_eq!(choose_instance(&listed, Some(lsn(6)), None), Choice::Use(0));
+    }
+
+    #[test]
+    fn given_no_table_state_and_newer_instance_with_zero_minimum_should_choose_older() {
+        let listed = [
+            listed_instance("dbo_users_v2", 0, 5),
+            listed_instance("dbo_users", 3, 3),
+        ];
+
+        assert_eq!(choose_instance(&listed, None, None), Choice::Use(1));
+    }
+
+    #[test]
+    fn given_no_table_state_and_every_minimum_zero_should_have_no_usable_instance() {
+        let listed = instances(&[("dbo_users_v2", 0), ("dbo_users", 0)]);
+
+        assert_eq!(choose_instance(&listed, None, None), Choice::NoUsable);
     }
 
     #[test]
     fn given_recorded_table_below_every_minimum_should_report_gap() {
-        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
+        let listed = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Gap { min_lsn: lsn(7) }
         );
     }
 
     #[test]
     fn given_recorded_instance_only_should_keep_it() {
-        let minimums = instances(&[("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users", 3)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(0)
         );
     }
 
     #[test]
     fn given_newer_instance_at_or_below_next_needed_should_keep_recorded_instance() {
-        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 5), ("dbo_users", 3)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(1)
         );
     }
 
     #[test]
     fn given_recorded_instance_dropped_and_newer_at_or_below_next_needed_should_switch_to_it() {
-        let minimums = instances(&[("dbo_users_v2", 5)]);
+        let listed = instances(&[("dbo_users_v2", 5)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(0)
         );
     }
@@ -2623,10 +2842,10 @@ mod tests {
     // The newer instance covers the checkpoint, but the recorded one still holds its rows.
     #[test]
     fn given_recorded_instance_listed_with_zero_minimum_should_not_switch() {
-        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
+        let listed = instances(&[("dbo_users_v2", 5), ("dbo_users", 0)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Unreadable(1)
         );
     }
@@ -2641,73 +2860,77 @@ mod tests {
             })
             .into();
 
-        let (listed, minimums) = still_listed(discovered, vec![Some(lsn(5)), None]);
+        let listed_lsns = ListedLsns {
+            min_lsn: lsn(5),
+            start_lsn: Some(lsn(4)),
+        };
+        let (kept, listed) = still_listed(discovered, vec![Some(listed_lsns), None]);
 
-        assert_eq!(listed.len(), 1);
-        assert_eq!(minimums, instances(&[("dbo_users_v2", 5)]));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(listed, [listed_instance("dbo_users_v2", 5, 4)]);
         // With the dropped instance left out, the recorded name is not listed, so this switches.
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(0)
         );
     }
 
     #[test]
     fn given_only_recorded_instance_with_zero_minimum_should_be_unreadable() {
-        let minimums = instances(&[("dbo_users", 0)]);
+        let listed = instances(&[("dbo_users", 0)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Unreadable(0)
         );
     }
 
     #[test]
     fn given_recorded_instance_cleaned_up_and_newer_at_or_below_next_needed_should_switch_to_it() {
-        let minimums = instances(&[("dbo_users_v2", 5), ("dbo_users", 7)]);
+        let listed = instances(&[("dbo_users_v2", 5), ("dbo_users", 7)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(0)
         );
     }
 
     #[test]
     fn given_newer_instance_above_next_needed_should_keep_recorded_instance() {
-        let minimums = instances(&[("dbo_users_v2", 9), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 9), ("dbo_users", 3)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(1)
         );
     }
 
     #[test]
     fn given_recorded_minimum_above_next_needed_should_report_gap() {
-        let minimums = instances(&[("dbo_users", 7)]);
+        let listed = instances(&[("dbo_users", 7)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Gap { min_lsn: lsn(7) }
         );
     }
 
     #[test]
     fn given_recorded_instance_gone_and_newer_above_should_have_no_usable_instance() {
-        let minimums = instances(&[("dbo_users_v2", 9)]);
+        let listed = instances(&[("dbo_users_v2", 9)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::NoUsable
         );
     }
 
     #[test]
     fn given_zero_minimum_should_skip_instance() {
-        let minimums = instances(&[("dbo_users_v2", 0), ("dbo_users", 3)]);
+        let listed = instances(&[("dbo_users_v2", 0), ("dbo_users", 3)]);
 
         assert_eq!(
-            choose_instance(&minimums, Some(lsn(5)), Some("dbo_users")),
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
             Choice::Use(1)
         );
     }

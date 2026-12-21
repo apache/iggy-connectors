@@ -19,9 +19,10 @@ use crate::fixtures::{
     DOCUMENTED_GRANTS, MSSQL_ORDERS_INSTANCE, MssqlAllTypesFixture, MssqlCdcDisabledFixture,
     MssqlComputedOnlyFixture, MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture,
     MssqlLatestStartFixture, MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture,
-    MssqlRestrictedLoginFixture, MssqlRestrictedLoginWithoutRoleFixture,
-    MssqlSmallByteBudgetFixture, MssqlSourceFixture, MssqlSourceManualScanFixture,
-    MssqlUncapturedTableFixture, MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
+    MssqlRestrictedLoginFixture, MssqlRestrictedLoginWithoutOlderRoleFixture,
+    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
+    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
+    MssqlUnsupportedTypeFixture,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -67,6 +68,8 @@ const LOCK_TIMEOUT_MARKER: &str = "Lock request time out period exceeded";
 const INSTANCE_MISSING_MARKER: &str = "no longer exists";
 const INSTANCE_UNREADABLE_MARKER: &str =
     "can no longer read the change data of capture instance dbo_gated of dbo.gated";
+const EARLIER_INSTANCE_UNREADABLE_MARKER: &str =
+    "capture instance dbo_gated of dbo.gated, which can hold changes that dbo_gated_v2 does not";
 const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
@@ -1686,6 +1689,45 @@ async fn restricted_login_without_gating_role_fails_source_initialization(
     assert_stops_with(harness, NO_USABLE_INSTANCE_MARKER).await;
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     assert_logs_contain(runtime, CHANGE_DATA_ACCESS_MARKER);
+}
+
+// Starting on the readable `dbo_gated_v2` would skip what only `dbo_gated` holds. Once cleanup has
+// moved the start of `dbo_gated` up to the minimum of `dbo_gated_v2`, it holds nothing more. The
+// cleanup of `dbo_gated_v2` moves that minimum to the same low water mark, so the two are equal.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn restricted_login_starts_on_newer_instance_once_cleanup_levels_the_older(
+    harness: &mut TestHarness,
+    fixture: MssqlRestrictedLoginWithoutOlderRoleFixture,
+) {
+    assert_stops_with(harness, EARLIER_INSTANCE_UNREADABLE_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(runtime, CHANGE_DATA_ACCESS_MARKER);
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (1, 1, NULL)")
+        .await;
+    fixture.wait_for_change_rows("dbo_gated", 1).await;
+    fixture.wait_for_change_rows("dbo_gated_v2", 1).await;
+    let low_water_mark = fixture.change_lsn("dbo_gated_v2", 1).await;
+    fixture.cleanup_below("dbo_gated", &low_water_mark).await;
+    fixture.cleanup_below("dbo_gated_v2", &low_water_mark).await;
+
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    wait_until_running(harness).await;
+    let received = receive_from(harness, "mssql_levelled_instances", 1).await;
+    let ops: Vec<_> = received.iter().map(Received::op).collect();
+    assert_eq!(ops, ["insert"]);
 }
 
 // The saved instance is still there, so a second instance that covers the checkpoint must not

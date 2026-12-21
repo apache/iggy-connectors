@@ -91,10 +91,27 @@ pub struct CapturedColumn {
     pub(crate) is_legacy_lob: bool,
 }
 
+/// What `cdc.change_tables` lists for an instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedLsns {
+    /// Zero when the login cannot read the instance's change data, or SQL Server has set neither
+    /// the minimum nor the start.
+    pub(crate) min_lsn: Lsn,
+    /// Where the change table starts. Cleanup moves it, and the login reads it without the gating
+    /// role. `None` while SQL Server has not set it.
+    pub(crate) start_lsn: Option<Lsn>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeKey {
     pub(crate) position: Position,
     pub(crate) instance: usize,
+}
+
+impl ListedLsns {
+    pub(crate) fn is_readable(&self) -> bool {
+        !self.min_lsn.is_zero()
+    }
 }
 
 impl CaptureInstance {
@@ -378,39 +395,40 @@ impl CdcClient {
         &mut self,
         capture_instances: &[&str],
     ) -> Result<Vec<Lsn>, MssqlError> {
-        let listed = self.listed_min_lsns(capture_instances).await?;
+        let listed = self.listed_lsns(capture_instances).await?;
         Ok(listed
             .into_iter()
-            .map(|min_lsn| min_lsn.unwrap_or(Lsn::ZERO))
+            .map(|listed| listed.map_or(Lsn::ZERO, |listed| listed.min_lsn))
             .collect())
     }
 
-    /// The minimum of each named instance, in the given order. `None` when the instance is gone,
-    /// and zero when it is listed but the login cannot read its change data.
-    pub(crate) async fn listed_min_lsns(
+    /// The minimum and start of each named instance, in the given order. `None` when the instance
+    /// is gone. The minimum is zero when it is listed but the login cannot read its change data.
+    pub(crate) async fn listed_lsns(
         &mut self,
         capture_instances: &[&str],
-    ) -> Result<Vec<Option<Lsn>>, MssqlError> {
-        let mut minimums = Vec::with_capacity(capture_instances.len());
+    ) -> Result<Vec<Option<ListedLsns>>, MssqlError> {
+        let mut listed = Vec::with_capacity(capture_instances.len());
         for chunk in capture_instances.chunks(MAX_NAMES_PER_QUERY) {
-            minimums.extend(self.chunk_min_lsns(chunk).await?);
+            listed.extend(self.chunk_listed_lsns(chunk).await?);
         }
-        Ok(minimums)
+        Ok(listed)
     }
 
     /// At most `MAX_NAMES_PER_QUERY` names, in one query.
-    async fn chunk_min_lsns(
+    async fn chunk_listed_lsns(
         &mut self,
         capture_instances: &[&str],
-    ) -> Result<Vec<Option<Lsn>>, MssqlError> {
+    ) -> Result<Vec<Option<ListedLsns>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
-        // fn_cdc_get_min_lsn returns NULL for the first seconds of a new instance. Its start_lsn is the minimum.
+        // fn_cdc_get_min_lsn returns NULL for the first seconds of a new instance, whose start_lsn
+        // is then the minimum. A caller it does not authorize gets zero, which COALESCE keeps.
         let sql = format!(
-            "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn) \
+            "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn), start_lsn \
              FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
         );
         let rows = self.rows(&sql, &name_params(capture_instances)).await?;
-        let mut minimums = vec![None; capture_instances.len()];
+        let mut listed = vec![None; capture_instances.len()];
         let indexes = index_by_name(capture_instances);
         for row in &rows {
             let name = row
@@ -421,12 +439,12 @@ impl CdcClient {
             let Some(&index) = indexes.get(name) else {
                 continue;
             };
-            minimums[index] = Some(match row.try_get::<&[u8], _>(1)? {
-                Some(bytes) => Lsn::try_from(bytes)?,
-                None => Lsn::ZERO,
+            listed[index] = Some(ListedLsns {
+                min_lsn: optional_lsn(row, 1)?.unwrap_or(Lsn::ZERO),
+                start_lsn: optional_lsn(row, 2)?,
             });
         }
-        Ok(minimums)
+        Ok(listed)
     }
 
     /// `None` on a CDC database that has no changes yet.
@@ -437,9 +455,7 @@ impl CdcClient {
         else {
             return Ok(None);
         };
-        row.try_get::<&[u8], _>(0)?
-            .map(|bytes| Lsn::try_from(bytes).map_err(MssqlError::from))
-            .transpose()
+        optional_lsn(&row, 0)
     }
 
     /// Seconds since the transaction at `lsn` committed, by the server's clock.
@@ -654,6 +670,13 @@ impl CdcClient {
     }
 }
 
+fn optional_lsn(row: &Row, column: usize) -> Result<Option<Lsn>, MssqlError> {
+    Ok(row
+        .try_get::<&[u8], _>(column)?
+        .map(Lsn::try_from)
+        .transpose()?)
+}
+
 /// `@P1, @P2, ...` for `count` parameters.
 fn placeholders(count: usize) -> String {
     (1..=count)
@@ -764,10 +787,7 @@ fn read_position(
 }
 
 fn read_lsn(row: &Row, index: usize) -> Result<Lsn, MssqlError> {
-    let bytes = row
-        .try_get::<&[u8], _>(index)?
-        .ok_or(MssqlError::MissingMetadata("change row LSN"))?;
-    Lsn::try_from(bytes).map_err(MssqlError::from)
+    optional_lsn(row, index)?.ok_or(MssqlError::MissingMetadata("change row LSN"))
 }
 
 fn read_operation(row: &Row) -> Result<u8, MssqlError> {

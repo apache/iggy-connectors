@@ -121,9 +121,10 @@ denied it. This was tested on SQL Server 2022.
 
 The capture and cleanup jobs run under SQL Server Agent, not under this login.
 
-The integration tests `restricted_login_with_documented_grants_streams_changes` and
-`restricted_login_without_gating_role_fails_source_initialization` run the connector as a login with exactly these
-grants, denied `VIEW ANY DATABASE`.
+The integration tests `restricted_login_with_documented_grants_streams_changes`,
+`restricted_login_without_gating_role_fails_source_initialization` and
+`restricted_login_starts_on_newer_instance_once_cleanup_levels_the_older` run the connector as a login with exactly
+these grants, denied `VIEW ANY DATABASE`.
 
 ---
 
@@ -154,6 +155,26 @@ arrive, so the cutoff trails the start by the capture lag. Both apply only when 
 A table read for the first time starts on the oldest capture instance that holds every change after the checkpoint,
 or else on the instance with the oldest retained change. With `earliest` and no checkpoint, that is the oldest
 instance.
+
+The login may be unable to read the older of two instances, for example because it lacks that instance's gating
+role. The older instance can then hold changes that the newer one does not, and a first read on the newer one would
+skip them. Startup fails instead, with `the login cannot read the change data of capture instance …, which can hold
+changes that … does not`. There are three ways out:
+
+- Grant the login access to the older instance and restart.
+- Wait until CDC cleanup has removed everything the older instance holds from before the newer instance's start,
+  then restart. With the default retention that takes three to four days. This gives up the changes only the older
+  instance holds, as nothing reads them before cleanup deletes them.
+- Drop the older instance and restart. This gives up the same changes.
+
+The same refusal applies to an unreadable newer instance, if a manual cleanup of the older one left the newer one
+with changes the older one no longer holds. The two instances then swap roles in the three ways above and in the
+exception below.
+
+The check runs only on a table's first read, never for a table that already has saved state. It also does not apply
+when the readable instance holds every change after the checkpoint. With `start_position = "latest"` and no saved
+checkpoint, that is the case once the capture job has passed the readable instance's start, because each start takes
+a new position. A saved checkpoint does not move while startup fails, so then only the three ways above help.
 
 The `latest` position is saved before any change is read. If the connector stops before that save, the next start
 picks a new `latest` position. No change from the old position was sent, and changes committed in between are skipped.
@@ -384,6 +405,7 @@ connector in the `Error` state. The log names the cause.
 | CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
 | Login loses access to the capture instance it reads, for example its gating role | Startup fails, or a running source stops. The connector does not switch to a second instance, because the first still holds the changes. Restore access and restart |
+| First read of a table with a capture instance that the login cannot read and that holds changes the readable one does not | Startup fails. Grant the login access to the unreadable instance, wait until CDC cleanup has removed what only it holds (three to four days with the default retention), or drop it. Waiting and dropping both give up the changes only it holds. Then restart |
 | Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
 | Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error. See [Recovering from a stop](#recovering-from-a-stop) |
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
@@ -445,7 +467,9 @@ dropped, or CDC cleanup moved its minimum past the checkpoint. It does not switc
 `_v1`, and startup fails instead. A restart while both instances exist keeps reading `_v1`. Event shapes can change at
 the switch, because `_v2` can capture other columns. A connector first started while both instances exist reads the
 oldest instance that holds its start position, normally `_v1`, until that instance is dropped and the connector
-restarts.
+restarts. If the login cannot read `_v1`, for example because `_v2` has another gating role, that first start fails
+while `_v1` holds changes that `_v2` does not. It does not fail when `_v2` holds every change after the checkpoint,
+as described under [Configuration Options](#configuration-options-plugin_config).
 
 ---
 

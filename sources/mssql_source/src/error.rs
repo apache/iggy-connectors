@@ -103,6 +103,13 @@ pub enum MssqlError {
         table: String,
         capture_instance: String,
     },
+    /// A table without state would start at `chosen`, but `capture_instance` is listed with a zero
+    /// minimum and starts earlier, so the changes only it holds would be skipped.
+    EarlierInstanceUnreadable {
+        table: String,
+        capture_instance: String,
+        chosen: String,
+    },
     LsnGap {
         table: String,
         next_needed: Lsn,
@@ -156,6 +163,7 @@ impl MssqlError {
             | Self::ColumnChanged { .. }
             | Self::InstanceMissing { .. }
             | Self::InstanceUnreadable { .. }
+            | Self::EarlierInstanceUnreadable { .. }
             | Self::LsnGap { .. }
             | Self::DatabaseChanged { .. }
             | Self::MissingMetadata(_)
@@ -306,6 +314,18 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "the login can no longer read the change data of capture instance {capture_instance} of {table}, \
                  which needs {CHANGE_DATA_ACCESS}. Restore access and restart the connector"
+            ),
+            Self::EarlierInstanceUnreadable {
+                table,
+                capture_instance,
+                chosen,
+            } => write!(
+                formatter,
+                "the login cannot read the change data of capture instance {capture_instance} of {table}, which can \
+                 hold changes that {chosen} does not. It needs {CHANGE_DATA_ACCESS}. Grant the login access, wait \
+                 until CDC cleanup reaches the start of {chosen}, which takes the CDC retention (three days by \
+                 default), or drop {capture_instance}. Waiting and dropping both give up the changes only \
+                 {capture_instance} holds. Then restart the connector"
             ),
             Self::LsnGap {
                 table,
@@ -458,6 +478,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::ColumnChanged { .. }
             | MssqlError::InstanceMissing { .. }
             | MssqlError::InstanceUnreadable { .. }
+            | MssqlError::EarlierInstanceUnreadable { .. }
             | MssqlError::LsnGap { .. }
             | MssqlError::DatabaseChanged { .. }
             | MssqlError::MissingMetadata(_)
@@ -547,6 +568,29 @@ mod tests {
         let message = error.to_string();
         assert!(message.starts_with("no capture instance of dbo.users can be read."));
         assert!(message.contains("the login cannot read its change data"));
+        assert!(message.contains("membership in the instance's gating role"));
+    }
+
+    #[test]
+    fn given_unreadable_earlier_instance_should_name_both_instances_and_the_access() {
+        let error = MssqlError::EarlierInstanceUnreadable {
+            table: "dbo.users".to_string(),
+            capture_instance: "dbo_users".to_string(),
+            chosen: "dbo_users_v2".to_string(),
+        };
+
+        let message = error.to_string();
+        assert!(message.starts_with(
+            "the login cannot read the change data of capture instance dbo_users of dbo.users, which can hold \
+             changes that dbo_users_v2 does not."
+        ));
+        assert!(message.contains(
+            "wait until CDC cleanup reaches the start of dbo_users_v2, which takes the CDC retention (three days \
+             by default)"
+        ));
+        assert!(
+            message.contains("Waiting and dropping both give up the changes only dbo_users holds")
+        );
         assert!(message.contains("membership in the instance's gating role"));
     }
 

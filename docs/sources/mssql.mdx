@@ -182,10 +182,13 @@ The connector stops instead of skipping changes. Either startup fails, or a runn
 | Capture instance dropped | Follow [capture instance rotation](https://github.com/apache/iggy-connectors/blob/master/sources/mssql_source/README.md#capture-instance-rotation), or reset the saved state |
 | Capture instance re-created under the same name | Reset the saved state and restart |
 | Login lost access to the capture instance | Restore access and restart |
+| First read of a table with a capture instance that the login cannot read and that holds changes the readable one does not | Grant the login access to the unreadable instance, wait until CDC cleanup has removed what only it holds (three to four days with the default retention), or drop it. Waiting and dropping both give up the changes only it holds. Then restart |
 | Captured column altered to another supported type that is read differently | Restart. The saved state stays valid |
 | Captured column altered to an unsupported type | A restart fails with the same error. The column usually cannot be put back: SQL Server refuses to alter a `sql_variant` column to another type, and a dropped column keeps its type in the change table. Create a capture instance without the column, drop the old one, reset the saved state and restart. Changes not yet delivered are lost |
 | Saved state cannot be decoded | Reset the saved state and restart |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state follows the table |
+
+With `start_position = "latest"` and no saved checkpoint, the first-read failure for an unreadable capture instance clears without a fix: each start takes a new position, so a later restart succeeds once the capture job has passed the readable instance's start. With a saved checkpoint it does not clear, because the checkpoint cannot move while startup fails.
 
 With the file state backend, resetting the state means deleting `source_<key>.state` in the runtime state directory. With `start_position = "earliest"`, the connector then reads all retained history again, so consumers see changes they already have. After a restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those changes carry new message ids, so consumers cannot drop them by id. A rollback that keeps the fork, such as a storage or VM snapshot, is the opposite case: new changes can reuse ids that were already sent, so do not deduplicate by message id across it.
 

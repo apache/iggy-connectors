@@ -91,6 +91,8 @@ struct Settings {
     verbose_logging: bool,
     /// Runs the connector as its own login instead of sa.
     restricted_login: Option<RestrictedLogin>,
+    /// A second instance on `dbo.gated`, without a gating role.
+    second_gated_instance: Option<&'static str>,
 }
 
 /// A login named after the test database, with the documented grants on `dbo.gated`. It is denied
@@ -115,6 +117,7 @@ impl Default for Settings {
             second_orders_instance: None,
             verbose_logging: false,
             restricted_login: None,
+            second_gated_instance: None,
         }
     }
 }
@@ -250,6 +253,21 @@ fixture_variant!(
         restricted_login: Some(RestrictedLogin {
             gating_role_member: false,
         }),
+        ..Settings::default()
+    }
+);
+
+fixture_variant!(
+    /// As [`MssqlRestrictedLoginWithoutRoleFixture`], with a newer instance `dbo_gated_v2` that
+    /// has no gating role, so the login reads it.
+    MssqlRestrictedLoginWithoutOlderRoleFixture,
+    Settings {
+        tables: "[dbo.gated]",
+        extra_sql: Some(GATED_TABLE),
+        restricted_login: Some(RestrictedLogin {
+            gating_role_member: false,
+        }),
+        second_gated_instance: Some("dbo_gated_v2"),
         ..Settings::default()
     }
 );
@@ -573,6 +591,9 @@ impl MssqlSourceFixture {
             database,
             settings,
         };
+        if let Some(capture_instance) = fixture.settings.second_gated_instance {
+            fixture.add_gated_instance(capture_instance).await;
+        }
         if fixture.settings.seeded_orders > 0 {
             let values: Vec<String> = (1..=fixture.settings.seeded_orders)
                 .map(|id| format!("({id}, 1.00)"))

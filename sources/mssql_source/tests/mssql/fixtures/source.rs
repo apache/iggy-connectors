@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 pub const MSSQL_ORDERS_INSTANCE: &str = "dbo_orders";
@@ -63,6 +63,8 @@ const STALE_DATABASE_MINUTES: u32 = 30;
 const JOB_CONTROL_ATTEMPTS: u32 = 60;
 const JOB_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
 const BACKUP_DIRECTORY: &str = "/var/opt/mssql/data";
+// A server that stops answering during teardown must not hang the test.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One database with CDC on three tables, read by the real capture job.
 pub struct MssqlSourceFixture {
@@ -684,20 +686,31 @@ impl Drop for MssqlSourceFixture {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .ok()?;
-            runtime.block_on(async {
-                let mut master = connect_to(port, "master").await.ok()?;
-                drop_database(&mut master, &database).await.ok()?;
+                .map_err(|error| format!("no runtime: {error}"))?;
+            let cleanup = async {
+                let mut master = connect_to(port, "master")
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                drop_database(&mut master, &database)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if restricted {
-                    drop_login(&mut master, &database).await.ok()?;
+                    drop_login(&mut master, &database)
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
-                Some(())
-            })
+                Ok(())
+            };
+            // The timer needs the runtime, so the timeout is built inside it.
+            runtime
+                .block_on(async { timeout(CLEANUP_TIMEOUT, cleanup).await })
+                .unwrap_or_else(|_| Err(format!("timed out after {CLEANUP_TIMEOUT:?}")))
         })
-        .join();
-        if !matches!(dropped, Ok(Some(()))) {
+        .join()
+        .unwrap_or_else(|_| Err("panicked".to_string()));
+        if let Err(reason) = dropped {
             tracing::warn!(
-                "Could not drop test database or login {}, the stale sweep will",
+                "Could not drop test database or login {} ({reason}), the stale sweep will",
                 self.database
             );
         }

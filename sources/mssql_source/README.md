@@ -389,9 +389,27 @@ export IGGY_CONNECTORS_SOURCE_MSSQL_PLUGIN_CONFIG_BATCH_SIZE=500
 
 The NACK limit is turned off. CDC rows stay in SQL Server until retention cleanup, so an Iggy outage only pauses the
 connector. It resumes when Iggy is back, without a restart. The same applies to a transform or encode error that
-fails every time: that batch is NACKed and read again forever, so watch the runtime's error count. So does a
-state save that keeps failing, and then the same batch reaches Iggy again on every attempt, as duplicates. While
-the save of the first, empty batch keeps failing, no change is sent.
+fails every time: that batch is NACKed and read again forever, so watch the runtime's error count.
+
+A state save can keep failing. What happens then depends on the state backend:
+
+- With the file backend, the save is tried again with every batch, and the same batch reaches Iggy again on every
+  attempt, as duplicates.
+- With the HTTP backend, a failure that can pass is retried without limit: a timeout, a connection failure, or a
+  `425`, `429` or `5xx` response. While a save is unresolved the runtime sends nothing, and it tries the save again
+  before each batch. When the save goes through, the batch is sent again, so each save that fails after its batch
+  was sent can add one more copy.
+  The connector shows `Error` during that time and returns to `Running` when a batch with changes is acknowledged.
+- With the HTTP backend, any other save failure is not retried and latches the state provider. Examples are a
+  version conflict (`409` or `412`), a lost authorization and a response without a strong `ETag`. The runtime logs
+  `latched after a permanent save error` and rejects every later batch with `while resolving a pending checkpoint`.
+  The connector shows `Error` and sends nothing until it is restarted. Fix the cause on the state server before the
+  restart: a state load that fails at startup stops the whole runtime. After the restart the batch may be sent
+  again, depending on what the state server holds.
+
+Deduplicate by message id in every case.
+
+While the save of the first, empty batch keeps failing, no change is sent.
 
 When the connector is caught up, it moves its checkpoint to the newest LSN in the database, even with no changes for
 its tables. This keeps the checkpoint ahead of retention cleanup on quiet tables.

@@ -83,7 +83,7 @@ Events are in commit order only within one partition. Set `partition_id = 0` on 
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `connection_string` | string | **required** | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Secret. Not logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key` |
+| `connection_string` | string | **required** | ADO.NET connection string. It must name the server with `Server=` (or `Data Source=`) and the database with `Database=` (or `Initial Catalog=`). Secret. Not logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key` |
 | `tables` | list | **required** | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`, without brackets. Each table must already be enabled for CDC |
 | `poll_interval` | string | `1s` | Delay between polls. Also the reconnect backoff |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change |
@@ -92,7 +92,7 @@ Events are in commit order only within one partition. Set `partition_id = 0` on 
 | `start_position` | string | `earliest` | Where to start when no checkpoint is saved. `earliest` reads every change that CDC still retains. `latest` skips the changes captured before the first start |
 | `verbose_logging` | bool | `false` | Log every batch at `info` instead of `debug` |
 
-Without a port the connection uses 1433. A named instance (`Server=host\instance`) needs its port, as in `Server=tcp:host,port`: a SQL Browser lookup is not supported, so startup rejects a named instance without one.
+The driver reads the server only from `Server` or `Data Source`. If both are set, `Server` is used. It ignores other aliases such as `Address`, and without a server it would connect to `localhost`, so startup rejects a connection string that names no server. Without a port the connection uses 1433. A named instance (`Server=host\instance`) needs its port, as in `Server=tcp:host,port`: a SQL Browser lookup is not supported, so startup rejects a named instance without one.
 
 TLS is set in the connection string. `Encrypt=true` encrypts the connection, and so does a connection string without `Encrypt`. `Encrypt=strict` uses TDS 8.0 strict encryption, and `Encrypt=false` leaves the session unencrypted. The server certificate is verified whatever `Encrypt` is set to, and SQL Server's auto-generated certificate is rejected. `TrustServerCertificate=true` turns off certificate verification, so use it only for local development.
 

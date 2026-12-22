@@ -1274,6 +1274,14 @@ fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error>
             "connection_string is not a valid ADO.NET connection string".to_string(),
         )
     })?;
+    if names_no_server(config.connection_string.expose_secret()) {
+        return Err(Error::InvalidConfigValue(
+            "connection_string names no server. Without the key the driver connects to localhost, and with an \
+             empty host it cannot connect. Set Server=<host> or Data Source=<host>. Other keys such as Address are \
+             not read"
+                .to_string(),
+        ));
+    }
     if names_instance_without_port(config.connection_string.expose_secret()) {
         return Err(Error::InvalidConfigValue(
             "connection_string names an instance (host\\instance) without a port. SQL Browser lookup is not \
@@ -1296,6 +1304,19 @@ fn validate_config(config: &MssqlSourceConfig) -> Result<ValidatedConfig, Error>
         max_batch_bytes,
         tables,
         verbose_logging: config.verbose_logging.unwrap_or(false),
+    })
+}
+
+/// Without a server key tiberius 0.13 connects to `localhost`, and an empty host does not resolve.
+/// The host is what it takes from the server value: the part after `tcp:` and before the port and
+/// the instance.
+fn names_no_server(connection_string: &str) -> bool {
+    effective_server(connection_string).is_none_or(|server| {
+        let address = server.strip_prefix("tcp:").unwrap_or(&server);
+        address
+            .split([',', '\\'])
+            .next()
+            .is_none_or(|host| host.trim().is_empty())
     })
 }
 
@@ -2319,6 +2340,49 @@ mod tests {
         };
 
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn given_connection_string_without_server_should_reject_configuration() {
+        for connection_string in [
+            // tiberius reads no alias but `Data Source`, and would connect to localhost.
+            "Address=remote;Database=shop;User Id=sa;Password=x",
+            "Addr=remote;Database=shop;User Id=sa;Password=x",
+            "Network Address=remote;Database=shop;User Id=sa;Password=x",
+            "Database=shop;User Id=sa;Password=x",
+            "Server=;Database=shop;User Id=sa;Password=x",
+            "Server=tcp:,1433;Database=shop;User Id=sa;Password=x",
+            "Data Source= ;Database=shop;User Id=sa;Password=x",
+            // `Server` wins over `Data Source`, also when it is empty.
+            "Data Source=sql;Server=;Database=shop;User Id=sa;Password=x",
+            // An instance or a port without a host.
+            r"Server=\SALES,1433;Database=shop;User Id=sa;Password=x",
+            r"Server=tcp:\SALES,1433;Database=shop;User Id=sa;Password=x",
+        ] {
+            let config = with_connection_string(connection_string);
+
+            assert!(
+                rejected(&config).contains("names no server"),
+                "{connection_string}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_server_or_data_source_should_accept_configuration() {
+        for connection_string in [
+            "Server=sql;Database=shop;User Id=sa;Password=x",
+            "Server=tcp:sql,1433;Database=shop;User Id=sa;Password=x",
+            "Data Source=sql,1433;Database=shop;User Id=sa;Password=x",
+            // An ignored alias next to a real server key does no harm.
+            "Address=other;Server=sql;Database=shop;User Id=sa;Password=x",
+            "Server=(local);Database=shop;User Id=sa;Password=x",
+            "Server=.;Database=shop;User Id=sa;Password=x",
+        ] {
+            let config = with_connection_string(connection_string);
+
+            assert!(validate_config(&config).is_ok(), "{connection_string}");
+        }
     }
 
     #[test]

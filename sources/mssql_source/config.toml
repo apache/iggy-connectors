@@ -35,7 +35,7 @@ batch_length = 1000
 linger_time = "5ms"
 
 [plugin_config]
-# ADO.NET string with Database=. A named instance needs its port. Set the password through an environment override.
+# ADO.NET string with Server= (or Data Source=) and Database=. A named instance needs its port. Set the password through an environment override.
 connection_string = "Server=tcp:localhost,1433;Database=shop;User Id=iggy_cdc;Password=replace-me;Encrypt=true;TrustServerCertificate=false"
 # Unquoted schema.table names. Each table must already be enabled for CDC.
 tables = ["dbo.users"]

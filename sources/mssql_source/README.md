@@ -132,7 +132,7 @@ these grants, denied `VIEW ANY DATABASE`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `connection_string` | string | required | ADO.NET connection string. It must name the database with `Database=` (or `Initial Catalog=`). Never logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key`. |
+| `connection_string` | string | required | ADO.NET connection string. It must name the server with `Server=` (or `Data Source=`) and the database with `Database=` (or `Initial Catalog=`). Never logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key`. |
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
@@ -140,6 +140,10 @@ these grants, denied `VIEW ANY DATABASE`.
 | `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
 | `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
 | `verbose_logging` | boolean | `false` | Logs every batch at `info` instead of `debug`. |
+
+The connection string must name the server with `Server=` or `Data Source=`. If both are set, `Server` is used. The
+driver reads no other alias, such as `Address`, `Addr` or `Network Address`, and without a server it would connect to
+`localhost`. Startup rejects a connection string that names no server.
 
 Without a port the connection uses 1433. A named instance (`Server=host\instance`) needs its port, as in
 `Server=tcp:host,port`. Without one it needs a SQL Browser lookup, which is not supported, so startup rejects it.

@@ -30,6 +30,13 @@ pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(180);
 /// Polls in a row that return nothing, which show that the stream has no more records to read.
 const QUIET_POLLS: u32 = 2;
 
+/// One PL/SQL block that inserts the ids 1 to `rows` into a table of one numeric column and commits them together.
+pub fn insert_rows(table: &str, rows: impl std::fmt::Display) -> String {
+    format!(
+        "BEGIN\n  FOR i IN 1..{rows} LOOP\n    INSERT INTO {table} VALUES (i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n"
+    )
+}
+
 /// The state that the source saves, as the tests read and write it. The fields mirror `State` of the plugin.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SavedState {

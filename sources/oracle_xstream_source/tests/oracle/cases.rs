@@ -29,7 +29,7 @@ use serial_test::serial;
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{
-    DEFAULT_DEADLINE, SavedState, acknowledge, collect, poll_before, row_id, settle,
+    DEFAULT_DEADLINE, SavedState, acknowledge, collect, insert_rows, poll_before, row_id, settle,
 };
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
@@ -278,10 +278,7 @@ async fn given_a_transaction_of_300000_rows_when_polling_should_deliver_every_ro
         return;
     };
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
-    fixture.sql(&format!(
-        "BEGIN\n  FOR i IN 1..{ROWS} LOOP\n    INSERT INTO {} VALUES (i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n",
-        fixture.table("T")
-    ));
+    fixture.sql(&insert_rows(&fixture.table("T"), ROWS));
 
     let mut source = OracleSource::new(1, fixture.config(Some(BATCH_EVENTS), None), None);
     source.open().await.expect("open");

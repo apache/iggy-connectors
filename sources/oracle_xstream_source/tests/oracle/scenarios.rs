@@ -29,8 +29,8 @@ use serial_test::serial;
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{
-    DEFAULT_DEADLINE, STATE_CONNECTOR_NAME, SavedState, acknowledge, collect, poll_before, row_id,
-    settle,
+    DEFAULT_DEADLINE, STATE_CONNECTOR_NAME, SavedState, acknowledge, collect, insert_rows,
+    poll_before, row_id, settle,
 };
 
 const NO_REPLAY_OBSERVATION: Duration = Duration::from_secs(20);
@@ -41,12 +41,6 @@ const UNSUPPORTED_COLUMN: &str = "C";
 const STATUS_ATTACHED: &str = "ATTACHED";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
-
-fn insert_rows(table: &str, rows: usize) -> String {
-    format!(
-        "BEGIN\n  FOR i IN 1..{rows} LOOP\n    INSERT INTO {table} VALUES (i);\n  END LOOP;\n  COMMIT;\nEND;\n/\n"
-    )
-}
 
 /// One transaction of 350 rows arrives in order across several batches, each row once. After the last acknowledgement
 /// a restarted source must not deliver any of it again.

@@ -192,8 +192,8 @@ pub enum Unsupported {
     Column { table: String, column: String },
     #[error(
         "invalid UTF-8 in {table}.{column} of transaction {transaction_id}: the value cannot be decoded as text and the \
-         connector stops at this row. Fix the value in the database, or capture only the other tables with the `tables` \
-         setting"
+         connector stops at this row. Oracle replays the same bytes from its redo, so changing the live row does not help. \
+         Capture only the other tables with the `tables` setting, which skips every change of an excluded table"
     )]
     InvalidText {
         table: String,

@@ -190,8 +190,10 @@ runtime sends a batch as one request unless `batch_length` is below `batch_size`
 its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for
 example 1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the
 position whose changes would take it past `max_batch_bytes`. The changes left out are read again by the next poll,
-which starts without waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read
-twice.
+which starts without waiting. The connector sizes each read by the bytes per row of the last acknowledged batch that
+held changes, so it fetches about as many rows as the budget holds at that size. Until such a batch is acknowledged,
+a poll reads up to `batch_size` rows. So does a poll whose rows are much wider than those of that batch, for example
+rows of another table.
 
 On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
 default, error 7139). Rows much larger than that need several such columns or a raised setting.
@@ -536,8 +538,9 @@ checkpoint, as described under [Configuration Options](#configuration-options-pl
   difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - One database per connector. Use one connector per database.
 - A schema or table name that contains a dot cannot be configured, because `tables` splits `schema.table` on the dot.
-- A batch holds up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. Lower
-  `batch_size` for tables with wide `(max)` columns.
+- A poll can hold up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. The
+  read is sized from the last acknowledged batch, so this happens before any batch with changes is acknowledged, and
+  when rows are much wider than those of that batch. Lower `batch_size` for tables with wide `(max)` columns.
 - No initial snapshot of existing rows. Only changes captured by CDC are streamed.
 - Azure SQL Database redirects are not supported.
 - A change table that still holds rows from before SQL Server 2012 has no `__$command_id` for them. The connector

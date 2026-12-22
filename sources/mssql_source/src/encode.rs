@@ -88,6 +88,8 @@ pub struct EncodedEvent<'a> {
     pub(crate) id: u128,
     pub(crate) table: &'a TableName,
     pub(crate) position: Position,
+    /// The change rows this event was built from: two for an update, else one.
+    pub(crate) rows: usize,
     pub(crate) event: ChangeEvent<'a>,
 }
 
@@ -327,6 +329,7 @@ fn build_event<'a>(
         _ => "insert",
     };
     let is_update = after.is_some();
+    let rows = usize::from(before.is_some()) + usize::from(after.is_some());
     let mut unavailable_columns = Vec::new();
     let before = before.map(|row| {
         let mut image = BTreeMap::new();
@@ -352,6 +355,7 @@ fn build_event<'a>(
         ),
         table: &instance.table,
         position: identity.position,
+        rows,
         event: ChangeEvent {
             source: SourceInfo {
                 database,
@@ -746,6 +750,8 @@ mod tests {
 
         let ops: Vec<_> = events.iter().map(|event| event.event.op).collect();
         assert_eq!(ops, ["insert", "update", "delete"]);
+        let rows_per_event: Vec<_> = events.iter().map(|event| event.rows).collect();
+        assert_eq!(rows_per_event, [1, 2, 1]);
         // Indexing a missing key also reads as null, so check the key is there.
         let insert = serde_json::to_value(&events[0].event).expect("json");
         assert_eq!(insert.get("before"), Some(&Value::Null));

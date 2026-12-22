@@ -842,6 +842,18 @@ async fn batch_above_byte_budget_is_split_without_loss(
         batches > ROWS,
         "expected more than {ROWS} batches, got {batches}"
     );
+    // The first batch shows that one change fills the budget. From then on a poll reads one
+    // position, which is one row or two, not the whole backlog again.
+    let wide_reads = stdout
+        .lines()
+        .filter(|line| line.contains(" polled ") && line.contains(" changes"))
+        .filter_map(|line| line.rsplit_once("rows read: "))
+        .filter(|(_, rows)| rows.trim().parse::<usize>().is_ok_and(|rows| rows > 2))
+        .count();
+    assert!(
+        wide_reads <= 1,
+        "expected at most one poll to read more than two rows, got {wide_reads}"
+    );
 }
 
 // One transaction, larger than a batch, with update pairs and a multi-row primary key update, so

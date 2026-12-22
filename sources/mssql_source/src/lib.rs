@@ -117,6 +117,10 @@ pub struct MssqlSource {
     open_changes_pending: AtomicBool,
     candidate: Mutex<Option<Candidate>>,
     rows_emitted: AtomicU64,
+    /// Bytes per change row of the last `ACKed` batch that sent any, with Iggy's cost per message.
+    /// Zero until then. It sizes the next read, so rows the byte budget would leave out are not
+    /// fetched and converted on every poll.
+    bytes_per_row: AtomicU64,
     /// The next poll starts without waiting. Set when the last `ACKed` batch left changes behind
     /// or only saved the `open()` state, and by `open()` when it changed the state.
     skip_next_sleep: AtomicBool,
@@ -184,8 +188,39 @@ enum Candidate {
         state: Option<State>,
         messages: u64,
         behind: bool,
+        size: BatchSize,
     },
     Stop(MssqlError),
+}
+
+/// What a poll read and what its batch sends.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BatchSize {
+    rows_read: usize,
+    /// The change rows behind the messages. An update is one message from two rows.
+    rows_sent: usize,
+    /// The messages as the byte budget counts them.
+    bytes_sent: usize,
+}
+
+impl EncodedBatch {
+    const fn size(&self, rows_read: usize) -> BatchSize {
+        BatchSize {
+            rows_read,
+            rows_sent: self.rows_sent,
+            bytes_sent: self.bytes_sent,
+        }
+    }
+}
+
+impl BatchSize {
+    /// Zero for a batch that sends nothing.
+    const fn bytes_per_row(self) -> u64 {
+        if self.rows_sent == 0 {
+            return 0;
+        }
+        (self.bytes_sent as u64).div_ceil(self.rows_sent as u64)
+    }
 }
 
 /// Keys read so far. `query_error` is the query that found its change table gone.
@@ -212,6 +247,8 @@ struct RowScan {
 struct EncodedBatch {
     messages: Vec<ProducedMessage>,
     cut_at: Option<Position>,
+    rows_sent: usize,
+    bytes_sent: usize,
 }
 
 /// Keeps a batch, which can be one Iggy request, under the server's request limit.
@@ -268,6 +305,7 @@ impl MssqlSource {
             open_changes_pending: AtomicBool::new(false),
             candidate: Mutex::new(None),
             rows_emitted: AtomicU64::new(0),
+            bytes_per_row: AtomicU64::new(0),
             skip_next_sleep: AtomicBool::new(false),
             stuck: Mutex::new(Stuck::default()),
         }
@@ -559,7 +597,7 @@ impl MssqlSource {
         let Some(to) = max_lsn else {
             return Ok((
                 Vec::new(),
-                self.batch_candidate(state.checkpoint, state, 0, false),
+                self.batch_candidate(state.checkpoint, state, 0, false, BatchSize::default()),
             ));
         };
         if let Err(error) = check_checkpoint(state.checkpoint, to) {
@@ -593,10 +631,9 @@ impl MssqlSource {
         if let Some(error) = self.gap_behind_stuck(client, &names, &needed).await? {
             return Ok((Vec::new(), Candidate::Stop(error)));
         }
-        let key_scan = self
-            .read_keys(client, readable, &needed, to, validated.batch_size)
-            .await?;
-        let batch = cut(key_scan.keys, validated.batch_size);
+        let limit = self.row_limit(validated);
+        let key_scan = self.read_keys(client, readable, &needed, to, limit).await?;
+        let batch = cut(key_scan.keys, limit);
         let row_scan = if key_scan.query_error.is_none() {
             match self.read_rows(client, &batch, &needed).await {
                 Ok(row_scan) => row_scan,
@@ -632,6 +669,7 @@ impl MssqlSource {
             return Ok((Vec::new(), Candidate::Stop(error)));
         }
 
+        let rows_read = row_scan.rows.len();
         let encoded = self
             .encode_rows(client, row_scan.rows, database, validated.max_batch_bytes)
             .await?;
@@ -644,10 +682,20 @@ impl MssqlSource {
             to,
         );
         let count = encoded.messages.len() as u64;
+        let size = encoded.size(rows_read);
         Ok((
             encoded.messages,
-            self.batch_candidate(checkpoint, state, count, behind),
+            self.batch_candidate(checkpoint, state, count, behind, size),
         ))
+    }
+
+    /// How many change rows this poll reads.
+    fn row_limit(&self, validated: &ValidatedConfig) -> usize {
+        row_limit(
+            validated.batch_size,
+            validated.max_batch_bytes,
+            self.bytes_per_row.load(Ordering::Relaxed),
+        )
     }
 
     /// A retried stuck change can fail again before the minimum check after the reads, and a
@@ -840,49 +888,19 @@ impl MssqlSource {
             Ok(events) => events,
             Err(error) => return Err(self.log_stuck(client, error).await),
         };
-        let mut messages = Vec::with_capacity(events.len());
-        let mut budget = ByteBudget::new(max_batch_bytes);
-        // The changes at one position are placed together. Both buffers are reused.
-        let mut group = Vec::new();
-        let mut sizes = Vec::new();
-        // Consumed, so each JSON tree is freed once its payload is serialized.
-        let mut events = events.into_iter().peekable();
-        while let Some(first) = events.next() {
-            let position = first.position;
-            sizes.clear();
-            let mut next = Some(first);
-            while let Some(event) = next {
-                let message = produced_message(&event)
-                    .map_err(|error| MssqlError::Encoding(error.to_string()))?;
-                sizes.push(ChangeSize {
-                    table: event.table,
-                    payload_bytes: message.payload.len(),
-                    header_bytes: header_bytes(&event),
-                });
-                group.push(message);
-                next = events.next_if(|following| following.position == position);
-            }
-            match budget.place(position, &sizes) {
-                Ok(true) => messages.append(&mut group),
-                Ok(false) => {
-                    debug!(
-                        "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {}",
-                        self.id,
-                        messages.len(),
-                        describe_checkpoint(budget.last)
-                    );
-                    return Ok(EncodedBatch {
-                        messages,
-                        cut_at: budget.last,
-                    });
-                }
-                Err(error) => return Err(self.log_stuck(client, error).await),
-            }
+        let placed = match place_events(events, max_batch_bytes) {
+            Ok(placed) => placed,
+            Err(error) => return Err(self.log_stuck(client, error).await),
+        };
+        if placed.cut_at.is_some() {
+            debug!(
+                "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {}",
+                self.id,
+                placed.messages.len(),
+                describe_checkpoint(placed.cut_at)
+            );
         }
-        Ok(EncodedBatch {
-            messages,
-            cut_at: None,
-        })
+        Ok(placed)
     }
 
     /// Carries `state` with the new checkpoint when the checkpoint moved or `open()` changes are
@@ -894,6 +912,7 @@ impl MssqlSource {
         mut state: State,
         messages: u64,
         behind: bool,
+        size: BatchSize,
     ) -> Candidate {
         let changed =
             checkpoint != state.checkpoint || self.open_changes_pending.load(Ordering::SeqCst);
@@ -902,6 +921,7 @@ impl MssqlSource {
             state: changed.then_some(state),
             messages,
             behind,
+            size,
         }
     }
 
@@ -979,7 +999,13 @@ impl MssqlSource {
     async fn state_only_batch(&self) -> Result<ProducedMessages, Error> {
         let committed = self.state.lock().await.clone();
         let pending = self.open_changes_pending.load(Ordering::SeqCst);
-        let candidate = self.batch_candidate(committed.checkpoint, committed, 0, pending);
+        let candidate = self.batch_candidate(
+            committed.checkpoint,
+            committed,
+            0,
+            pending,
+            BatchSize::default(),
+        );
         let serialized = match &candidate {
             Candidate::Batch {
                 state: Some(state), ..
@@ -1136,6 +1162,7 @@ impl Source for MssqlSource {
             Candidate::Batch {
                 ref state,
                 messages: count,
+                size,
                 ..
             } => {
                 let serialized = state
@@ -1145,13 +1172,13 @@ impl Source for MssqlSource {
                 if count > 0 {
                     if validated.verbose_logging {
                         info!(
-                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes",
-                            self.id
+                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes, rows read: {}",
+                            self.id, size.rows_read
                         );
                     } else {
                         debug!(
-                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes",
-                            self.id
+                            "{CONNECTOR_NAME} connector with ID {} polled {count} changes, rows read: {}",
+                            self.id, size.rows_read
                         );
                     }
                 }
@@ -1175,9 +1202,14 @@ impl Source for MssqlSource {
                     state,
                     messages,
                     behind,
+                    size,
                 }),
                 SourceBatchResult::Ack,
             ) => {
+                let bytes_per_row = size.bytes_per_row();
+                if bytes_per_row > 0 {
+                    self.bytes_per_row.store(bytes_per_row, Ordering::Relaxed);
+                }
                 if let Some(state) = state {
                     *self.state.lock().await = state;
                     self.open_changes_pending.store(false, Ordering::SeqCst);
@@ -1829,6 +1861,69 @@ fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Opti
     })
 }
 
+/// Serializes the events in order and keeps the positions the byte budget admits. Only their
+/// change rows and bytes are counted, as they size the next read.
+fn place_events(
+    events: Vec<EncodedEvent<'_>>,
+    max_batch_bytes: usize,
+) -> Result<EncodedBatch, MssqlError> {
+    let mut messages = Vec::with_capacity(events.len());
+    let mut budget = ByteBudget::new(max_batch_bytes);
+    // The changes at one position are placed together. Both buffers are reused.
+    let mut group = Vec::new();
+    let mut sizes = Vec::new();
+    let mut rows_sent = 0;
+    // Consumed, so each JSON tree is freed once its payload is serialized.
+    let mut events = events.into_iter().peekable();
+    while let Some(first) = events.next() {
+        let position = first.position;
+        sizes.clear();
+        let mut group_rows = 0;
+        let mut next = Some(first);
+        while let Some(event) = next {
+            group_rows += event.rows;
+            let message = produced_message(&event)
+                .map_err(|error| MssqlError::Encoding(error.to_string()))?;
+            sizes.push(ChangeSize {
+                table: event.table,
+                payload_bytes: message.payload.len(),
+                header_bytes: header_bytes(&event),
+            });
+            group.push(message);
+            next = events.next_if(|following| following.position == position);
+        }
+        if !budget.place(position, &sizes)? {
+            return Ok(EncodedBatch {
+                messages,
+                cut_at: budget.last,
+                rows_sent,
+                bytes_sent: budget.used,
+            });
+        }
+        messages.append(&mut group);
+        rows_sent += group_rows;
+    }
+    Ok(EncodedBatch {
+        messages,
+        cut_at: None,
+        rows_sent,
+        bytes_sent: budget.used,
+    })
+}
+
+/// How many change rows the next poll reads: about as many as `max_batch_bytes` holds at the size
+/// of the last `ACKed` rows, at least one and at most `batch_size`. Without an estimate it is
+/// `batch_size`. The cut still extends to the end of its last position.
+fn row_limit(batch_size: usize, max_batch_bytes: usize, bytes_per_row: u64) -> usize {
+    if bytes_per_row == 0 {
+        return batch_size;
+    }
+    let fitting = (max_batch_bytes as u64) / bytes_per_row;
+    usize::try_from(fitting)
+        .unwrap_or(usize::MAX)
+        .clamp(1, batch_size)
+}
+
 /// The checkpoint a batch stages, and whether changes are left for the next poll. A batch cut by
 /// the byte budget ends at `cut_at`, before `last`. Caught up, the checkpoint is the idle watermark.
 fn next_checkpoint(
@@ -2081,6 +2176,11 @@ mod tests {
             state: Some(saved_state()),
             messages: 3,
             behind,
+            size: BatchSize {
+                rows_read: 10,
+                rows_sent: 4,
+                bytes_sent: 1001,
+            },
         });
     }
 
@@ -3415,7 +3515,8 @@ mod tests {
             Some(Candidate::Batch {
                 state: Some(_),
                 messages: 0,
-                behind: true
+                behind: true,
+                ..
             })
         ));
 
@@ -3515,7 +3616,8 @@ mod tests {
         let source = MssqlSource::new(1, test_config(), None);
         let state = saved_state();
 
-        let candidate = source.batch_candidate(state.checkpoint, state, 0, false);
+        let candidate =
+            source.batch_candidate(state.checkpoint, state, 0, false, BatchSize::default());
 
         assert!(matches!(candidate, Candidate::Batch { state: None, .. }));
     }
@@ -3526,7 +3628,8 @@ mod tests {
         source.open_changes_pending.store(true, Ordering::SeqCst);
         let state = saved_state();
 
-        let candidate = source.batch_candidate(state.checkpoint, state, 0, false);
+        let candidate =
+            source.batch_candidate(state.checkpoint, state, 0, false, BatchSize::default());
 
         assert!(
             matches!(candidate, Candidate::Batch { state: Some(staged), .. } if staged == saved_state())
@@ -3541,11 +3644,11 @@ mod tests {
         assert_ne!(expected.checkpoint, moved);
         expected.checkpoint = moved;
 
-        let candidate = source.batch_candidate(moved, saved_state(), 3, true);
+        let candidate = source.batch_candidate(moved, saved_state(), 3, true, BatchSize::default());
 
         assert!(matches!(
             candidate,
-            Candidate::Batch { state: Some(staged), messages: 3, behind: true } if staged == expected
+            Candidate::Batch { state: Some(staged), messages: 3, behind: true, .. } if staged == expected
         ));
     }
 
@@ -3602,6 +3705,104 @@ mod tests {
             describe_saved_checkpoint(true, Some(position(5, 1, 1))),
             "not saved yet"
         );
+    }
+
+    fn change_row(position: Position, operation: u8) -> encode::ChangeRow {
+        encode::ChangeRow {
+            position,
+            operation,
+            update_mask: vec![0x01],
+            commit_time: None,
+            values: vec![serde_json::json!(1)],
+            instance: 0,
+        }
+    }
+
+    /// An insert, an update and an insert, as events of `dbo.users`.
+    fn insert_update_insert(instances: &[CaptureInstance]) -> Vec<EncodedEvent<'_>> {
+        let rows = vec![
+            change_row(position(5, 1, 1), encode::OPERATION_INSERT),
+            change_row(position(5, 2, 2), encode::OPERATION_UPDATE_BEFORE),
+            change_row(position(5, 2, 2), encode::OPERATION_UPDATE_AFTER),
+            change_row(position(5, 3, 3), encode::OPERATION_INSERT),
+        ];
+        to_events(rows, instances, "shop", Uuid::nil()).expect("events")
+    }
+
+    #[test]
+    fn given_events_within_budget_should_count_every_row_behind_them() {
+        let instances = [users_instance()];
+
+        let placed = place_events(insert_update_insert(&instances), usize::MAX).expect("placed");
+
+        assert_eq!(placed.messages.len(), 3);
+        // The update is one message from two change rows.
+        assert_eq!(placed.rows_sent, 4);
+        assert_eq!(placed.cut_at, None);
+    }
+
+    #[test]
+    fn given_batch_cut_by_the_budget_should_count_only_the_rows_it_sends() {
+        let instances = [users_instance()];
+        let all = place_events(insert_update_insert(&instances), usize::MAX).expect("placed");
+
+        let placed =
+            place_events(insert_update_insert(&instances), all.bytes_sent - 1).expect("placed");
+
+        assert_eq!(placed.messages.len(), 2);
+        assert_eq!(placed.rows_sent, 3);
+        assert_eq!(placed.cut_at, Some(position(5, 2, 2)));
+        assert!(placed.bytes_sent < all.bytes_sent);
+    }
+
+    #[test]
+    fn given_ack_of_batch_that_sent_nothing_should_keep_the_estimate() {
+        let source = MssqlSource::new(1, test_config(), None);
+        source.bytes_per_row.store(251, Ordering::Relaxed);
+        *source.candidate.blocking_lock() = Some(Candidate::Batch {
+            state: None,
+            messages: 0,
+            behind: false,
+            size: BatchSize::default(),
+        });
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 251);
+    }
+
+    #[test]
+    fn given_no_estimate_should_read_a_full_batch() {
+        assert_eq!(row_limit(1000, 32 * 1024 * 1024, 0), 1000);
+    }
+
+    #[test]
+    fn given_rows_smaller_than_the_budget_share_should_read_a_full_batch() {
+        assert_eq!(row_limit(1000, 1_000_000, 100), 1000);
+    }
+
+    #[test]
+    fn given_large_rows_should_read_only_as_many_as_the_budget_holds() {
+        assert_eq!(row_limit(1000, 1_000_000, 100_000), 10);
+        assert_eq!(row_limit(1000, 1_000_000, 300_001), 3);
+    }
+
+    #[test]
+    fn given_row_above_the_budget_should_still_read_one() {
+        assert_eq!(row_limit(1000, 1, 500), 1);
+        assert_eq!(row_limit(1000, 1_000_000, u64::MAX), 1);
+    }
+
+    #[test]
+    fn given_sent_rows_should_round_bytes_per_row_up() {
+        let size = BatchSize {
+            rows_read: 10,
+            rows_sent: 4,
+            bytes_sent: 1001,
+        };
+
+        assert_eq!(size.bytes_per_row(), 251);
+        assert_eq!(BatchSize::default().bytes_per_row(), 0);
     }
 
     #[test]
@@ -3979,6 +4180,8 @@ mod tests {
         assert_eq!(*source.state.blocking_lock(), saved_state());
         assert!(!source.open_changes_pending.load(Ordering::SeqCst));
         assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 3);
+        // 1001 bytes from 4 rows, rounded up. It sizes the next read.
+        assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 251);
     }
 
     #[test]
@@ -3993,6 +4196,7 @@ mod tests {
         assert!(source.open_changes_pending.load(Ordering::SeqCst));
         assert!(source.candidate.blocking_lock().is_none());
         assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 0);
+        assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 0);
         assert!(!source.skip_next_sleep.load(Ordering::SeqCst));
     }
 

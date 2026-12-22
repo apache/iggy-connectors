@@ -948,7 +948,7 @@ impl MssqlSource {
         error
     }
 
-    /// Logs at `error` once a minute per stuck position, and at `debug` in between.
+    /// Logs at `error` at most once a minute per stuck position, and at `debug` in between.
     async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
         let location = stuck_location(error, position, age_seconds);
         let mut stuck = self.stuck.lock().await;
@@ -1145,7 +1145,8 @@ impl Source for MssqlSource {
             *self.client.lock().await = Some(client);
         }
 
-        // A stuck change is logged once a minute. An Err would make the SDK log it again on every poll.
+        // A stuck change is logged at most once a minute. An Err would make the SDK log it again on
+        // every poll.
         if let Err(error) = &outcome
             && let Some(position) = error.stuck_position()
         {

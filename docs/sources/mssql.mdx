@@ -198,7 +198,7 @@ With the file state backend, resetting the state means deleting `source_<key>.st
 
 A lost connection or a query timeout does not stop the source: the next poll reconnects after `poll_interval`.
 
-A change that cannot be converted to JSON, or whose JSON is larger than Iggy's payload limit of 64 MB (64,000,000 bytes), does not stop the source either. The connector logs it at `error` once a minute, with its age unless the value could not be decoded, and waits at it with the status `Running`, so alert on that log line. Nothing is lost until CDC retention passes that change. Then the source stops with the cleanup error, so fix the data or raise the retention before that.
+A change that cannot be converted to JSON, or whose JSON is larger than Iggy's payload limit of 64 MB (64,000,000 bytes), does not stop the source either. The connector reads it again at the first poll that comes 60 seconds or more after the last attempt, which with a `poll_interval` above a minute is once per poll, and logs it at `error` each time. The log line gives the age of the change when SQL Server has a commit time for it, but never for a value that could not be decoded. The connector waits at the change with the status `Running`, so alert on that log line. Nothing is lost until CDC retention passes that change. Then the source stops with the cleanup error, so fix the data or raise the retention before that.
 
 ## Limits
 

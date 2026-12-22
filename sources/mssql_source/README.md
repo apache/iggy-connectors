@@ -494,14 +494,16 @@ case: new changes can reuse ids that were already sent, so do not deduplicate by
 
 ### A change that cannot be converted
 
-The connector reads it again once a minute and logs it at `error` each time, with its age unless the value could not
-be decoded. Change-table rows never
-change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch that
-holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit is
-handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector
-produces, before any transforms. A transform that makes a payload larger is not covered. Nothing is lost until CDC retention passes that change (three days by default, set with
-`sys.sp_cdc_change_job @retention`). Then cleanup deletes it, and the next retry, within a minute, stops the source with
-a gap. Fix the data or the connector before the retention deadline.
+The connector reads it again at the first poll that comes 60 seconds or more after the last attempt, and logs it at
+`error` each time. With a `poll_interval` above a minute, that is once per poll. The log line gives the age of the
+change when SQL Server has a commit time for it, but never for a value that could not be decoded. Change-table rows
+never change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch
+that holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit
+is handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector
+produces, before any transforms. A transform that makes a payload larger is not covered. Nothing is lost until CDC
+retention passes that change (three days by default, set with `sys.sp_cdc_change_job @retention`). Then cleanup
+deletes it, and the next retry stops the source with a gap. Fix the data or the connector before the retention
+deadline.
 
 ---
 

@@ -72,6 +72,7 @@ const EARLIER_INSTANCE_UNREADABLE_MARKER: &str =
     "capture instance dbo_gated of dbo.gated, which can hold changes that dbo_gated_v2 does not";
 const TABLE_REPLACED_MARKER: &str = "table dbo.orders is not the table its saved state belongs to. That table is now dbo.orders_old";
 const TABLE_NAME_HIDDEN_MARKER: &str = "CDC still lists that table (object_id";
+const RESET_AFTER_CAPTURE_MARKER: &str = "so then reset the connector's saved state";
 const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
@@ -1103,6 +1104,62 @@ async fn dropped_capture_instance_stops_running_source(
     assert_stops_with(harness, INSTANCE_MISSING_MARKER).await;
 }
 
+// `cdc.dbo_orders_CT` then holds the rows of `dbo.takers`. Looked up by name alone, the instance
+// reads as cleaned up past the checkpoint, and the stop blames cleanup. The swap is one
+// transaction, so the source never sees the name unlisted, which would stop it as a plain drop.
+// The stop comes from the minimum check, so the test does not reach the column check.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn capture_instance_name_taken_by_another_table_stops_running_source(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    deliver_three_orders(harness, &fixture, "mssql_instance_taken").await;
+    fixture
+        .execute(
+            "CREATE TABLE dbo.takers (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL, \
+             note NVARCHAR(MAX) NULL); \
+             BEGIN TRAN; \
+             EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'orders', \
+             @capture_instance = N'dbo_orders'; \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'takers', \
+             @role_name = NULL, @capture_instance = N'dbo_orders'; \
+             COMMIT; \
+             INSERT INTO dbo.takers (id, amount) VALUES (9, 9.00)",
+        )
+        .await;
+
+    assert_stops_with(harness, INSTANCE_MISSING_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(LSN_GAP_MARKER) && !stderr.contains(LSN_GAP_MARKER),
+        "the stop should not blame cleanup\n{stdout}\n{stderr}"
+    );
+    // Guards against any send of the other table's rows, with or without the name and table match.
+    // The row of dbo.takers has the columns of dbo.orders, so only the stop keeps it from being sent.
+    let extra = receive_from(harness, "mssql_instance_taken", 0).await;
+    assert_eq!(extra.len(), 0, "no change of dbo.takers should be sent");
+
+    // What the operator sees next. Startup lists instances by table, so this does not depend on
+    // the name and table match.
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    assert_stops_with(harness, NOT_CAPTURED_MARKER).await;
+    // The saved state is for this very table, so a new instance cannot resume from it.
+    let restarted = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(restarted, RESET_AFTER_CAPTURE_MARKER);
+}
+
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mssql/source.toml")),
     seed = seeds::connector_stream
@@ -1683,6 +1740,14 @@ async fn table_without_cdc_fails_source_initialization(
     _fixture: MssqlUncapturedTableFixture,
 ) {
     assert_stops_with(harness, NOT_CAPTURED_MARKER).await;
+    // Without saved state there is nothing to reset.
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(RESET_AFTER_CAPTURE_MARKER)
+            && !stderr.contains(RESET_AFTER_CAPTURE_MARKER),
+        "a first start should not be told to reset\n{stdout}\n{stderr}"
+    );
 }
 
 #[iggy_harness(

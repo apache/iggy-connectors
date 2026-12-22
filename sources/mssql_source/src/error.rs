@@ -62,6 +62,8 @@ pub enum MssqlError {
     },
     TableNotCaptured {
         table: String,
+        /// The saved state names a capture instance of this table that is gone.
+        has_saved_state: bool,
     },
     /// The configured name now belongs to another table, and CDC still lists a capture instance for
     /// the table its state was saved for.
@@ -101,10 +103,13 @@ pub enum MssqlError {
         /// `None` when the instance no longer captures the column.
         now: Option<String>,
     },
-    /// A running source read a zero minimum: the instance was dropped, or the login lost access.
+    /// A running source read a zero minimum: the instance was dropped, its name now belongs to
+    /// another table, or the login lost access.
     InstanceMissing {
         table: String,
         capture_instance: String,
+        /// The table the instance was opened for.
+        source_object_id: i32,
     },
     /// At startup the saved instance is still listed, but its minimum reads as zero. The login
     /// most likely lost access: `sys.fn_cdc_get_min_lsn` returns zero for a caller it does not
@@ -280,10 +285,24 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "table {table} does not exist, or the login has no permission on it"
             ),
-            Self::TableNotCaptured { table } => write!(
-                formatter,
-                "table {table} has no CDC capture instance. Run sys.sp_cdc_enable_table"
-            ),
+            Self::TableNotCaptured {
+                table,
+                has_saved_state,
+            } => {
+                write!(
+                    formatter,
+                    "table {table} has no CDC capture instance. Run sys.sp_cdc_enable_table. If its default instance \
+                     name is taken, pass a free name as @capture_instance"
+                )?;
+                if *has_saved_state {
+                    write!(
+                        formatter,
+                        ". The new instance starts above the saved checkpoint, so then reset the connector's saved \
+                         state. Every configured table then starts over"
+                    )?;
+                }
+                Ok(())
+            }
             Self::TableReplaced {
                 table,
                 saved_for,
@@ -325,10 +344,13 @@ impl fmt::Display for MssqlError {
             Self::InstanceMissing {
                 table,
                 capture_instance,
+                source_object_id,
             } => write!(
                 formatter,
                 "capture instance {capture_instance} of {table} no longer exists, or the login can no longer read \
-                 its change data, which needs {CHANGE_DATA_ACCESS}"
+                 its change data, which needs {CHANGE_DATA_ACCESS}. If cdc.change_tables lists {capture_instance} with a \
+                 source_object_id other than {source_object_id}, the name was given to another table, or {table} was \
+                 dropped and re-created. Restart the connector. Startup either resumes or fails with an error that names the cause"
             ),
             Self::InstanceUnreadable {
                 table,
@@ -461,11 +483,19 @@ fn write_no_usable_instance(
     for (name, min_lsn) in instances {
         write!(formatter, " {name} (min {min_lsn})")?;
     }
-    if !instances.is_empty() && instances.iter().all(|(_, min_lsn)| min_lsn.is_zero()) {
-        write!(
+    // An instance the login cannot read may still hold the changes, so a reset is not the advice.
+    if instances.iter().any(|(_, min_lsn)| min_lsn.is_zero()) {
+        return write!(
             formatter,
             ". A zero minimum means the instance is gone or the login cannot read its change data, \
              which needs {CHANGE_DATA_ACCESS}"
+        );
+    }
+    if next_needed.is_some() {
+        write!(
+            formatter,
+            ". The changes in between are no longer retained. Reset the connector's saved state to start from what \
+             is retained. Every configured table then starts over"
         )?;
     }
     Ok(())
@@ -542,6 +572,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsn::test_support::lsn;
 
     fn server(number: u32) -> MssqlError {
         MssqlError::Server {
@@ -646,6 +677,61 @@ mod tests {
                 .contains("If it was dropped, restart once the capture job has processed the drop")
         );
         assert!(message.ends_with("restore access and restart. The error then names the table"));
+    }
+
+    #[test]
+    fn given_no_instance_covering_the_checkpoint_should_say_to_reset_the_saved_state() {
+        let error = MssqlError::NoUsableInstance {
+            table: "dbo.orders".to_string(),
+            instances: vec![("dbo_orders_v2".to_string(), lsn(9))],
+            next_needed: Some(lsn(5)),
+        };
+
+        let message = error.to_string();
+        assert!(message.starts_with("no capture instance of dbo.orders holds every change after"));
+        assert!(message.ends_with(
+            "The changes in between are no longer retained. Reset the connector's saved state to start from what \
+             is retained. Every configured table then starts over"
+        ));
+    }
+
+    #[test]
+    fn given_zero_minimum_with_a_checkpoint_should_explain_access_and_not_say_to_reset() {
+        let only_unreadable = MssqlError::NoUsableInstance {
+            table: "dbo.orders".to_string(),
+            instances: vec![("dbo_orders".to_string(), Lsn::ZERO)],
+            next_needed: Some(lsn(5)),
+        };
+        let mixed = MssqlError::NoUsableInstance {
+            table: "dbo.orders".to_string(),
+            instances: vec![
+                ("dbo_orders_v2".to_string(), lsn(9)),
+                ("dbo_orders".to_string(), Lsn::ZERO),
+            ],
+            next_needed: Some(lsn(5)),
+        };
+
+        for message in [only_unreadable.to_string(), mixed.to_string()] {
+            assert!(message.contains("membership in the instance's gating role"));
+            assert!(!message.contains("Reset the connector's saved state"));
+        }
+    }
+
+    #[test]
+    fn given_uncaptured_table_should_say_to_reset_only_with_saved_state() {
+        let error = |has_saved_state| MssqlError::TableNotCaptured {
+            table: "dbo.orders".to_string(),
+            has_saved_state,
+        };
+
+        assert!(error(true).to_string().ends_with(
+            "so then reset the connector's saved state. Every configured table then starts over"
+        ));
+        assert!(
+            error(false)
+                .to_string()
+                .ends_with("pass a free name as @capture_instance")
+        );
     }
 
     #[test]

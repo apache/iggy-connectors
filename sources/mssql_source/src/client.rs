@@ -56,6 +56,14 @@ pub struct CdcClient {
     commit_time: &'static str,
 }
 
+/// A capture instance by name, with the table it has to belong to. Once an instance is dropped,
+/// another table can take its name.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceRef<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) source_object_id: i32,
+}
+
 /// A table that `cdc.change_tables` still lists a capture instance for.
 #[derive(Debug)]
 pub struct TrackedTable {
@@ -356,6 +364,16 @@ impl CdcClient {
         Ok(TableName::new(schema, name))
     }
 
+    /// The `object_id` the table name resolves to now.
+    pub(crate) async fn object_id(&mut self, table: &TableName) -> Result<Option<i32>, MssqlError> {
+        let quoted = table.quoted();
+        let row = self.single_row("SELECT OBJECT_ID(@P1)", &[&quoted]).await?;
+        Ok(match row {
+            Some(row) => row.try_get::<i32, _>(0)?,
+            None => None,
+        })
+    }
+
     /// The table with this `object_id`, while `cdc.change_tables` lists a capture instance for it.
     pub(crate) async fn tracked_table(
         &mut self,
@@ -416,8 +434,14 @@ impl CdcClient {
             instances.push((name, source_object_id));
         }
 
-        let names: Vec<&str> = instances.iter().map(|(name, _)| name.as_str()).collect();
-        let columns = self.captured_columns(&names).await?;
+        let listed: Vec<InstanceRef<'_>> = instances
+            .iter()
+            .map(|(name, source_object_id)| InstanceRef {
+                name,
+                source_object_id: *source_object_id,
+            })
+            .collect();
+        let columns = self.captured_columns(&listed).await?;
         Ok(instances
             .into_iter()
             .zip(columns)
@@ -429,11 +453,11 @@ impl CdcClient {
             .collect())
     }
 
-    /// The minimum of each named instance, in the given order. Zero when the instance is gone or
-    /// the login cannot read its change data.
+    /// The minimum of each instance, in the given order. Zero when the instance is gone, its name
+    /// now belongs to another table, or the login cannot read its change data.
     pub(crate) async fn min_lsns(
         &mut self,
-        capture_instances: &[&str],
+        capture_instances: &[InstanceRef<'_>],
     ) -> Result<Vec<Lsn>, MssqlError> {
         let listed = self.listed_lsns(capture_instances).await?;
         Ok(listed
@@ -442,11 +466,12 @@ impl CdcClient {
             .collect())
     }
 
-    /// The minimum and start of each named instance, in the given order. `None` when the instance
-    /// is gone. The minimum is zero when it is listed but the login cannot read its change data.
+    /// The minimum and start of each instance, in the given order. `None` when the instance is
+    /// gone or its name now belongs to another table. The minimum is zero when it is listed but
+    /// the login cannot read its change data.
     pub(crate) async fn listed_lsns(
         &mut self,
-        capture_instances: &[&str],
+        capture_instances: &[InstanceRef<'_>],
     ) -> Result<Vec<Option<ListedLsns>>, MssqlError> {
         let mut listed = Vec::with_capacity(capture_instances.len());
         for chunk in capture_instances.chunks(MAX_NAMES_PER_QUERY) {
@@ -458,14 +483,14 @@ impl CdcClient {
     /// At most `MAX_NAMES_PER_QUERY` names, in one query.
     async fn chunk_listed_lsns(
         &mut self,
-        capture_instances: &[&str],
+        capture_instances: &[InstanceRef<'_>],
     ) -> Result<Vec<Option<ListedLsns>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
         // fn_cdc_get_min_lsn returns NULL for the first seconds of a new instance, whose start_lsn
         // is then the minimum. A caller it does not authorize gets zero, which COALESCE keeps.
         let sql = format!(
-            "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn), start_lsn \
-             FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
+            "SELECT capture_instance, COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn), start_lsn, \
+             source_object_id FROM cdc.change_tables WHERE capture_instance IN ({placeholders})"
         );
         let rows = self.rows(&sql, &name_params(capture_instances)).await?;
         let mut listed = vec![None; capture_instances.len()];
@@ -476,7 +501,8 @@ impl CdcClient {
                 .ok_or(MssqlError::MissingMetadata(
                     "cdc.change_tables.capture_instance",
                 ))?;
-            let Some(&index) = indexes.get(name) else {
+            let Some(index) = matching_index(&indexes, capture_instances, name, row.try_get(3)?)
+            else {
                 continue;
             };
             listed[index] = Some(ListedLsns {
@@ -631,14 +657,15 @@ impl CdcClient {
         self.all_rows(&batch, &params).await
     }
 
-    /// The captured columns of each named instance, in the given order.
+    /// The captured columns of each instance, in the given order. Empty for an instance that is
+    /// gone or whose name now belongs to another table.
     ///
     /// The type and length come from the change table, not the source table. SQL Server gives the
     /// change table the new type when a source column is altered, and the change table keeps a
     /// column that the source table dropped.
     pub(crate) async fn captured_columns(
         &mut self,
-        capture_instances: &[&str],
+        capture_instances: &[InstanceRef<'_>],
     ) -> Result<Vec<Vec<CapturedColumn>>, MssqlError> {
         let mut columns = Vec::with_capacity(capture_instances.len());
         for chunk in capture_instances.chunks(MAX_NAMES_PER_QUERY) {
@@ -650,12 +677,12 @@ impl CdcClient {
     /// At most `MAX_NAMES_PER_QUERY` names, in one query.
     async fn chunk_captured_columns(
         &mut self,
-        capture_instances: &[&str],
+        capture_instances: &[InstanceRef<'_>],
     ) -> Result<Vec<Vec<CapturedColumn>>, MssqlError> {
         let placeholders = placeholders(capture_instances.len());
         let sql = format!(
             "SELECT cc.column_name, cc.column_ordinal, TYPE_NAME(c.user_type_id), \
-             c.max_length, ct.capture_instance \
+             c.max_length, ct.capture_instance, ct.source_object_id \
              FROM cdc.captured_columns cc \
              JOIN cdc.change_tables ct ON ct.object_id = cc.object_id \
              LEFT JOIN sys.columns c ON c.object_id = cc.object_id AND c.name = cc.column_name \
@@ -671,7 +698,8 @@ impl CdcClient {
                 .ok_or(MssqlError::MissingMetadata(
                     "cdc.change_tables.capture_instance",
                 ))?;
-            if let Some(&index) = indexes.get(name) {
+            if let Some(index) = matching_index(&indexes, capture_instances, name, row.try_get(5)?)
+            {
                 columns[index].push(CapturedColumn::try_from(row)?);
             }
         }
@@ -726,17 +754,31 @@ fn placeholders(count: usize) -> String {
 }
 
 /// The names as query parameters, in their order.
-fn name_params<'a>(names: &'a [&'a str]) -> Vec<&'a dyn ToSql> {
-    names.iter().map(|name| name as &dyn ToSql).collect()
+fn name_params<'a>(instances: &'a [InstanceRef<'a>]) -> Vec<&'a dyn ToSql> {
+    instances
+        .iter()
+        .map(|instance| &instance.name as &dyn ToSql)
+        .collect()
 }
 
 /// The index of each name. A repeated name keeps its first index.
-fn index_by_name<'a>(names: &[&'a str]) -> HashMap<&'a str, usize> {
-    let mut indexes = HashMap::with_capacity(names.len());
-    for (index, name) in names.iter().enumerate() {
-        let _: &mut usize = indexes.entry(*name).or_insert(index);
+fn index_by_name<'a>(instances: &[InstanceRef<'a>]) -> HashMap<&'a str, usize> {
+    let mut indexes = HashMap::with_capacity(instances.len());
+    for (index, instance) in instances.iter().enumerate() {
+        let _: &mut usize = indexes.entry(instance.name).or_insert(index);
     }
     indexes
+}
+
+/// The index of the row's instance, unless its name now belongs to another table.
+fn matching_index(
+    indexes: &HashMap<&str, usize>,
+    instances: &[InstanceRef<'_>],
+    name: &str,
+    source_object_id: Option<i32>,
+) -> Option<usize> {
+    let index = *indexes.get(name)?;
+    (source_object_id == Some(instances[index].source_object_id)).then_some(index)
 }
 
 /// One piece of the positions after `from`, in position order.
@@ -887,13 +929,54 @@ mod tests {
         CapturedColumn::new("c".to_string(), 1, sql_type.to_string(), max_length)
     }
 
+    fn instance_ref(name: &str, source_object_id: i32) -> InstanceRef<'_> {
+        InstanceRef {
+            name,
+            source_object_id,
+        }
+    }
+
     #[test]
     fn given_repeated_name_should_keep_its_first_index() {
-        let indexes = index_by_name(&["dbo_users", "dbo_orders", "dbo_users"]);
+        let indexes = index_by_name(&[
+            instance_ref("dbo_users", 7),
+            instance_ref("dbo_orders", 8),
+            instance_ref("dbo_users", 7),
+        ]);
 
         assert_eq!(indexes.get("dbo_users"), Some(&0));
         assert_eq!(indexes.get("dbo_orders"), Some(&1));
         assert_eq!(indexes.get("dbo_missing"), None);
+    }
+
+    #[test]
+    fn given_row_of_the_expected_table_should_match_its_instance() {
+        let instances = [instance_ref("dbo_users", 7), instance_ref("dbo_orders", 8)];
+        let indexes = index_by_name(&instances);
+
+        assert_eq!(
+            matching_index(&indexes, &instances, "dbo_orders", Some(8)),
+            Some(1)
+        );
+        assert_eq!(
+            matching_index(&indexes, &instances, "dbo_missing", Some(8)),
+            None
+        );
+    }
+
+    #[test]
+    fn given_row_whose_instance_name_belongs_to_another_table_should_not_match() {
+        let instances = [instance_ref("dbo_users", 7), instance_ref("dbo_orders", 8)];
+        let indexes = index_by_name(&instances);
+
+        assert_eq!(
+            matching_index(&indexes, &instances, "dbo_orders", Some(9)),
+            None
+        );
+        assert_eq!(
+            matching_index(&indexes, &instances, "dbo_orders", None),
+            None
+        );
     }
 
     #[test]

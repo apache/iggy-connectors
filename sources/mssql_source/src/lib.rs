@@ -25,8 +25,8 @@ mod table;
 
 use async_trait::async_trait;
 use client::{
-    CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance, ListedLsns,
-    TrackedTable,
+    CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance, InstanceRef,
+    ListedLsns, TrackedTable,
 };
 use encode::{ChangeRow, Cut, EncodedEvent, cut, keep_first_batch, to_events};
 use error::MssqlError;
@@ -303,7 +303,7 @@ impl MssqlSource {
                 .select_instance(&mut client, &mut state, &mut unclaimed, resolved)
                 .await;
             let instance = match selected {
-                Err(MssqlError::TableNotCaptured { table }) => {
+                Err(MssqlError::TableNotCaptured { table, .. }) => {
                     return Err(
                         replaced_or_not_captured(&mut client, &state, &configured, table).await?,
                     );
@@ -355,14 +355,21 @@ impl MssqlSource {
     ) -> Result<CaptureInstance, MssqlError> {
         let key = resolved.to_string();
         let discovered = client.capture_instances(&resolved).await?;
-        let listed_names: Vec<&str> = discovered
+        let listed_instances: Vec<InstanceRef<'_>> = discovered
             .iter()
-            .map(|instance| instance.name.as_str())
+            .map(|instance| InstanceRef {
+                name: &instance.name,
+                source_object_id: instance.source_object_id,
+            })
             .collect();
-        let listed_lsns = client.listed_lsns(&listed_names).await?;
+        let listed_lsns = client.listed_lsns(&listed_instances).await?;
         let (mut discovered, listed) = still_listed(discovered, listed_lsns);
         if discovered.is_empty() {
-            return Err(MssqlError::TableNotCaptured { table: key });
+            // `open_with` knows whether the table has saved state and sets it.
+            return Err(MssqlError::TableNotCaptured {
+                table: key,
+                has_saved_state: false,
+            });
         }
         let source_object_id = discovered[0].source_object_id;
         let names: Vec<&str> = discovered
@@ -554,10 +561,14 @@ impl MssqlSource {
             })
             .collect();
 
-        let names: Vec<&str> = self
+        // By name and table: once an instance is dropped, another table can take its name.
+        let names: Vec<InstanceRef<'_>> = self
             .instances
             .iter()
-            .map(|instance| instance.name.as_str())
+            .map(|instance| InstanceRef {
+                name: &instance.name,
+                source_object_id: instance.source_object_id,
+            })
             .collect();
         if let Some(error) = self.gap_behind_stuck(client, &names, &needed).await? {
             return Ok((Vec::new(), Candidate::Stop(error)));
@@ -624,7 +635,7 @@ impl MssqlSource {
     async fn gap_behind_stuck(
         &self,
         client: &mut CdcClient,
-        names: &[&str],
+        names: &[InstanceRef<'_>],
         needed: &[Position],
     ) -> Result<Option<MssqlError>, MssqlError> {
         if self.stuck.lock().await.retry_at.is_none() {
@@ -733,7 +744,7 @@ impl MssqlSource {
     async fn stop_if_unreadable(
         &self,
         client: &mut CdcClient,
-        names: &[&str],
+        names: &[InstanceRef<'_>],
         needed: &[Position],
         error: MssqlError,
     ) -> Result<(Vec<ProducedMessage>, Candidate), MssqlError> {
@@ -758,7 +769,7 @@ impl MssqlSource {
     async fn lasting_cause(
         &self,
         client: &mut CdcClient,
-        names: &[&str],
+        names: &[InstanceRef<'_>],
         needed: &[Position],
     ) -> Result<Option<MssqlError>, MssqlError> {
         let minimums = client.min_lsns(names).await?;
@@ -781,7 +792,7 @@ impl MssqlSource {
     async fn changed_column(
         &self,
         client: &mut CdcClient,
-        names: &[&str],
+        names: &[InstanceRef<'_>],
     ) -> Result<Option<MssqlError>, MssqlError> {
         let current = client.captured_columns(names).await?;
         Ok(self
@@ -1474,10 +1485,12 @@ async fn replaced_or_not_captured(
     configured: &HashSet<String>,
     table: String,
 ) -> Result<MssqlError, MssqlError> {
-    let saved = state
-        .tables
-        .get(&table)
-        .and_then(|entry| entry.source_object_id);
+    let entry = state.tables.get(&table);
+    let saved = entry.and_then(|entry| entry.source_object_id);
+    let has_saved_state = match (entry, TableName::from_str(&table)) {
+        (Some(_), Ok(name)) => is_same_table(saved, client.object_id(&name).await?),
+        _ => false,
+    };
     let tracked = match saved {
         Some(source_object_id) => client
             .tracked_table(source_object_id)
@@ -1485,12 +1498,25 @@ async fn replaced_or_not_captured(
             .map(|tracked| (source_object_id, tracked)),
         None => None,
     };
-    Ok(not_captured_error(table, tracked, configured))
+    Ok(not_captured_error(
+        table,
+        has_saved_state,
+        tracked,
+        configured,
+    ))
+}
+
+/// Whether the state saved under a name is for the table that has the name now. A new table under
+/// the name does not resume from it, so it needs no reset. State saved without an `object_id`
+/// counts as the table's own.
+fn is_same_table(saved: Option<i32>, current: Option<i32>) -> bool {
+    saved.is_none_or(|saved| Some(saved) == current)
 }
 
 /// `tracked` is the table that the state under this name was saved for, when CDC still lists it.
 fn not_captured_error(
     table: String,
+    has_saved_state: bool,
     tracked: Option<(i32, TrackedTable)>,
     configured: &HashSet<String>,
 ) -> MssqlError {
@@ -1498,7 +1524,10 @@ fn not_captured_error(
         Some((source_object_id, tracked)) if !is_configured(&tracked, configured) => {
             table_replaced(table, tracked, source_object_id)
         }
-        _ => MssqlError::TableNotCaptured { table },
+        _ => MssqlError::TableNotCaptured {
+            table,
+            has_saved_state,
+        },
     }
 }
 
@@ -1689,6 +1718,7 @@ fn check_minimum(
         return Some(MssqlError::InstanceMissing {
             table: instance.key.clone(),
             capture_instance: instance.name.clone(),
+            source_object_id: instance.source_object_id,
         });
     }
     (min_lsn > next_needed.start_lsn).then(|| MssqlError::LsnGap {
@@ -2601,6 +2631,7 @@ mod tests {
 
         let error = not_captured_error(
             "dbo.orders".to_string(),
+            true,
             Some((7, tracked)),
             &configured(&["dbo.orders"]),
         );
@@ -2621,19 +2652,45 @@ mod tests {
 
         let error = not_captured_error(
             "dbo.orders".to_string(),
+            false,
             Some((7, tracked)),
             &configured(&["dbo.orders", "dbo.orders_old"]),
         );
 
-        assert!(matches!(error, MssqlError::TableNotCaptured { table } if table == "dbo.orders"));
+        assert!(matches!(
+            error,
+            MssqlError::TableNotCaptured { table, has_saved_state: false } if table == "dbo.orders"
+        ));
+    }
+
+    #[test]
+    fn given_state_saved_for_the_table_under_the_name_should_be_the_same_table() {
+        assert!(is_same_table(Some(7), Some(7)));
+        assert!(is_same_table(None, Some(7)));
+    }
+
+    #[test]
+    fn given_state_saved_for_another_object_should_not_be_the_same_table() {
+        assert!(!is_same_table(Some(7), Some(9)));
+        assert!(!is_same_table(Some(7), None));
     }
 
     #[test]
     fn given_uncaptured_table_without_a_tracked_saved_table_should_report_it_not_captured() {
-        let error =
-            not_captured_error("dbo.orders".to_string(), None, &configured(&["dbo.orders"]));
+        let error = not_captured_error(
+            "dbo.orders".to_string(),
+            false,
+            None,
+            &configured(&["dbo.orders"]),
+        );
 
-        assert!(matches!(error, MssqlError::TableNotCaptured { .. }));
+        assert!(matches!(
+            error,
+            MssqlError::TableNotCaptured {
+                has_saved_state: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3184,7 +3241,13 @@ mod tests {
     fn given_zero_minimum_should_report_missing_instance() {
         let error = check_minimum(&users_instance(), position(5, 2, 2), Lsn::ZERO);
 
-        assert!(matches!(error, Some(MssqlError::InstanceMissing { .. })));
+        assert!(matches!(
+            error,
+            Some(MssqlError::InstanceMissing {
+                source_object_id: 7,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -1835,7 +1835,8 @@ fn after_stop_check(
 /// A column whose type no longer matches the cast or the LOB handling planned for it. An instance
 /// that is gone reports no columns here, and the minimum check reports it.
 fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Option<MssqlError> {
-    if current.is_empty() {
+    // Unchanged columns compare equal as lists, so the common case skips the lookup by name.
+    if current.is_empty() || instance.columns == current {
         return None;
     }
     instance.columns.iter().find_map(|planned| {

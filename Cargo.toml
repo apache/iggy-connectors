@@ -20,6 +20,7 @@ members = [
     "runtime",
     "sdk",
     "sinks/bigquery_sink",
+    "sinks/cassandra_sink",
     "sinks/clickhouse_sink",
     "sinks/delta_sink",
     "sinks/doris_sink",
@@ -183,6 +184,7 @@ rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 # ScopeDB 0.7 still reports the row indexes used to recover legacy append rejections.
 scopedb-client = "0.7.0"
+scylla = { version = "1.10.0", features = ["rustls-023"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
@@ -216,6 +218,8 @@ testcontainers = { version = "0.28.0", features = ["reusable-containers"] }
 testcontainers-modules = { git = "https://github.com/testcontainers/testcontainers-rs-modules-community", rev = "d69e3a09397532accea9d9e907fecc280b1513a8", features = [
     "postgres",
     "http_wait",
+    "cassandra",
+    "scylladb",
 ] }
 thiserror = "2.0.21"
 token-source = "1.0.0"

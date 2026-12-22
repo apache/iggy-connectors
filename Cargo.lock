@@ -11109,9 +11109,9 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopedb-client"
-version = "0.8.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4384f77161aca6b8cdbf0715e0b5bd1ab952b2492e67768cdb6e7d60930ac4a7"
+checksum = "a9029338e43eb3d761b49c1911781f173ae1eb64cfe96f98b943d7d23f2d9c90"
 dependencies = [
  "bytes",
  "fastrace",

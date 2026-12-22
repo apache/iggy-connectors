@@ -29,7 +29,7 @@ use super::container::{
     ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
     ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports, start_silent_server,
 };
-use super::nested_values::{int_array, map};
+use super::nested_values::{fluss_map, int_array, student, student_type};
 use async_trait::async_trait;
 use fluss::client::FlussConnection;
 use fluss::config::Config;
@@ -1260,7 +1260,8 @@ pub struct FlussSourceAllTypesFixture {
 
 impl FlussSourceAllTypesFixture {
     /// Appends one row with a value in every column, one with every column null, and one with
-    /// values at the edge of what each type holds.
+    /// values at the edge of what each scalar type holds. The unit tests of the mapping cover the
+    /// edge cases of the nested columns.
     pub async fn append_sample_rows(&self) -> Result<(), TestBinaryError> {
         let error = |error| self.inner.error(error);
         let mut filled = GenericRow::new(ALL_TYPES_COLUMN_COUNT);
@@ -1621,7 +1622,7 @@ fn set_filled_nested_columns(row: &mut GenericRow<'_>) -> fluss::error::Result<(
     row.set_field(18, int_array(&[Some(1), None, Some(3)])?);
     row.set_field(
         19,
-        map(
+        fluss_map(
             &DataTypes::string(),
             &DataTypes::int(),
             vec![("a".into(), 1i32.into()), ("b".into(), 2i32.into())],
@@ -1629,7 +1630,7 @@ fn set_filled_nested_columns(row: &mut GenericRow<'_>) -> fluss::error::Result<(
     );
     row.set_field(
         20,
-        map(
+        fluss_map(
             &DataTypes::int(),
             &DataTypes::string(),
             vec![(1i32.into(), "one".into())],
@@ -1643,34 +1644,9 @@ fn set_filled_nested_columns(row: &mut GenericRow<'_>) -> fluss::error::Result<(
     Ok(())
 }
 
-/// `ROW<id INT, scores MAP<STRING, ARRAY<BIGINT>>>`, so an array of it nests four levels.
-fn student_type() -> DataType {
-    DataTypes::row(vec![
-        DataField::new("id", DataTypes::int(), None),
-        DataField::new(
-            "scores",
-            DataTypes::map(DataTypes::string(), DataTypes::array(DataTypes::bigint())),
-            None,
-        ),
-    ])
-}
-
 /// One student with id 7 and the marks 10 and 20 in math.
 fn one_student() -> fluss::error::Result<FlussArray> {
-    let mut marks = FlussArrayWriter::new(2, &DataTypes::bigint());
-    marks.write_long(0, 10);
-    marks.write_long(1, 20);
-    let mut student = GenericRow::new(2);
-    student.set_field(0, 7i32);
-    student.set_field(
-        1,
-        map(
-            &DataTypes::string(),
-            &DataTypes::array(DataTypes::bigint()),
-            vec![("math".into(), marks.complete()?.into())],
-        )?,
-    );
     let mut students = FlussArrayWriter::new(1, &student_type());
-    students.write_row(0, &student)?;
+    students.write_row(0, &student(7, &[10, 20])?)?;
     students.complete()
 }

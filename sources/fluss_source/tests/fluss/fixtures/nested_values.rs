@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Arrays and maps for the rows of the unit tests and of the integration tests. The unit tests
+//! Nested values for the rows of the unit tests and of the integration tests. The unit tests
 //! include this file through a `#[path]` attribute in `src/lib.rs`.
 
-use fluss::metadata::{DataType, DataTypes};
-use fluss::row::{Datum, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter};
+use fluss::metadata::{DataField, DataType, DataTypes};
+use fluss::row::{Datum, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter, GenericRow};
 
 /// An `ARRAY<INT>` with these elements, where `None` is a null element.
 pub fn int_array(values: &[Option<i32>]) -> fluss::error::Result<FlussArray> {
@@ -34,7 +34,7 @@ pub fn int_array(values: &[Option<i32>]) -> fluss::error::Result<FlussArray> {
 }
 
 /// A map with these entries in this order. The writer's capacity has to be the number of entries.
-pub fn map<'a>(
+pub fn fluss_map<'a>(
     key_type: &DataType,
     value_type: &DataType,
     entries: Vec<(Datum<'a>, Datum<'a>)>,
@@ -42,4 +42,35 @@ pub fn map<'a>(
     let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
     writer.extend(entries)?;
     writer.complete()
+}
+
+/// `ROW<id INT, scores MAP<STRING, ARRAY<BIGINT>>>`, so an array of it nests four levels.
+pub fn student_type() -> DataType {
+    DataTypes::row(vec![
+        DataField::new("id", DataTypes::int(), None),
+        DataField::new(
+            "scores",
+            DataTypes::map(DataTypes::string(), DataTypes::array(DataTypes::bigint())),
+            None,
+        ),
+    ])
+}
+
+/// A student with this id and these marks in math.
+pub fn student(id: i32, marks: &[i64]) -> fluss::error::Result<GenericRow<'static>> {
+    let mut writer = FlussArrayWriter::new(marks.len(), &DataTypes::bigint());
+    for (index, mark) in marks.iter().enumerate() {
+        writer.write_long(index, *mark);
+    }
+    let mut student = GenericRow::new(2);
+    student.set_field(0, id);
+    student.set_field(
+        1,
+        fluss_map(
+            &DataTypes::string(),
+            &DataTypes::array(DataTypes::bigint()),
+            vec![("math".into(), writer.complete()?.into())],
+        )?,
+    );
+    Ok(student)
 }

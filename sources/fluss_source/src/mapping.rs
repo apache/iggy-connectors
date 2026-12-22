@@ -87,6 +87,10 @@ impl<R: InternalRow> Serialize for JsonRow<'_, R> {
     }
 }
 
+/// Up to this many keys, a map finds its repeated keys with a scan, which needs no allocation
+/// and no hashing. A larger map builds a table, since the scan grows with the square of the size.
+const MAX_SCANNED_KEYS: usize = 32;
+
 /// fluss-rs 1.0 reads a `TIME` value as milliseconds of the day. Rows written through the row
 /// API hold nothing finer, but an appended Arrow batch can, and those digits would be dropped.
 const MAX_TIME_PRECISION: u32 = 3;
@@ -187,7 +191,7 @@ impl<G: DataGetters + ?Sized> Serialize for JsonValue<'_, G> {
         let position = self.position;
         let name = self.column;
         let data_type = self.data_type;
-        let read_error = |error: fluss::error::Error| read_error::<S::Error>(name, &error);
+        let read_error = |error: fluss::error::Error| column_read_error::<S::Error>(name, &error);
         let out_of_range = || {
             S::Error::custom(format_args!(
                 "column '{name}' holds a {data_type} value outside the range that can be \
@@ -353,6 +357,13 @@ fn serialize_map<S: Serializer>(
     for index in 0..size {
         keys.push(key_at(index)?);
     }
+    if size <= MAX_SCANNED_KEYS {
+        let last_entries = keys
+            .iter()
+            .enumerate()
+            .filter(|(index, key)| !keys[index + 1..].contains(key));
+        return serializer.collect_map(last_entries.map(|(index, key)| (key, value_at(index))));
+    }
     let mut last_index: HashMap<&str, usize> = HashMap::with_capacity(size);
     for (index, key) in keys.iter().enumerate() {
         let _: Option<usize> = last_index.insert(key.as_ref(), index);
@@ -375,7 +386,7 @@ fn key_text<'a, E: serde::ser::Error>(
     data_type: &DataType,
     column: &str,
 ) -> Result<Cow<'a, str>, E> {
-    let read_error = |error: fluss::error::Error| read_error::<E>(column, &error);
+    let read_error = |error: fluss::error::Error| column_read_error::<E>(column, &error);
     if keys.is_null_at(position).map_err(read_error)? {
         return Err(E::custom(format_args!(
             "column '{column}' holds a map with a null key"
@@ -385,6 +396,8 @@ fn key_text<'a, E: serde::ser::Error>(
         let text = text_at(keys, position, data_type).map_err(read_error)?;
         return Ok(Cow::Borrowed(text));
     }
+    // Integers are written with `ToString`, since `serde_json::to_string` reserves 128 bytes and
+    // the map holds every key until it is written.
     if matches!(data_type, DataType::TinyInt(_)) {
         return Ok(Cow::Owned(
             keys.get_byte(position).map_err(read_error)?.to_string(),
@@ -443,7 +456,7 @@ fn number_text<E: serde::ser::Error>(
     }
 }
 
-fn read_error<E: serde::ser::Error>(column: &str, error: &fluss::error::Error) -> E {
+fn column_read_error<E: serde::ser::Error>(column: &str, error: &fluss::error::Error) -> E {
     E::custom(format_args!("failed to read column '{column}': {error}"))
 }
 
@@ -486,17 +499,17 @@ fn time_of_day(millis: i32) -> Option<NaiveTime> {
 )]
 mod tests {
     use super::*;
-    use crate::nested_values::{int_array, map};
+    use crate::nested_values::{fluss_map, int_array, student, student_type};
     use crate::tests::arrow_reader;
     use base64::Engine;
     use fluss::metadata::DataTypes;
     use fluss::row::{
-        ColumnarRow, Date, Datum, Decimal, FlussArrayWriter, GenericRow, Time, TimestampLtz,
-        TimestampNtz,
+        Date, Datum, Decimal, FlussArrayWriter, GenericRow, Time, TimestampLtz, TimestampNtz,
     };
     use serde_json::Value;
     use std::ops::Range;
     use std::slice;
+    use std::thread;
 
     fn field(name: &str, data_type: DataType) -> DataField {
         DataField::new(name, data_type, None)
@@ -736,6 +749,15 @@ mod tests {
                 "by_zoned_tenth_of_second",
                 DataTypes::map(DataTypes::timestamp_ltz_with_precision(1), DataTypes::int()),
             ),
+            field("created", DataTypes::timestamp_with_precision(0)),
+            field(
+                "seen",
+                DataTypes::array(DataTypes::timestamp_ltz_with_precision(0)),
+            ),
+            field(
+                "created_by_name",
+                DataTypes::map(DataTypes::string(), DataTypes::timestamp_with_precision(0)),
+            ),
             field(
                 "address",
                 DataTypes::row(vec![field("city", DataTypes::string())]),
@@ -746,7 +768,8 @@ mod tests {
     }
 
     #[test]
-    fn given_time_finer_than_a_millisecond_inside_a_nested_column_should_be_rejected() {
+    fn given_time_finer_than_a_millisecond_inside_a_nested_column_when_validated_should_be_rejected()
+     {
         let fine = || DataTypes::time_with_precision(MAX_TIME_PRECISION + 1);
         for data_type in [
             DataTypes::array(fine()),
@@ -805,7 +828,8 @@ mod tests {
 
             assert!(
                 matches!(&error, Error::SchemaMismatch(message)
-                    if message.contains("'nested'") && message.contains("whose key")),
+                    if message.contains("'nested'")
+                        && message.contains("cannot write as a JSON name")),
                 "{}: {error}",
                 fields[1].data_type()
             );
@@ -838,15 +862,12 @@ mod tests {
         }
     }
 
-    /// The row as the scanner hands it over. The arrays and maps of a `GenericRow` are binary,
-    /// and a binary array cannot read a map or a row element through `DataGetters` in fluss-rs
-    /// 1.0, while the Arrow views read every level.
-    fn columnar(row: &GenericRow, fields: &[DataField]) -> ColumnarRow {
-        arrow_reader(&RowType::new(fields.to_vec()), slice::from_ref(row)).read(0)
-    }
-
+    /// The payload of the row as the scanner hands it over. The arrays and maps of a
+    /// `GenericRow` are binary, and a binary array cannot read a map or a row element through
+    /// `DataGetters` in fluss-rs 1.0, while the Arrow views read every level.
     fn columnar_json(row: &GenericRow, fields: &[DataField]) -> serde_json::Result<String> {
-        serde_json::to_string(&JsonRow::new(&columnar(row, fields), &columns(fields), &[]))
+        let columnar = arrow_reader(&RowType::new(fields.to_vec()), slice::from_ref(row)).read(0);
+        serde_json::to_string(&JsonRow::new(&columnar, &columns(fields), &[]))
     }
 
     /// The payload of a row whose one column, `map`, holds these entries.
@@ -859,7 +880,7 @@ mod tests {
         let mut row = GenericRow::new(1);
         row.set_field(
             0,
-            map(key_type, value_type, entries).expect("Failed to build map"),
+            fluss_map(key_type, value_type, entries).expect("Failed to build map"),
         );
         columnar_json(&row, &[field("map", map_type)])
     }
@@ -888,7 +909,7 @@ mod tests {
         );
         row.set_field(
             1,
-            map(
+            fluss_map(
                 &DataTypes::string(),
                 &DataTypes::int(),
                 vec![("a".into(), 1i32.into()), ("b".into(), Datum::Null)],
@@ -923,7 +944,8 @@ mod tests {
         row.set_field(0, int_array(&[]).expect("Failed to build array"));
         row.set_field(
             1,
-            map(&DataTypes::string(), &DataTypes::int(), vec![]).expect("Failed to build map"),
+            fluss_map(&DataTypes::string(), &DataTypes::int(), vec![])
+                .expect("Failed to build map"),
         );
         row.set_field(4, Datum::Row(Box::new(GenericRow::new(2))));
 
@@ -949,6 +971,29 @@ mod tests {
 
             assert_eq!(payload, r#"{"map":{"b":2,"a":3}}"#, "{key_type}");
         }
+    }
+
+    /// A map of more than `MAX_SCANNED_KEYS` keys finds its repeats through a table.
+    #[test]
+    fn given_large_map_that_repeats_a_key_when_mapped_should_keep_the_last_value() {
+        let size = MAX_SCANNED_KEYS + 8;
+        let mut entries: Vec<(Datum, Datum)> = (0..size - 1)
+            .map(|index| {
+                let key = i32::try_from(index).expect("Index should fit an INT");
+                (Datum::from(key), Datum::from(1i32))
+            })
+            .collect();
+        entries.push((Datum::from(5i32), Datum::from(2i32)));
+
+        let payload =
+            map_json(&DataTypes::int(), &DataTypes::int(), entries).expect("Failed to map row");
+
+        let mut expected: Vec<String> = (0..size - 1)
+            .filter(|index| *index != 5)
+            .map(|index| format!(r#""{index}":1"#))
+            .collect();
+        expected.push(r#""5":2"#.to_owned());
+        assert_eq!(payload, format!(r#"{{"map":{{{}}}}}"#, expected.join(",")));
     }
 
     /// The runtime keeps the last value of a repeated name too, but only after the row got
@@ -1171,31 +1216,13 @@ mod tests {
 
     #[test]
     fn given_deeply_nested_column_when_mapped_should_write_every_level() {
-        let scores_type =
-            DataTypes::map(DataTypes::string(), DataTypes::array(DataTypes::bigint()));
-        let student_type = DataTypes::row(vec![
-            field("id", DataTypes::int()),
-            field("scores", scores_type),
-        ]);
-        let fields = vec![field("students", DataTypes::array(student_type.clone()))];
-        let mut marks = FlussArrayWriter::new(2, &DataTypes::bigint());
-        marks.write_long(0, 10);
-        marks.write_long(1, i64::MAX);
-        let marks = marks.complete().expect("Failed to build array");
-        let mut student = GenericRow::new(2);
-        student.set_field(0, 7i32);
-        student.set_field(
-            1,
-            map(
-                &DataTypes::string(),
-                &DataTypes::array(DataTypes::bigint()),
-                vec![("math".into(), marks.into())],
-            )
-            .expect("Failed to build map"),
-        );
-        let mut students = FlussArrayWriter::new(2, &student_type);
+        let fields = vec![field("students", DataTypes::array(student_type()))];
+        let mut students = FlussArrayWriter::new(2, &student_type());
         students
-            .write_row(0, &student)
+            .write_row(
+                0,
+                &student(7, &[10, i64::MAX]).expect("Failed to build row"),
+            )
             .expect("Failed to write row");
         students.set_null_at(1);
         let mut row = GenericRow::new(1);
@@ -1209,10 +1236,62 @@ mod tests {
         );
     }
 
+    /// fluss-rs 1.0 parses the table metadata with `serde_json`, which stops at 128 levels, so a
+    /// column holds at most 122 levels of `MAP`, the nested type that takes the most stack.
+    const DEEPEST_MAP_LEVELS: usize = 122;
+
+    /// The stack of a tokio worker thread, where the SDK runs `poll`.
+    const WORKER_STACK: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn given_map_at_the_deepest_level_fluss_rs_loads_when_mapped_should_fit_a_worker_stack() {
+        // fluss-rs needs more stack than the mapping to write a value this deep and to decode it.
+        // In a debug build, its decode fits a worker stack only up to 96 levels, and a release
+        // build fits all 122. So the row is built and decoded on a larger stack.
+        let (row, fields) = thread::Builder::new()
+            .stack_size(16 * WORKER_STACK)
+            .spawn(|| {
+                let mut value_type = DataTypes::int();
+                let mut value: Datum<'static> = 7i32.into();
+                for _ in 0..DEEPEST_MAP_LEVELS {
+                    let entries = vec![("k".into(), value)];
+                    value = fluss_map(&DataTypes::string(), &value_type, entries)
+                        .expect("Failed to build map")
+                        .into();
+                    value_type = DataTypes::map(DataTypes::string(), value_type);
+                }
+                let mut row = GenericRow::new(1);
+                row.set_field(0, value);
+                let fields = vec![field("deep", value_type)];
+                let reader = arrow_reader(&RowType::new(fields.clone()), slice::from_ref(&row));
+                (reader.read(0), fields)
+            })
+            .expect("Failed to start a thread")
+            .join()
+            .expect("Failed to build the row");
+
+        let payload = thread::Builder::new()
+            .stack_size(WORKER_STACK)
+            .spawn(move || serde_json::to_string(&JsonRow::new(&row, &columns(&fields), &[])))
+            .expect("Failed to start a thread")
+            .join()
+            .expect("Mapping the row panicked")
+            .expect("Failed to map row");
+
+        assert_eq!(
+            payload,
+            format!(
+                r#"{{"deep":{}7{}}}"#,
+                r#"{"k":"#.repeat(DEEPEST_MAP_LEVELS),
+                "}".repeat(DEEPEST_MAP_LEVELS)
+            )
+        );
+    }
+
     #[test]
     fn given_maps_inside_an_array_and_a_map_when_mapped_should_write_them() {
         let inner_type = DataTypes::map(DataTypes::string(), DataTypes::int());
-        let inner = map(
+        let inner = fluss_map(
             &DataTypes::string(),
             &DataTypes::int(),
             vec![("a".into(), 1i32.into())],
@@ -1232,7 +1311,7 @@ mod tests {
         row.set_field(0, list.complete().expect("Failed to build array"));
         row.set_field(
             1,
-            map(
+            fluss_map(
                 &DataTypes::string(),
                 &inner_type,
                 vec![("x".into(), inner.into()), ("y".into(), Datum::Null)],
@@ -1289,7 +1368,8 @@ mod tests {
     fn given_nested_date_beyond_what_can_be_formatted_should_fail_naming_the_column() {
         let too_late = || Date::new(i32::MAX);
         let dates_by_name = |entries| {
-            map(&DataTypes::string(), &DataTypes::date(), entries).expect("Failed to build map")
+            fluss_map(&DataTypes::string(), &DataTypes::date(), entries)
+                .expect("Failed to build map")
         };
         let mut dates = FlussArrayWriter::new(1, &DataTypes::date());
         dates.write_date(0, too_late());

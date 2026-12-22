@@ -136,7 +136,7 @@ these grants, denied `VIEW ANY DATABASE`.
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
-| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes. A batch can exceed it to hold one change. See [Batch size in bytes](#batch-size-in-bytes). |
+| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes. A batch can exceed it to hold its first change. See [Batch size in bytes](#batch-size-in-bytes). |
 | `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
 | `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
 | `verbose_logging` | boolean | `false` | Logs every batch at `info` instead of `debug`. |
@@ -183,10 +183,11 @@ picks a new `latest` position. No change from the old position was sent, and cha
 
 A request to Iggy holds up to `batch_length` messages of a batch (a `[[streams]]` setting, 1000 by default), so the
 runtime sends a batch as one request unless `batch_length` is below `batch_size`. The server rejects a request above
-its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for example
-1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the change
-that would take it past `max_batch_bytes`. The changes left out are read again by the next poll, which starts without
-waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read twice.
+its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for
+example 1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the
+position whose changes would take it past `max_batch_bytes`. The changes left out are read again by the next poll,
+which starts without waiting. For tables with very large rows, lower `batch_size` as well, so fewer rows are read
+twice.
 
 On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
 default, error 7139). Rows much larger than that need several such columns or a raised setting.
@@ -197,7 +198,10 @@ that. If the server runs with a lower `message_bus.max_message_size`, set `max_b
 server still rejects is not counted as an error in `/stats`, and the connector stays `Running`. Only the runtime log
 shows the failed sends.
 
-A batch always holds at least one change, so one change above `max_batch_bytes` is sent alone.
+A batch is cut between positions, and it always holds its first one, so one change above `max_batch_bytes` is sent
+alone. A position is one change. If SQL Server ever records two changes at one position (start LSN, command id and
+sequence value), they stay in one batch, because the checkpoint cannot stand between them. That did not happen on
+SQL Server 2022: the delete and insert of a key update get different command ids.
 
 ---
 

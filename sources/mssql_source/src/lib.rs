@@ -222,6 +222,14 @@ struct ByteBudget {
     last: Option<Position>,
 }
 
+/// What one change adds to a batch, before Iggy's cost per message.
+#[derive(Debug, Clone, Copy)]
+struct ChangeSize<'a> {
+    table: &'a TableName,
+    payload_bytes: usize,
+    header_bytes: usize,
+}
+
 /// A capture instance that `cdc.change_tables` lists.
 #[derive(Debug, PartialEq, Eq)]
 struct ListedInstance {
@@ -834,18 +842,28 @@ impl MssqlSource {
         };
         let mut messages = Vec::with_capacity(events.len());
         let mut budget = ByteBudget::new(max_batch_bytes);
+        // The changes at one position are placed together. Both buffers are reused.
+        let mut group = Vec::new();
+        let mut sizes = Vec::new();
         // Consumed, so each JSON tree is freed once its payload is serialized.
-        for event in events {
-            let message = produced_message(&event)
-                .map_err(|error| MssqlError::Encoding(error.to_string()))?;
-            let placed = budget.place(
-                event.table,
-                event.position,
-                message.payload.len(),
-                header_bytes(&event),
-            );
-            match placed {
-                Ok(true) => messages.push(message),
+        let mut events = events.into_iter().peekable();
+        while let Some(first) = events.next() {
+            let position = first.position;
+            sizes.clear();
+            let mut next = Some(first);
+            while let Some(event) = next {
+                let message = produced_message(&event)
+                    .map_err(|error| MssqlError::Encoding(error.to_string()))?;
+                sizes.push(ChangeSize {
+                    table: event.table,
+                    payload_bytes: message.payload.len(),
+                    header_bytes: header_bytes(&event),
+                });
+                group.push(message);
+                next = events.next_if(|following| following.position == position);
+            }
+            match budget.place(position, &sizes) {
+                Ok(true) => messages.append(&mut group),
                 Ok(false) => {
                     debug!(
                         "{CONNECTOR_NAME} connector with ID {} ended a batch after {} changes at {}",
@@ -991,38 +1009,38 @@ impl ByteBudget {
         }
     }
 
-    /// Whether the change joins this batch. `Ok(false)` leaves it for the next one. A change over
-    /// the payload limit also ends a batch that holds earlier positions, so they are still sent,
-    /// and it is an error once nothing but its own position is ahead of it.
+    /// Whether every change at `position` joins this batch. They join or wait together, as the
+    /// checkpoint cannot stand between them, and `Ok(false)` leaves them for the next batch. Each
+    /// position is placed once, in order.
+    ///
+    /// Only the first position of a batch can take it over the limit. A change over the payload
+    /// limit also ends a batch that holds earlier positions, so they are still sent, and it is an
+    /// error when its position is the first.
     fn place(
         &mut self,
-        table: &TableName,
         position: Position,
-        payload_bytes: usize,
-        header_bytes: usize,
+        changes: &[ChangeSize<'_>],
     ) -> Result<bool, MssqlError> {
-        if let Err(error) = check_payload_size(table, position, payload_bytes) {
-            // A cut at the position this change shares would move the checkpoint past it.
-            return if self.last.is_some_and(|last| last != position) {
-                Ok(false)
-            } else {
-                Err(error)
-            };
+        let mut bytes = 0usize;
+        for change in changes {
+            if let Err(error) = check_payload_size(change.table, position, change.payload_bytes) {
+                return if self.last.is_some() {
+                    Ok(false)
+                } else {
+                    Err(error)
+                };
+            }
+            bytes = bytes
+                .saturating_add(change.payload_bytes)
+                .saturating_add(change.header_bytes)
+                .saturating_add(MESSAGE_OVERHEAD_BYTES);
         }
-        Ok(self.admit(position, payload_bytes + header_bytes))
-    }
-
-    /// False when the change waits for the next batch. The first change always fits, and changes
-    /// at one position stay together, as the checkpoint cannot stand between them.
-    fn admit(&mut self, position: Position, content_bytes: usize) -> bool {
-        let bytes = content_bytes.saturating_add(MESSAGE_OVERHEAD_BYTES);
-        let over = self.used.saturating_add(bytes) > self.limit;
-        if over && self.last.is_some_and(|last| last != position) {
-            return false;
+        if self.last.is_some() && self.used.saturating_add(bytes) > self.limit {
+            return Ok(false);
         }
         self.used = self.used.saturating_add(bytes);
         self.last = Some(position);
-        true
+        Ok(true)
     }
 }
 
@@ -3536,31 +3554,96 @@ mod tests {
         assert_eq!(staged, (Some(position(4, 1, 1)), true));
     }
 
+    fn sizes<'a>(table: &'a TableName, payloads: &[usize]) -> Vec<ChangeSize<'a>> {
+        payloads
+            .iter()
+            .map(|&payload_bytes| ChangeSize {
+                table,
+                payload_bytes,
+                header_bytes: 0,
+            })
+            .collect()
+    }
+
+    /// Places one position and gives `None` for an error.
+    fn placed(
+        budget: &mut ByteBudget,
+        position: Position,
+        table: &TableName,
+        payloads: &[usize],
+    ) -> Option<bool> {
+        budget.place(position, &sizes(table, payloads)).ok()
+    }
+
     #[test]
     fn given_changes_within_budget_should_admit_all() {
+        let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
 
-        assert!(budget.admit(position(5, 1, 1), 100));
-        assert!(budget.admit(position(5, 2, 2), 100));
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100]),
+            Some(true)
+        );
         assert_eq!(budget.last, Some(position(5, 2, 2)));
     }
 
     #[test]
     fn given_change_that_crosses_budget_should_cut_before_it() {
+        let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
 
-        assert!(budget.admit(position(5, 1, 1), 100));
-        assert!(budget.admit(position(5, 2, 2), 100));
-        assert!(!budget.admit(position(5, 3, 3), 1));
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 3, 3), &table, &[1]),
+            Some(false)
+        );
         assert_eq!(budget.last, Some(position(5, 2, 2)));
     }
 
     #[test]
     fn given_message_overhead_should_count_it_against_budget() {
+        let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(200 + MESSAGE_OVERHEAD_BYTES);
 
-        assert!(budget.admit(position(5, 1, 1), 100));
-        assert!(!budget.admit(position(5, 2, 2), 100));
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn given_header_bytes_should_count_them_against_budget() {
+        let table = TableName::new("dbo", "orders");
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+        let with_header = [ChangeSize {
+            table: &table,
+            payload_bytes: 100,
+            header_bytes: 1,
+        }];
+
+        assert_eq!(
+            budget.place(position(5, 1, 1), &with_header).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100]),
+            Some(false)
+        );
     }
 
     #[test]
@@ -3571,29 +3654,27 @@ mod tests {
         let mut budget = ByteBudget::new(4 * oversized);
 
         assert_eq!(
-            budget.place(&table, position(5, 1, 1), 100, 0).ok(),
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
             Some(true)
         );
         assert_eq!(
-            budget.place(&table, position(5, 2, 2), oversized, 0).ok(),
+            placed(&mut budget, position(5, 2, 2), &table, &[oversized]),
             Some(false)
         );
         assert_eq!(budget.last, Some(position(5, 1, 1)));
     }
 
+    // The small change shares the oversized one's position, so it cannot be sent ahead of it.
     #[test]
-    fn given_oversized_change_at_the_last_admitted_position_should_be_an_error() {
+    fn given_oversized_change_sharing_the_first_position_should_be_an_error() {
         let table = TableName::new("dbo", "orders");
         let oversized = MAX_PAYLOAD_SIZE as usize + 1;
         let mut budget = ByteBudget::new(4 * oversized);
 
-        assert_eq!(
-            budget.place(&table, position(5, 1, 1), 100, 0).ok(),
-            Some(true)
-        );
-        let placed = budget.place(&table, position(5, 1, 1), oversized, 0);
+        let result = budget.place(position(5, 1, 1), &sizes(&table, &[100, oversized]));
 
-        assert!(matches!(placed, Err(MssqlError::PayloadTooLarge { .. })));
+        assert!(matches!(result, Err(MssqlError::PayloadTooLarge { .. })));
+        assert_eq!(budget.last, None);
     }
 
     #[test]
@@ -3601,28 +3682,100 @@ mod tests {
         let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(usize::MAX);
 
-        let placed = budget.place(&table, position(5, 1, 1), MAX_PAYLOAD_SIZE as usize + 1, 0);
+        let result = budget.place(
+            position(5, 1, 1),
+            &sizes(&table, &[MAX_PAYLOAD_SIZE as usize + 1]),
+        );
 
-        assert!(matches!(placed, Err(MssqlError::PayloadTooLarge { .. })));
+        assert!(matches!(result, Err(MssqlError::PayloadTooLarge { .. })));
     }
 
     #[test]
     fn given_first_change_above_budget_should_admit_it_alone() {
+        let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(10);
 
-        assert!(budget.admit(position(5, 1, 1), 1000));
-        assert!(!budget.admit(position(5, 2, 2), 1));
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[1000]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[1]),
+            Some(false)
+        );
     }
 
-    // A checkpoint between two changes at one position would skip the second.
+    // Moving the size check behind the budget check, or checking only the first change, would
+    // send the oversized change.
     #[test]
-    fn given_delete_and_insert_at_one_position_should_keep_them_together() {
+    fn given_later_position_with_an_oversized_second_change_should_admit_neither() {
+        let table = TableName::new("dbo", "orders");
+        let oversized = MAX_PAYLOAD_SIZE as usize + 1;
+        let mut budget = ByteBudget::new(4 * oversized);
+
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100, oversized]),
+            Some(false)
+        );
+        assert_eq!(budget.last, Some(position(5, 1, 1)));
+        assert_eq!(budget.used, 100 + MESSAGE_OVERHEAD_BYTES);
+    }
+
+    // A checkpoint between two changes at one position would skip the second, so they are sent
+    // together even when they alone are over the budget.
+    #[test]
+    fn given_first_position_with_two_changes_above_budget_should_admit_both() {
+        let table = TableName::new("dbo", "orders");
         let mut budget = ByteBudget::new(100 + MESSAGE_OVERHEAD_BYTES);
 
-        assert!(budget.admit(position(5, 1, 1), 100));
-        assert!(budget.admit(position(5, 1, 1), 100));
-        assert!(!budget.admit(position(5, 2, 2), 1));
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100, 100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[1]),
+            Some(false)
+        );
         assert_eq!(budget.last, Some(position(5, 1, 1)));
+    }
+
+    // The delete alone would fit behind the first change. With the insert at its position it does
+    // not, so both wait, and the batch stays under the budget.
+    #[test]
+    fn given_later_position_whose_changes_together_cross_the_budget_should_admit_neither() {
+        let table = TableName::new("dbo", "orders");
+        let mut budget = ByteBudget::new(2 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100, 100]),
+            Some(false)
+        );
+        assert_eq!(budget.last, Some(position(5, 1, 1)));
+        assert_eq!(budget.used, 100 + MESSAGE_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn given_later_position_whose_changes_together_fit_should_admit_both() {
+        let table = TableName::new("dbo", "orders");
+        let mut budget = ByteBudget::new(3 * (100 + MESSAGE_OVERHEAD_BYTES));
+
+        assert_eq!(
+            placed(&mut budget, position(5, 1, 1), &table, &[100]),
+            Some(true)
+        );
+        assert_eq!(
+            placed(&mut budget, position(5, 2, 2), &table, &[100, 100]),
+            Some(true)
+        );
+        assert_eq!(budget.used, 3 * (100 + MESSAGE_OVERHEAD_BYTES));
     }
 
     fn insert_row(commit_time: Option<&str>) -> encode::ChangeRow {

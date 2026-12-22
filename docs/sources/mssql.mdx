@@ -87,7 +87,7 @@ Events are in commit order only within one partition. Set `partition_id = 0` on 
 | `tables` | list | **required** | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`, without brackets. Each table must already be enabled for CDC |
 | `poll_interval` | string | `1s` | Delay between polls. Also the reconnect backoff |
 | `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change |
-| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes: the JSON, the `mssql.commit_time` header and Iggy's fixed cost per message. A batch always holds at least one change, so one change above it is sent alone |
+| `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes: the JSON, the `mssql.commit_time` header and Iggy's fixed cost per message. A batch is cut between positions and always holds its first one, so a change above the limit is sent alone |
 | `query_timeout` | string | `30s` | Upper bound for connecting and for each query. The connection is dropped when it expires |
 | `start_position` | string | `earliest` | Where to start when no checkpoint is saved. `earliest` reads every change that CDC still retains. `latest` skips the changes captured before the first start |
 | `verbose_logging` | bool | `false` | Log every batch at `info` instead of `debug` |
@@ -96,7 +96,7 @@ Without a port the connection uses 1433. A named instance (`Server=host\instance
 
 TLS is set in the connection string. `Encrypt=true` encrypts the connection, and so does a connection string without `Encrypt`. `Encrypt=strict` uses TDS 8.0 strict encryption, and `Encrypt=false` leaves the session unencrypted. The server certificate is verified whatever `Encrypt` is set to, and SQL Server's auto-generated certificate is rejected. `TrustServerCertificate=true` turns off certificate verification, so use it only for local development.
 
-Keep `max_batch_bytes` below the server's `message_bus.max_message_size` (64 MiB by default). That limit applies to one request, and a request carries up to `batch_length` messages of a batch. The server rejects a larger request on every attempt, so the connector ends a batch before the change that would take it past `max_batch_bytes`. The default leaves half of the server's default limit for transforms that make messages larger. A batch the server still rejects is not counted as an error in `/stats`, and the connector stays `Running`. Only the runtime log shows the failed sends.
+Keep `max_batch_bytes` below the server's `message_bus.max_message_size` (64 MiB by default). That limit applies to one request, and a request carries up to `batch_length` messages of a batch. The server rejects a larger request on every attempt, so the connector ends a batch before the position whose changes would take it past `max_batch_bytes`. A position is one change, except that changes SQL Server records at one position stay in one batch. The default leaves half of the server's default limit for transforms that make messages larger. A batch the server still rejects is not counted as an error in `/stats`, and the connector stays `Running`. Only the runtime log shows the failed sends.
 
 Every option can be set through an environment variable. Use this for the connection string, so the password stays out of configuration files:
 

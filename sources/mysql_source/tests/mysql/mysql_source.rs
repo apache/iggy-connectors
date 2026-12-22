@@ -24,15 +24,16 @@ use crate::fixtures::{
     MySqlSourceComputedBinaryTrackingFixture, MySqlSourceComputedTrackingDeleteAtPollFixture,
     MySqlSourceComputedTrackingDeleteAtStartupFixture, MySqlSourceComputedTrackingFixture,
     MySqlSourceDecimalTrackingFixture, MySqlSourceDeleteFixture, MySqlSourceDescendingQueryFixture,
-    MySqlSourceDroppedUniqueKeyFixture, MySqlSourceJsonDirectFixture, MySqlSourceJsonFixture,
-    MySqlSourceJsonTrackingFixture, MySqlSourceLateBinaryTrackingFixture,
-    MySqlSourceLateForeignKeyFixture, MySqlSourceLateSetTrackingFixture,
-    MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
+    MySqlSourceDroppedUniqueKeyFixture, MySqlSourceInclusiveOffsetFixture,
+    MySqlSourceJsonDirectFixture, MySqlSourceJsonFixture, MySqlSourceJsonTrackingFixture,
+    MySqlSourceLateBinaryTrackingFixture, MySqlSourceLateForeignKeyFixture,
+    MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
     MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullKeyDeleteFixture,
     MySqlSourceNullTrackingFixture, MySqlSourceOps, MySqlSourceQueueSwitchFixture,
-    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceReusedKeyDeleteFixture,
-    MySqlSourceReusedKeyFixture, MySqlSourceReusedKeyQueueFixture, MySqlSourceRevokedTableFixture,
+    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceRestrictFixture,
+    MySqlSourceReusedKeyDeleteFixture, MySqlSourceReusedKeyFixture,
+    MySqlSourceReusedKeyQueueFixture, MySqlSourceRevokedTableFixture,
     MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
     MySqlSourceTimestampDeleteFixture, MySqlSourceTimestampTrackingFixture,
     MySqlSourceTinyintTrackingFixture, MySqlSourceUpdateCascadeFixture,
@@ -50,6 +51,7 @@ use iggy_connector_sdk::{ConnectorState, Error, ProducedMessages, Source};
 use iggy_connector_testing::create_test_messages;
 use integration::harness::{TestFixture, TestHarness, seeds};
 use integration::iggy_harness;
+use serde::de::DeserializeOwned;
 use sqlx::{MySql, Pool};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -157,7 +159,6 @@ async fn bare_payload_source_omits_metadata_envelope(
     harness: &TestHarness,
     fixture: MySqlSourceNoMetadataFixture,
 ) {
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -167,38 +168,8 @@ async fn bare_payload_source_omits_metadata_envelope(
     }
     pool.close().await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "test_consumer".try_into().unwrap();
-
-    let mut received: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(json) = serde_json::from_slice(&msg.payload) {
-                    received.push(json);
-                }
-            }
-            if received.len() >= TEST_MESSAGE_COUNT {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, "test_consumer", TEST_MESSAGE_COUNT).await;
 
     assert!(
         received.len() >= TEST_MESSAGE_COUNT,
@@ -329,13 +300,7 @@ async fn missing_payload_column_source_produces_no_messages(
         .create_pool()
         .await
         .expect("Failed to recreate pool");
-    let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM `{}`",
-        fixture.table_name()
-    )))
-    .fetch_one(&check_pool)
-    .await
-    .expect("Failed to count rows");
+    let remaining = fixture.count_rows(&check_pool).await;
     check_pool.close().await;
     assert_eq!(
         remaining,
@@ -352,7 +317,6 @@ async fn json_direct_rows_source_produces_json_messages_to_iggy(
     harness: &TestHarness,
     fixture: MySqlSourceJsonDirectFixture,
 ) {
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -367,38 +331,8 @@ async fn json_direct_rows_source_produces_json_messages_to_iggy(
     }
     pool.close().await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "test_consumer".try_into().unwrap();
-
-    let mut received: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(json) = serde_json::from_slice(&msg.payload) {
-                    received.push(json);
-                }
-            }
-            if received.len() >= TEST_MESSAGE_COUNT {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, "test_consumer", TEST_MESSAGE_COUNT).await;
 
     assert!(
         received.len() >= TEST_MESSAGE_COUNT,
@@ -422,7 +356,6 @@ async fn delete_after_read_source_removes_rows_after_producing(
     harness: &TestHarness,
     fixture: MySqlSourceDeleteFixture,
 ) {
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -430,38 +363,8 @@ async fn delete_after_read_source_removes_rows_after_producing(
         fixture.insert_row(&pool, &format!("row_{i}"), i * 10).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "test_consumer".try_into().unwrap();
-
-    let mut received: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(json) = serde_json::from_slice(&msg.payload) {
-                    received.push(json);
-                }
-            }
-            if received.len() >= TEST_MESSAGE_COUNT {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, "test_consumer", TEST_MESSAGE_COUNT).await;
 
     assert!(
         received.len() >= TEST_MESSAGE_COUNT,
@@ -672,6 +575,58 @@ async fn delete_after_read_on_a_table_that_cascades_fails_startup(
     server(connectors_runtime(config_path = "tests/mysql/source.toml")),
     seed = seeds::connector_stream
 )]
+async fn delete_after_read_on_a_table_a_configured_child_restricts_fails_startup(
+    harness: &TestHarness,
+    _fixture: MySqlSourceRestrictFixture,
+) {
+    assert!(
+        wait_for_log(
+            harness,
+            "delete_after_read on table 'test_customers' fails while table 'test_orders' holds \
+             an unread row"
+        )
+        .await,
+        "Expected open() to refuse the restrictive key and name both tables"
+    );
+    assert!(
+        wait_for_log(harness, "Plugin initialization failed").await,
+        "Expected the connector to refuse to start"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn inclusive_offset_query_publishes_each_row_once(
+    harness: &TestHarness,
+    fixture: MySqlSourceInclusiveOffsetFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture
+        .create_table_with_rows(&pool, TEST_MESSAGE_COUNT)
+        .await;
+    pool.close().await;
+
+    // The whole window, so idle polls that publish the cursor row again are counted.
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, "inclusive_offset_consumer", usize::MAX).await;
+    let ids: Vec<u64> = received
+        .iter()
+        .filter_map(|row| row["id"].as_u64())
+        .collect();
+
+    let expected: Vec<u64> = (1..=u64::try_from(TEST_MESSAGE_COUNT).unwrap()).collect();
+    assert_eq!(
+        ids, expected,
+        "Expected every row exactly once, the row at the saved offset was published again"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
 async fn delete_after_read_stops_the_parent_once_a_late_table_references_it(
     harness: &TestHarness,
     fixture: MySqlSourceCascadeAtPollFixture,
@@ -834,17 +789,25 @@ async fn wait_for_log(harness: &TestHarness, expected: &str) -> bool {
     false
 }
 
-async fn wait_for_row(harness: &TestHarness, consumer: &Consumer, name: &str) -> bool {
+/// Decodes the JSON messages published until `expected` have arrived or the poll
+/// attempts run out.
+async fn poll_json_messages<T: DeserializeOwned>(
+    harness: &TestHarness,
+    consumer: &str,
+    expected: usize,
+) -> Vec<T> {
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+    let consumer = Consumer::new(consumer.try_into().unwrap());
     let client = harness.root_client().await.unwrap();
+    let mut received = Vec::new();
     for _ in 0..POLL_ATTEMPTS {
         if let Ok(polled) = client
             .poll_messages(
                 &stream_id,
                 &topic_id,
                 DEFAULT_PARTITION_ID,
-                consumer,
+                &consumer,
                 &PollingStrategy::next(),
                 PollOptions {
                     count: 10,
@@ -853,17 +816,23 @@ async fn wait_for_row(harness: &TestHarness, consumer: &Consumer, name: &str) ->
                 },
             )
             .await
-            && polled.messages.iter().any(|msg| {
-                serde_json::from_slice::<serde_json::Value>(&msg.payload)
-                    .is_ok_and(|json| json["name"] == name)
-            })
         {
-            return true;
+            received.extend(
+                polled
+                    .messages
+                    .iter()
+                    .filter_map(|msg| serde_json::from_slice(&msg.payload).ok()),
+            );
+            if received.len() >= expected {
+                break;
+            }
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
-    false
+    received
 }
+
+const REUSED_KEY_CONSUMER: &str = "reused_key_consumer";
 
 async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
     harness: &mut TestHarness,
@@ -885,39 +854,8 @@ async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
         )
         .await;
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer = Consumer::new("reused_key_consumer".try_into().unwrap());
-    let client = harness.root_client().await.unwrap();
-
-    let mut received: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &consumer,
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(json) = serde_json::from_slice(&msg.payload) {
-                    received.push(json);
-                }
-            }
-            if received.len() >= 3 {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, REUSED_KEY_CONSUMER, 3).await;
     assert_eq!(
         received.len(),
         3,
@@ -944,7 +882,14 @@ async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
         .await
         .expect("Failed to restart connectors");
 
-    let replacement_published = wait_for_row(harness, &consumer, "b-replacement").await;
+    // Read for the whole window, so a lost checkpoint that publishes the originals
+    // again shows up next to the replacement.
+    let after_restart: Vec<serde_json::Value> =
+        poll_json_messages(harness, REUSED_KEY_CONSUMER, usize::MAX).await;
+    let names: Vec<&str> = after_restart
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
 
     let originals_deleted =
         !fixture.has_row(&pool, "a").await && !fixture.has_row(&pool, "c").await;
@@ -954,9 +899,11 @@ async fn replay_spares_row_that_reused_a_delivered_key<const QUEUE_QUERY: bool>(
         originals_deleted,
         "Expected the restored cleanup to delete the delivered rows 'a' and 'c'"
     );
-    assert!(
-        replacement_published,
-        "The replayed cleanup deleted the replacement row for key 'b' before it was read"
+    assert_eq!(
+        names,
+        ["b-replacement"],
+        "Expected only the replacement after the restart: the originals were published \
+         again, or the replayed cleanup deleted the replacement before it was read"
     );
 }
 
@@ -968,7 +915,6 @@ async fn processed_column_source_marks_rows_after_producing(
     harness: &TestHarness,
     fixture: MySqlSourceMarkFixture,
 ) {
-    let client = harness.root_client().await.unwrap();
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
 
@@ -985,38 +931,8 @@ async fn processed_column_source_marks_rows_after_producing(
         "Expected {TEST_MESSAGE_COUNT} total rows before processing, got {initial_count}"
     );
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "test_consumer".try_into().unwrap();
-
-    let mut received: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(json) = serde_json::from_slice(&msg.payload) {
-                    received.push(json);
-                }
-            }
-            if received.len() >= TEST_MESSAGE_COUNT {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
+    let received: Vec<serde_json::Value> =
+        poll_json_messages(harness, "test_consumer", TEST_MESSAGE_COUNT).await;
 
     assert!(
         received.len() >= TEST_MESSAGE_COUNT,

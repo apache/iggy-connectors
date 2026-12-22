@@ -47,11 +47,11 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `connection_string` | string | required | MySQL connection string (`mysql://user:pass@host:3306/db`). A `timezone` parameter is ignored: sessions always use UTC, also for `NOW()` in a `custom_query` |
-| `tables` | array | required | List of tables to monitor. Listing a table twice fails startup, also as `users` and `shop.users` when `shop` is the default database |
-| `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`) |
+| `tables` | array | required | List of tables to monitor, each `table` or `database.table`. An empty name or part fails startup, and so does listing a table twice, also as `users` and `shop.users` when `shop` is the default database |
+| `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`). After a batch that fills `batch_size` on any table, the next poll starts at once, unless a cleanup is being retried |
 | `batch_size` | u32 | `1000` | Max rows per poll; must be greater than 0, greater than 1 when `custom_query` filters on `$offset`, and at most 65535 when `delete_after_read` or `processed_column` is set (see [Ordering is checked on the rows](#ordering-is-checked-on-the-rows)) |
 | `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing (see [Tracking Column Requirements](#tracking-column-requirements)) |
-| `initial_offset` | string | none | Starting value for tracking column. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
+| `initial_offset` | string | none | Starting value for tracking column. Required with a `custom_query` that uses `$offset` while any table has no saved offset. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
 | `max_connections` | u32 | `10` | Max database connections |
 | `snake_case_columns` | bool | `false` | Convert column names to snake_case (see [Column names must stay distinct](#column-names-must-stay-distinct)) |
 | `include_metadata` | bool | `true` | Wrap results with metadata envelope |
@@ -82,7 +82,7 @@ For this reason a mutable, low-resolution column such as `updated_at` is **not**
 Every row the connector publishes has to carry a usable value for that column, because the value is the cursor. Two ways that fails, both checked on every poll and against the rows themselves, so a `custom_query` is held to them just as the built-in query is:
 
 - **The result set does not contain the column.** A query that never projects it, or projects it under another name — `SELECT id AS row_id` returns `row_id`, not `id` — leaves no row able to move the cursor, so the same result set would be published on every poll forever. The batch is rejected before anything is published and the table is **disabled until the connector restarts**: the query cannot start returning the column on its own. The error lists the columns the query did return.
-- **A row's value is NULL, or has no ordered scalar form.** Past the startup type gate below, the second reaches you only via a `custom_query` whose aliased expression yields a boolean or a JSON document, invisible to `information_schema`. The batch is rejected the same way, but the table **stays enabled**, since an `UPDATE` can repair the row and the next poll will then pick it up. Until that happens the table publishes nothing and the error repeats every poll — it is a stall, not a transient.
+- **A row's value is NULL or a zero date.** The batch is rejected the same way, but the table **stays enabled**, since an `UPDATE` can repair the row and the next poll will then pick it up. Until that happens the table publishes nothing and the error repeats every poll — it is a stall, not a transient. A boolean or JSON value from an aliased expression in a `custom_query` is a type of the query, not of the row, so it **disables the table until restart**, like the startup type gate below.
 
 Neither of the two loses anything: nothing is published, no row is marked or deleted, and the stored offset does not move. A query that returns the column twice is refused too, see [Column names must stay distinct](#column-names-must-stay-distinct).
 
@@ -126,7 +126,7 @@ insert '17' and '18'             -> both sort below '9', so WHERE col > '9' neve
 
 Nothing reports it. Every batch was correctly ordered, and every poll after the drain is simply empty, so the connector stays healthy and idle forever. Dev, CI and early production all pass, because `'1'`..`'9'` order the same both ways; the break arrives with row 10.
 
-Safe under collation: zero-padded numbers (`'000017'`), ULIDs, KSUIDs, and anything else whose textual order is its generation order. Unsafe: unpadded numbers, and any scheme whose width varies.
+Safe under collation: zero-padded numbers (`'000017'`) and any other value that strictly increases in commit order. Unsafe: unpadded numbers, any scheme whose width varies, and ULIDs or KSUIDs from an ordinary generator, which order IDs from the same millisecond or second by their random part, so a later row can sort below the cursor.
 
 The collation decides uniqueness too. The default `utf8mb4_0900_ai_ci` is case- and accent-insensitive, so `'ORD-1a'` and `'ORD-1A'` compare **equal** and `> 'ORD-1a'` silently drops the other one. Declare text tracking columns with a `_bin` (or `_as_cs`) collation when the keys carry letters. A `_bin` column is still text: it is published and compared as text, not refused as binary.
 
@@ -187,6 +187,8 @@ When `payload_column` is set, the connector extracts that column directly as the
 | `json_direct` / `jsonb` | `JSON` | `json` | JSON object serialized to bytes |
 
 A `NULL` payload is published as an empty message under `bytea` and `text`, and as `null` under `json_direct`.
+
+A row whose message exceeds Iggy's limit of 64,000,000 bytes stops its table, which retries each poll until the row is fixed. The other tables keep running.
 
 The column must be present in every polled result set. If it is missing (a typo, a dropped column, or a `custom_query` that does not project it), the connector fails that table each cycle and logs the table and column instead of falling back to whole-row JSON, which would publish bytes contradicting the configured schema. The rows stay in MySQL and are picked up once the config is corrected.
 
@@ -274,7 +276,7 @@ When using `custom_query`, these placeholders are available:
 | Placeholder | Replaced With |
 | ----------- | ------------- |
 | `$table` | Current table name (required when more than one table is configured) |
-| `$offset` | Last processed offset (or `initial_offset`) |
+| `$offset` | Last processed offset (or `initial_offset`, which is then required for a table with no saved offset) |
 | `$limit` | `batch_size` value |
 | `$now` | Current UTC timestamp (RFC3339) |
 | `$now_unix` | Current Unix timestamp (seconds) |
@@ -291,9 +293,11 @@ Three things are checked at startup, before the connector opens. Each refuses st
 
 - **It has to be a read.** The first token, past any leading `--`, `#` or `/* */` comment, must be `SELECT`, `WITH`, `TABLE`, or the `(` of a parenthesized query. A `DELETE` or `UPDATE` typed into this field would re-run on every poll forever. Writes that pass this check, such as `WITH ... DELETE` or a `SELECT` calling a function that writes, are refused by MySQL because polls run read-only. The error is logged on every poll and no row changes. `SELECT ... FOR UPDATE` is refused too.
 - **It needs an `ORDER BY`.** The next offset and the cleanup bound are both the tracking value of the last row returned, which is only the batch's maximum when the rows arrive ascending. Startup only checks that `ORDER BY` appears in the text. The order of the rows is checked on every batch.
-- **Without `$offset`, it needs `delete_after_read`, or a `processed_column` the query names.** Nothing else limits what the poll sees, so the same rows are published again on every cycle. No offset is stored in this shape, and one saved earlier is dropped at startup, so switching to the built-in query or to `$offset` later starts from `initial_offset` instead of skipping rows the queue left behind. What makes the query terminate is the rows leaving its result set.
+- **Without `$offset`, it needs `delete_after_read`, or a `processed_column` the query filters on (`WHERE is_processed = FALSE`).** Otherwise the same rows are published again on every cycle. No offset is stored in this shape, and one saved earlier is dropped at startup, so switching to the built-in query or to `$offset` later starts from `initial_offset` instead of skipping rows the queue left behind. What makes the query terminate is the rows leaving its result set.
 
 The `$offset` and no-`$offset` shapes are the two supported ones. A query that filters on `$offset` *and* consumes rows is fine as well.
+
+Without `delete_after_read` or `processed_column`, a `>= $offset` filter returns the row at the saved offset again on every poll, and the connector skips it, since it was delivered. Rows sharing that value are skipped with it, so keep the tracking column unique.
 
 `delete_after_read` deletes the rows, so a query cannot return them twice. `processed_column` only marks them: **the connector does not add `WHERE <processed_column> = FALSE` to a `custom_query`**, so the query has to carry that predicate itself. Startup only checks that the query text names the column, not that it filters on it.
 
@@ -433,6 +437,10 @@ change rows of a configured table, directly or through other tables:
 - With `processed_column`, `ON UPDATE CASCADE` and `ON UPDATE SET NULL` are
   refused when the foreign key includes that column, or a column it changes in
   turn. A child row marked through its parent is never read.
+- With `delete_after_read`, a `RESTRICT` or `NO ACTION` foreign key from another
+  configured table, or from the table itself, is refused too. An unread child
+  row would fail the delete, and the pending cleanup keeps that row from being
+  read.
 - MySQL hides foreign keys of tables the user cannot access, so grant access to
   the tables in between.
 - The foreign keys are read again inside every mark or delete, before it
@@ -490,7 +498,8 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   touched. The next poll reads the same rows again.
 - **The mark/delete fails after delivery.** The offsets are not taken over and no
   new rows are read. Each poll retries the cleanup, and the connector stops after
-  3 mark/delete statements in a row have failed. The pending cleanup is saved with the batch's offsets, so
+  3 consecutive Acks that leave cleanup unfinished, however many statements
+  failed in each. The pending cleanup is saved with the batch's offsets, so
   a restart runs it before reading anything new. It refuses to start if
   `delete_after_read`, `processed_column` or `primary_key_column` changed in the
   meantime, if `tables` no longer lists the table, or if the tracking column's
@@ -500,8 +509,9 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   startup instead: grant access again, or remove the state.
 - **The connector crashes after the send but before the state is saved.** The
   batch is read and sent again on restart.
-- **`tracking_column` changes.** The connector refuses to start. Restore it, or
-  remove the state to re-read from `initial_offset`.
+- **`tracking_column` changes, or the saved state cannot be decoded.** The
+  connector refuses to start. Restore it, or remove the state to re-read from
+  `initial_offset`.
 - **The server or database changes.** The state records `@@server_uuid` and the
   default database. On a mismatch the connector refuses to start, and a running
   one stops reading and cleaning up. A failover to a replica counts as a change.

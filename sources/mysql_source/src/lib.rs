@@ -22,14 +22,14 @@ use base64::Engine;
 use chrono::{NaiveDate, NaiveDateTime};
 use futures::{StreamExt, TryStreamExt};
 use humantime::Duration as HumanDuration;
-use iggy_common::{DateTime, Utc};
+use iggy_common::{DateTime, MAX_PAYLOAD_SIZE, Utc};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::SourceBatchResult, source_connector,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sqlx::mysql::types::MySqlTime;
 use sqlx::mysql::{MySqlColumn, MySqlConnection, MySqlDatabaseError, MySqlQueryResult, MySqlRow};
 use sqlx::types::BigDecimal;
@@ -104,6 +104,8 @@ pub struct MySqlSource {
     pool: Option<Pool<MySql>>,
     config: MySqlSourceConfig,
     state: Mutex<State>,
+    /// A checkpoint was handed over but could not be decoded.
+    unreadable_state: bool,
     pending_batch: Mutex<Option<PendingBatch>>,
     consecutive_cleanup_failures: AtomicU32,
     /// When each table was last confirmed safe to mark or delete from.
@@ -204,6 +206,8 @@ enum FetchError {
     UnusableTrackingValue(String),
     /// The row could be published but never deleted or marked.
     UnusableCleanupKey(String),
+    /// Iggy would refuse the message, and with it the batch of every table.
+    OversizedPayload(String),
     StaleOffsetKind(String),
     Other(Error),
 }
@@ -729,8 +733,19 @@ fn unusable_cleanup_key(pk_column: &str, tracking_value: &str) -> FetchError {
 
 fn unusable_tracking_value(tracking_column: &str, pk: &str) -> FetchError {
     FetchError::UnusableTrackingValue(format!(
-        "row (pk {pk}) has no usable value for tracking_column '{tracking_column}': it is NULL, \
-         a zero date or not an ordered scalar (tinyint(1), JSON)"
+        "row (pk {pk}) has no usable value for tracking_column '{tracking_column}': it is NULL \
+         or a zero date"
+    ))
+}
+
+const fn exceeds_payload_limit(payload_len: usize) -> bool {
+    payload_len > MAX_PAYLOAD_SIZE as usize
+}
+
+fn oversized_payload(payload_len: usize, pk: &str) -> FetchError {
+    FetchError::OversizedPayload(format!(
+        "row (pk {pk}) makes a {payload_len}-byte message, above Iggy's limit of \
+         {MAX_PAYLOAD_SIZE} bytes"
     ))
 }
 
@@ -749,6 +764,9 @@ struct OrderingGuard<'a> {
     /// rather than a value from this batch. Distinguishes the two violations, and
     /// keeps an empty batch from re-persisting the offset it started with.
     at_cursor: bool,
+    /// The cursor is a delivered row's value rather than `initial_offset`, and no
+    /// cleanup removes that row.
+    cursor_delivered: bool,
 }
 
 enum OrderingViolation {
@@ -762,6 +780,7 @@ impl<'a> OrderingGuard<'a> {
         kind: OffsetKind,
         check_order: bool,
         cursor: Option<String>,
+        cursor_delivered: bool,
     ) -> Self {
         Self {
             tracking_column,
@@ -769,7 +788,15 @@ impl<'a> OrderingGuard<'a> {
             check_order,
             at_cursor: cursor.is_some(),
             last: cursor,
+            cursor_delivered,
         }
+    }
+
+    /// A `>= $offset` query returns the row the cursor came from again. Publishing it
+    /// would repeat it and save the same cursor on every idle poll. Rendered the same
+    /// way on every read, so only that row matches exactly.
+    fn repeats_delivered_cursor(&self, value: &str) -> bool {
+        self.at_cursor && self.cursor_delivered && self.last.as_deref() == Some(value)
     }
 
     fn accept(&mut self, value: String) -> Result<(), OrderingViolation> {
@@ -807,6 +834,8 @@ struct TableBatch {
     messages: Vec<ProducedMessage>,
     processed_ids: Vec<PkValue>,
     max_offset: Option<String>,
+    /// The query hit its limit, so more rows may be waiting.
+    full: bool,
 }
 
 impl PayloadFormat {
@@ -842,13 +871,24 @@ impl PkValue {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DatabaseRecord {
-    table_name: String,
-    operation_type: String,
+/// Borrows the names, which would otherwise be copied for every row.
+#[derive(Serialize)]
+struct DatabaseRecord<'a> {
+    table_name: &'a str,
+    operation_type: &'static str,
     timestamp: DateTime<Utc>,
-    data: serde_json::Value,
+    data: ColumnValues<'a>,
     old_data: Option<serde_json::Value>,
+}
+
+/// A row as a JSON object in column order. `ensure_output_names_unique` keeps the
+/// names distinct.
+struct ColumnValues<'a>(Vec<(&'a str, serde_json::Value)>);
+
+impl Serialize for ColumnValues<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -967,8 +1007,7 @@ struct PendingBatch {
 /// Database and table name.
 type TableKey = (String, String);
 
-/// A foreign key whose `ON DELETE` or `ON UPDATE` rule deletes or changes the child's
-/// rows.
+/// A foreign key and what its rules do to the child's rows.
 struct ForeignKey {
     parent: TableKey,
     child: TableKey,
@@ -985,7 +1024,8 @@ struct ForeignKey {
 enum ReferentialAction {
     Cascade,
     SetNull,
-    /// `RESTRICT` or `NO ACTION`, which never change the child's rows.
+    /// `RESTRICT` or `NO ACTION`, which never change the child's rows but make a delete
+    /// of a parent row they reference fail.
     Restrict,
 }
 
@@ -1022,6 +1062,14 @@ impl Source for MySqlSource {
         );
 
         self.validate_config()?;
+        // Starting over would drop its pending cleanup and re-read or skip rows.
+        if self.unreadable_state {
+            return Err(Error::InitError(
+                "the saved state cannot be decoded, see the warning above; restore it, or remove \
+                 this connector's state to re-read from initial_offset"
+                    .to_string(),
+            ));
+        }
         self.validate_saved_tracking_column()?;
         self.validate_pending_cleanup()?;
         self.drop_offsets_unused_by_queue();
@@ -1057,11 +1105,17 @@ impl Source for MySqlSource {
             PayloadFormat::JsonDirect | PayloadFormat::Json => Schema::Json,
         };
 
-        if let Some(state) = self.retiring_state().await {
+        if let Some(pending) = self
+            .pending_batch
+            .lock()
+            .await
+            .as_ref()
+            .filter(|pending| pending.retiring)
+        {
             return Ok(ProducedMessages {
                 schema,
                 messages: Vec::new(),
-                state: Some(self.serialize_pending_state(&state)?),
+                state: Some(self.serialize_pending_state(&pending.state)?),
             });
         }
 
@@ -1202,6 +1256,7 @@ impl MySqlSource {
     #[must_use]
     pub fn new(id: u32, config: MySqlSourceConfig, checkpoint: Option<ConnectorState>) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
+        let state_handed_over = checkpoint.is_some();
         let restored_state = checkpoint
             .and_then(|s| s.deserialize::<State>(CONNECTOR_NAME, id))
             .inspect(|s| {
@@ -1223,6 +1278,7 @@ impl MySqlSource {
             .unwrap_or(DEFAULT_POLL_INTERVAL);
         let poll_interval = HumanDuration::from_str(interval_str)
             .map_or_else(|_| Duration::from_secs(10), Into::into);
+        let unreadable_state = state_handed_over && restored_state.is_none();
         let state = restored_state.unwrap_or_else(|| State {
             tracking_column: config.tracking_column.clone().unwrap_or_default(),
             tracking_offsets: HashMap::new(),
@@ -1242,6 +1298,7 @@ impl MySqlSource {
             pool: None,
             config,
             state: Mutex::new(state),
+            unreadable_state,
             pending_batch: Mutex::new(pending_batch),
             consecutive_cleanup_failures: AtomicU32::new(0),
             verified_cleanup_keys: Mutex::new(HashMap::new()),
@@ -1261,12 +1318,7 @@ impl MySqlSource {
 
     /// Everything that can be judged before connecting.
     fn validate_config(&self) -> Result<(), Error> {
-        if self.config.tables.is_empty() {
-            return Err(Error::InvalidConfigValue(
-                "tables must not be empty, list the table even when custom_query hardcodes it"
-                    .to_string(),
-            ));
-        }
+        validate_tables(&self.config.tables)?;
 
         if self.config.batch_size == Some(0) {
             return Err(Error::InvalidConfigValue(format!(
@@ -1716,15 +1768,6 @@ impl MySqlSource {
         })
     }
 
-    async fn retiring_state(&self) -> Option<State> {
-        self.pending_batch
-            .lock()
-            .await
-            .as_ref()
-            .filter(|pending| pending.retiring)
-            .map(|pending| pending.state.clone())
-    }
-
     fn primary_key_column(&self) -> &str {
         self.config
             .primary_key_column
@@ -1982,9 +2025,18 @@ impl MySqlSource {
         let tracking_column = self.tracking_column();
         let mut verified = HashMap::with_capacity(self.config.tables.len());
         let default_database = self.default_database().await;
-        let foreign_keys = fetch_cascading_foreign_keys(pool, self.ignore_table_case)
-            .await
-            .map_err(|e| Error::InitError(format!("failed to check foreign keys: {e}")))?;
+        let roots = self
+            .config
+            .tables
+            .iter()
+            .map(|table| qualified_table(table, &default_database))
+            .collect();
+        let foreign_keys = async {
+            let mut connection = pool.acquire().await?;
+            fetch_reachable_foreign_keys(&mut connection, roots, self.ignore_table_case).await
+        }
+        .await
+        .map_err(|e| Error::InitError(format!("failed to check foreign keys: {e}")))?;
         for table in &self.config.tables {
             if let Some(reason) =
                 self.unsafe_cleanup_reason(table, &target.action, &default_database, &foreign_keys)
@@ -2049,13 +2101,18 @@ impl MySqlSource {
         match check {
             CleanupKeyCheck::Unique => {
                 let default_database = self.default_database().await;
-                let foreign_keys = fetch_cascading_foreign_keys(pool, self.ignore_table_case)
-                    .await
-                    .map_err(|e| {
-                        Error::Connection(format!(
-                            "failed to check foreign keys on table '{table}': {e}"
-                        ))
-                    })?;
+                let roots = vec![qualified_table(table, &default_database)];
+                let foreign_keys = async {
+                    let mut connection = pool.acquire().await?;
+                    fetch_reachable_foreign_keys(&mut connection, roots, self.ignore_table_case)
+                        .await
+                }
+                .await
+                .map_err(|e| {
+                    Error::Connection(format!(
+                        "failed to check foreign keys on table '{table}': {e}"
+                    ))
+                })?;
                 if let Some(reason) = self.unsafe_cleanup_reason(
                     table,
                     &target.action,
@@ -2116,15 +2173,21 @@ impl MySqlSource {
             .map(|name| (resolve(name), name))
             .collect();
         match action {
-            CleanupAction::Delete => {
-                let affected =
-                    table_affected_by_delete(&resolve(table), &configured, foreign_keys)?;
-                Some(format!(
-                    "delete_after_read on table '{table}' also deletes or changes unread rows \
-                     of table '{affected}' through an ON DELETE CASCADE or SET NULL foreign \
-                     key; use processed_column, or change the foreign key"
-                ))
-            }
+            CleanupAction::Delete => Some(
+                match table_affected_by_delete(&resolve(table), &configured, foreign_keys)? {
+                    DeleteHazard::Changes(affected) => format!(
+                        "delete_after_read on table '{table}' also deletes or changes unread \
+                         rows of table '{affected}' through an ON DELETE CASCADE or SET NULL \
+                         foreign key; use processed_column, or change the foreign key"
+                    ),
+                    DeleteHazard::BlockedBy(child) => format!(
+                        "delete_after_read on table '{table}' fails while table '{child}' holds \
+                         an unread row that references it through a RESTRICT or NO ACTION \
+                         foreign key, and the pending cleanup keeps that row from being read; \
+                         use processed_column, or drop the foreign key"
+                    ),
+                },
+            ),
             CleanupAction::MarkProcessed { column } => {
                 let affected =
                     table_affected_by_mark(&resolve(table), column, &configured, foreign_keys)?;
@@ -2602,9 +2665,12 @@ impl MySqlSource {
                     // Read after the statement: until the commit its metadata locks keep
                     // a new foreign key off every table it reached, so these are all the
                     // keys that fired. A cached check can be up to a minute old.
-                    let foreign_keys =
-                        fetch_cascading_foreign_keys(&mut *transaction, self.ignore_table_case)
-                            .await?;
+                    let foreign_keys = fetch_reachable_foreign_keys(
+                        &mut transaction,
+                        vec![qualified_table(table, &default_database)],
+                        self.ignore_table_case,
+                    )
+                    .await?;
                     rejection = self.unsafe_cleanup_reason(
                         table,
                         &target.action,
@@ -2707,7 +2773,6 @@ impl MySqlSource {
                         full_table_name: &full_table_name,
                         ..row_config
                     },
-                    tracking_column,
                     batch_size,
                     last_offset.as_deref(),
                 )
@@ -2786,7 +2851,9 @@ impl MySqlSource {
             FetchError::StaleOffsetKind(reason) => {
                 warn!("Table '{table}' at offset {offset}: {reason}. Retrying on the next poll.");
             }
-            FetchError::UnusableTrackingValue(reason) | FetchError::UnusableCleanupKey(reason) => {
+            FetchError::UnusableTrackingValue(reason)
+            | FetchError::UnusableCleanupKey(reason)
+            | FetchError::OversizedPayload(reason) => {
                 error!(
                     "Table '{table}' at offset {offset}: {reason}. Retrying each poll until the row \
                      is fixed."
@@ -2851,7 +2918,6 @@ impl MySqlSource {
         pool: &Pool<MySql>,
         batches: Vec<TableBatch>,
     ) -> Result<PolledBatch, Error> {
-        let batch_size = self.batch_size() as usize;
         let cleanup_target = self.cleanup_target();
         let tracking_column = self.tracking_column();
         let default_database = self.default_database().await;
@@ -2899,7 +2965,7 @@ impl MySqlSource {
             // A full batch means the LIMIT was hit, so more rows are waiting. Counted
             // only once staged: a discarded batch moved no offset, so skipping the
             // pause would re-fetch the same rows in a tight loop.
-            any_batch_full |= batch.messages.len() >= batch_size;
+            any_batch_full |= batch.full;
             total_processed += batch.messages.len() as u64;
             messages.append(&mut batch.messages);
             if keeps_offsets && let Some(offset) = batch.max_offset {
@@ -2928,12 +2994,15 @@ impl MySqlSource {
     async fn fetch_table_batch(
         &self,
         table_config: &RowProcessingConfig<'_>,
-        tracking_column: &str,
         batch_size: u32,
         last_offset: Option<&str>,
     ) -> Result<TableBatch, FetchError> {
         let pool = self.get_pool()?;
-        let table = table_config.table;
+        let RowProcessingConfig {
+            table,
+            tracking_column,
+            ..
+        } = *table_config;
 
         let known = self.known_tracking_column(table).await;
         let mut query_kind = known.kind;
@@ -3004,33 +3073,72 @@ impl MySqlSource {
             None => query_kind,
         };
 
+        let check_order = !result_columns.collated_text || known.verifiable_collation;
+        let cursor_delivered = last_offset.is_some() && !table_config.cleanup;
+        let ordering = OrderingGuard::new(
+            tracking_column,
+            kind,
+            check_order,
+            resume_from,
+            cursor_delivered,
+        );
+        Self::collect_batch(
+            rows,
+            table_config,
+            &result_columns.published_names,
+            ordering,
+            batch_size,
+        )
+    }
+
+    /// Turns the rows into the table's batch, held to the cursor by `ordering`.
+    fn collect_batch(
+        rows: Vec<MySqlRow>,
+        table_config: &RowProcessingConfig<'_>,
+        published_names: &[String],
+        mut ordering: OrderingGuard<'_>,
+        batch_size: u32,
+    ) -> Result<TableBatch, FetchError> {
+        let RowProcessingConfig {
+            table,
+            tracking_column,
+            pk_column,
+            cleanup,
+            ..
+        } = *table_config;
         let mut batch = TableBatch {
             table: table.to_string(),
             messages: Vec::with_capacity(rows.len()),
-            processed_ids: Vec::with_capacity(if table_config.cleanup { rows.len() } else { 0 }),
+            processed_ids: Vec::with_capacity(if cleanup { rows.len() } else { 0 }),
             max_offset: None,
+            full: rows.len() >= batch_size as usize,
         };
-        let check_order = !result_columns.collated_text || known.verifiable_collation;
-        let mut ordering = OrderingGuard::new(tracking_column, kind, check_order, resume_from);
         for row in rows {
-            let processed = Self::process_row(&row, table_config, &result_columns.published_names)
-                .inspect_err(|e| {
+            let processed =
+                Self::process_row(&row, table_config, published_names).inspect_err(|e| {
                     error!(
                         "Failed to decode row in table '{table}' (pk {}): {e}",
-                        pk_for_log(&row, table_config.pk_column)
+                        pk_for_log(&row, pk_column)
                     );
                 })?;
 
             let Some(value) = processed.tracking_value else {
                 return Err(unusable_tracking_value(
                     tracking_column,
-                    &pk_for_log(&row, table_config.pk_column),
+                    &pk_for_log(&row, pk_column),
                 ));
             };
-            if table_config.cleanup {
+            if ordering.repeats_delivered_cursor(&value) {
+                continue;
+            }
+            let payload_len = processed.message.payload.len();
+            if exceeds_payload_limit(payload_len) {
+                return Err(oversized_payload(payload_len, &pk_for_log(&row, pk_column)));
+            }
+            if cleanup {
                 let pk = processed
                     .row_pk
-                    .ok_or_else(|| unusable_cleanup_key(table_config.pk_column, &value))?;
+                    .ok_or_else(|| unusable_cleanup_key(pk_column, &value))?;
                 batch.processed_ids.push(pk);
             }
             ordering
@@ -3043,6 +3151,9 @@ impl MySqlSource {
             batch.messages.push(processed.message);
         }
         batch.max_offset = ordering.into_cursor();
+        // A batch of nothing but the delivered cursor row has not moved, so it must not
+        // skip the pause.
+        batch.full &= !batch.messages.is_empty();
 
         Ok(batch)
     }
@@ -3170,7 +3281,7 @@ impl MySqlSource {
             return Ok(build_processed_row(config, payload, tracking_value, row_pk));
         }
 
-        let mut data = serde_json::Map::new();
+        let mut data = Vec::with_capacity(column_names.len());
         for ((i, column), column_name) in row.columns().iter().enumerate().zip(column_names) {
             let name = column.name();
             let value = extract_column_value(row, i)?;
@@ -3180,17 +3291,18 @@ impl MySqlSource {
             if needs_pk && name.eq_ignore_ascii_case(config.pk_column) {
                 row_pk = pk_value_from_decoded(row, i, &value)?;
             }
-            let _: Option<serde_json::Value> = data.insert(column_name.clone(), value);
+            data.push((column_name.as_str(), value));
         }
+        let data = ColumnValues(data);
 
         // Not simd_json: other workspace crates enable serde_json's `arbitrary_precision`,
         // whose numbers only serde_json writes as numbers.
         let payload = if config.include_metadata {
             let record = DatabaseRecord {
-                table_name: config.table.to_string(),
-                operation_type: "SELECT".to_string(),
+                table_name: config.table,
+                operation_type: "SELECT",
                 timestamp: Utc::now(),
-                data: serde_json::Value::Object(data),
+                data,
                 old_data: None,
             };
             serde_json::to_vec(&record).map_err(|e| {
@@ -3653,92 +3765,139 @@ fn table_key(database: &str, name: &str, ignore_case: bool) -> TableKey {
     }
 }
 
-/// Every foreign key that deletes or changes child rows on a delete or an update.
-async fn fetch_cascading_foreign_keys<'c>(
-    executor: impl Executor<'c, Database = MySql>,
+/// `table` qualified with the default database, spelled as configured, which is how
+/// the other schema lookups bind it too.
+fn qualified_table(table: &str, default_database: &str) -> (String, String) {
+    let (database, name) = table.split_once('.').unwrap_or((default_database, table));
+    (database.to_string(), name.to_string())
+}
+
+/// The foreign keys a cleanup of `roots` can set off, with every rule, so a restrictive
+/// key is seen too. Asked one level at a time from the tables whose rows a key deletes
+/// or changes, so the cleanup's locks are not held over the keys of every database.
+async fn fetch_reachable_foreign_keys(
+    connection: &mut MySqlConnection,
+    roots: Vec<(String, String)>,
     ignore_case: bool,
 ) -> Result<Vec<ForeignKey>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT rc.constraint_schema, rc.constraint_name, rc.table_name, \
-                rc.unique_constraint_schema, rc.referenced_table_name, \
-                CAST(rc.delete_rule AS CHAR), CAST(rc.update_rule AS CHAR), \
-                kcu.referenced_column_name, kcu.column_name \
-         FROM information_schema.referential_constraints rc \
-         JOIN information_schema.key_column_usage kcu \
-           ON kcu.constraint_schema = rc.constraint_schema \
-          AND kcu.table_name = rc.table_name \
-          AND kcu.constraint_name = rc.constraint_name \
-          AND kcu.referenced_table_name IS NOT NULL \
-         WHERE rc.delete_rule IN ('CASCADE', 'SET NULL') \
-            OR rc.update_rule IN ('CASCADE', 'SET NULL')",
-    )
-    .fetch_all(executor)
-    .await?;
+    let mut visited: HashSet<TableKey> = roots
+        .iter()
+        .map(|(database, name)| table_key(database, name, ignore_case))
+        .collect();
+    let mut parents = roots;
     // One row per column of the key, grouped by constraint, whose name is unique within
-    // its database.
+    // its database. A parent is asked once, so a key never spans two rounds.
     let mut foreign_keys: HashMap<(String, String), ForeignKey> = HashMap::new();
-    for row in &rows {
-        let child_database: String = row.try_get(0)?;
-        let name: String = row.try_get(1)?;
-        let child: String = row.try_get(2)?;
-        let parent_database: String = row.try_get(3)?;
-        let parent: String = row.try_get(4)?;
-        let on_delete: String = row.try_get(5)?;
-        let on_update: String = row.try_get(6)?;
-        let parent_column: String = row.try_get(7)?;
-        let child_column: String = row.try_get(8)?;
-        foreign_keys
-            .entry((child_database.clone(), name))
-            .or_insert_with(|| ForeignKey {
-                parent: table_key(&parent_database, &parent, ignore_case),
-                child: table_key(&child_database, &child, ignore_case),
-                columns: Vec::new(),
-                on_delete: ReferentialAction::from(on_delete.as_str()),
-                on_update: ReferentialAction::from(on_update.as_str()),
-            })
-            .columns
-            .push((parent_column.to_lowercase(), child_column.to_lowercase()));
+    while !parents.is_empty() {
+        let placeholders = vec!["(?, ?)"; parents.len()].join(", ");
+        let query = format!(
+            "SELECT rc.constraint_schema, rc.constraint_name, rc.table_name, \
+                    rc.unique_constraint_schema, rc.referenced_table_name, \
+                    CAST(rc.delete_rule AS CHAR), CAST(rc.update_rule AS CHAR), \
+                    kcu.referenced_column_name, kcu.column_name \
+             FROM information_schema.referential_constraints rc \
+             JOIN information_schema.key_column_usage kcu \
+               ON kcu.constraint_schema = rc.constraint_schema \
+              AND kcu.table_name = rc.table_name \
+              AND kcu.constraint_name = rc.constraint_name \
+              AND kcu.referenced_table_name IS NOT NULL \
+             WHERE (rc.unique_constraint_schema, rc.referenced_table_name) IN ({placeholders})"
+        );
+        let mut statement = sqlx::query(AssertSqlSafe(query)).persistent(false);
+        for (database, name) in &parents {
+            statement = statement.bind(database.as_str()).bind(name.as_str());
+        }
+        let rows = statement.fetch_all(&mut *connection).await?;
+        let mut children = Vec::new();
+        for row in &rows {
+            let child_database: String = row.try_get(0)?;
+            let name: String = row.try_get(1)?;
+            let child: String = row.try_get(2)?;
+            let parent_database: String = row.try_get(3)?;
+            let parent: String = row.try_get(4)?;
+            let on_delete = ReferentialAction::from(row.try_get::<String, _>(5)?.as_str());
+            let on_update = ReferentialAction::from(row.try_get::<String, _>(6)?.as_str());
+            let parent_column: String = row.try_get(7)?;
+            let child_column: String = row.try_get(8)?;
+            // Only a key that deletes or changes the child's rows reaches further.
+            let reaches_child = on_delete != ReferentialAction::Restrict
+                || on_update != ReferentialAction::Restrict;
+            if reaches_child && visited.insert(table_key(&child_database, &child, ignore_case)) {
+                children.push((child_database.clone(), child.clone()));
+            }
+            foreign_keys
+                .entry((child_database.clone(), name))
+                .or_insert_with(|| ForeignKey {
+                    parent: table_key(&parent_database, &parent, ignore_case),
+                    child: table_key(&child_database, &child, ignore_case),
+                    columns: Vec::new(),
+                    on_delete,
+                    on_update,
+                })
+                .columns
+                .push((parent_column.to_lowercase(), child_column.to_lowercase()));
+        }
+        parents = children;
     }
     Ok(foreign_keys.into_values().collect())
 }
 
-/// The first configured table that a delete from `table` deletes from or changes, also
-/// through tables that are not configured.
+/// What a delete does to a configured table.
+#[derive(Debug, PartialEq, Eq)]
+enum DeleteHazard<'a> {
+    /// A cascade deletes or changes its rows.
+    Changes(&'a str),
+    /// A restrictive key from it fails the delete while it holds an unread child row.
+    BlockedBy(&'a str),
+}
+
+/// The first configured table that a delete from `table` deletes from, changes or is
+/// blocked by, also through tables that are not configured.
 fn table_affected_by_delete<'a>(
     table: &TableKey,
     configured: &HashMap<TableKey, &'a String>,
     foreign_keys: &[ForeignKey],
-) -> Option<&'a str> {
+) -> Option<DeleteHazard<'a>> {
     let mut visited = HashSet::from([table]);
+    // Tables whose rows the delete removes, so their restrictive keys apply.
     let mut parents = vec![table];
     // SET NULL keeps the child row but changes its key columns, which fires the
     // `ON UPDATE` rules of the keys that reference them.
     let mut nulled = Vec::new();
     while let Some(parent) = parents.pop() {
-        for foreign_key in foreign_keys
-            .iter()
-            .filter(|key| key.parent == *parent && key.on_delete != ReferentialAction::Restrict)
-        {
-            if let Some(affected) = configured.get(&foreign_key.child) {
-                return Some(affected.as_str());
-            }
+        for foreign_key in foreign_keys.iter().filter(|key| key.parent == *parent) {
+            let configured_child = configured
+                .get(&foreign_key.child)
+                .map(|child| child.as_str());
             match foreign_key.on_delete {
+                ReferentialAction::Restrict => {
+                    if let Some(child) = configured_child {
+                        return Some(DeleteHazard::BlockedBy(child));
+                    }
+                }
                 ReferentialAction::Cascade => {
+                    if let Some(child) = configured_child {
+                        return Some(DeleteHazard::Changes(child));
+                    }
                     if visited.insert(&foreign_key.child) {
                         parents.push(&foreign_key.child);
                     }
                 }
-                ReferentialAction::SetNull => nulled.extend(
-                    foreign_key
-                        .columns
-                        .iter()
-                        .map(|(_, child_column)| (&foreign_key.child, child_column.as_str())),
-                ),
-                ReferentialAction::Restrict => {}
+                ReferentialAction::SetNull => {
+                    if let Some(child) = configured_child {
+                        return Some(DeleteHazard::Changes(child));
+                    }
+                    nulled.extend(
+                        foreign_key
+                            .columns
+                            .iter()
+                            .map(|(_, child_column)| (&foreign_key.child, child_column.as_str())),
+                    );
+                }
             }
         }
     }
-    table_affected_by_update(nulled, configured, foreign_keys)
+    table_affected_by_update(nulled, configured, foreign_keys).map(DeleteHazard::Changes)
 }
 
 /// The first configured table whose rows change when `column` of `table` is set, also
@@ -3934,6 +4093,29 @@ fn missing_bound_column_message(table: &str, tracking_column: &str) -> String {
          delete_after_read and processed_column bound the rows they touch by it; track a \
          column of the table, or drop the computed tracking column"
     )
+}
+
+fn validate_tables(tables: &[String]) -> Result<(), Error> {
+    if tables.is_empty() {
+        return Err(Error::InvalidConfigValue(
+            "tables must not be empty, list the table even when custom_query hardcodes it"
+                .to_string(),
+        ));
+    }
+    tables
+        .iter()
+        .try_for_each(|table| validate_table_name(table))
+}
+
+/// A name that can never exist would leave the table waiting to be created forever.
+fn validate_table_name(table: &str) -> Result<(), Error> {
+    if table.split('.').count() > 2 || quote_qualified_identifier(table).is_err() {
+        return Err(Error::InvalidConfigValue(format!(
+            "tables entry '{table}' must be `table` or `database.table`, with no empty part or \
+             NUL byte"
+        )));
+    }
+    Ok(())
 }
 
 fn quote_identifier(name: &str) -> Result<String, Error> {
@@ -4233,18 +4415,18 @@ mod tests {
     }
 
     #[test]
-    fn given_invalid_state_should_start_fresh() {
-        // Corrupt/unreadable persisted state must degrade to a fresh start
-        // rather than panicking and crash-looping the connector.
+    fn given_invalid_state_should_fail_open() {
+        // A fresh start would drop the saved cleanup and re-read or skip rows.
         let invalid_state = ConnectorState(b"not valid msgpack".to_vec());
-        let source = MySqlSource::new(1, test_config(), Some(invalid_state));
+        let mut source = MySqlSource::new(1, test_config(), Some(invalid_state));
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let state = source.state.lock().await;
-            assert!(state.tracking_offsets.is_empty());
-            assert_eq!(state.processed_rows, 0);
-        });
+        let result = runtime.block_on(source.open());
+
+        assert!(
+            matches!(result, Err(Error::InitError(ref message)) if message.contains("cannot be decoded")),
+            "expected an InitError about the saved state, got {result:?}"
+        );
     }
 
     #[test]
@@ -4493,6 +4675,7 @@ mod tests {
             }],
             processed_ids: vec![PkValue::Text(offset.to_string())],
             max_offset: Some(offset.to_string()),
+            full: false,
         }
     }
 
@@ -5040,17 +5223,80 @@ mod tests {
 
     #[test]
     fn given_update_rules_should_not_block_delete_after_read() {
-        let foreign_keys = [update_foreign_key(
+        let mut foreign_key = update_foreign_key(
             "parents",
             "children",
             &[("id", "parent_id")],
             ReferentialAction::Cascade,
-        )];
+        );
+        foreign_key.on_delete = ReferentialAction::SetNull;
 
         assert_eq!(
-            unsafe_delete_reason(&["parents", "children"], "parents", &foreign_keys),
+            unsafe_delete_reason(&["parents"], "parents", &[foreign_key]),
             None
         );
+    }
+
+    #[test]
+    fn given_restrictive_key_from_a_configured_table_should_block_delete_after_read() {
+        let restrict = |parent: &str, child: &str| {
+            update_foreign_key(
+                parent,
+                child,
+                &[("id", "parent_id")],
+                ReferentialAction::Restrict,
+            )
+        };
+        let cases = [
+            (vec![restrict("parents", "children")], "children"),
+            (vec![restrict("categories", "categories")], "categories"),
+            // Rows removed by a cascade are held back by their own restrictive keys.
+            (
+                vec![
+                    foreign_key("parents", "links", true),
+                    restrict("links", "children"),
+                ],
+                "children",
+            ),
+        ];
+        for (foreign_keys, child) in cases {
+            let tables = ["parents", "categories", "children"];
+            let start = foreign_keys[0].parent.1.clone();
+
+            let reason = unsafe_delete_reason(&tables, &start, &foreign_keys)
+                .unwrap_or_else(|| panic!("a key from '{child}' blocks the delete"));
+
+            assert!(
+                reason.contains(&format!("table '{child}' holds")),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_restrictive_key_from_an_unconfigured_or_nulled_table_should_not_block() {
+        let restrict = |parent: &str, child: &str| {
+            update_foreign_key(
+                parent,
+                child,
+                &[("id", "parent_id")],
+                ReferentialAction::Restrict,
+            )
+        };
+        // `links` rows survive a SET NULL, so their own children never block.
+        let cases = [
+            vec![restrict("parents", "archive")],
+            vec![
+                foreign_key("parents", "links", false),
+                restrict("links", "children"),
+            ],
+        ];
+        for foreign_keys in cases {
+            assert_eq!(
+                unsafe_delete_reason(&["parents", "children"], "parents", &foreign_keys),
+                None
+            );
+        }
     }
 
     #[test]
@@ -5997,6 +6243,21 @@ mod tests {
     }
 
     #[test]
+    fn given_a_table_name_that_cannot_exist_should_fail_open_naming_it() {
+        for name in ["", "shop.", ".users", "a.b.c", "us\0ers"] {
+            let result = validate_table_name(name);
+
+            assert!(
+                matches!(result, Err(Error::InvalidConfigValue(ref message)) if message.contains(&format!("'{name}'"))),
+                "expected {name:?} to be refused, got {result:?}"
+            );
+        }
+        for name in ["users", "shop.users", "my table"] {
+            assert!(validate_table_name(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     fn given_a_repeated_table_should_fail_and_name_it() {
         for repeated in ["users", "shop.users"] {
             let tables = ["users", "orders", repeated].map(str::to_string);
@@ -6257,6 +6518,32 @@ mod tests {
     }
 
     #[test]
+    fn given_row_should_serialize_its_columns_in_order_inside_the_envelope() {
+        let data = ColumnValues(vec![
+            ("name", serde_json::json!("John")),
+            ("id", serde_json::json!(7)),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&data).unwrap(),
+            r#"{"name":"John","id":7}"#
+        );
+
+        let record = DatabaseRecord {
+            table_name: "users",
+            operation_type: "SELECT",
+            timestamp: Utc::now(),
+            data,
+            old_data: None,
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(json["table_name"], "users");
+        assert_eq!(json["operation_type"], "SELECT");
+        assert_eq!(json["data"]["id"], 7);
+        assert!(json["old_data"].is_null());
+    }
+
+    #[test]
     fn given_produced_row_should_stamp_timestamps_in_microseconds() {
         let before = Utc::now().timestamp_micros().cast_unsigned();
         let source = identity("server-a", "db");
@@ -6304,7 +6591,13 @@ mod tests {
         cursor: Option<&str>,
         values: &[&str],
     ) -> Result<Option<String>, String> {
-        let mut guard = OrderingGuard::new(tracking_column, kind, true, cursor.map(str::to_string));
+        let mut guard = OrderingGuard::new(
+            tracking_column,
+            kind,
+            true,
+            cursor.map(str::to_string),
+            false,
+        );
         for value in values {
             guard
                 .accept((*value).to_string())
@@ -6610,6 +6903,65 @@ mod tests {
             resume_guard("id", OffsetKind::Numeric, Some("30"), &["30", "40"]).unwrap(),
             Some("40".to_string())
         );
+    }
+
+    #[test]
+    fn given_delivered_cursor_row_returned_again_should_skip_it() {
+        let guard = OrderingGuard::new(
+            "id",
+            OffsetKind::Numeric,
+            true,
+            Some("30".to_string()),
+            true,
+        );
+
+        assert!(guard.repeats_delivered_cursor("30"));
+        assert!(!guard.repeats_delivered_cursor("40"));
+        assert_eq!(guard.into_cursor(), None, "an idle poll saves nothing");
+    }
+
+    #[test]
+    fn given_initial_offset_row_or_a_later_equal_value_should_be_published() {
+        // A row at initial_offset was never delivered.
+        let initial = OrderingGuard::new(
+            "id",
+            OffsetKind::Numeric,
+            true,
+            Some("30".to_string()),
+            false,
+        );
+        assert!(!initial.repeats_delivered_cursor("30"));
+
+        let mut delivered = OrderingGuard::new(
+            "id",
+            OffsetKind::Numeric,
+            true,
+            Some("30".to_string()),
+            true,
+        );
+        assert!(delivered.accept("40".to_string()).is_ok());
+        assert!(!delivered.repeats_delivered_cursor("40"));
+        // `30.0` is not how the cursor row renders, so it is another row.
+        let fresh = OrderingGuard::new(
+            "id",
+            OffsetKind::Numeric,
+            true,
+            Some("30".to_string()),
+            true,
+        );
+        assert!(!fresh.repeats_delivered_cursor("30.0"));
+    }
+
+    #[test]
+    fn given_payload_above_the_iggy_limit_should_be_refused_naming_the_row() {
+        let limit = MAX_PAYLOAD_SIZE as usize;
+        assert!(!exceeds_payload_limit(limit));
+        assert!(exceeds_payload_limit(limit + 1));
+
+        let FetchError::OversizedPayload(reason) = oversized_payload(limit + 1, "42") else {
+            panic!("expected an oversized-payload error");
+        };
+        assert!(reason.contains("pk 42"), "{reason}");
     }
 
     #[test]

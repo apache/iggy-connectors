@@ -1078,6 +1078,111 @@ impl<const TABLES_AT_STARTUP: bool> TestFixture for MySqlSourceCascadeFixture<TA
     }
 }
 
+/// MySQL source fixture with `delete_after_read` on a parent and a child that references
+/// it through a `RESTRICT` foreign key, both configured.
+///
+/// An unread child row would fail the parent's delete, and the pending cleanup keeps
+/// that row from being read, so `open()` has to refuse.
+pub struct MySqlSourceRestrictFixture {
+    container: MySqlContainer,
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceRestrictFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        let pool = container.create_pool().await?;
+        let failed = |e: sqlx::Error| TestBinaryError::FixtureSetup {
+            fixture_type: "MySqlSourceRestrictFixture".to_string(),
+            message: format!("Failed to create tables: {e}"),
+        };
+        MySqlSourceCascadeAtStartupFixture::create_parent(&pool)
+            .await
+            .map_err(failed)?;
+        MySqlSourceCascadeAtStartupFixture::create_child(&pool, "RESTRICT")
+            .await
+            .map_err(failed)?;
+        pool.close().await;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let tables = format!(
+            "{},{}",
+            MySqlSourceCascadeAtStartupFixture::PARENT,
+            MySqlSourceCascadeAtStartupFixture::CHILD
+        );
+        let mut envs = base_envs(&self.container, &tables, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_DELETE_AFTER_READ.to_string(), "true".to_string());
+        envs
+    }
+}
+
+/// MySQL source fixture whose `custom_query` filters with `id >= $offset`.
+///
+/// Every poll returns the row the cursor came from again. Without cleanup nothing
+/// removes it, so only skipping it keeps idle polls from publishing it again.
+pub struct MySqlSourceInclusiveOffsetFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceInclusiveOffsetFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceInclusiveOffsetFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceInclusiveOffsetFixture {
+    const TABLE: &'static str = "test_inclusive_offset";
+
+    /// One statement, so a poll sees every row or none of them.
+    pub async fn create_table_with_rows(&self, pool: &Pool<MySql>, count: usize) {
+        let create = format!(
+            "CREATE TABLE `{}` (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL)",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(create))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+        let values = (0..count)
+            .map(|i| format!("('row_{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert = format!("INSERT INTO `{}` (name) VALUES {values}", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(insert))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert rows: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceInclusiveOffsetFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(
+            ENV_SOURCE_CUSTOM_QUERY.to_string(),
+            "SELECT * FROM $table WHERE id >= $offset ORDER BY id LIMIT $limit".to_string(),
+        );
+        envs.insert(ENV_SOURCE_INCLUDE_METADATA.to_string(), "false".to_string());
+        envs
+    }
+}
+
 /// MySQL source fixture with `delete_after_read` on a parent and a child that get their
 /// `ON DELETE CASCADE` foreign key only after the connector verified the parent.
 pub struct MySqlSourceLateForeignKeyFixture {

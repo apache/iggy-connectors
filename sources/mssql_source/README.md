@@ -99,7 +99,7 @@ CREATE LOGIN [<user>] WITH PASSWORD = '<password>';
 USE [<database>];
 CREATE USER [<user>] FOR LOGIN [<user>];
 GRANT SELECT ON SCHEMA::cdc TO [<user>];
--- For each source table. SELECT on every captured column of the table also works.
+-- For each source table. SELECT on every captured column also works, computed columns included.
 GRANT SELECT ON [<schema>].[<table>] TO [<user>];
 -- For each capture instance enabled with @role_name. sp_cdc_enable_table creates the role.
 ALTER ROLE [<gating_role>] ADD MEMBER [<user>];
@@ -107,8 +107,8 @@ ALTER ROLE [<gating_role>] ADD MEMBER [<user>];
 
 | Grant | Needed by | Without it |
 | --- | --- | --- |
-| `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT`, their column types in `sys.columns`, and `cdc.lsn_time_mapping` | `server error 229` (permission denied) |
-| `SELECT` on the source table, or on every captured column | `OBJECT_ID` when resolving `tables`, and `sys.fn_cdc_get_min_lsn` | `table <table> does not exist, or the login has no permission on it`, or the gating role row below |
+| `SELECT` on schema `cdc` | `cdc.change_tables`, `cdc.captured_columns`, the change tables `cdc.<instance>_CT` and their column types in `sys.columns` | `server error 229` (permission denied) |
+| `SELECT` on the source table, or on every captured column, computed ones included | `OBJECT_ID` when resolving `tables`, and `sys.fn_cdc_get_min_lsn` | `table <table> does not exist, or the login has no permission on it`, or the gating role row below |
 | Gating role membership, when `@role_name` was set | `sys.fn_cdc_get_min_lsn`, which returns zero for a caller it does not authorize | `no capture instance of <table> …` on a first start, `the login can no longer read the change data of capture instance …` on a restart, and `capture instance … no longer exists, or the login can no longer read its change data` while running. Each names `SELECT on every captured column of the table and membership in the instance's gating role, if one was set` |
 
 `VIEW DEFINITION` on a table is not enough: it resolves the table, but the minimum LSN stays zero. The connector reads

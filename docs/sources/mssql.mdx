@@ -37,7 +37,7 @@ CREATE LOGIN [<user>] WITH PASSWORD = '<password>';
 USE [<database>];
 CREATE USER [<user>] FOR LOGIN [<user>];
 GRANT SELECT ON SCHEMA::cdc TO [<user>];
--- For each source table. SELECT on every captured column of the table also works.
+-- For each source table. SELECT on every captured column also works, computed columns included.
 GRANT SELECT ON [<schema>].[<table>] TO [<user>];
 -- For each capture instance enabled with @role_name.
 ALTER ROLE [<gating_role>] ADD MEMBER [<user>];

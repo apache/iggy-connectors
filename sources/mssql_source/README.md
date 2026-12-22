@@ -396,10 +396,20 @@ consumers can see part of a transaction before the rest. A restart resumes after
 be inside a transaction. Changes that reached Iggy before their checkpoint was saved, for example because the runtime
 crashed in between, are sent again with the same message ids.
 
-`exactly_once = true` does not remove these duplicates. The runtime then polls the connector again after a crash and
-expects the same batch. The poll can return more changes than the first time, because more were captured in between.
-The runtime then moves to a new epoch, and the unsaved batch can land twice. Deduplicate by message id instead. The
-integration tests do not run this source with `exactly_once`.
+Leave `exactly_once` off for this source, and deduplicate by message id instead. `exactly_once = true` does not
+reliably remove these duplicates, and it can lose changes. The runtime does not reject the setting for this source.
+After a crash, or after a state save that failed, the runtime polls the connector again and expects the batch whose
+checkpoint was not saved. The Iggy server that this connector builds against recognizes that batch by its producer,
+its sequence and its number of messages, not by its content:
+
+- If the poll returns a different number of changes, for example because more were captured in between, the runtime
+  moves to a new epoch and the unsaved batch can land twice. The runtime logs `moves to a new epoch`.
+- If the poll returns different changes in the same number, Iggy takes the batch for the one it already holds and
+  does not store it, and the checkpoint moves past it. The changes that only the second batch held are lost, and
+  nothing is logged. This can happen after a change to `tables` between the crash and the restart, when the
+  replayed batch happens to hold as many changes as the first one.
+
+The integration tests do not run this source with `exactly_once`.
 
 ---
 

@@ -505,6 +505,15 @@ impl MssqlSourceFixture {
         panic!("capture job wrote {seen} of {count} change rows for {capture_instance}");
     }
 
+    /// Runs a query that answers with one word, such as the README's rotation check.
+    pub async fn one_word(&self, sql: &str) -> String {
+        let mut client = self.client().await.expect("connect to test database");
+        let rows = execute(&mut client, sql).await.expect("run the query");
+        rows.first()
+            .and_then(|row| row.get::<&str, _>(0))
+            .map_or_else(|| "no row".to_string(), str::to_string)
+    }
+
     /// Waits until the capture job has processed the drop of the instance's table, which removes
     /// the instance from `cdc.change_tables`.
     pub async fn wait_until_instance_is_gone(&self, capture_instance: &str) {

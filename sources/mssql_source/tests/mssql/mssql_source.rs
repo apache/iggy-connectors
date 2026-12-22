@@ -74,6 +74,7 @@ const TABLE_REPLACED_MARKER: &str = "table dbo.orders is not the table its saved
 const TABLE_NAME_HIDDEN_MARKER: &str = "CDC still lists that table (object_id";
 const RESET_AFTER_CAPTURE_MARKER: &str = "so then reset the connector's saved state";
 const SAVED_TABLE_GONE_MARKER: &str = "That table no longer has a capture instance";
+const SAVED_CHECKPOINT_MARKER: &str = "Saved checkpoint: start_lsn ";
 const COLUMN_CHANGED_MARKER: &str = "Restart the connector to read it as";
 const LOGIN_FAILED_MARKER: &str = "Login failed";
 const TABLE_NOT_FOUND_MARKER: &str = "table dbo.missing does not exist";
@@ -920,6 +921,103 @@ async fn second_capture_instance_is_read_after_restart_without_loss(
     assert_unique_ids(&received);
 }
 
+// The rotation as the README gives it, with a backlog. The connector acknowledges batches after
+// _v2 exists and after a change was committed for it, but every change in them is from before
+// _v2. Dropping _v1 then would destroy what only _v1 holds, so the README's check must say `wait`.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn rotation_check_says_wait_until_the_checkpoint_reaches_the_second_instance(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceManualScanFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (100, 1.00)")
+        .await;
+    fixture.scan().await;
+    let mut received = receive_from(harness, "mssql_rotation_backlog", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    let before_backlog = stop_and_read_checkpoint(harness);
+
+    let backlog: Vec<String> = (1..=25).map(|id| format!("({id}, 1.00)")).collect();
+    fixture
+        .execute(&format!(
+            "INSERT INTO dbo.orders (id, amount) VALUES {}",
+            backlog.join(", ")
+        ))
+        .await;
+    fixture.scan().await;
+    fixture.add_orders_instance("dbo_orders_v2").await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (26, 1.00)")
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_rotation_backlog", 25).await);
+    wait_for_checkpoint_covering(harness, &received).await;
+    let behind = stop_and_read_checkpoint(harness);
+    assert!(
+        behind > before_backlog,
+        "the backlog should have moved the checkpoint"
+    );
+    // The answer below must come from the comparison, not from a _v2 without a minimum.
+    assert_eq!(
+        fixture
+            .one_word(
+                "SELECT CASE WHEN COALESCE(sys.fn_cdc_get_min_lsn(capture_instance), start_lsn) \
+                 > 0x00000000000000000000 THEN 'set' ELSE 'unset' END \
+                 FROM cdc.change_tables WHERE capture_instance = N'dbo_orders_v2'"
+            )
+            .await,
+        "set"
+    );
+    assert_eq!(
+        fixture
+            .one_word(&readme_rotation_check("dbo_orders_v2", &behind))
+            .await,
+        "wait"
+    );
+
+    fixture.scan().await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_rotation_backlog", 1).await);
+    wait_for_checkpoint_covering(harness, &received).await;
+    let caught_up = stop_and_read_checkpoint(harness);
+    assert_eq!(
+        fixture
+            .one_word(&readme_rotation_check("dbo_orders_v2", &caught_up))
+            .await,
+        "drop"
+    );
+
+    fixture.drop_orders_instance(MSSQL_ORDERS_INSTANCE).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (27, 1.00)")
+        .await;
+    fixture.scan().await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_rotation_backlog", 1).await);
+
+    assert_eq!(received.len(), 28, "every change must arrive exactly once");
+    assert_unique_ids(&received);
+}
+
 // SQL Server creates _v2 only once no open transaction has written to the table, so a change from
 // before _v2 is committed and read from _v1. A transaction opened before _v2 that writes afterwards
 // is captured in _v2.
@@ -1455,14 +1553,7 @@ async fn table_dropped_and_recreated_under_its_name_fails_source_initialization(
         .server_mut()
         .stop_dependents()
         .expect("stop connectors runtime");
-    let stopped = harness.connectors_runtime().expect("connectors runtime");
-    let (checkpoint_lsn, _, _) =
-        saved_checkpoint(&stopped.state_path().join(STATE_FILE)).expect("a saved checkpoint");
-    let checkpoint_lsn = checkpoint_lsn
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .concat();
+    let checkpoint_lsn = saved_checkpoint_lsn(harness);
 
     fixture.execute("DROP TABLE dbo.orders").await;
     fixture
@@ -1485,7 +1576,7 @@ async fn table_dropped_and_recreated_under_its_name_fails_source_initialization(
     let failed = harness.connectors_runtime().expect("connectors runtime");
     assert_logs_contain(
         failed,
-        &format!("Any change it made after 0x{checkpoint_lsn} is lost"),
+        &format!("Any change it made after {checkpoint_lsn} is lost"),
     );
     harness
         .server_mut()
@@ -2145,6 +2236,64 @@ async fn receive_from(harness: &TestHarness, consumer: &str, want: usize) -> Vec
 async fn wait_until_running(harness: &TestHarness) {
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Running).await;
+}
+
+/// Stops the runtime and returns the start LSN of the saved checkpoint from its "Closed" line, as
+/// the README tells an operator to read it. The line must not be ahead of the state file.
+fn stop_and_read_checkpoint(harness: &mut TestHarness) -> String {
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    let logs = format!("{stdout}\n{stderr}");
+    let (before, after) = logs
+        .rsplit_once(SAVED_CHECKPOINT_MARKER)
+        .expect("a Closed line with a saved checkpoint");
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    assert!(
+        line.contains("for tables [") && line.contains("dbo.orders"),
+        "the Closed line should list the tables: {line}"
+    );
+    let logged: String = after
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    // A stop that cuts off the last ACK leaves the logged checkpoint one save behind.
+    let saved = saved_checkpoint_lsn(harness);
+    assert!(
+        logged <= saved,
+        "the Closed line shows {logged}, ahead of the saved {saved}"
+    );
+    logged
+}
+
+/// The start LSN of the checkpoint in the state file, as the connector prints an LSN.
+fn saved_checkpoint_lsn(harness: &TestHarness) -> String {
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (start_lsn, _, _) =
+        saved_checkpoint(&runtime.state_path().join(STATE_FILE)).expect("a saved checkpoint");
+    let digits = start_lsn
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .concat();
+    format!("0x{digits}")
+}
+
+/// The rotation check from the README, for this capture instance and checkpoint. The test runs
+/// the text an operator runs.
+fn readme_rotation_check(capture_instance: &str, start_lsn: &str) -> String {
+    let readme = include_str!("../../README.md");
+    let sql = readme
+        .split("```sql")
+        .skip(1)
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.contains("THEN 'drop' ELSE 'wait' END"))
+        .expect("the README's rotation check");
+    sql.replace("<start_lsn>", start_lsn)
+        .replace("dbo_users_v2", capture_instance)
 }
 
 /// Waits for the source to reach `Error` and checks the runtime logs for the reason.

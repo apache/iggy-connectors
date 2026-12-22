@@ -1182,8 +1182,24 @@ impl Source for MssqlSource {
     async fn close(&mut self) -> Result<(), Error> {
         *self.candidate.lock().await = None;
         *self.client.lock().await = None;
+        // An operator compares this checkpoint with the minimum of a new capture instance before
+        // dropping the old one. Two sources can read one database, so the line lists the tables.
+        let state = self.state.lock().await.clone();
+        let database = state
+            .database
+            .map_or_else(|| "unknown".to_string(), |database| database.name);
+        let tables = self
+            .instances
+            .iter()
+            .map(|instance| instance.table.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let saved_checkpoint = describe_saved_checkpoint(
+            self.open_changes_pending.load(Ordering::SeqCst),
+            state.checkpoint,
+        );
         info!(
-            "Closed {CONNECTOR_NAME} connector with ID {} after emitting {} changes",
+            "Closed {CONNECTOR_NAME} connector with ID {} on database {database} for tables [{tables}] after emitting {} changes. Saved checkpoint: {saved_checkpoint}",
             self.id,
             self.rows_emitted.load(Ordering::Relaxed)
         );
@@ -1870,6 +1886,16 @@ fn header_bytes(event: &EncodedEvent<'_>) -> usize {
 
 fn describe_checkpoint(checkpoint: Option<Position>) -> String {
     checkpoint.map_or_else(|| "none".to_string(), |position| position.to_string())
+}
+
+/// A checkpoint that the runtime has saved. The state is committed only on ACK, which follows the
+/// save, so this is the saved checkpoint or, when a stop cut off the last ACK, the one before it.
+/// What `open()` changed is not saved until the first ACK.
+fn describe_saved_checkpoint(open_changes_pending: bool, checkpoint: Option<Position>) -> String {
+    if open_changes_pending {
+        return "not saved yet".to_string();
+    }
+    describe_checkpoint(checkpoint)
 }
 
 #[cfg(test)]
@@ -3477,6 +3503,23 @@ mod tests {
         let staged = next_checkpoint(None, Some(position(7, 1, 1)), true, None, lsn(9));
 
         assert_eq!(staged, (Some(position(7, 1, 1)), true));
+    }
+
+    #[test]
+    fn given_committed_checkpoint_should_describe_it_as_saved() {
+        assert_eq!(
+            describe_saved_checkpoint(false, Some(position(5, 1, 1))),
+            position(5, 1, 1).to_string()
+        );
+        assert_eq!(describe_saved_checkpoint(false, None), "none");
+    }
+
+    #[test]
+    fn given_open_changes_pending_should_not_describe_the_checkpoint_as_saved() {
+        assert_eq!(
+            describe_saved_checkpoint(true, Some(position(5, 1, 1))),
+            "not saved yet"
+        );
     }
 
     #[test]

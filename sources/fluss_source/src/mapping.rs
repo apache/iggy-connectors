@@ -133,6 +133,11 @@ fn unsupported_part(data_type: &DataType) -> Option<(&DataType, &'static str)> {
                 "whose key the Apache Fluss source cannot write as a JSON name",
             ))
         }
+        DataType::Map(map) if holds_whole_seconds(map.key_type()) => Some((
+            data_type,
+            "whose keys in whole seconds fluss-rs 1.0 can read as another key, which would lose \
+             an entry",
+        )),
         DataType::Map(map) => {
             unsupported_part(map.key_type()).or_else(|| unsupported_part(map.value_type()))
         }
@@ -156,6 +161,14 @@ fn unsupported_part(data_type: &DataType) -> Option<(&DataType, &'static str)> {
         | DataType::Bytes(_)
         | DataType::Binary(_) => None,
     }
+}
+
+/// fluss-rs 1.0 turns whole seconds into milliseconds without an overflow check, so two
+/// timestamps far apart can read as one instant. `TIME(0)` overflows the same way, but it is the
+/// default `TIME`, and a time of day stays far below the overflow.
+fn holds_whole_seconds(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Timestamp(timestamp) if timestamp.precision() == 0)
+        || matches!(data_type, DataType::TimestampLTz(timestamp) if timestamp.precision() == 0)
 }
 
 /// One value, read through `DataGetters`, so the same code reads a column of a row, an element
@@ -340,11 +353,10 @@ fn serialize_map<S: Serializer>(
     for index in 0..size {
         keys.push(key_at(index)?);
     }
-    let last_index: HashMap<&str, usize> = keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| (key.as_ref(), index))
-        .collect();
+    let mut last_index: HashMap<&str, usize> = HashMap::with_capacity(size);
+    for (index, key) in keys.iter().enumerate() {
+        let _: Option<usize> = last_index.insert(key.as_ref(), index);
+    }
     let repeats = last_index.len() < size;
     let last_entries = keys
         .iter()
@@ -353,10 +365,10 @@ fn serialize_map<S: Serializer>(
     serializer.collect_map(last_entries.map(|(index, key)| (key, value_at(index))))
 }
 
-/// The text of a map key. A key that is not text is written as a JSON value first, so it reads
-/// the same as that value does elsewhere, except for the numbers `number_text` names. No such
-/// value holds a character that JSON escapes, so the quotes are all there is to take off. A null
-/// key has no text, and `null` would read as the key of that name.
+/// The text of a map key. A key of any other type than text, an integer or a float is written as
+/// a JSON value first, so it reads the same as that value does elsewhere. No such value holds a
+/// character that JSON escapes, so the quotes are all there is to take off. A null key has no
+/// text, and `null` would read as the key of that name.
 fn key_text<'a, E: serde::ser::Error>(
     keys: &'a dyn InternalArray,
     position: usize,
@@ -372,6 +384,26 @@ fn key_text<'a, E: serde::ser::Error>(
     if matches!(data_type, DataType::Char(_) | DataType::String(_)) {
         let text = text_at(keys, position, data_type).map_err(read_error)?;
         return Ok(Cow::Borrowed(text));
+    }
+    if matches!(data_type, DataType::TinyInt(_)) {
+        return Ok(Cow::Owned(
+            keys.get_byte(position).map_err(read_error)?.to_string(),
+        ));
+    }
+    if matches!(data_type, DataType::SmallInt(_)) {
+        return Ok(Cow::Owned(
+            keys.get_short(position).map_err(read_error)?.to_string(),
+        ));
+    }
+    if matches!(data_type, DataType::Int(_)) {
+        return Ok(Cow::Owned(
+            keys.get_int(position).map_err(read_error)?.to_string(),
+        ));
+    }
+    if matches!(data_type, DataType::BigInt(_)) {
+        return Ok(Cow::Owned(
+            keys.get_long(position).map_err(read_error)?.to_string(),
+        ));
     }
     if matches!(data_type, DataType::Float(_)) {
         return number_text(keys.get_float(position).map_err(read_error)?);
@@ -454,16 +486,17 @@ fn time_of_day(millis: i32) -> Option<NaiveTime> {
 )]
 mod tests {
     use super::*;
+    use crate::nested_values::{int_array, map};
+    use crate::tests::arrow_reader;
     use base64::Engine;
     use fluss::metadata::DataTypes;
-    use fluss::record::{ArrowReader, RowAppendRecordBatchBuilder};
     use fluss::row::{
-        ColumnarRow, Date, Datum, Decimal, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter,
-        GenericRow, Time, TimestampLtz, TimestampNtz,
+        ColumnarRow, Date, Datum, Decimal, FlussArrayWriter, GenericRow, Time, TimestampLtz,
+        TimestampNtz,
     };
     use serde_json::Value;
     use std::ops::Range;
-    use std::sync::Arc;
+    use std::slice;
 
     fn field(name: &str, data_type: DataType) -> DataField {
         DataField::new(name, data_type, None)
@@ -692,6 +725,18 @@ mod tests {
                 DataTypes::map(DataTypes::date(), DataTypes::int()),
             ),
             field(
+                "by_second_of_day",
+                DataTypes::map(DataTypes::time(), DataTypes::int()),
+            ),
+            field(
+                "by_tenth_of_second",
+                DataTypes::map(DataTypes::timestamp_with_precision(1), DataTypes::int()),
+            ),
+            field(
+                "by_zoned_tenth_of_second",
+                DataTypes::map(DataTypes::timestamp_ltz_with_precision(1), DataTypes::int()),
+            ),
+            field(
                 "address",
                 DataTypes::row(vec![field("city", DataTypes::string())]),
             ),
@@ -730,6 +775,7 @@ mod tests {
             DataTypes::time_with_precision(MAX_TIME_PRECISION + 1),
             DataTypes::time_with_precision(9),
             DataTypes::map(DataTypes::array(DataTypes::int()), DataTypes::int()),
+            DataTypes::map(DataTypes::timestamp_with_precision(0), DataTypes::int()),
         ] {
             let expected = format!("column 'at' has type {data_type}, whose ");
 
@@ -766,45 +812,41 @@ mod tests {
         }
     }
 
-    /// Writes the row into an Arrow batch and reads it back as the scanner hands rows over. The
-    /// arrays and maps of a `GenericRow` are binary, and a binary array cannot read a map or a row
-    /// element through `DataGetters` in fluss-rs 1.0, while the Arrow views read every level.
+    #[test]
+    fn given_map_keyed_by_whole_seconds_when_validated_should_be_rejected() {
+        let keyed_by = |key_type| DataTypes::map(key_type, DataTypes::int());
+        for data_type in [
+            keyed_by(DataTypes::timestamp_with_precision(0)),
+            keyed_by(DataTypes::timestamp_ltz_with_precision(0)),
+            DataTypes::array(keyed_by(DataTypes::timestamp_with_precision(0))),
+            DataTypes::row(vec![field(
+                "seen",
+                keyed_by(DataTypes::timestamp_ltz_with_precision(0)),
+            )]),
+        ] {
+            let fields = vec![field("id", DataTypes::int()), field("nested", data_type)];
+
+            let error = ensure_supported_types(&fields)
+                .expect_err("A map keyed by whole seconds should be rejected");
+
+            assert!(
+                matches!(&error, Error::SchemaMismatch(message)
+                    if message.contains("'nested'") && message.contains("keys in whole seconds")),
+                "{}: {error}",
+                fields[1].data_type()
+            );
+        }
+    }
+
+    /// The row as the scanner hands it over. The arrays and maps of a `GenericRow` are binary,
+    /// and a binary array cannot read a map or a row element through `DataGetters` in fluss-rs
+    /// 1.0, while the Arrow views read every level.
     fn columnar(row: &GenericRow, fields: &[DataField]) -> ColumnarRow {
-        let row_type = RowType::new(fields.to_vec());
-        let mut builder =
-            RowAppendRecordBatchBuilder::new(&row_type).expect("Failed to create batch builder");
-        assert!(builder.append(row).expect("Failed to append row"));
-        let batch = builder
-            .build_arrow_record_batch()
-            .expect("Failed to build batch");
-        ArrowReader::new(batch, Arc::new(row_type))
-            .expect("Failed to read batch")
-            .read(0)
+        arrow_reader(&RowType::new(fields.to_vec()), slice::from_ref(row)).read(0)
     }
 
     fn columnar_json(row: &GenericRow, fields: &[DataField]) -> serde_json::Result<String> {
         serde_json::to_string(&JsonRow::new(&columnar(row, fields), &columns(fields), &[]))
-    }
-
-    fn int_array(values: &[Option<i32>]) -> FlussArray {
-        let mut writer = FlussArrayWriter::new(values.len(), &DataTypes::int());
-        for (index, value) in values.iter().enumerate() {
-            match value {
-                Some(value) => writer.write_int(index, *value),
-                None => writer.set_null_at(index),
-            }
-        }
-        writer.complete().expect("Failed to build array")
-    }
-
-    fn map<'a>(
-        key_type: &DataType,
-        value_type: &DataType,
-        entries: Vec<(Datum<'a>, Datum<'a>)>,
-    ) -> FlussMap {
-        let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
-        writer.extend(entries).expect("Failed to write entries");
-        writer.complete().expect("Failed to build map")
     }
 
     /// The payload of a row whose one column, `map`, holds these entries.
@@ -815,7 +857,10 @@ mod tests {
     ) -> serde_json::Result<String> {
         let map_type = DataTypes::map(key_type.clone(), value_type.clone());
         let mut row = GenericRow::new(1);
-        row.set_field(0, map(key_type, value_type, entries));
+        row.set_field(
+            0,
+            map(key_type, value_type, entries).expect("Failed to build map"),
+        );
         columnar_json(&row, &[field("map", map_type)])
     }
 
@@ -837,14 +882,18 @@ mod tests {
         let mut address = GenericRow::new(2);
         address.set_field(0, "Seoul");
         let mut row = GenericRow::new(4);
-        row.set_field(0, int_array(&[Some(1), None, Some(3)]));
+        row.set_field(
+            0,
+            int_array(&[Some(1), None, Some(3)]).expect("Failed to build array"),
+        );
         row.set_field(
             1,
             map(
                 &DataTypes::string(),
                 &DataTypes::int(),
                 vec![("a".into(), 1i32.into()), ("b".into(), Datum::Null)],
-            ),
+            )
+            .expect("Failed to build map"),
         );
         row.set_field(2, Datum::Row(Box::new(address)));
 
@@ -871,8 +920,11 @@ mod tests {
             field("row_of_nulls", row_type),
         ];
         let mut row = GenericRow::new(5);
-        row.set_field(0, int_array(&[]));
-        row.set_field(1, map(&DataTypes::string(), &DataTypes::int(), vec![]));
+        row.set_field(0, int_array(&[]).expect("Failed to build array"));
+        row.set_field(
+            1,
+            map(&DataTypes::string(), &DataTypes::int(), vec![]).expect("Failed to build map"),
+        );
         row.set_field(4, Datum::Row(Box::new(GenericRow::new(2))));
 
         let payload = columnar_json(&row, &fields).expect("Failed to map row");
@@ -1138,7 +1190,8 @@ mod tests {
                 &DataTypes::string(),
                 &DataTypes::array(DataTypes::bigint()),
                 vec![("math".into(), marks.into())],
-            ),
+            )
+            .expect("Failed to build map"),
         );
         let mut students = FlussArrayWriter::new(2, &student_type);
         students
@@ -1163,7 +1216,8 @@ mod tests {
             &DataTypes::string(),
             &DataTypes::int(),
             vec![("a".into(), 1i32.into())],
-        );
+        )
+        .expect("Failed to build map");
         let mut list = FlussArrayWriter::new(2, &inner_type);
         list.write_map(0, &inner);
         list.set_null_at(1);
@@ -1182,7 +1236,8 @@ mod tests {
                 &DataTypes::string(),
                 &inner_type,
                 vec![("x".into(), inner.into()), ("y".into(), Datum::Null)],
-            ),
+            )
+            .expect("Failed to build map"),
         );
 
         let payload = columnar_json(&row, &fields).expect("Failed to map row");
@@ -1233,7 +1288,9 @@ mod tests {
     #[test]
     fn given_nested_date_beyond_what_can_be_formatted_should_fail_naming_the_column() {
         let too_late = || Date::new(i32::MAX);
-        let dates_by_name = |entries| map(&DataTypes::string(), &DataTypes::date(), entries);
+        let dates_by_name = |entries| {
+            map(&DataTypes::string(), &DataTypes::date(), entries).expect("Failed to build map")
+        };
         let mut dates = FlussArrayWriter::new(1, &DataTypes::date());
         dates.write_date(0, too_late());
         let mut date_row = GenericRow::new(1);

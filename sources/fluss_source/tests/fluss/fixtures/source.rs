@@ -29,6 +29,7 @@ use super::container::{
     ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
     ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports, start_silent_server,
 };
+use super::nested_values::{int_array, map};
 use async_trait::async_trait;
 use fluss::client::FlussConnection;
 use fluss::config::Config;
@@ -37,8 +38,8 @@ use fluss::metadata::{
     Schema, TableDescriptor, TablePath,
 };
 use fluss::row::{
-    Date, Datum, Decimal, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter, GenericRow, Time,
-    TimestampLtz, TimestampNtz,
+    Date, Datum, Decimal, FlussArray, FlussArrayWriter, GenericRow, Time, TimestampLtz,
+    TimestampNtz,
 };
 use fluss::rpc::message::OffsetSpec;
 use integration::harness::seeds;
@@ -1322,7 +1323,6 @@ impl FlussSourceAllTypesFixture {
         extreme.set_field(15, TimestampLtz::from_millis_nanos(-1, 0).map_err(error)?);
         extreme.set_field(16, [0u8; 0].as_slice());
         extreme.set_field(17, [0u8, 255, 128].as_slice());
-        set_extreme_nested_columns(&mut extreme).map_err(error)?;
 
         self.inner.append(&[filled, empty, extreme]).await
     }
@@ -1643,29 +1643,6 @@ fn set_filled_nested_columns(row: &mut GenericRow<'_>) -> fluss::error::Result<(
     Ok(())
 }
 
-/// An empty array, a map that repeats its key, an empty map, a row of nulls and an array that
-/// holds a null.
-fn set_extreme_nested_columns(row: &mut GenericRow<'_>) -> fluss::error::Result<()> {
-    row.set_field(18, int_array(&[])?);
-    row.set_field(
-        19,
-        map(
-            &DataTypes::string(),
-            &DataTypes::int(),
-            vec![("a".into(), 1i32.into()), ("a".into(), 2i32.into())],
-        )?,
-    );
-    row.set_field(
-        20,
-        map(&DataTypes::int(), &DataTypes::string(), Vec::new())?,
-    );
-    row.set_field(21, Datum::Row(Box::new(GenericRow::new(2))));
-    let mut no_student = FlussArrayWriter::new(1, &student_type());
-    no_student.set_null_at(0);
-    row.set_field(22, no_student.complete()?);
-    Ok(())
-}
-
 /// `ROW<id INT, scores MAP<STRING, ARRAY<BIGINT>>>`, so an array of it nests four levels.
 fn student_type() -> DataType {
     DataTypes::row(vec![
@@ -1696,26 +1673,4 @@ fn one_student() -> fluss::error::Result<FlussArray> {
     let mut students = FlussArrayWriter::new(1, &student_type());
     students.write_row(0, &student)?;
     students.complete()
-}
-
-fn int_array(values: &[Option<i32>]) -> fluss::error::Result<FlussArray> {
-    let mut writer = FlussArrayWriter::new(values.len(), &DataTypes::int());
-    for (index, value) in values.iter().enumerate() {
-        match value {
-            Some(value) => writer.write_int(index, *value),
-            None => writer.set_null_at(index),
-        }
-    }
-    writer.complete()
-}
-
-/// The writer's capacity has to be the number of entries.
-fn map<'a>(
-    key_type: &DataType,
-    value_type: &DataType,
-    entries: Vec<(Datum<'a>, Datum<'a>)>,
-) -> fluss::error::Result<FlussMap> {
-    let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
-    writer.extend(entries)?;
-    writer.complete()
 }

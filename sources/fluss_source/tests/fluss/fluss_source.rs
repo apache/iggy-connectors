@@ -468,11 +468,6 @@ async fn given_every_supported_column_type_should_map_each_to_json(
         "timestamp_ltz_col": "1969-12-31T23:59:59.999+00:00",
         "bytes_col": "",
         "binary_col": "AP+A",
-        "array_col": [],
-        "map_col": {"a": 2},
-        "int_map_col": {},
-        "row_col": {"city": null, "zip": null},
-        "deep_col": [null],
     });
     for (column, value) in expected_extremes
         .as_object()

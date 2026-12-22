@@ -322,7 +322,7 @@ impl OracleSource {
         let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
         let unclaimed = Arc::clone(&self.unclaimed);
         let bind_pending = locked(&self.state).source_database.is_none();
-        let bound_wait = limits.budget + self.receive_wait;
+        let bound_wait = limits.budget.saturating_add(self.receive_wait);
         let task = tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
@@ -1374,6 +1374,20 @@ mod tests {
             .expect("the next poll returns")
             .expect("batch");
         assert_eq!(batch.messages.len(), 1, "the late rows must not be lost");
+    }
+
+    #[tokio::test]
+    async fn given_poll_budget_of_the_largest_duration_when_polling_should_not_overflow_the_receive_bound()
+     {
+        let mut config = test_config();
+        config.poll_budget = Some("18446744073709551615s".to_owned());
+        let source = OracleSource::new(1, config, None);
+        *source.session.lock().await = Some(Box::new(ScriptedStream::new(Vec::new()).0));
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the poll returns")
+            .expect("batch");
+        assert!(batch.messages.is_empty());
     }
 
     async fn source_with_receive_in_flight() -> OracleSource {

@@ -57,6 +57,9 @@ const STATE_FILE: &str = "source_oracle.state";
 const CONNECTOR_KEY: &str = "oracle";
 const SHUTDOWN_COMPLETE: &str = "Runtime shutdown complete";
 const RESTORED_STATE: &str = "Restored state for";
+const VERBOSE_ENV: &str = "IGGY_TEST_VERBOSE";
+const STATS_TIMEOUT: Duration = Duration::from_secs(10);
+const LATE_DUPLICATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// `oracle` is `None` when the Oracle settings are missing, so that the test skips like the other Oracle tests.
 struct OracleRuntimeFixture {
@@ -151,6 +154,10 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     let Some(oracle) = &fixture.oracle else {
         return;
     };
+    assert!(
+        std::env::var_os(VERBOSE_ENV).is_none(),
+        "this test reads the runtime log, and {VERBOSE_ENV} sends that log to the terminal: unset it"
+    );
     let table = oracle.table("T");
     oracle.sql(&insert_script(&table, 1..=ROW_COUNT));
 
@@ -217,11 +224,12 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
 
     // Oracle resumes from its own processed position even when the runtime loses its checkpoint, so the topic alone
     // cannot tell a restored state from a fresh start. The plugin logs the position that it restored.
-    let logs = runtime_logs(runtime);
+    let saved_hex = hex::encode_upper(&saved);
     assert!(
-        logs.contains(RESTORED_STATE) && logs.contains(&hex::encode_upper(&saved)),
-        "the restarted source did not restore the saved position {}",
-        hex::encode_upper(&saved)
+        runtime_logs(runtime).lines().any(|line| {
+            line.contains(RESTORED_STATE) && line.contains(&format!("position: {saved_hex}"))
+        }),
+        "the restarted source did not restore the saved position {saved_hex}"
     );
     // The counter belongs to the new process, so it counts only what the restarted source produced.
     assert_eq!(
@@ -241,8 +249,15 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     );
     oracle.wait_until_processed(&covering_both_commits);
 
-    // A duplicate that Oracle sends after the last row is in the topic before the runtime stops, so one more poll of
-    // the same consumer must find nothing.
+    // A duplicate that Oracle sends after the last row must reach the runtime counter or the topic before the runtime
+    // stops, so the counter must stay put through a quiet window and one more poll of the same consumer must find
+    // nothing.
+    sleep(LATE_DUPLICATE_WINDOW).await;
+    assert_eq!(
+        messages_produced(runtime.http_address()),
+        ROWS_AFTER_RESTART as u64,
+        "the source produced more rows after the last commit"
+    );
     stop_gracefully(runtime);
     let late = poll_once(&client).await.expect("poll after the stop");
     assert!(
@@ -278,7 +293,11 @@ fn saved_position(state_file: &std::path::Path) -> Vec<u8> {
 /// The runtime counts the rows that the source returned to it. The counter lives in the process, so it starts at
 /// zero after a restart. A plain request keeps the test free of an HTTP client dependency.
 fn messages_produced(address: SocketAddr) -> u64 {
-    let mut stream = TcpStream::connect(address).expect("connect to the runtime API");
+    let mut stream =
+        TcpStream::connect_timeout(&address, STATS_TIMEOUT).expect("connect to the runtime API");
+    stream
+        .set_read_timeout(Some(STATS_TIMEOUT))
+        .expect("set the read timeout");
     stream
         .write_all(b"GET /stats HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\n\r\n")
         .expect("send the stats request");

@@ -59,8 +59,8 @@ job the connector stays `Running` but sees no new changes. The integration tests
   events one by one does not break a unique constraint.
 - **At-least-once delivery with stable ids.** The checkpoint advances only after Iggy accepts a batch. Every event
   carries a deterministic message id, so a batch read again after a failure has the same ids.
-- **Bounded batches.** `batch_size` limits the change rows per poll, and `max_batch_bytes` limits their size as
-  JSON. A large transaction is split across batches without loss.
+- **Bounded batches.** `batch_size` is the target number of change rows per poll, and `max_batch_bytes` is the
+  target size of a batch in bytes. A large transaction is split across batches without loss.
 - **Update pairing.** The before and after images of an update become one event. A primary key update stays a
   delete plus an insert, as SQL Server records it.
 - **Honest before images.** Values that SQL Server did not record are listed in `unavailable_columns` instead of
@@ -135,7 +135,7 @@ these grants, denied `VIEW ANY DATABASE`.
 | `connection_string` | string | required | ADO.NET connection string. It must name the server with `Server=` (or `Data Source=`) and the database with `Database=` (or `Initial Catalog=`). Never logged, but the runtime's HTTP API returns it in plain text (`GET /sources/{key}/configs/plugin`), so set the runtime's `api_key`. |
 | `tables` | array of strings | required | Unquoted `schema.table` names, for example `["dbo.users", "sales.order items"]`. |
 | `poll_interval` | duration | `"1s"` | Delay between polls. Also the reconnect backoff. |
-| `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish one change. |
+| `batch_size` | integer | `1000` | Target change rows per batch. A batch can exceed it to finish its last position, so `batch_size = 1` still reads both rows of an update. |
 | `max_batch_bytes` | integer | `33554432` (32 MiB) | Target size of one batch, in bytes. A batch can exceed it to hold its first change. See [Batch size in bytes](#batch-size-in-bytes). |
 | `query_timeout` | duration | `"30s"` | Upper bound for connecting and for each query. The connection is dropped when it expires. |
 | `start_position` | `"earliest"` or `"latest"` | `"earliest"` | Where to start when there is no saved checkpoint. |
@@ -193,8 +193,9 @@ runtime sends the whole batch as one request, whatever `batch_length` is. The se
 position whose changes would take it past `max_batch_bytes`. The changes left out are read again by the next poll,
 which starts without waiting. The connector sizes each read by the bytes per row of the last acknowledged batch that
 held changes, so it fetches about as many rows as the budget holds at that size. Until such a batch is acknowledged, a
-poll reads up to `batch_size` rows. So does a poll whose rows are much wider than those of that batch, for example
-rows of another table.
+poll reads about `batch_size` rows. A poll whose rows are much wider than those of that batch, for example rows of
+another table, reads the number of rows that was sized for the narrower ones, which can be far more than the budget
+holds.
 
 On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
 default, error 7139). Rows much larger than that need several such columns or a raised setting.
@@ -573,9 +574,10 @@ checkpoint, as described under [Configuration Options](#configuration-options-pl
   difference for a change committed on the other side of a DST switch. Run such servers in UTC to avoid this.
 - One database per connector. Use one connector per database.
 - A schema or table name that contains a dot cannot be configured, because `tables` splits `schema.table` on the dot.
-- A poll can hold up to `batch_size` full rows in memory, also when `max_batch_bytes` then sends fewer of them. The
-  read is sized from the last acknowledged batch, so this happens before any batch with changes is acknowledged, and
-  when rows are much wider than those of that batch. Lower `batch_size` for tables with wide `(max)` columns.
+- A poll can hold `batch_size` full rows in memory, plus the rows that finish its last position, also when
+  `max_batch_bytes` then sends fewer of them. The read is sized from the last acknowledged batch, so this happens
+  before any batch with changes is acknowledged, and when rows are much wider than those of that batch. Lower
+  `batch_size` for tables with wide `(max)` columns.
 - No initial snapshot of existing rows. Only changes captured by CDC are streamed.
 - Azure SQL Database redirects are not supported.
 - A change table that still holds rows from before SQL Server 2012 has no `__$command_id` for them. The connector

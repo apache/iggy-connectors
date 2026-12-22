@@ -819,16 +819,23 @@ async fn batch_above_byte_budget_is_split_without_loss(
     fixture
         .execute("UPDATE dbo.orders SET id = 100 WHERE id = 1")
         .await;
+    fixture
+        .execute("UPDATE dbo.orders SET amount = 2.00 WHERE id = 2")
+        .await;
     fixture.scan().await;
 
-    let received = receive_from(harness, "mssql_byte_budget", ROWS + 2).await;
+    let received = receive_from(harness, "mssql_byte_budget", ROWS + 3).await;
 
-    assert_eq!(received.len(), ROWS + 2);
+    assert_eq!(received.len(), ROWS + 3);
     assert_unique_ids(&received);
     assert_eq!(received[ROWS].op(), "delete");
     assert_eq!(received[ROWS].event["before"]["id"], json!(1));
     assert_eq!(received[ROWS + 1].op(), "insert");
     assert_eq!(received[ROWS + 1].event["after"]["id"], json!(100));
+    // Read at a limit of one row. The update's two rows share a position, so both are read.
+    assert_eq!(received[ROWS + 2].op(), "update");
+    assert_eq!(received[ROWS + 2].event["before"]["amount"], json!("1.00"));
+    assert_eq!(received[ROWS + 2].event["after"]["amount"], json!("2.00"));
     // One batch per insert, and at least one more for the primary key update.
     let (stdout, _) = harness
         .connectors_runtime()

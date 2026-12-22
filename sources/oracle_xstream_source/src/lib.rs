@@ -97,8 +97,6 @@ pub struct OracleSource {
     unclaimed: Arc<std::sync::Mutex<Option<Outcome>>>,
     fatal: std::sync::Mutex<Option<Error>>,
     receive_failures: AtomicU32,
-    /// Whether `state` holds the source database, so a poll asks the stream for it only until it is bound.
-    database_bound: AtomicBool,
     receive_wait: Duration,
     client: Option<Arc<Client>>,
 }
@@ -142,9 +140,6 @@ impl OracleSource {
                 );
             });
         let fresh = State::new(&config.outbound_server);
-        let database_bound = restored
-            .as_ref()
-            .is_some_and(|restored| restored.source_database.is_some());
         Self {
             id,
             state_unreadable: state_given && restored.is_none(),
@@ -159,7 +154,6 @@ impl OracleSource {
             unclaimed: Arc::new(std::sync::Mutex::new(None)),
             fatal: std::sync::Mutex::new(None),
             receive_failures: AtomicU32::new(0),
-            database_bound: AtomicBool::new(database_bound),
             receive_wait: RECEIVE_WAIT_TIMEOUT,
             client: None,
         }
@@ -298,8 +292,6 @@ impl OracleSource {
         if state.source_database.is_none() {
             state.source_database = Some(database);
         }
-        drop(state);
-        self.database_bound.store(true, Ordering::Relaxed);
     }
 
     /// The result that a cancelled poll left, or else the result of a new receive. The error is a failed attach.
@@ -329,7 +321,8 @@ impl OracleSource {
         let filter = Arc::clone(&self.filter);
         let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
         let unclaimed = Arc::clone(&self.unclaimed);
-        let bind_pending = !self.database_bound.load(Ordering::Relaxed);
+        let bind_pending = locked(&self.state).source_database.is_none();
+        let bound_wait = limits.budget + self.receive_wait;
         let task = tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
@@ -351,7 +344,12 @@ impl OracleSource {
             }
             *locked(&unclaimed) = Some((outcome, bound));
         });
-        let ended = task.await;
+        // A receive that stalls keeps its guard and its result goes to `unclaimed` when it ends, so a later poll
+        // still delivers the rows. Waiting longer here would hold the first poll for as long as the stall lasts.
+        let Ok(ended) = timeout(bound_wait, task).await else {
+            let reason = format!("the receive did not finish within {bound_wait:?}");
+            return (Err(StreamError::Protocol(reason)), None);
+        };
         locked(&self.unclaimed).take().unwrap_or_else(|| {
             let reason = match ended {
                 Ok(()) => "the receive task left no result".to_owned(),
@@ -1350,6 +1348,32 @@ mod tests {
             payload.contains("1.1.1"),
             "the row that the cancelled poll drained was lost: {payload}"
         );
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_stalls_in_the_first_poll_should_fail_then_deliver_its_rows_later() {
+        let mut config = test_config();
+        config.poll_budget = Some("50ms".to_owned());
+        let mut source = OracleSource::new(1, config, None);
+        source.receive_wait = Duration::from_millis(50);
+        let script = vec![Ok(insert("APP.T", "1.1.1", 1)), Ok(commit(7))];
+        let stream = ScriptedStream::new(script)
+            .0
+            .with_receive_delay(Duration::from_millis(300));
+        *source.session.lock().await = Some(Box::new(stream));
+        let started = std::time::Instant::now();
+        let error = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the poll must give up on the stalled receive")
+            .expect_err("the stalled receive counts as a failure");
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        sleep(Duration::from_millis(800)).await;
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the next poll returns")
+            .expect("batch");
+        assert_eq!(batch.messages.len(), 1, "the late rows must not be lost");
     }
 
     async fn source_with_receive_in_flight() -> OracleSource {

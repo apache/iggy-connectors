@@ -186,23 +186,28 @@ picks a new `latest` position. No change from the old position was sent, and cha
 ### Batch size in bytes
 
 A request to Iggy holds up to `batch_length` messages of a batch (a `[[streams]]` setting, 1000 by default), so the
-runtime sends a batch as one request unless `batch_length` is below `batch_size`. The server rejects a request above
-its `message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for
-example 1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the
+runtime sends a batch as one request unless `batch_length` is below `batch_size`. With `exactly_once = true` the
+runtime sends the whole batch as one request, whatever `batch_length` is. The server rejects a request above its
+`message_bus.max_message_size` (64 MiB by default). Changes that each fit can exceed that limit together, for example
+1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the
 position whose changes would take it past `max_batch_bytes`. The changes left out are read again by the next poll,
 which starts without waiting. The connector sizes each read by the bytes per row of the last acknowledged batch that
-held changes, so it fetches about as many rows as the budget holds at that size. Until such a batch is acknowledged,
-a poll reads up to `batch_size` rows. So does a poll whose rows are much wider than those of that batch, for example
+held changes, so it fetches about as many rows as the budget holds at that size. Until such a batch is acknowledged, a
+poll reads up to `batch_size` rows. So does a poll whose rows are much wider than those of that batch, for example
 rows of another table.
 
 On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
 default, error 7139). Rows much larger than that need several such columns or a raised setting.
 
-The count covers the JSON the connector produces, its `mssql.commit_time` header and Iggy's fixed cost per message.
-It does not cover a transform that makes messages larger. The default leaves half of the server's default limit for
-that. If the server runs with a lower `message_bus.max_message_size`, set `max_batch_bytes` below it. A batch the
-server still rejects is not counted as an error in `/stats`, and the connector stays `Running`. Only the runtime log
-shows the failed sends.
+The count covers the JSON the connector produces, its `mssql.commit_time` header and Iggy's fixed cost per message. It
+does not cover a transform that makes messages larger. The default leaves half of the server's default limit for that.
+If the server runs with a lower `message_bus.max_message_size`, set `max_batch_bytes` below it. A batch the server
+still rejects is sent again on every attempt, and the failure shows late. The server closes the connection on such a
+request, and the client first retries, so for a while the connector stays `Running` with no error counted and the
+runtime log shows only `Failed to send a request` lines. After about one minute, or about two minutes with
+`exactly_once = true`, the runtime logs `Failed to send <n> messages`, counts one error in `/stats` and sets the
+connector to `Error`. Each further attempt counts another error. The times are from a test against a server with a 1
+MiB limit.
 
 A batch is cut between positions, and it always holds its first one, so one change above `max_batch_bytes` is sent
 alone. A position is one change. If SQL Server ever records two changes at one position (start LSN, command id and

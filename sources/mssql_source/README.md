@@ -409,14 +409,14 @@ connector in the `Error` state. The log names the cause.
 | Captured column altered so that it is read differently, for example `money` to `decimal`, or `varchar(50)` to `varchar(max)` | A running source stops before it publishes a change read with the old type. A restart reads the column with its new type and resumes from the checkpoint. See [Limitations](#limitations) for changes captured before the alter. The check costs one metadata query in each poll that reads changes |
 | Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error. See [Recovering from a stop](#recovering-from-a-stop) |
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
-| Capture instance dropped and its name given to another table | As for a dropped instance: changes captured after the last checkpoint are lost with it, and no change of the other table is sent. If the table has another instance, follow [Capture Instance Rotation](#capture-instance-rotation). Otherwise create one under a new name, then reset the saved state and restart. If the other table is the configured table itself, the row "Table dropped and re-created under its name with CDC enabled" applies, and a restart is enough |
+| Capture instance dropped and its name given to another table | As for a dropped instance: changes captured after the last checkpoint are lost with it, and no change of the other table is sent. If the table has another instance, follow [Capture Instance Rotation](#capture-instance-rotation). Otherwise create one under a new name, then reset the saved state and restart. If the other table is the configured table itself, re-created, the row "Table dropped and re-created under its name" applies |
 | Capture instance re-created under the same name | A running source stops with the cleanup error. Startup then fails with the same error until the saved state is reset |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` uses the new name. The message id does not change, so a change sent again after the rename keeps its id |
-| A new table took the name of a renamed table that is still captured | Startup fails, because the renamed table can hold changes the connector has not sent. Add the renamed table's new name to `tables` to read them. To give them up, disable CDC on the renamed table, or drop it and wait until the capture job has processed the drop. A reset of the saved state also works, but every configured table then starts over |
-| A new table took the name of a table that CDC still lists but whose name the login cannot read, as after `ALTER SCHEMA ... TRANSFER`, which drops the grants made on the table itself | Startup fails with an error that names the table's `object_id` and capture instance. Restore access and restart. The error then names the table, and the row above applies |
-| Table dropped and re-created under its name with CDC enabled | It starts as a new table, without saved state. Changes made to the dropped table after the last checkpoint are lost with its capture instance. SQL Server keeps the dropped table's capture instance listed until the capture job has processed the drop, which takes seconds while the job runs. A start before that fails with the error of the row above, and a restart after it succeeds |
+| A new table took the name of a renamed table that is still captured | Startup fails, because the renamed table can hold changes the connector has not sent. Add the renamed table's new name to `tables` to read them. To give them up, reset the saved state. Every configured table then starts over |
+| A new table took the name of a table that CDC still lists but whose name the login cannot read, as after `ALTER SCHEMA ... TRANSFER`, which drops the grants made on the table itself | Startup fails with an error that names the table's `object_id` and capture instance. Restore access and restart. The error then names the table, and the row above applies. A dropped table reads the same until the capture job has processed the drop |
+| Table dropped and re-created under its name, or CDC disabled on a renamed table whose name a new table took | Startup fails. Any change that table made after the last checkpoint is lost with its capture instance, and the source does not start past that. Reset the saved state and restart, after enabling CDC on the new table if it has no capture instance. Every configured table then starts over, which with `start_position = "latest"` skips their unread changes |
 | Two configured tables swap names | A running source keeps reading both under their old names. At the next startup each table takes the saved state of its `object_id`, so both resume from the checkpoint under their new names. Message ids do not change |
 | CDC disabled on the database | Startup fails, or a running source stops |
 | Connection lost, query timeout | Logged. The next poll reconnects after `poll_interval`. If timeouts keep repeating, raise `query_timeout` or lower `batch_size` |
@@ -431,13 +431,16 @@ A column altered to an unsupported type usually cannot be put back. SQL Server r
 to another type, and a column dropped from the table keeps its type in the change table. Create a capture instance
 without that column, drop the old one, reset the saved state and restart. Changes not yet delivered are lost.
 
-After a table was dropped, a start can fail because CDC still lists the table's capture instance. SQL Server removes
-it only when the capture job reaches the drop in the log. This query returns no row once it has, with the `object_id`
-from the error:
+After a table was dropped and re-created under its name, a start can first fail with an error that names the dropped
+table's `object_id`, because CDC still lists its capture instance. SQL Server removes it only when the capture job reaches the drop in the log. This query
+returns no row once it has, with the `object_id` from the error:
 
 ```sql
 SELECT capture_instance FROM cdc.change_tables WHERE source_object_id = <object_id>;
 ```
+
+From then on the start fails with the error that asks for a reset of the saved state, as the dropped table's
+changes after the checkpoint are gone.
 
 A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
 state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =

@@ -62,7 +62,8 @@ pub enum MssqlError {
     },
     TableNotCaptured {
         table: String,
-        /// The saved state names a capture instance of this table that is gone.
+        /// State is saved under this name, and the table it was saved for no longer has a capture
+        /// instance.
         has_saved_state: bool,
     },
     /// The configured name now belongs to another table, and CDC still lists a capture instance for
@@ -74,6 +75,12 @@ pub enum MssqlError {
         saved_for: Option<String>,
         capture_instance: String,
         source_object_id: i32,
+    },
+    /// The configured name now belongs to another table, and the table its state was saved for no
+    /// longer has a capture instance: it was dropped, or CDC was disabled on it.
+    SavedTableGone {
+        table: String,
+        next_needed: Lsn,
     },
     DuplicateTable {
         table: String,
@@ -172,6 +179,7 @@ impl MssqlError {
             | Self::TableNotFound { .. }
             | Self::TableNotCaptured { .. }
             | Self::TableReplaced { .. }
+            | Self::SavedTableGone { .. }
             | Self::DuplicateTable { .. }
             | Self::UnsupportedType { .. }
             | Self::OnlyComputedColumns { .. }
@@ -315,6 +323,12 @@ impl fmt::Display for MssqlError {
                 capture_instance,
                 *source_object_id,
             ),
+            Self::SavedTableGone { table, next_needed } => write!(
+                formatter,
+                "table {table} is not the table its saved state belongs to. That table no longer has a capture \
+                 instance: it was dropped, or CDC was disabled on it. Any change it made after {next_needed} is \
+                 lost. Reset the connector's saved state. Every configured table then starts over"
+            ),
             Self::DuplicateTable { table, configured } => write!(
                 formatter,
                 "configured tables {} all resolve to {table}",
@@ -448,15 +462,15 @@ fn write_table_replaced(
         Some(saved_for) => write!(
             formatter,
             "That table is now {saved_for} and is still captured, so it can hold changes that were not sent. Add \
-             {saved_for} to the tables setting to read them. To give them up, disable CDC on {saved_for}, or drop \
-             it and wait until the capture job has processed the drop"
+             {saved_for} to the tables setting to read them. To give them up, reset the connector's saved state. \
+             Every configured table then starts over"
         ),
         None => write!(
             formatter,
             "CDC still lists that table (object_id {source_object_id}, capture instance {capture_instance}), but \
-             its name cannot be read. If it was dropped, restart once the capture job has processed the drop. If \
-             the login lost access to it, for example through ALTER SCHEMA TRANSFER, it can hold changes that were \
-             not sent: restore access and restart. The error then names the table"
+             its name cannot be read. If the login lost access to it, for example through ALTER SCHEMA TRANSFER, \
+             it can hold changes that were not sent: restore access and restart. The error then names the table. If \
+             it was dropped, its changes after the checkpoint are lost: reset the connector's saved state"
         ),
     }
 }
@@ -494,8 +508,8 @@ fn write_no_usable_instance(
     if next_needed.is_some() {
         write!(
             formatter,
-            ". The changes in between are no longer retained. Reset the connector's saved state to start from what \
-             is retained. Every configured table then starts over"
+            ". The changes in between are no longer retained. Reset the connector's saved state. Every \
+             configured table then starts over"
         )?;
     }
     Ok(())
@@ -553,6 +567,7 @@ impl From<MssqlError> for iggy_connector_sdk::Error {
             | MssqlError::TableNotFound { .. }
             | MssqlError::TableNotCaptured { .. }
             | MssqlError::TableReplaced { .. }
+            | MssqlError::SavedTableGone { .. }
             | MssqlError::DuplicateTable { .. }
             | MssqlError::UnsupportedType { .. }
             | MssqlError::OnlyComputedColumns { .. }
@@ -655,7 +670,7 @@ mod tests {
         ));
         assert!(message.contains("Add dbo.orders_old to the tables setting to read them"));
         assert!(message.ends_with(
-            "disable CDC on dbo.orders_old, or drop it and wait until the capture job has processed the drop"
+            "To give them up, reset the connector's saved state. Every configured table then starts over"
         ));
     }
 
@@ -672,11 +687,10 @@ mod tests {
         assert!(message.contains(
             "CDC still lists that table (object_id 7, capture instance dbo_orders), but its name cannot be read"
         ));
-        assert!(
-            message
-                .contains("If it was dropped, restart once the capture job has processed the drop")
-        );
-        assert!(message.ends_with("restore access and restart. The error then names the table"));
+        assert!(message.contains("restore access and restart. The error then names the table"));
+        assert!(message.ends_with(
+            "If it was dropped, its changes after the checkpoint are lost: reset the connector's saved state"
+        ));
     }
 
     #[test]
@@ -690,8 +704,8 @@ mod tests {
         let message = error.to_string();
         assert!(message.starts_with("no capture instance of dbo.orders holds every change after"));
         assert!(message.ends_with(
-            "The changes in between are no longer retained. Reset the connector's saved state to start from what \
-             is retained. Every configured table then starts over"
+            "The changes in between are no longer retained. Reset the connector's saved state. Every \
+             configured table then starts over"
         ));
     }
 
@@ -732,6 +746,25 @@ mod tests {
                 .to_string()
                 .ends_with("pass a free name as @capture_instance")
         );
+    }
+
+    #[test]
+    fn given_saved_table_gone_should_name_the_loss_and_the_reset() {
+        let error = MssqlError::SavedTableGone {
+            table: "dbo.orders".to_string(),
+            next_needed: lsn(5),
+        };
+
+        let message = error.to_string();
+        assert!(message.starts_with(
+            "table dbo.orders is not the table its saved state belongs to. That table no longer has a capture \
+             instance"
+        ));
+        assert!(message.contains("it was dropped, or CDC was disabled on it"));
+        assert!(message.contains(&format!("Any change it made after {} is lost", lsn(5))));
+        assert!(message.ends_with(
+            "Reset the connector's saved state. Every configured table then starts over"
+        ));
     }
 
     #[test]

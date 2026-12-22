@@ -313,11 +313,23 @@ impl MssqlSource {
             instances.push(instance);
         }
         // The table a configured name was saved for may have been renamed, with a new table under
-        // its name. Starting there would move the checkpoint past the changes it has not sent.
+        // its name. Starting there would move the checkpoint past the changes it has not sent. If
+        // it was dropped instead, those changes are gone, and starting would hide that.
+        // A table that still holds unsent changes is reported before one that is gone: the reset
+        // that a gone table needs would drop those changes.
+        let mut gone = None;
         for (table, source_object_id) in displaced(&unclaimed, &configured) {
             if let Some(tracked) = client.tracked_table(source_object_id).await? {
                 return Err(table_replaced(table.to_string(), tracked, source_object_id));
             }
+            let _: &mut &str = gone.get_or_insert(table);
+        }
+        // No other table's instance can show that the saved table had stopped writing.
+        if let Some(table) = gone {
+            return Err(MssqlError::SavedTableGone {
+                table: table.to_string(),
+                next_needed: next_needed(state.checkpoint, unclaimed[table].floor).start_lsn,
+            });
         }
 
         if state != original {
@@ -439,7 +451,7 @@ impl MssqlSource {
     }
 
     /// Gives the table the state saved for its `object_id`, under whatever name that was saved.
-    /// A table re-created under its name starts without state.
+    /// A table re-created under its name gets none of it.
     fn reconcile_table_state(
         &self,
         state: &mut State,
@@ -473,7 +485,7 @@ impl MssqlSource {
             let _: Option<TableState> = state.tables.insert(key.to_string(), entry);
         } else if let Some(saved_id) = replaced_id {
             warn!(
-                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so it has no saved state",
+                "{CONNECTOR_NAME} connector with ID {}: {key} is now object_id {source_object_id}, not {saved_id}, and no saved table has that id, so the state saved under {key} is not its own",
                 self.id
             );
         }
@@ -1487,10 +1499,6 @@ async fn replaced_or_not_captured(
 ) -> Result<MssqlError, MssqlError> {
     let entry = state.tables.get(&table);
     let saved = entry.and_then(|entry| entry.source_object_id);
-    let has_saved_state = match (entry, TableName::from_str(&table)) {
-        (Some(_), Ok(name)) => is_same_table(saved, client.object_id(&name).await?),
-        _ => false,
-    };
     let tracked = match saved {
         Some(source_object_id) => client
             .tracked_table(source_object_id)
@@ -1500,23 +1508,18 @@ async fn replaced_or_not_captured(
     };
     Ok(not_captured_error(
         table,
-        has_saved_state,
+        entry.is_some(),
         tracked,
         configured,
     ))
 }
 
-/// Whether the state saved under a name is for the table that has the name now. A new table under
-/// the name does not resume from it, so it needs no reset. State saved without an `object_id`
-/// counts as the table's own.
-fn is_same_table(saved: Option<i32>, current: Option<i32>) -> bool {
-    saved.is_none_or(|saved| Some(saved) == current)
-}
-
 /// `tracked` is the table that the state under this name was saved for, when CDC still lists it.
+/// When it is configured under a new name, the state follows it there, and this table has none.
+/// Otherwise the state stays under this name, and no new instance reaches back to it.
 fn not_captured_error(
     table: String,
-    has_saved_state: bool,
+    has_entry: bool,
     tracked: Option<(i32, TrackedTable)>,
     configured: &HashSet<String>,
 ) -> MssqlError {
@@ -1524,9 +1527,9 @@ fn not_captured_error(
         Some((source_object_id, tracked)) if !is_configured(&tracked, configured) => {
             table_replaced(table, tracked, source_object_id)
         }
-        _ => MssqlError::TableNotCaptured {
+        tracked => MssqlError::TableNotCaptured {
             table,
-            has_saved_state,
+            has_saved_state: has_entry && tracked.is_none(),
         },
     }
 }
@@ -2652,7 +2655,7 @@ mod tests {
 
         let error = not_captured_error(
             "dbo.orders".to_string(),
-            false,
+            true,
             Some((7, tracked)),
             &configured(&["dbo.orders", "dbo.orders_old"]),
         );
@@ -2664,15 +2667,21 @@ mod tests {
     }
 
     #[test]
-    fn given_state_saved_for_the_table_under_the_name_should_be_the_same_table() {
-        assert!(is_same_table(Some(7), Some(7)));
-        assert!(is_same_table(None, Some(7)));
-    }
+    fn given_uncaptured_table_whose_saved_table_is_gone_should_say_to_reset() {
+        let error = not_captured_error(
+            "dbo.orders".to_string(),
+            true,
+            None,
+            &configured(&["dbo.orders"]),
+        );
 
-    #[test]
-    fn given_state_saved_for_another_object_should_not_be_the_same_table() {
-        assert!(!is_same_table(Some(7), Some(9)));
-        assert!(!is_same_table(Some(7), None));
+        assert!(matches!(
+            error,
+            MssqlError::TableNotCaptured {
+                has_saved_state: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -364,16 +364,6 @@ impl CdcClient {
         Ok(TableName::new(schema, name))
     }
 
-    /// The `object_id` the table name resolves to now.
-    pub(crate) async fn object_id(&mut self, table: &TableName) -> Result<Option<i32>, MssqlError> {
-        let quoted = table.quoted();
-        let row = self.single_row("SELECT OBJECT_ID(@P1)", &[&quoted]).await?;
-        Ok(match row {
-            Some(row) => row.try_get::<i32, _>(0)?,
-            None => None,
-        })
-    }
-
     /// The table with this `object_id`, while `cdc.change_tables` lists a capture instance for it.
     pub(crate) async fn tracked_table(
         &mut self,

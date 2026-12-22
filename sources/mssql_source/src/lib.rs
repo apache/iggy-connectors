@@ -28,7 +28,7 @@ use client::{
     CaptureInstance, CapturedColumn, CdcClient, ChangeKey, DiscoveredInstance, InstanceRef,
     ListedLsns, TrackedTable,
 };
-use encode::{ChangeRow, Cut, EncodedEvent, cut, keep_first_batch, to_events};
+use encode::{ChangeRow, Cut, EncodedEvent, group, keep_first_batch, to_events};
 use error::MssqlError;
 use humantime::Duration as HumanDuration;
 use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
@@ -633,7 +633,7 @@ impl MssqlSource {
         }
         let limit = self.row_limit(validated);
         let key_scan = self.read_keys(client, readable, &needed, to, limit).await?;
-        let batch = cut(key_scan.keys, limit);
+        let batch = group(&key_scan.keys);
         let row_scan = if key_scan.query_error.is_none() {
             match self.read_rows(client, &batch, &needed).await {
                 Ok(row_scan) => row_scan,
@@ -677,7 +677,7 @@ impl MssqlSource {
         let (checkpoint, behind) = next_checkpoint(
             encoded.cut_at,
             batch.last,
-            key_scan.full || batch.left_behind,
+            key_scan.full,
             state.checkpoint,
             to,
         );

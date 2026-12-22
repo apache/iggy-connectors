@@ -93,14 +93,13 @@ pub struct EncodedEvent<'a> {
     pub(crate) event: ChangeEvent<'a>,
 }
 
+/// The keys of one batch, as the row queries need them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cut {
     /// The rows of each instance inside the batch, for every instance that has any.
     pub(crate) instances: BTreeMap<usize, InstanceRows>,
     /// Last position inside the batch. Every row query is bounded by it.
     pub(crate) last: Option<Position>,
-    /// Keys were left behind, so the source is not caught up.
-    pub(crate) left_behind: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,31 +109,29 @@ pub struct InstanceRows {
     pub(crate) first: Position,
 }
 
-/// Sorts keys by position, takes `limit`, then extends to the end of the last position group.
-/// Whole groups are kept, so the order inside a group cannot change the cut.
-pub fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> Cut {
-    keys.sort_unstable_by_key(|key| key.position);
-    let end = batch_end(&keys, limit);
-    let mut instances = BTreeMap::new();
-    for key in &keys[..end] {
-        instances
-            .entry(key.instance)
-            .or_insert(InstanceRows {
-                count: 0,
-                first: key.position,
-            })
-            .count += 1;
+/// Groups the keys of a batch by instance. The keys are the ones `keep_first_batch` kept, so every
+/// one of them is inside the batch.
+pub fn group(keys: &[ChangeKey]) -> Cut {
+    let mut instances: BTreeMap<usize, InstanceRows> = BTreeMap::new();
+    for key in keys {
+        let rows = instances.entry(key.instance).or_insert(InstanceRows {
+            count: 0,
+            first: key.position,
+        });
+        rows.count += 1;
+        rows.first = rows.first.min(key.position);
     }
     Cut {
         instances,
-        last: end.checked_sub(1).map(|index| keys[index].position),
-        left_behind: end < keys.len(),
+        last: keys.iter().map(|key| key.position).max(),
     }
 }
 
-/// Drops the keys that `cut` would leave behind, so the keys of many tables are never all held at
-/// once. `None` below `limit` keys. Otherwise the last position kept, also when nothing was
-/// dropped. The batch cannot end after it, whatever keys are added later.
+/// Keeps the first `limit` keys by position and extends to the end of the last position, so whole
+/// positions are kept and the order inside one cannot change the batch. It runs after each table,
+/// so the keys of many tables are never all held at once. `None` below `limit` keys. Otherwise the
+/// last position kept, also when nothing was dropped. The batch cannot end after it, whatever keys
+/// are added later.
 pub fn keep_first_batch(keys: &mut Vec<ChangeKey>, limit: usize) -> Option<Position> {
     if limit == 0 || keys.len() < limit {
         return None;
@@ -476,6 +473,13 @@ mod tests {
     const FORK: Uuid = Uuid::from_u128(1);
     const OTHER_FORK: Uuid = Uuid::from_u128(2);
 
+    /// The batch of `keys` at `limit`, and whether keys were left for a later batch.
+    fn cut(mut keys: Vec<ChangeKey>, limit: usize) -> (Cut, bool) {
+        let all = keys.len();
+        let _: Option<Position> = keep_first_batch(&mut keys, limit);
+        (group(&keys), keys.len() < all)
+    }
+
     fn key(start_lsn: u8, seqval: u8, instance: usize) -> ChangeKey {
         ChangeKey {
             position: position(start_lsn, i32::from(seqval), seqval),
@@ -543,17 +547,17 @@ mod tests {
     fn given_interleaved_transactions_cut_should_order_by_start_lsn() {
         let keys = vec![key(9, 1, 0), key(5, 7, 0)];
 
-        let result = cut(keys, 1);
+        let (result, left_behind) = cut(keys, 1);
 
         assert_eq!(result.last, Some(position(5, 7, 7)));
-        assert!(result.left_behind);
+        assert!(left_behind);
     }
 
     #[test]
     fn given_cross_table_transaction_cut_should_include_both_instances() {
         let keys = vec![key(5, 1, 0), key(5, 2, 1), key(6, 1, 0)];
 
-        let result = cut(keys, 2);
+        let (result, left_behind) = cut(keys, 2);
 
         assert_eq!(
             result.instances,
@@ -575,14 +579,14 @@ mod tests {
             ])
         );
         assert_eq!(result.last, Some(position(5, 2, 2)));
-        assert!(result.left_behind);
+        assert!(left_behind);
     }
 
     #[test]
     fn given_limit_one_cut_should_keep_update_pair_together() {
         let keys = vec![key(5, 1, 0), key(5, 1, 0), key(6, 1, 0)];
 
-        let result = cut(keys, 1);
+        let (result, left_behind) = cut(keys, 1);
 
         assert_eq!(result.last, Some(position(5, 1, 1)));
         assert_eq!(
@@ -595,27 +599,27 @@ mod tests {
                 }
             )])
         );
-        assert!(result.left_behind);
+        assert!(left_behind);
     }
 
     #[test]
     fn given_limit_one_cut_should_keep_single_row_primary_key_update_together() {
         let keys = vec![key(5, 1, 0), key(5, 1, 0)];
 
-        let result = cut(keys, 1);
+        let (result, left_behind) = cut(keys, 1);
 
         assert_eq!(result.last, Some(position(5, 1, 1)));
-        assert!(!result.left_behind);
+        assert!(!left_behind);
     }
 
     #[test]
     fn given_multi_row_primary_key_update_cut_should_split_between_rows() {
         let keys = (1..=6).map(|seqval| key(5, seqval, 0)).collect();
 
-        let result = cut(keys, 5);
+        let (result, left_behind) = cut(keys, 5);
 
         assert_eq!(result.last, Some(position(5, 5, 5)));
-        assert!(result.left_behind);
+        assert!(left_behind);
     }
 
     #[test]
@@ -627,19 +631,48 @@ mod tests {
         // A deferred update: deletes 1 and 2 come before inserts 3 and 4, interleaved by seqval.
         let keys = vec![at(3, 3), at(1, 3), at(4, 4), at(2, 4)];
 
-        let result = cut(keys, 2);
+        let (result, left_behind) = cut(keys, 2);
 
         assert_eq!(result.last, Some(position(5, 2, 4)));
-        assert!(result.left_behind);
+        assert!(left_behind);
+    }
+
+    // Below the limit the keys are never sorted: they arrive one table after another.
+    #[test]
+    fn given_unsorted_keys_group_should_find_the_last_position_and_each_first() {
+        let keys = [key(9, 1, 0), key(7, 1, 0), key(8, 1, 1), key(5, 1, 1)];
+
+        let result = group(&keys);
+
+        assert_eq!(result.last, Some(position(9, 1, 1)));
+        assert_eq!(
+            result.instances,
+            BTreeMap::from([
+                (
+                    0,
+                    InstanceRows {
+                        count: 2,
+                        first: position(7, 1, 1)
+                    }
+                ),
+                (
+                    1,
+                    InstanceRows {
+                        count: 2,
+                        first: position(5, 1, 1)
+                    }
+                ),
+            ])
+        );
     }
 
     #[test]
     fn given_no_keys_cut_should_be_empty() {
-        let result = cut(Vec::new(), 5);
+        let (result, left_behind) = cut(Vec::new(), 5);
 
         assert_eq!(result.last, None);
         assert!(result.instances.is_empty());
-        assert!(!result.left_behind);
+        assert!(!left_behind);
     }
 
     #[test]
@@ -692,13 +725,13 @@ mod tests {
                 full |= keep_first_batch(&mut trimmed, limit).is_some();
             }
 
-            let expected = cut(all, limit);
-            let result = cut(trimmed, limit);
+            let (expected, left_behind) = cut(all, limit);
+            let result = group(&trimmed);
 
             assert_eq!(result.instances, expected.instances, "limit {limit}");
             assert_eq!(result.last, expected.last, "limit {limit}");
             // The dropped keys are behind the checkpoint only if the caller knows the batch was full.
-            assert!(!expected.left_behind || full, "limit {limit}");
+            assert!(!left_behind || full, "limit {limit}");
         }
     }
 

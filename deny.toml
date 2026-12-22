@@ -20,7 +20,7 @@
 unmaintained = "workspace"
 ignore = [
     # Review by 2027-02-27: migrate these unmaintained workspace dependencies.
-    { id = "RUSTSEC-2025-0134", reason = "MQTT client TLS and the pinned Iggy core still use rustls-pemfile for PEM loading" },
+    { id = "RUSTSEC-2025-0134", reason = "MQTT client TLS, the RabbitMQ source, and the pinned Iggy core still use rustls-pemfile for PEM loading" },
     { id = "RUSTSEC-2026-0542", reason = "humantime remains in use pending migration of connector duration parsing and formatting" },
     { id = "RUSTSEC-2026-0543", reason = "chrono remains in use pending migration of connector date and time APIs" },
 ]

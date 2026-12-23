@@ -35,6 +35,8 @@ use opentelemetry_proto::tonic::common::v1::{
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+// prost marks `encoding` as internal. A prost version that changes it fails the build, or
+// the test that compares each request with the bytes prost encodes for it.
 use prost::encoding::{self, WireType};
 use simd_json::prelude::Writable;
 use simd_json::{OwnedValue, StaticNode};
@@ -148,7 +150,7 @@ impl LogRecordTemplate {
 #[derive(Default)]
 struct Chunk {
     log_records: Vec<LogRecord>,
-    /// The encoded size of the records, each with its field tag and length prefix.
+    /// The encoded size of the records, each with its field key and length prefix.
     size: usize,
     first_offset: u64,
     last_offset: u64,
@@ -169,7 +171,7 @@ impl Chunk {
 struct Framed {
     record: LogRecord,
     offset: u64,
-    /// The encoded size of the record, with its field tag and length prefix.
+    /// The encoded size of the record, with its field key and length prefix.
     size: usize,
 }
 
@@ -1051,13 +1053,15 @@ mod tests {
         assert_eq!(split, [1, 1]);
     }
 
-    // The size prost reports for the whole request decides what fits. The limits pass the
-    // sizes at which the length prefixes of the resource entry and of its scope entry grow
-    // from one byte to two, and from two bytes to three.
+    // The size prost reports for the whole request decides what fits. The limits are around
+    // the size of each request of 2 to 20 records, and on the way the length prefixes of the
+    // resource entry and of its scope entry grow: from one byte to two in the first case, and
+    // from two bytes to three in the second.
     #[test]
     fn given_any_limit_should_pack_every_record_that_fits() {
-        let template = template();
-        for (payload_len, limits) in [(20, 150..700), (1_000, 16_200..16_700)] {
+        for (template, payload_len, prefix_lens) in
+            [(bare_template(), 1, [1, 2]), (template(), 1_000, [2, 3])]
+        {
             let messages = || -> Vec<_> {
                 (0..20)
                     .map(|offset| message_at(offset, Payload::Text("x".repeat(payload_len))))
@@ -1065,16 +1069,29 @@ mod tests {
             };
             let mut request = decoded(&packed(&template, messages(), NO_LIMIT)[0]);
             let records = std::mem::take(&mut request.resource_logs[0].scope_logs[0].log_records);
-            let mut request_len = |candidate: &[LogRecord]| {
+            let mut entries = |candidate: &[LogRecord]| {
                 request.resource_logs[0].scope_logs[0].log_records = candidate.to_vec();
-                request.encoded_len()
+                let resource_entry = &request.resource_logs[0];
+                let entry_lens = [
+                    resource_entry.encoded_len(),
+                    resource_entry.scope_logs[0].encoded_len(),
+                ];
+                (
+                    request.encoded_len(),
+                    entry_lens.map(prost::length_delimiter_len),
+                )
             };
+            assert_eq!(entries(&records[..1]).1, [prefix_lens[0]; 2]);
+            assert_eq!(entries(&records).1, [prefix_lens[1]; 2]);
+            let request_lens: Vec<_> = (2..=records.len())
+                .map(|count| entries(&records[..count]).0)
+                .collect();
 
-            for limit in limits {
+            for limit in request_lens.iter().flat_map(|len| len - 3..=len + 3) {
                 let mut expected = Vec::new();
                 let mut start = 0;
                 for end in 1..=records.len() {
-                    if end - start > 1 && request_len(&records[start..end]) > limit {
+                    if end - start > 1 && entries(&records[start..end]).0 > limit {
                         expected.push((end - 1 - start) as u64);
                         start = end - 1;
                     }

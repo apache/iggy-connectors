@@ -565,6 +565,11 @@ checkpoint, as described under [Configuration Options](#configuration-options-pl
   `unavailable_columns`, although its before image holds the value. For a column narrowed from `(max)`, such an
   update shows the column as NULL in `before` and does not list it.
 - A table added to `tables` later starts at the current checkpoint. Its older retained history is skipped.
+- SQL Server captures a `char`, `varchar` or `text` column wrongly when the column's collation uses another code
+  page than the database's. Every character outside the database's code page is stored in the change table as `?`,
+  for example Japanese text in a `Japanese_CI_AS` column of a database with a Latin collation. The source table is
+  intact, but the connector reads the change table, so it sends the `?` and logs nothing. This was seen on SQL
+  Server 2022. Use `nchar` and `nvarchar` columns, or a database collation with the same code page.
 - SQL Server stores the commit time as local time without an offset. On SQL Server 2022 and later the connector
   attaches the offset of that local time. The hour that repeats when clocks go back is ambiguous: a change committed
   in the repeated hour after the switch gets the offset from before the switch, so its `commit_time` is early by the

@@ -72,6 +72,7 @@ tables = ["APP.ORDERS"]
 | `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. A poll waits for its receive for at most `poll_budget` plus 30 seconds, see Performance. |
 | `max_batch_events` | usize | `1000` | Changes (rows and schema changes) per batch |
 | `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
+| `reattach_backoff_max` | string | none | Cap of an exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause. The pause before retry n is `reattach_backoff` doubled n-1 times, with up to 20 percent random change, and never above the cap. Must not be below `reattach_backoff`. Applies to attach retries and failed receives |
 | `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
 | `allow_position_reset` | bool | `false` | When the saved position is below the outbound server's processed low position (`ORA-21560`), stop with an error. When `true`, attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it |
 | `verbose_logging` | bool | `false` | Log every batch |

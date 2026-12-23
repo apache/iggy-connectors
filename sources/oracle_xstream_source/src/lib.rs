@@ -274,11 +274,12 @@ impl OracleSource {
                 continue;
             }
             if !error.is_login_rejected() && attempt < settings.max_reattach_attempts {
+                let delay = settings.reattach_delay(attempt);
                 warn!(
-                    "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
-                    self.id, settings.reattach_backoff
+                    "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {delay:?}: {error}",
+                    self.id
                 );
-                sleep(settings.reattach_backoff).await;
+                sleep(delay).await;
                 continue;
             }
             return Err(Error::Connection(error.to_string()));
@@ -508,7 +509,7 @@ impl OracleSource {
             *locked(&self.fatal) = Some(error);
             return Ok(produced(Vec::new(), None));
         }
-        sleep(settings.reattach_backoff).await;
+        sleep(settings.reattach_delay(failures)).await;
         Err(error)
     }
 
@@ -770,6 +771,7 @@ mod tests {
             poll_budget: Some("5s".to_owned()),
             max_batch_events: None,
             reattach_backoff: Some("1ms".to_owned()),
+            reattach_backoff_max: None,
             max_reattach_attempts: Some(2),
             allow_position_reset: None,
             verbose_logging: None,
@@ -1428,6 +1430,33 @@ mod tests {
             .await
             .expect_err("the source must stay stopped");
         assert!(matches!(stopped, Error::Connection(_)), "{stopped:?}");
+    }
+
+    #[tokio::test]
+    async fn given_backoff_cap_when_receives_keep_failing_should_wait_longer_after_each_failure() {
+        let mut config = test_config();
+        config.reattach_backoff = Some("40ms".to_owned());
+        config.reattach_backoff_max = Some("1s".to_owned());
+        config.max_reattach_attempts = Some(5);
+        let mut source = OracleSource::new(1, config, None);
+        source.receive_wait = Duration::from_millis(5);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(1500));
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            source.poll().await.expect_err("the receive still runs");
+        }
+        // The pauses are 40, 80 and 160 ms, each at least 80% of its target. A fixed 40 ms pause would add up to 120 ms.
+        assert!(
+            started.elapsed() >= Duration::from_millis(224),
+            "the pauses did not grow: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

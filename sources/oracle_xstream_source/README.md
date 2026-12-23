@@ -41,6 +41,7 @@ Before you use the connector for an application, test it against your own licens
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`.
   A poll waits for its receive for at most `poll_budget` plus 30 seconds, see [Performance](#performance).
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
+- `reattach_backoff_max`: optional cap for an exponential backoff. Absent keeps the fixed `reattach_backoff` pause. When set, the pause before retry number n is `reattach_backoff` doubled n-1 times, with a random change of up to 20 percent, and never longer than the cap. It must not be below `reattach_backoff`. The pause applies to attach retries and to failed receives.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
 - `verbose_logging`: log every batch.

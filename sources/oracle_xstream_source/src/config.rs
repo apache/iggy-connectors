@@ -19,6 +19,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::retry_backoff;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
@@ -54,6 +55,8 @@ pub struct OracleSourceConfig {
     pub max_batch_events: Option<usize>,
     /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
+    /// Upper bound of the exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause.
+    pub reattach_backoff_max: Option<String>,
     /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Resume from the server's own position when the saved position is below its processed low position. That
@@ -69,9 +72,22 @@ pub struct Settings {
     pub poll_budget: Duration,
     pub max_batch_events: usize,
     pub reattach_backoff: Duration,
+    pub reattach_backoff_max: Option<Duration>,
     pub max_reattach_attempts: u32,
     pub allow_position_reset: bool,
     pub verbose: bool,
+}
+
+impl Settings {
+    /// Pause before retry number `retry`, counted from 1. Without a cap it is the fixed `reattach_backoff`. With a cap
+    /// it doubles from `reattach_backoff` with jitter and never exceeds the cap.
+    #[must_use]
+    pub fn reattach_delay(&self, retry: u32) -> Duration {
+        self.reattach_backoff_max
+            .map_or(self.reattach_backoff, |cap| {
+                retry_backoff(self.reattach_backoff, retry, cap)
+            })
+    }
 }
 
 impl OracleSourceConfig {
@@ -118,6 +134,21 @@ impl OracleSourceConfig {
         if poll_budget.is_zero() {
             return Err(invalid("poll_budget must be greater than zero"));
         }
+        let reattach_backoff = duration(
+            self.reattach_backoff.as_deref(),
+            "reattach_backoff",
+            DEFAULT_REATTACH_BACKOFF,
+        )?;
+        let reattach_backoff_max = self
+            .reattach_backoff_max
+            .as_deref()
+            .map(|text| duration(Some(text), "reattach_backoff_max", reattach_backoff))
+            .transpose()?;
+        if reattach_backoff_max.is_some_and(|cap| cap < reattach_backoff) {
+            return Err(invalid(
+                "reattach_backoff_max must not be below reattach_backoff",
+            ));
+        }
         Ok(Settings {
             poll_interval: duration(
                 self.poll_interval.as_deref(),
@@ -126,11 +157,8 @@ impl OracleSourceConfig {
             )?,
             poll_budget,
             max_batch_events,
-            reattach_backoff: duration(
-                self.reattach_backoff.as_deref(),
-                "reattach_backoff",
-                DEFAULT_REATTACH_BACKOFF,
-            )?,
+            reattach_backoff,
+            reattach_backoff_max,
             max_reattach_attempts,
             allow_position_reset: self.allow_position_reset.unwrap_or(false),
             verbose: self.verbose_logging.unwrap_or(false),
@@ -187,6 +215,7 @@ mod tests {
             poll_budget: None,
             max_batch_events: None,
             reattach_backoff: None,
+            reattach_backoff_max: None,
             max_reattach_attempts: None,
             allow_position_reset: None,
             verbose_logging: None,
@@ -214,6 +243,49 @@ mod tests {
         let settings = config.settings().expect("settings");
         assert_eq!(settings.poll_interval, Duration::from_millis(250));
         assert_eq!(settings.reattach_backoff, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn given_no_backoff_cap_when_asking_for_delays_should_return_the_fixed_pause() {
+        let settings = config().settings().expect("settings");
+        assert_eq!(settings.reattach_backoff_max, None);
+        for retry in [1, 2, 10, u32::MAX] {
+            assert_eq!(settings.reattach_delay(retry), DEFAULT_REATTACH_BACKOFF);
+        }
+    }
+
+    #[test]
+    fn given_backoff_cap_when_asking_for_delays_should_double_with_jitter_and_stay_under_the_cap() {
+        let mut config = config();
+        config.reattach_backoff = Some("100ms".to_owned());
+        config.reattach_backoff_max = Some("1s".to_owned());
+        let settings = config.settings().expect("settings");
+        let window = |target_ms: u64| {
+            Duration::from_millis(target_ms * 4 / 5)..=Duration::from_millis(target_ms * 6 / 5)
+        };
+        for _ in 0..50 {
+            assert!(window(100).contains(&settings.reattach_delay(1)));
+            assert!(window(200).contains(&settings.reattach_delay(2)));
+            assert!(window(400).contains(&settings.reattach_delay(3)));
+            for retry in [5, 6, 100, u32::MAX] {
+                assert!(settings.reattach_delay(retry) <= Duration::from_secs(1));
+            }
+        }
+    }
+
+    #[test]
+    fn given_backoff_cap_below_the_base_when_building_settings_should_name_both_fields() {
+        let mut config = config();
+        config.reattach_backoff = Some("2s".to_owned());
+        config.reattach_backoff_max = Some("1s".to_owned());
+        let error = config.settings().expect_err("cap below base").to_string();
+        assert!(
+            error.contains("reattach_backoff_max") && error.contains("reattach_backoff"),
+            "{error}"
+        );
+        config.reattach_backoff_max = Some("soon".to_owned());
+        let malformed = config.settings().expect_err("bad cap").to_string();
+        assert!(malformed.contains("reattach_backoff_max"), "{malformed}");
     }
 
     #[test]

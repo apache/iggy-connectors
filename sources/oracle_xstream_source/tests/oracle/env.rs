@@ -53,17 +53,13 @@ pub struct OracleEnv {
 impl OracleEnv {
     /// Returns `None` and prints the missing setting, so a run without Oracle skips and does not fail.
     pub fn require() -> Option<Self> {
-        match Self::read_validated() {
-            Ok(env) => Some(env),
+        match Self::read() {
+            Ok(env) => {
+                env.validate();
+                Some(env)
+            }
             Err(name) => skip(name, "run the Oracle tests"),
         }
-    }
-
-    /// Like `require`, and names the missing setting in the error for a caller that cannot skip.
-    pub fn read_validated() -> Result<Self, &'static str> {
-        let env = Self::read()?;
-        env.validate();
-        Ok(env)
     }
 
     /// The settings for a test of two PDBs: one for the PDB of `ORACLE_XSTREAM_PDB` and one for `ORACLE_XSTREAM_PDB2`.
@@ -96,6 +92,17 @@ impl OracleEnv {
                 "{name} must hold only letters, digits and {IDENTIFIER_SYMBOLS}, got {value:?}"
             );
         }
+        let sqlplus_input = [
+            (CONNECT, &self.connect_string),
+            (SQLPLUS_CONNECT, &self.sqlplus_connect_string),
+            (DBA_LOGIN, &self.dba_login),
+        ];
+        for (name, value) in sqlplus_input {
+            assert!(
+                !value.contains(['\n', '\r']),
+                "{name} must not hold a line break"
+            );
+        }
         assert!(
             !self.password.contains(['"', '&', '\n']),
             "{PASSWORD} must not hold a double quote, an ampersand or a line break"
@@ -108,7 +115,7 @@ impl OracleEnv {
         for (name, value) in runtime_settings {
             assert!(
                 configs::parse_env_value_to_json(value) == serde_json::Value::String(value.clone()),
-                "{name} must stay a string when the runtime reads it from an environment variable, but the runtime reads it as a number, a boolean or a list (for example `TRUE` or `00123`). The runtime test passes it that way and the source would fail to load"
+                "{name} must stay a string when the runtime reads it from an environment variable, but the runtime reads it as a number, a boolean or a list (for example `TRUE` or `00123`). The suite passes it that way and the source would fail to load"
             );
         }
     }

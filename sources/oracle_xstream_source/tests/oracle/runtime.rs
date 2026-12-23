@@ -284,9 +284,7 @@ fn runtime_logs(runtime: &ConnectorsRuntimeHandle) -> String {
 
 fn saved_position(state_file: &std::path::Path) -> Vec<u8> {
     let bytes = fs::read(state_file).expect("read the state file");
-    SavedState::decode(&ConnectorState(bytes))
-        .and_then(|state| state.last_acked_position)
-        .expect("a saved position in the state file")
+    SavedState::acked_position(&ConnectorState(bytes))
 }
 
 /// The runtime counts the rows that the source returned to it. The counter lives in the process, so it starts at

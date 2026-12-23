@@ -222,7 +222,7 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
     assert_eq!(first.len(), 1);
     settle(&source, &mut state).await;
 
-    fixture.sql_root(&format!(
+    fixture.query_root(&format!(
         "BEGIN\n  FOR s IN (SELECT sid, serial# FROM v$xstream_outbound_server WHERE server_name = '{}') LOOP\n    EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial# || ''' IMMEDIATE';\n  END LOOP;\nEND;\n/\n",
         fixture.server()
     ));

@@ -348,8 +348,7 @@ impl OracleSource {
         // A receive that stalls keeps its guard and its result goes to `unclaimed` when it ends, so a later poll
         // still delivers the rows. Waiting longer here would hold the first poll for as long as the stall lasts.
         let Ok(ended) = timeout(bound_wait, task).await else {
-            let reason = format!("the receive did not finish within {bound_wait:?}");
-            return (Err(StreamError::Protocol(reason)), None);
+            return (Err(StreamError::ReceiveTimeout(bound_wait)), None);
         };
         locked(&self.unclaimed).take().unwrap_or_else(|| {
             let reason = match ended {

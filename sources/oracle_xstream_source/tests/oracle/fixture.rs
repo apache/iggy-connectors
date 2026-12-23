@@ -99,12 +99,8 @@ impl OracleFixture {
         self.sql_in(&self.env.pdb, script);
     }
 
-    /// Runs the script in a DBA session of the CDB root, for statements that act on sessions of every container.
-    pub fn sql_root(&self, script: &str) {
-        self.query_root(script);
-    }
-
-    /// Like `sql_root`, and returns what the script printed.
+    /// Runs the script in a DBA session of the CDB root, for statements that act on sessions of every container, and
+    /// returns what the script printed.
     pub fn query_root(&self, script: &str) -> String {
         self.run_checked(&self.env.dba_login, script)
     }
@@ -166,7 +162,7 @@ impl OracleFixture {
 
     /// Like `sql`, in another PDB. Use it for a PDB that `add_pdb` added.
     pub fn sql_in(&self, pdb: &str, script: &str) {
-        self.sql_root(&format!("ALTER SESSION SET CONTAINER = {pdb};\n{script}"));
+        self.query_root(&format!("ALTER SESSION SET CONTAINER = {pdb};\n{script}"));
     }
 
     /// The connector configuration for this fixture's outbound server. `tables` limits the captured tables.

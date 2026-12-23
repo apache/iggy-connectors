@@ -135,13 +135,15 @@ pub enum StreamError {
     },
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("the receive did not finish within {0:?}")]
+    ReceiveTimeout(Duration),
 }
 
 impl StreamError {
     pub const fn ora_code(&self) -> Option<i32> {
         match self {
             Self::Oci { code, .. } => Some(*code),
-            Self::Protocol(_) | Self::Library(_) => None,
+            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) => None,
         }
     }
 

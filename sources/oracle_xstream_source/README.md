@@ -11,7 +11,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
 - **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`.
-  All 20 tests passed, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The pull request that added the suite (#138, for issue #130) names the tested commit and has the run log.
+  All 20 tests passed, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The pull request that added the suite names the tested commit and has the run log.
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
@@ -20,7 +20,7 @@ Before you use the connector for an application, test it against your own licens
 
 - It has a `USERS` tablespace. The setup script does not create one.
 - The national character set of the database is AL16UTF16, which the test of national character columns needs.
-- The password of the administrator has no `"`, `&` or line break. `ORACLE_XSTREAM_CONNECT`, `ORACLE_XSTREAM_USER` and `ORACLE_XSTREAM_PASSWORD` must stay strings when the runtime parses them from the environment, so none of them may read as a number, `true`, `false`, `null` or a JSON list or object. The suite checks this at start and names the variable, not its value.
+- The password of the administrator has no `"`, `&` or line break. `ORACLE_XSTREAM_CONNECT`, `ORACLE_XSTREAM_USER` and `ORACLE_XSTREAM_PASSWORD` must stay strings when the runtime parses them from the environment, so none of them may read as a number, `true`, `false` or a JSON list. The suite checks this at start and names the variable, not its value.
 - `ORACLE_XSTREAM_USER`, `ORACLE_XSTREAM_PDB` and `ORACLE_XSTREAM_PDB2` hold only letters, digits, `_`, `#` and `$`. The tests check these values before they run SQL.
 
 ## Requirements
@@ -60,8 +60,10 @@ tables = ["APP.ORDERS"]
 Run as a DBA, once. [`scripts/oracle/xstream_setup_19c.sql`](scripts/oracle/xstream_setup_19c.sql) does steps 1 to 3 on a CDB and on a non-CDB. The database must already be in `ARCHIVELOG` mode.
 
 ```bash
-sqlplus / as sysdba @scripts/oracle/xstream_setup_19c.sql c##xstrmadmin <password>
+printf "DEFINE 1 = '%s'\nDEFINE 2 = '%s'\n@scripts/oracle/xstream_setup_19c.sql\n" c##xstrmadmin '<password>' | sqlplus -S / as sysdba
 ```
+
+The arguments go in on standard input, so that the process list does not show the password.
 
 1. Turn on `ENABLE_GOLDENGATE_REPLICATION`, set `streams_pool_size` (300M is a start) and add minimal supplemental logging. Oracle requires `ENABLE_GOLDENGATE_REPLICATION` to be `TRUE` for the XStream APIs.
 2. Create the XStream administrator (`c##xstrmadmin` on a CDB) with a default tablespace and quota.
@@ -129,7 +131,7 @@ A change from another database ends the stream with an error, also after a recon
 ## Limits
 
 - `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops.
-The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
+- The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. The `tables` setting skips every change of an excluded table, so an unsupported column or command in a table that you leave out does not stop the connector: list the tables you want without the offending one, then restart. This holds for rows of the same PDB only: a row from a second PDB stops the connector before the table filter runs.
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.

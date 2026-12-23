@@ -33,7 +33,10 @@ Before you use the connector for an application, test it against your own licens
 ## Configuration
 
 - `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
-- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
+- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
+- `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent or empty. It is a separate field so that a forgotten password cannot become an external login.
+- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
+- Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
@@ -89,6 +92,18 @@ A new PDB needs a `USERS` tablespace. Without it the PDB opens restricted (`ORA-
 
 One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the first PDB it sees and stops at the first change of another one, with an error that names both.
 
+## Checks at open
+
+At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
+
+- The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
+- Every `tables` entry is checked in the PDB that the outbound server captures. A table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE` is refused.
+- A column of a type that is not listed under [Limits](#limits) does not stop `open`. A warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
+- The column check reads every table that an entry matches, and the outbound server may capture only some of them, so the warning can name a column of a table whose rows never arrive. List tables by name in `tables`, or drop the column, to avoid the warning.
+- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits).
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. On 19.3 the setup above leaves the administrator with `SELECT_CATALOG_ROLE`, which covers them. Without the grant, `open` fails with the name of the view.
+- With no `tables`, only the outbound server is checked.
+
 ## Delivery
 
 - The runtime requires `persisted` durability on the destination topic. It creates a missing topic that way and refuses to start with a topic created with another durability, so create a topic ahead of time with `persisted`.
@@ -124,13 +139,13 @@ One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `A
 
 ## State
 
-The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit, the source database of the first change and a counter.
+The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit, the source database that the outbound server reports at open and a counter.
 
 A change from another database ends the stream with an error, also after a reconnect. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops.
+- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a configured table with such a column only draws a warning at `open`, see [Checks at open](#checks-at-open)). The commits read before it are delivered and acknowledged, then the connector stops.
 - The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. The `tables` setting skips every change of an excluded table, so an unsupported column or command in a table that you leave out does not stop the connector: list the tables you want without the offending one, then restart. This holds for rows of the same PDB only: a row from a second PDB stops the connector before the table filter runs.
@@ -198,6 +213,7 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
 - `ORACLE_XSTREAM_DBA_LOGIN`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
+- `ORACLE_XSTREAM_WALLET_CONNECT`: optional. A connect string or alias whose login the client takes from a wallet, with `TNS_ADMIN` set for the test process. Only the wallet login test uses it, and that test skips without it, also under `ORACLE_XSTREAM_REQUIRE_ALL`.
 - `ORACLE_XSTREAM_REQUIRE_ALL`: set it to `1` to make a test with a missing variable fail and name the variable. The workflow sets it.
 
 Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test skips the same way.

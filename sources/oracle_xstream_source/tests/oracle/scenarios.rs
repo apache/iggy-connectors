@@ -39,6 +39,7 @@ const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
 const STATUS_ATTACHED: &str = "ATTACHED";
+const SETUP_REFUSAL_LIMIT: Duration = Duration::from_secs(3);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -505,4 +506,111 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
     fixture
         .find_leftovers(Some(fixture.server()))
         .expect("nothing is left after the drop");
+}
+
+/// A missing outbound server is a setup error. The connector must name the fix and stop at once, not retry the attach.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_hint() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.outbound_server = format!("{}_MISSING", fixture.server());
+
+    let started = Instant::now();
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains("does not exist") && message.contains("CREATE_OUTBOUND")),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < SETUP_REFUSAL_LIMIT,
+        "the refusal was retried: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A configured table with a column that the connector cannot decode does not stop `open`, because the outbound server
+/// may not capture that table. A row that carries the column stops the poll with the column named, which
+/// `given_unsupported_type_when_polling...` and the test of the unsupported CLOB cover. The log warning itself is
+/// checked by a unit test of its text.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_configured_table_with_unsupported_column_when_opening_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let config = fixture.config(
+        None,
+        Some(&[&fixture.table("PLAIN"), &fixture.table("WITH_CLOB")]),
+    );
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    source.close().await.expect("close");
+}
+
+/// Configured tables of decodable types, listed by name and by schema wildcard, must open.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_configured_tables_of_supported_types_when_opening_should_succeed() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)")]);
+    let schema_wildcard = format!(
+        "{}.*",
+        fixture.table("PLAIN").split('.').next().unwrap_or_default()
+    );
+
+    for tables in [vec![fixture.table("PLAIN")], vec![schema_wildcard]] {
+        let entries: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
+        source.open().await.expect("open");
+        source.close().await.expect("close");
+    }
+}
+
+/// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and
+/// `SQLNET.WALLET_OVERRIDE = TRUE`, and the wallet maps the alias in `ORACLE_XSTREAM_WALLET_CONNECT` to the `XStream`
+/// administrator. It skips when the variable is missing, also under `ORACLE_XSTREAM_REQUIRE_ALL`, because a wallet is
+/// extra setup that the other tests do not need.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a wallet, see the README"]
+async fn given_external_auth_with_a_wallet_when_opening_should_attach_without_a_password() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let Some(wallet_connect_string) = env.wallet_connect_string.clone() else {
+        eprintln!("skipped: set ORACLE_XSTREAM_WALLET_CONNECT to run the wallet login");
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.connect_string = wallet_connect_string;
+    config.username = None;
+    config.password = None;
+    config.external_auth = Some(true);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open with the wallet login");
+    source.close().await.expect("close");
 }

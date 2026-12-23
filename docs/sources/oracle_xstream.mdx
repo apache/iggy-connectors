@@ -63,8 +63,9 @@ tables = ["APP.ORDERS"]
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `connect_string` | string | **required** | Easy Connect string of the CDB root service |
-| `username` | string | **required** | User that ran `CREATE_OUTBOUND` |
-| `password` | string | **required** | Secret. Not logged |
+| `username` | string | **required** unless `external_auth` | User that ran `CREATE_OUTBOUND` |
+| `password` | string | **required** unless `external_auth` | Secret. Not logged |
+| `external_auth` | bool | `false` | Log in with the wallet identity of the Oracle client. `username` and `password` must be absent or empty. Tested only with the secure external password store, see the README |
 | `outbound_server` | string | **required** | Outbound server name, at most 30 bytes |
 | `oci_library_path` | string | platform default | Path of `libclntsh` |
 | `tables` | list | all captured tables | `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart |
@@ -105,6 +106,18 @@ A DDL statement on a captured table never stops the connector. `COMMENT`, `CREAT
 
 Stopping on DDL is not offered, because Oracle replays the DDL record after a restart.
 
+## Checks at open
+
+At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
+
+- The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
+- Every `tables` entry is checked in the PDB that the outbound server captures. A table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE` is refused.
+- A column of a type that is not listed under Limits does not stop `open`. A warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
+- The column check reads every table that an entry matches, and the outbound server may capture only some of them, so the warning can name a column of a table whose rows never arrive. List tables by name in `tables`, or drop the column, to avoid the warning.
+- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under Limits.
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. On 19.3 the setup above leaves the administrator with `SELECT_CATALOG_ROLE`, which covers them. Without the grant, `open` fails with the name of the view.
+- With no `tables`, only the outbound server is checked.
+
 ## Delivery and state
 
 - A batch is staged until the runtime acknowledges it. On acknowledgement the connector saves its checkpoint and tells Oracle the processed low position, which lets the database purge redo it no longer needs.
@@ -116,7 +129,7 @@ Stopping on DDL is not offered, because Oracle replays the DDL record after a re
 - If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the changes in between are no longer available. The connector stops, unless `allow_position_reset` is `true`: it then attaches without a position and the outbound server picks its own start. The changes in between are not replayed.
 - The runtime stops a source after 5 consecutive negative acknowledgements (the SDK default). Nothing is lost, because the position only moves on acknowledgement, so a restart replays the unacknowledged transactions.
 - A checkpoint written for another outbound server fails the connector at start, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
-- The checkpoint also holds the source database of the first change. After a restart or a reconnect, a change from another database ends the stream with an error.
+- The checkpoint also holds the source database that the outbound server reports at open. After a restart or a reconnect, a change from another database ends the stream with an error.
 
 ## Performance
 
@@ -129,7 +142,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops. The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column. The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason. Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. The `tables` setting skips every change of an excluded table, so an unsupported column or command in a table that you leave out does not stop the connector: list the tables you want without the offending one, then restart. This holds for rows of the same PDB only: a row from a second PDB stops the connector before the table filter runs. A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
+- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a configured table with such a column only draws a warning at `open`, see Checks at open). The commits read before it are delivered and acknowledged, then the connector stops. The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column. The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason. Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. The `tables` setting skips every change of an excluded table, so an unsupported column or command in a table that you leave out does not stop the connector: list the tables you want without the offending one, then restart. This holds for rows of the same PDB only: a row from a second PDB stops the connector before the table filter runs. A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot. The stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. A poll waits `poll_budget` plus 30 seconds for its receive, see Performance. Each OCI call has a 10 second call timeout, so a receive on a connection that died without a reset fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host. If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
 - Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet. On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.

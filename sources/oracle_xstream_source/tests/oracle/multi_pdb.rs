@@ -81,10 +81,10 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
     second_source.close().await.expect("close");
 }
 
-/// The known limit until the connector accepts a list of PDBs: the connector binds to the PDB of the first change, and
-/// the first change of the other PDB stops it with the names of both. Which PDB comes first depends on the order of
-/// the changes, so the test accepts either one and checks that the one insert that arrives carries the database of its
-/// own PDB.
+/// The known limit until the connector accepts a list of PDBs: the connector binds to the source database that the
+/// outbound server reports at open, and the first change of the other PDB stops it with the names of both. The server
+/// does not deliver the two PDBs in the order of the commits, so the insert of the first PDB may or may not arrive before
+/// the stop. Nothing of the other PDB may arrive.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator and a second PDB, see the README"]
@@ -124,33 +124,11 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         .iter()
         .map(|message| event(&message.payload))
         .collect();
-    let databases: std::collections::HashSet<_> = events
-        .iter()
-        .map(|event| &event["source_database"])
-        .collect();
-    assert_eq!(
-        databases.len(),
-        1,
-        "the changes of two PDBs were delivered: {events:?}"
-    );
-    let inserts: Vec<_> = events
-        .iter()
-        .filter(|event| event["op"] == "insert")
-        .collect();
-    assert_eq!(
-        inserts.len(),
-        1,
-        "exactly one insert of one PDB must arrive: {events:?}"
-    );
-    let expected = match inserts[0]["after"]["ID"].as_i64() {
-        Some(1) => &first_database,
-        Some(2) => &second_database,
-        other => panic!("unexpected ID {other:?} in {events:?}"),
-    };
-    assert_eq!(
-        inserts[0]["source_database"],
-        expected.as_str(),
-        "the delivered insert carries the database of another PDB: {events:?}"
+    assert!(
+        events.iter().all(|event| event["op"] == "insert"
+            && event["after"]["ID"].as_i64() == Some(1)
+            && event["source_database"] == first_database.as_str()),
+        "only the insert of the first PDB may arrive: {events:?}"
     );
     source.close().await.expect("close");
 }

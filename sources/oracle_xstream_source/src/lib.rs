@@ -50,8 +50,9 @@ source_connector!(OracleSource);
 const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
-/// A receive blocked on a dead connection never ends, so `open`, `poll`, `set_low_position` and `close` stop waiting
-/// for it after this long. The limit is above the detach drain limit of the session, so a receive that is merely
+/// A receive that does not end, such as the drain of a very large transaction, must not block `open`,
+/// `set_low_position` and `close` for ever, so they stop waiting for it after this long. `poll` waits this long on top
+/// of its `poll_budget`. The limit is above the detach drain limit of the session, so a receive that is merely
 /// finishing is still awaited.
 const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
@@ -656,8 +657,7 @@ impl Source for OracleSource {
         let Ok(_no_receive_in_flight) = timeout(self.receive_wait, self.receiving.lock()).await
         else {
             warn!(
-                "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach. \
-                 Set a network timeout so that a lost connection ends the receive",
+                "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach, and the receive detaches its session when it ends",
                 self.id, self.receive_wait
             );
             return Ok(());

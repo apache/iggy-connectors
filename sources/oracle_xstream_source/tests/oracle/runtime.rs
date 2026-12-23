@@ -249,9 +249,8 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     );
     oracle.wait_until_processed(&covering_both_commits);
 
-    // A duplicate that Oracle sends after the last row must reach the runtime counter or the topic before the runtime
-    // stops, so the counter must stay put through a quiet window and one more poll of the same consumer must find
-    // nothing.
+    // A late duplicate shows in the counter during this quiet window or in the topic after the stop. The window is a
+    // bounded check, not a proof that no duplicate comes later.
     sleep(LATE_DUPLICATE_WINDOW).await;
     assert_eq!(
         messages_produced(runtime.http_address()),

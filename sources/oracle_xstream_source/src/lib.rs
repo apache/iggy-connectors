@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Client, Session};
+use oci::{Client, Session, check_configured_client};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -205,7 +205,7 @@ impl OracleSource {
             return Ok((receiving, session));
         }
         // The slot lock must be free here: the attach task stores its session in the slot.
-        let receiving = self.connect(receiving).await?;
+        let receiving = self.connect(receiving, false).await?;
         let attached = self.session.lock().await.take();
         let session = attached.ok_or_else(|| {
             Error::Connection(
@@ -223,6 +223,7 @@ impl OracleSource {
     async fn connect(
         &self,
         mut receiving: OwnedMutexGuard<()>,
+        check: bool,
     ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
@@ -247,7 +248,7 @@ impl OracleSource {
             let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
             let (guard, outcome) = blocking("attach", move || {
                 let outcome =
-                    Session::connect(client, &config, from.as_deref(), database.as_deref())
+                    Session::connect(client, &config, from.as_deref(), database.as_deref(), check)
                         .map(|session| store_session(&slot, &closed, Box::new(session)));
                 (receiving, outcome)
             })
@@ -273,7 +274,10 @@ impl OracleSource {
                 position = None;
                 continue;
             }
-            if !error.is_login_rejected() && attempt < settings.max_reattach_attempts {
+            if !error.is_login_rejected()
+                && !error.is_setup_refusal()
+                && attempt < settings.max_reattach_attempts
+            {
                 warn!(
                     "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
                     self.id, settings.reattach_backoff
@@ -448,6 +452,8 @@ impl OracleSource {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
         self.reset_for_open();
+        check_configured_client(self.config.oci_library_path.as_deref())
+            .map_err(|error| Error::InitError(error.to_string()))?;
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -456,15 +462,30 @@ impl OracleSource {
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
         drop(
-            self.connect(receiving)
+            self.connect(receiving, true)
                 .await
                 .map_err(|error| Error::InitError(error.to_string()))?,
         );
+        self.remember_source_database().await;
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
             self.id, self.config.outbound_server, self.config.tables
         );
         Ok(())
+    }
+
+    /// The attach binds the database of the outbound server when the state has none, so a reconnect before the first
+    /// acknowledgement still rejects a change from another database.
+    async fn remember_source_database(&self) {
+        let database = self
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|session| session.source_database().map(str::to_owned));
+        if let Some(database) = database {
+            let _: &mut String = locked(&self.state).source_database.get_or_insert(database);
+        }
     }
 
     /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session
@@ -761,8 +782,9 @@ mod tests {
     fn test_config() -> OracleSourceConfig {
         OracleSourceConfig {
             connect_string: "localhost:1521/ORCLCDB".to_owned(),
-            username: "c##xstrmadmin".to_owned(),
-            password: SecretString::from("secret".to_owned()),
+            username: Some("c##xstrmadmin".to_owned()),
+            password: Some(SecretString::from("secret".to_owned())),
+            external_auth: None,
             outbound_server: "IGGY_XOUT".to_owned(),
             oci_library_path: None,
             tables: None,

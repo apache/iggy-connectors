@@ -36,10 +36,14 @@ const MAX_SERVER_NAME_BYTES: usize = 30;
 pub struct OracleSourceConfig {
     /// Easy Connect string, for example `dbhost:1521/ORCLCDB`. The outbound server lives in the root of a CDB.
     pub connect_string: String,
-    /// Oracle account allowed to attach to the outbound server.
-    pub username: String,
-    /// Credentials for the Oracle session.
-    pub password: SecretString,
+    /// Oracle account allowed to attach to the outbound server. Required unless `external_auth` is true.
+    pub username: Option<String>,
+    /// Credentials for the Oracle session. Required unless `external_auth` is true.
+    pub password: Option<SecretString>,
+    /// Log in with the identity that the client takes from its wallet or TLS certificate, as set up in `sqlnet.ora`
+    /// and the connect string. `username` and `password` must then be absent. It is explicit, so that a forgotten
+    /// password cannot turn into an external login.
+    pub external_auth: Option<bool>,
     /// Name of the configured `XStream` outbound server, up to 30 bytes.
     pub outbound_server: String,
     /// Override for the Oracle client shared library location.
@@ -75,6 +79,36 @@ pub struct Settings {
 }
 
 impl OracleSourceConfig {
+    /// Whether the client logs in with the identity of its wallet or certificate instead of a password.
+    #[must_use]
+    pub fn uses_external_auth(&self) -> bool {
+        self.external_auth.unwrap_or(false)
+    }
+
+    fn validate_credentials(&self) -> Result<(), Error> {
+        let username = self.username.as_deref().unwrap_or_default();
+        let password = self
+            .password
+            .as_ref()
+            .map_or("", |password| password.expose_secret());
+        if self.uses_external_auth() {
+            if !username.trim().is_empty() || !password.is_empty() {
+                return Err(invalid(
+                    "external_auth = true needs username and password to be absent, the client takes the identity \
+                     from the wallet",
+                ));
+            }
+            return Ok(());
+        }
+        if username.trim().is_empty() {
+            return Err(invalid("username must not be empty"));
+        }
+        if password.is_empty() {
+            return Err(invalid("password must not be empty"));
+        }
+        Ok(())
+    }
+
     /// Validates the connection and resolves defaults for polling and retries.
     ///
     /// # Errors
@@ -83,12 +117,7 @@ impl OracleSourceConfig {
         if self.connect_string.trim().is_empty() {
             return Err(invalid("connect_string must not be empty"));
         }
-        if self.username.trim().is_empty() {
-            return Err(invalid("username must not be empty"));
-        }
-        if self.password.expose_secret().is_empty() {
-            return Err(invalid("password must not be empty"));
-        }
+        self.validate_credentials()?;
         let server_bytes = self.outbound_server.len();
         if server_bytes == 0 || server_bytes > MAX_SERVER_NAME_BYTES {
             return Err(invalid(&format!(
@@ -178,8 +207,9 @@ mod tests {
     fn config() -> OracleSourceConfig {
         OracleSourceConfig {
             connect_string: "localhost:1521/ORCLCDB".to_owned(),
-            username: "c##xstrmadmin".to_owned(),
-            password: SecretString::from("secret".to_owned()),
+            username: Some("c##xstrmadmin".to_owned()),
+            password: Some(SecretString::from("secret".to_owned())),
+            external_auth: None,
             outbound_server: "IGGY_XOUT".to_owned(),
             oci_library_path: None,
             tables: None,
@@ -247,9 +277,9 @@ mod tests {
     fn given_invalid_values_when_building_settings_should_name_the_field() {
         let cases: [(&str, Mutation); 10] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
-            ("username", |c| c.username.clear()),
+            ("username", |c| c.username = Some(String::new())),
             ("password", |c| {
-                c.password = SecretString::from(String::new());
+                c.password = Some(SecretString::from(String::new()));
             }),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
             ("outbound_server", |c| c.outbound_server.clear()),

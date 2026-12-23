@@ -296,6 +296,8 @@ mod tests {
             // The repeat comes after a nested value, which the key scan has to pass over.
             r#"{"a":{"x":1,"y":[2,{"z":3}]},"b":[4,5],"a":6}"#,
             r#"{"":1,"":2}"#,
+            // The keys are equal only once the escape is read.
+            r#"{"a":1,"\u0061":2}"#,
         ] {
             assert_eq!(has_repeated_key(json.as_bytes()), Ok(true), "{json}");
         }
@@ -344,6 +346,7 @@ mod tests {
             r#"{"a":1,"b":2,"a":3,"c":4,"a":5}"#,
             r#"{"outer":{"k":1,"k":2},"list":[{"k":3,"k":4}]}"#,
             r#"{"a":[{"k":1,"k":2},[{"k":3}],5],"b":{"k":8}}"#,
+            r#"{"a":1,"\u0061":2}"#,
             r#"{"a":[{"k":1},[{"k":3}],5],"b":{"k":8}}"#,
             r#"{"int":1,"neg":-2,"float":0.1,"nested":[1,"two",{"three":[null,{"four":4}]}]}"#,
             "[]",

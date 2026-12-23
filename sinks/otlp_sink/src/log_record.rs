@@ -29,13 +29,13 @@ use crate::batch::{Packed, Prepared};
 use iggy_common::{HeaderKind, HeaderValue};
 use iggy_connector_sdk::headers::HeaderData;
 use iggy_connector_sdk::{ConsumedMessage, HeaderName, MessagesMetadata, Payload, TopicMetadata};
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
     AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value,
 };
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use prost::encoding::{self, WireType};
 use simd_json::prelude::Writable;
 use simd_json::{OwnedValue, StaticNode};
 use std::collections::BTreeMap;
@@ -43,9 +43,14 @@ use tracing::debug;
 
 /// The scope every record is exported under names this connector, which created the record.
 const SCOPE_NAME: &str = "iggy_connector_otlp_sink";
-/// The resource entry and its scope entry each carry a length prefix that covers the records.
-/// A prefix is 1 to 10 bytes, so each takes at most 9 bytes more than in an empty request.
-const LENGTH_PREFIX_GROWTH: usize = 18;
+/// The fields that lead from an export request to its log records, as the OTLP logs proto
+/// numbers them: `ExportLogsServiceRequest.resource_logs`, `ResourceLogs.resource` and
+/// `.scope_logs`, `ScopeLogs.scope` and `.log_records`.
+const RESOURCE_LOGS: u32 = 1;
+const RESOURCE: u32 = 1;
+const SCOPE_LOGS: u32 = 2;
+const SCOPE: u32 = 1;
+const LOG_RECORDS: u32 = 2;
 /// How many attributes `include_metadata` adds to a record.
 const METADATA_ATTRIBUTES: usize = 5;
 /// How many levels of a JSON body stay structured. A level nests up to three protobuf
@@ -56,12 +61,14 @@ const METADATA_ATTRIBUTES: usize = 5;
 const MAX_BODY_DEPTH: usize = 30;
 
 /// The resource and the scope that the log records of this sink are exported under.
+///
+/// Both are encoded once, as the fields of the entries that hold them. Every request repeats
+/// them, so a request copies these bytes in front of its records, and neither is cloned or
+/// encoded again.
 #[derive(Debug)]
 pub struct LogRecordTemplate {
-    resource: Resource,
-    scope: InstrumentationScope,
-    /// Upper bound on the bytes a request takes on top of its log records.
-    pub overhead: usize,
+    resource: Vec<u8>,
+    scope: Vec<u8>,
     pub include_metadata: bool,
 }
 
@@ -84,33 +91,23 @@ impl LogRecordTemplate {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             ..Default::default()
         };
-        let mut template = Self {
-            resource,
-            scope,
-            overhead: LENGTH_PREFIX_GROWTH,
+        Self {
+            resource: encoded_field(RESOURCE, &resource),
+            scope: encoded_field(SCOPE, &scope),
             include_metadata,
-        };
-        template.overhead += template.request(Vec::new()).encoded_len();
-        template
-    }
-
-    fn request(&self, log_records: Vec<LogRecord>) -> ExportLogsServiceRequest {
-        ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                resource: Some(self.resource.clone()),
-                scope_logs: vec![ScopeLogs {
-                    scope: Some(self.scope.clone()),
-                    log_records,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
         }
     }
 
-    fn pack(&self, chunk: Chunk, max_request_bytes: usize) -> Packed {
+    /// The size of a request whose records take `records_len` bytes with their framing. It
+    /// is exact, because the length prefixes of the resource entry and of its scope entry
+    /// are counted at the width they have for these records.
+    pub fn request_len(&self, records_len: usize) -> usize {
+        delimited_len(RESOURCE_LOGS, self.resource_logs_len(records_len))
+    }
+
+    fn pack(&self, chunk: &Chunk, max_request_bytes: usize) -> Packed {
         let count = chunk.log_records.len() as u64;
-        let body = self.request(chunk.log_records).encode_to_vec();
+        let body = self.encode(chunk);
         Packed {
             // Only a request of one record can be over the limit.
             oversized: body.len() > max_request_bytes,
@@ -120,6 +117,30 @@ impl LogRecordTemplate {
             first_offset: chunk.first_offset,
             last_offset: chunk.last_offset,
         }
+    }
+
+    /// Writes the request as prost writes an `ExportLogsServiceRequest` with one resource
+    /// entry and one scope entry.
+    fn encode(&self, chunk: &Chunk) -> Vec<u8> {
+        let mut body = Vec::with_capacity(self.request_len(chunk.size));
+        encoding::encode_key(RESOURCE_LOGS, WireType::LengthDelimited, &mut body);
+        encoding::encode_varint(self.resource_logs_len(chunk.size) as u64, &mut body);
+        body.extend_from_slice(&self.resource);
+        encoding::encode_key(SCOPE_LOGS, WireType::LengthDelimited, &mut body);
+        encoding::encode_varint(self.scope_logs_len(chunk.size) as u64, &mut body);
+        body.extend_from_slice(&self.scope);
+        for record in &chunk.log_records {
+            encoding::message::encode(LOG_RECORDS, record, &mut body);
+        }
+        body
+    }
+
+    fn resource_logs_len(&self, records_len: usize) -> usize {
+        self.resource.len() + delimited_len(SCOPE_LOGS, self.scope_logs_len(records_len))
+    }
+
+    const fn scope_logs_len(&self, records_len: usize) -> usize {
+        self.scope.len() + records_len
     }
 }
 
@@ -163,8 +184,6 @@ pub struct LogRecordRequests<'a> {
     messages: std::vec::IntoIter<ConsumedMessage>,
     /// The record that did not fit in the last request. It opens the next one.
     carried: Option<Framed>,
-    /// The bytes of a request that are left for its records.
-    budget: usize,
     max_request_bytes: usize,
 }
 
@@ -184,13 +203,15 @@ impl Iterator for LogRecordRequests<'_> {
                 record,
                 offset,
             };
-            if !chunk.log_records.is_empty() && chunk.size + framed.size > self.budget {
+            if !chunk.log_records.is_empty()
+                && self.template.request_len(chunk.size + framed.size) > self.max_request_bytes
+            {
                 self.carried = Some(framed);
                 break;
             }
             chunk.push(framed);
         }
-        (!chunk.log_records.is_empty()).then(|| self.template.pack(chunk, self.max_request_bytes))
+        (!chunk.log_records.is_empty()).then(|| self.template.pack(&chunk, self.max_request_bytes))
     }
 }
 
@@ -211,7 +232,6 @@ pub fn pack_log_records<'a>(
             .then(|| coordinates(topic_metadata, messages_metadata)),
         messages: messages.into_iter(),
         carried: None,
-        budget: max_request_bytes.saturating_sub(template.overhead),
         max_request_bytes,
     };
 
@@ -259,11 +279,13 @@ fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMes
         ));
     }
     let metadata_attributes = attributes.len();
+    let mut dropped_attributes_count = 0;
     for (key, value) in message.headers.iter().flatten() {
         let name = HeaderName(key).to_string();
         // OTLP requires unique attribute keys. Header names are unique among themselves, so
         // only a header named like a metadata attribute repeats a key. The metadata wins,
-        // because it comes from Iggy and not from the producer.
+        // because it comes from Iggy and not from the producer. The record reports the
+        // header as a dropped attribute, so the receiver can tell that it is incomplete.
         if attributes[..metadata_attributes]
             .iter()
             .any(|attribute| attribute.key == name)
@@ -272,6 +294,7 @@ fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMes
                 "OTLP sink ID: {id} does not export header \"{name}\" of the message at offset {}, because a metadata attribute has that name",
                 message.offset
             );
+            dropped_attributes_count += 1;
             continue;
         }
         attributes.push(key_value(name, header_value(value)));
@@ -290,6 +313,7 @@ fn log_record(id: u32, coordinates: Option<&[KeyValue; 3]>, message: ConsumedMes
             value: payload_value(message.payload),
         }),
         attributes,
+        dropped_attributes_count,
         ..Default::default()
     }
 }
@@ -404,10 +428,22 @@ const fn micros_to_nanos(micros: u64) -> u64 {
     micros.saturating_mul(1_000)
 }
 
-/// The bytes a record takes in its request: the field tag, the length prefix and the record.
+/// The bytes a record takes in its request: the field key, the length prefix and the record.
 fn framed_len(record: &LogRecord) -> usize {
-    let len = record.encoded_len();
-    1 + prost::length_delimiter_len(len) + len
+    encoding::message::encoded_len(LOG_RECORDS, record)
+}
+
+/// A message as the field `tag` of the message that holds it.
+fn encoded_field(tag: u32, field: &impl Message) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(encoding::message::encoded_len(tag, field));
+    encoding::message::encode(tag, field, &mut encoded);
+    encoded
+}
+
+/// The bytes of a field that holds a message of `len` bytes: the field key, the length prefix
+/// and the message.
+fn delimited_len(tag: u32, len: usize) -> usize {
+    encoding::key_len(tag) + prost::length_delimiter_len(len) + len
 }
 
 #[cfg(test)]
@@ -416,6 +452,7 @@ mod tests {
     use iggy_common::HeaderKey;
     use iggy_connector_sdk::Schema;
     use iggy_connector_testing::headers::{header_case_map, header_cases};
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 
     const NO_LIMIT: usize = usize::MAX;
     const CONNECTOR_ID: u32 = 1;
@@ -764,6 +801,7 @@ mod tests {
             attribute(&record, "iggy.offset"),
             Some(&any_value::Value::IntValue(7))
         );
+        assert_eq!(record.dropped_attributes_count, 1);
     }
 
     #[test]
@@ -779,6 +817,35 @@ mod tests {
             attribute(&record, "iggy.offset"),
             Some(&text("from-producer"))
         );
+        assert_eq!(record.dropped_attributes_count, 0);
+    }
+
+    #[test]
+    fn given_headers_named_like_metadata_should_count_each_as_a_dropped_attribute() {
+        let headers = || {
+            let mut consumed = message(Payload::Text("x".to_owned()));
+            consumed.headers = Some(
+                ["iggy.stream", "iggy.message_id", "tenant"]
+                    .into_iter()
+                    .map(|key| {
+                        (
+                            HeaderKey::try_from(key).expect("valid key"),
+                            HeaderValue::try_from("acme").expect("valid value"),
+                        )
+                    })
+                    .collect(),
+            );
+            consumed
+        };
+
+        let with_metadata = record_of(&template(), headers());
+        let without_metadata = record_of(&bare_template(), headers());
+
+        assert_eq!(with_metadata.dropped_attributes_count, 2);
+        assert_eq!(with_metadata.attributes.len(), METADATA_ATTRIBUTES + 1);
+        assert_eq!(attribute(&with_metadata, "tenant"), Some(&text("acme")));
+        assert_eq!(without_metadata.dropped_attributes_count, 0);
+        assert_eq!(without_metadata.attributes.len(), 3);
     }
 
     #[test]
@@ -958,6 +1025,96 @@ mod tests {
                     packed.body.len()
                 );
                 assert!(!packed.oversized, "limit {limit}");
+            }
+        }
+    }
+
+    // The limit is the size of the request that holds both records, to the byte.
+    #[test]
+    fn given_limit_equal_to_the_request_size_should_fill_the_request() {
+        let template = bare_template();
+        let messages = || {
+            (0..2)
+                .map(|offset| message_at(offset, Payload::Text("x".repeat(80))))
+                .collect()
+        };
+        let request_len = packed(&template, messages(), NO_LIMIT)[0].body.len();
+
+        let at_limit = packed(&template, messages(), request_len);
+        let below_limit = packed(&template, messages(), request_len - 1);
+
+        assert_eq!(at_limit.len(), 1);
+        assert_eq!(at_limit[0].messages, 2);
+        assert_eq!(at_limit[0].body.len(), request_len);
+        assert!(!at_limit[0].oversized);
+        let split: Vec<_> = below_limit.iter().map(|packed| packed.messages).collect();
+        assert_eq!(split, [1, 1]);
+    }
+
+    // The size prost reports for the whole request decides what fits. The limits pass the
+    // sizes at which the length prefixes of the resource entry and of its scope entry grow
+    // from one byte to two, and from two bytes to three.
+    #[test]
+    fn given_any_limit_should_pack_every_record_that_fits() {
+        let template = template();
+        for (payload_len, limits) in [(20, 150..700), (1_000, 16_200..16_700)] {
+            let messages = || -> Vec<_> {
+                (0..20)
+                    .map(|offset| message_at(offset, Payload::Text("x".repeat(payload_len))))
+                    .collect()
+            };
+            let mut request = decoded(&packed(&template, messages(), NO_LIMIT)[0]);
+            let records = std::mem::take(&mut request.resource_logs[0].scope_logs[0].log_records);
+            let mut request_len = |candidate: &[LogRecord]| {
+                request.resource_logs[0].scope_logs[0].log_records = candidate.to_vec();
+                request.encoded_len()
+            };
+
+            for limit in limits {
+                let mut expected = Vec::new();
+                let mut start = 0;
+                for end in 1..=records.len() {
+                    if end - start > 1 && request_len(&records[start..end]) > limit {
+                        expected.push((end - 1 - start) as u64);
+                        start = end - 1;
+                    }
+                }
+                expected.push((records.len() - start) as u64);
+
+                let counts: Vec<_> = packed(&template, messages(), limit)
+                    .iter()
+                    .map(|packed| packed.messages)
+                    .collect();
+
+                assert_eq!(counts, expected, "limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn given_any_request_should_hold_the_bytes_prost_encodes_for_it() {
+        let consumed = || {
+            let mut consumed = message_with_header(
+                "tenant",
+                HeaderValue::try_from("acme").expect("valid value"),
+            );
+            consumed.payload = json_payload(r#"{"event":"login","attempts":[1,2]}"#);
+            vec![consumed, message_at(8, Payload::Raw(vec![1, 2, 3]))]
+        };
+
+        for template in [template(), bare_template()] {
+            for limit in [NO_LIMIT, 1] {
+                for packed in packed(&template, consumed(), limit) {
+                    let request = decoded(&packed);
+
+                    assert_eq!(request.encode_to_vec(), packed.body);
+                    assert_eq!(request.resource_logs.len(), 1);
+                    assert_eq!(request.resource_logs[0].scope_logs.len(), 1);
+                    assert_eq!(
+                        request.resource_logs[0].scope_logs[0].log_records.len() as u64,
+                        packed.log_records
+                    );
+                }
             }
         }
     }

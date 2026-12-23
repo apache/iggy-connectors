@@ -39,7 +39,7 @@ Text from the `proto_convert` transform becomes a structured body when it is a J
 
 Each user header becomes an attribute. Its key is the [header name](../../sdk/README.md#user-header-names) that every sink uses. Its value keeps the type of the header: a string, a boolean, an integer, a float or bytes. A string value that is not valid UTF-8 becomes bytes.
 
-With `include_metadata`, which is the default, each record also has the attributes `iggy.stream`, `iggy.topic`, `iggy.partition_id`, `iggy.offset` and `iggy.message_id`, so a record can be traced back to its message. `iggy.message_id` is a string, because a message ID is 128 bits wide. A header with one of these names is then not exported, because the keys of OTLP attributes must be unique. The sink logs the header name at `debug`.
+With `include_metadata`, which is the default, each record also has the attributes `iggy.stream`, `iggy.topic`, `iggy.partition_id`, `iggy.offset` and `iggy.message_id`, so a record can be traced back to its message. `iggy.message_id` is a string, because a message ID is 128 bits wide. A header with one of these names is then not exported, because the keys of OTLP attributes must be unique. The record counts it in `dropped_attributes_count`, and the sink logs the header name at `debug`.
 
 These names follow the OpenTelemetry convention for the attributes of one messaging system, such as `kafka.offset`. The general `messaging.*` attributes describe the operation of a producer or a consumer, and are still in development.
 

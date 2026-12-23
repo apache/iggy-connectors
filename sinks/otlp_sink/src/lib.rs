@@ -258,10 +258,10 @@ impl Packing {
                 );
                 // The resource and the scope are in every request, so a limit they fill
                 // alone would be exceeded by each of them.
-                if max_request_bytes <= template.overhead {
+                let empty_request_len = template.request_len(0);
+                if max_request_bytes <= empty_request_len {
                     return Err(Error::InvalidConfigValue(format!(
-                        "max_request_bytes ({max_request_bytes}) leaves no room for a log record: a log_record request takes up to {} bytes before its first record",
-                        template.overhead
+                        "max_request_bytes ({max_request_bytes}) leaves no room for a log record: a log_record request takes {empty_request_len} bytes before its first record"
                     )));
                 }
                 Ok(Self::LogRecord(template))
@@ -819,12 +819,12 @@ mod tests {
 
     #[test]
     fn given_log_record_limit_without_room_for_a_record_should_fail_open() {
-        let overhead = LogRecordTemplate::new(&BTreeMap::new(), true).overhead;
+        let empty_request_len = LogRecordTemplate::new(&BTreeMap::new(), true).request_len(0);
         let mut config = test_config();
         config.encoding = Some(Encoding::LogRecord);
-        config.max_request_bytes = Some(overhead);
+        config.max_request_bytes = Some(empty_request_len);
         let mut too_small = OtlpSink::new(1, config.clone());
-        config.max_request_bytes = Some(overhead + 1);
+        config.max_request_bytes = Some(empty_request_len + 1);
         let mut large_enough = OtlpSink::new(2, config);
 
         assert!(matches!(

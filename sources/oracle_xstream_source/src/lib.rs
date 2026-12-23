@@ -40,7 +40,7 @@ use tracing::{debug, error, info, warn};
 
 pub use config::OracleSourceConfig;
 use config::Settings;
-use event::{StagedMessage, build_message};
+use event::StagedMessage;
 use oci::{Client, Session};
 use state::{STATE_VERSION, State};
 use stream::{DdlPolicy, Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
@@ -309,6 +309,7 @@ impl OracleSource {
         let (receiving, session) = self.take_session(receiving).await?;
         let limits = Limits {
             max_events: settings.max_batch_events,
+            max_bytes: settings.max_batch_bytes,
             budget: settings.poll_budget,
         };
         Ok(self
@@ -417,11 +418,7 @@ impl OracleSource {
         if changes.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
-        let messages = changes
-            .into_iter()
-            .map(build_message)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Error::Serialization(format!("failed to build a message: {error}")))?;
+        let messages = changes;
         let mut candidate = locked(&self.state).clone();
         candidate.messages_produced += messages.len() as u64;
         if let Some(position) = &last_commit {
@@ -779,6 +776,7 @@ mod tests {
             poll_interval: Some("1ms".to_owned()),
             poll_budget: Some("5s".to_owned()),
             max_batch_events: None,
+            max_batch_bytes: None,
             reattach_backoff: Some("1ms".to_owned()),
             reattach_backoff_max: None,
             max_reattach_attempts: Some(2),
@@ -1133,6 +1131,36 @@ mod tests {
             .await
             .expect("ack");
         assert_eq!(*processed.lock().expect("lock"), vec![vec![3u8]]);
+    }
+
+    #[tokio::test]
+    async fn given_byte_limit_below_one_row_when_polling_should_deliver_each_row_alone_and_checkpoint_at_the_commit()
+     {
+        let config = OracleSourceConfig {
+            max_batch_bytes: Some(1),
+            ..test_config()
+        };
+        let (source, processed) = source_with_config(config, None, two_row_transaction()).await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let batch = source.poll().await.expect("poll");
+            assert_eq!(batch.messages.len(), 1);
+            assert!(batch.state.is_none());
+            ids.push(batch.messages[0].id);
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("ack");
+        }
+        assert_ne!(ids[0], ids[1]);
+        let last = source.poll().await.expect("poll");
+        assert!(last.messages.is_empty());
+        assert!(last.state.is_some());
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("ack");
+        assert_eq!(*processed.lock().expect("lock"), vec![vec![7u8]]);
     }
 
     #[tokio::test]

@@ -458,3 +458,53 @@ async fn given_stop_on_destructive_ddl_when_a_table_is_truncated_and_dropped_sho
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
+
+const BYTE_LIMIT_ROWS: i64 = 100;
+const BATCH_BYTE_LIMIT: usize = 3_000;
+
+/// A batch ends with the message that reaches the byte limit, so the payload of every message but the last stays
+/// under it. Every row still arrives once and in order.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at_the_limit() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), BYTE_LIMIT_ROWS));
+    let mut config = fixture.config(None, None);
+    config.max_batch_bytes = Some(BATCH_BYTE_LIMIT);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let (mut ids, mut batches) = (Vec::new(), 0);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while ids.len() < usize::try_from(BYTE_LIMIT_ROWS).expect("row count")
+        && Instant::now() < deadline
+    {
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        if let Some((_, before_last)) = batch.messages.split_last() {
+            let bytes: usize = before_last
+                .iter()
+                .map(|message| message.payload.len())
+                .sum();
+            assert!(
+                bytes < BATCH_BYTE_LIMIT,
+                "{bytes} payload bytes before the last message of a batch, limit {BATCH_BYTE_LIMIT}"
+            );
+            batches += 1;
+        }
+        ids.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| row_id(&message.payload)),
+        );
+        acknowledge(&source).await;
+    }
+    assert_eq!(ids, (1..=BYTE_LIMIT_ROWS).collect::<Vec<_>>());
+    assert!(batches > 1, "the byte limit did not split the transaction");
+    settle(&source, &mut None).await;
+    source.close().await.expect("close");
+}

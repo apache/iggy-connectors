@@ -41,6 +41,7 @@ Before you use the connector for an application, test it against your own licens
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`.
   A poll waits for its receive for at most `poll_budget` plus 30 seconds, see [Performance](#performance).
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
+- `max_batch_bytes`: payload bytes at which a poll stops collecting. The message that reaches the value ends the batch, so a batch can exceed the value by its last message. A message above the value ends the batch it is in, and it is never held back or split. Absent means no byte limit, which is the default. The batch ends at the first of `max_batch_events` and `max_batch_bytes`.
 - `reattach_backoff_max`: optional cap for an exponential backoff. Absent keeps the fixed `reattach_backoff` pause. When set, the pause before retry number n is `reattach_backoff` doubled n-1 times, with a random change of up to 20 percent, and never longer than the cap. It must not be below `reattach_backoff`. The pause applies to attach retries and to failed receives.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
@@ -169,7 +170,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 - The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions, and the budget never cuts a transaction whose rows the connector forwards.
   One exception exists: a record that the table filter skips can end the batch inside a transaction when the budget is spent.
-  The limit `max_batch_events` can also end a batch inside a transaction.
+  The limits `max_batch_events` and `max_batch_bytes` can also end a batch inside a transaction.
   In both cases the saved position stays at the last commit, and the rest of that transaction arrives in the batches that follow, and one transaction can span several of them.
 - A poll with no changes lasts as long as the idle receive of Oracle, and each OCI call has a 10 second call timeout. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it. A poll waits for its receive for at most `poll_budget` plus 30 seconds.
   After that the poll fails and the failure counts toward `max_reattach_attempts`, but the receive keeps running. Each later poll waits up to 30 seconds for that receive and fails the same way until it ends, so a stalled receive stops the connector after `max_reattach_attempts` polls in a row.

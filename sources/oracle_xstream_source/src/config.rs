@@ -56,6 +56,9 @@ pub struct OracleSourceConfig {
     pub poll_budget: Option<String>,
     /// Upper bound on change events drained per poll.
     pub max_batch_events: Option<usize>,
+    /// Payload bytes at which a poll stops draining. The message that reaches it ends the batch, so a batch can exceed
+    /// the value by that message. Absent means no byte limit.
+    pub max_batch_bytes: Option<usize>,
     /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
     /// Upper bound of the exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause.
@@ -82,6 +85,7 @@ pub struct Settings {
     pub poll_interval: Duration,
     pub poll_budget: Duration,
     pub max_batch_events: usize,
+    pub max_batch_bytes: Option<usize>,
     pub reattach_backoff: Duration,
     pub reattach_backoff_max: Option<Duration>,
     pub max_reattach_attempts: u32,
@@ -127,6 +131,9 @@ impl OracleSourceConfig {
         if max_batch_events == 0 {
             return Err(invalid("max_batch_events must be greater than zero"));
         }
+        if self.max_batch_bytes == Some(0) {
+            return Err(invalid("max_batch_bytes must be greater than zero"));
+        }
         if let Some(tables) = &self.tables {
             tables
                 .iter()
@@ -169,6 +176,7 @@ impl OracleSourceConfig {
             )?,
             poll_budget,
             max_batch_events,
+            max_batch_bytes: self.max_batch_bytes,
             reattach_backoff,
             reattach_backoff_max,
             max_reattach_attempts,
@@ -264,6 +272,7 @@ mod tests {
             poll_interval: None,
             poll_budget: None,
             max_batch_events: None,
+            max_batch_bytes: None,
             reattach_backoff: None,
             reattach_backoff_max: None,
             max_reattach_attempts: None,
@@ -339,6 +348,20 @@ mod tests {
         config.reattach_backoff_max = Some("soon".to_owned());
         let malformed = config.settings().expect_err("bad cap").to_string();
         assert!(malformed.contains("reattach_backoff_max"), "{malformed}");
+    }
+
+    #[test]
+    fn given_byte_limit_when_building_settings_should_pass_it_on_and_reject_zero() {
+        let mut config = config();
+        assert_eq!(config.settings().expect("settings").max_batch_bytes, None);
+        config.max_batch_bytes = Some(65_536);
+        assert_eq!(
+            config.settings().expect("settings").max_batch_bytes,
+            Some(65_536)
+        );
+        config.max_batch_bytes = Some(0);
+        let error = config.settings().expect_err("zero").to_string();
+        assert!(error.contains("max_batch_bytes"), "{error}");
     }
 
     #[test]

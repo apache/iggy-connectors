@@ -71,6 +71,7 @@ tables = ["APP.ORDERS"]
 | `poll_interval` | string | `100ms` | Pause after a poll that returned no changes. A poll that returned changes is followed by the next one at once |
 | `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. A poll waits for its receive for at most `poll_budget` plus 30 seconds, see Performance. |
 | `max_batch_events` | usize | `1000` | Changes (rows and schema changes) per batch |
+| `max_batch_bytes` | usize | none | Payload bytes at which a poll stops collecting. The message that reaches the value ends the batch, so a batch can exceed the value by its last message. A message above the value ends the batch it is in and is never held back or split. The batch ends at the first of `max_batch_events` and `max_batch_bytes` |
 | `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
 | `reattach_backoff_max` | string | none | Cap of an exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause. The pause before retry n is `reattach_backoff` doubled n-1 times, with up to 20 percent random change, and never above the cap. Must not be below `reattach_backoff`. Applies to attach retries and failed receives |
 | `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
@@ -115,7 +116,7 @@ The saved position stays before the statement, and Oracle replays the statement 
 
 - A batch is staged until the runtime acknowledges it. On acknowledgement the connector saves its checkpoint and tells Oracle the processed low position, which lets the database purge redo it no longer needs.
 - On a negative acknowledgement, the same batch is sent again from memory without detaching from the outbound server.
-- A batch that fills in the middle of a transaction ends there. Its acknowledgement does not move the low position into the open transaction, so a crash replays that whole transaction.
+- A batch that fills in the middle of a transaction ends there, also when `max_batch_bytes` ends it. Its acknowledgement does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
 - Order is guaranteed for the first delivery only. After a negative acknowledgement that follows publication, a restart or a lost session, the connector sends commits again that may already be in the topic, behind later commits. The replayed messages carry the same message ids, so a consumer must deduplicate by message id and must not rely on arrival order for replayed changes.
 - Do not set `exactly_once = true` on this source. The runtime then expects the plugin to reproduce the same messages from its saved state, and a replay of the connector can cut its batches differently, for example after a restart with another `max_batch_events`, `poll_budget` or `tables`. Use the message id for deduplication instead.

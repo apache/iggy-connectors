@@ -44,6 +44,7 @@ outbound_server = "IGGY_XOUT"
 poll_interval = "100ms"
 poll_budget = "500ms"
 max_batch_events = 1000
+# max_batch_bytes = 1048576   # payload bytes per batch, the message that reaches it ends the batch
 reattach_backoff = "5s"
 # reattach_backoff_max = "1m"
 max_reattach_attempts = 5

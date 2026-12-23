@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::event::{StagedMessage, build_message};
+
 /// Invalid credentials, a locked or expired account, and a missing CREATE SESSION privilege. Retrying these cannot
 /// succeed and can lock the account.
 const ORA_REJECTED_LOGIN: [i32; 4] = [1017, 1045, 28000, 28001];
@@ -135,6 +137,8 @@ pub enum StreamError {
     },
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("failed to build a message: {0}")]
+    Message(#[from] serde_json::Error),
     #[error("the receive did not finish within {0:?}")]
     ReceiveTimeout(Duration),
 }
@@ -143,7 +147,9 @@ impl StreamError {
     pub const fn ora_code(&self) -> Option<i32> {
         match self {
             Self::Oci { code, .. } => Some(*code),
-            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) => None,
+            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) | Self::Message(_) => {
+                None
+            }
         }
     }
 
@@ -179,12 +185,17 @@ pub trait LcrStream: Send {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_events: usize,
+    /// A batch ends with the message that makes its payload bytes reach this value, so it can exceed the value by that
+    /// message. A message above the value ends the batch it is in and is never held back.
+    pub max_bytes: Option<usize>,
     pub budget: Duration,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Drained {
-    pub changes: Vec<Change>,
+    /// The forwarded changes as built messages, in stream order. Building them here gives the exact payload size that
+    /// `Limits::max_bytes` needs without serializing a change twice.
+    pub changes: Vec<StagedMessage>,
     /// Position of the last commit LCR seen. Rows after it belong to a transaction still in progress.
     pub last_commit: Option<Vec<u8>>,
     /// Set when a forwarded row has a column or a command the connector cannot decode, or when an LCR comes from
@@ -356,7 +367,9 @@ pub fn drain_batch(
     let mut drained = Drained::default();
     let mut transaction_open = false;
     let mut committed = 0;
+    let mut bytes = 0_usize;
     while drained.changes.len() < limits.max_events
+        && limits.max_bytes.is_none_or(|max| bytes < max)
         && (transaction_open || started.elapsed() < limits.budget)
     {
         match stream.receive(&|table| filter.allows(table), ddl)? {
@@ -374,7 +387,9 @@ pub fn drain_batch(
                     drained.blocked = Some(unsupported);
                     break;
                 }
-                drained.changes.push(Change::Row(row));
+                let message = build_message(Change::Row(row))?;
+                bytes = bytes.saturating_add(message.payload.len());
+                drained.changes.push(message);
             }
             Received::UnsupportedCommand { table, command } => {
                 drained.changes.truncate(committed);
@@ -403,7 +418,9 @@ pub fn drain_batch(
                     });
                     break;
                 }
-                drained.changes.push(Change::Ddl(change));
+                let message = build_message(Change::Ddl(change))?;
+                bytes = bytes.saturating_add(message.payload.len());
+                drained.changes.push(message);
             }
         }
     }
@@ -589,12 +606,14 @@ pub mod testing {
 mod tests {
     use super::testing::{ScriptedStream, column, commit, ddl, ddl_at, insert};
     use super::*;
+    use crate::event::message_id;
 
     const LONG_BUDGET: Duration = Duration::from_secs(30);
 
     fn limits(max_events: usize) -> Limits {
         Limits {
             max_events,
+            max_bytes: None,
             budget: LONG_BUDGET,
         }
     }
@@ -646,7 +665,7 @@ mod tests {
         )
         .expect("drain");
         assert_eq!(drained.changes.len(), 1);
-        assert!(matches!(&drained.changes[0], Change::Row(row) if row.table == "APP.ORDERS"));
+        assert_eq!(drained.changes[0].table, "APP.ORDERS");
         assert_eq!(drained.last_commit, Some(vec![2]));
     }
 
@@ -667,14 +686,7 @@ mod tests {
             &TableFilter::default(),
         )
         .expect("drain");
-        let kinds: Vec<&str> = drained
-            .changes
-            .iter()
-            .map(|change| match change {
-                Change::Row(_) => "row",
-                Change::Ddl(ddl) => ddl.command.as_str(),
-            })
-            .collect();
+        let kinds: Vec<_> = drained.changes.iter().map(command_of).collect();
         assert_eq!(kinds, vec!["row", "ALTER TABLE", "CREATE TABLE", "row"]);
         assert_eq!(drained.last_commit, Some(vec![4]));
     }
@@ -835,6 +847,7 @@ mod tests {
         let filter = TableFilter::new(&["APP.T".to_owned()]);
         let short = Limits {
             max_events: 100,
+            max_bytes: None,
             budget: Duration::from_millis(30),
         };
         let first =
@@ -880,6 +893,7 @@ mod tests {
         let mut stream = stream.with_receive_delay(Duration::from_millis(20));
         let short = Limits {
             max_events: 100,
+            max_bytes: None,
             budget: Duration::from_millis(10),
         };
         let drained = drain_batch(
@@ -942,6 +956,7 @@ mod tests {
         let (mut stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
         let unlimited = Limits {
             max_events: 100,
+            max_bytes: None,
             budget: Duration::MAX,
         };
         let drained = drain_batch(
@@ -974,11 +989,9 @@ mod tests {
         DdlPolicy::new(None, true, step_past.map(|position| vec![position]))
     }
 
-    fn command_of(change: &Change) -> &str {
-        match change {
-            Change::Ddl(ddl) => &ddl.command,
-            Change::Row(_) => "row",
-        }
+    fn command_of(message: &StagedMessage) -> String {
+        let event: serde_json::Value = serde_json::from_slice(&message.payload).expect("json");
+        event["command"].as_str().unwrap_or("row").to_owned()
     }
 
     #[test]
@@ -1084,6 +1097,105 @@ mod tests {
             "{:?}",
             drained.blocked
         );
+    }
+
+    fn payload_len(received: Received) -> usize {
+        let Received::Row(row) = received else {
+            unreachable!("insert builds a row");
+        };
+        build_message(Change::Row(row))
+            .expect("message")
+            .payload
+            .len()
+    }
+
+    fn drain_with_bytes(stream: &mut ScriptedStream, max_bytes: usize) -> Drained {
+        let limits = Limits {
+            max_events: 100,
+            max_bytes: Some(max_bytes),
+            budget: LONG_BUDGET,
+        };
+        drain_batch(
+            stream,
+            limits,
+            &TableFilter::default(),
+            &DdlPolicy::default(),
+        )
+        .expect("drain")
+    }
+
+    fn four_rows_and_a_commit() -> ScriptedStream {
+        let script = (1..=4)
+            .map(|id| Ok(insert("APP.T", "1.1.1", id)))
+            .chain([Ok(commit(1))])
+            .collect();
+        ScriptedStream::new(script).0
+    }
+
+    #[test]
+    fn given_byte_limit_when_draining_should_end_the_batch_with_the_message_that_reaches_it() {
+        let size = payload_len(insert("APP.T", "1.1.1", 1));
+        for (max_bytes, expected) in [(size, 1), (2 * size, 2), (2 * size + 1, 3), (4 * size, 4)] {
+            let drained = drain_with_bytes(&mut four_rows_and_a_commit(), max_bytes);
+            assert_eq!(
+                drained.changes.len(),
+                expected,
+                "limit {max_bytes}, one row {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_both_limits_when_draining_should_end_the_batch_at_the_first_one_reached() {
+        let size = payload_len(insert("APP.T", "1.1.1", 1));
+        let cases = [
+            (2, 10 * size, 2, "events first"),
+            (10, 2 * size, 2, "bytes first"),
+            (3, 3 * size, 3, "both at once"),
+            (
+                2,
+                2 * size + 1,
+                2,
+                "events first, bytes would allow one more",
+            ),
+            (4, 3 * size, 3, "bytes first, events would allow one more"),
+        ];
+        for (max_events, max_bytes, expected, case) in cases {
+            let limits = Limits {
+                max_events,
+                max_bytes: Some(max_bytes),
+                budget: LONG_BUDGET,
+            };
+            let drained = drain_batch(
+                &mut four_rows_and_a_commit(),
+                limits,
+                &TableFilter::default(),
+                &DdlPolicy::default(),
+            )
+            .expect("drain");
+            assert_eq!(drained.changes.len(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn given_byte_limit_below_one_row_when_draining_should_deliver_every_row_alone() {
+        let mut stream = four_rows_and_a_commit();
+        for id in 1..=4 {
+            let drained = drain_with_bytes(&mut stream, 1);
+            assert_eq!(drained.changes.len(), 1, "row {id}");
+            assert_eq!(drained.changes[0].id, message_id(&[9, id]));
+        }
+        let rest = drain_with_bytes(&mut stream, 1);
+        assert_eq!(rest.changes.len(), 0);
+        assert_eq!(rest.last_commit, Some(vec![1]));
+    }
+
+    #[test]
+    fn given_byte_limit_not_reached_when_draining_should_read_on_to_the_commit() {
+        let size = payload_len(insert("APP.T", "1.1.1", 1));
+        let drained = drain_with_bytes(&mut four_rows_and_a_commit(), 5 * size);
+        assert_eq!(drained.changes.len(), 4);
+        assert_eq!(drained.last_commit, Some(vec![1]));
     }
 
     #[test]

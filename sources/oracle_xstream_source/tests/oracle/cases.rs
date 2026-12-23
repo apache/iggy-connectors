@@ -20,16 +20,17 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
 use iggy_connector_sdk::source::SourceBatchResult;
-use iggy_connector_sdk::{ConnectorState, Source};
+use iggy_connector_sdk::{ConnectorState, Error, Source};
 use serde_json::Value;
 use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{
-    DEFAULT_DEADLINE, SavedState, acknowledge, collect, insert_rows, poll_before, row_id, settle,
+    DEFAULT_DEADLINE, SavedState, acknowledge, collect, event, insert_rows, poll_before, row_id,
+    settle,
 };
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
@@ -353,6 +354,107 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
     );
     assert_eq!(events[0].1["before"]["V"], "calf\u{e9} \u{4e2d}");
     assert_eq!(events[0].1["before"]["ID"], 1);
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
+struct Stopped {
+    events: Vec<(u128, Value)>,
+    error: Error,
+    state: Option<ConnectorState>,
+}
+
+/// Runs a source until the acknowledgement of a batch returns the stop error, then closes it.
+async fn run_to_stop(config: OracleSourceConfig, state: Option<ConnectorState>) -> Stopped {
+    let mut source = OracleSource::new(1, config, state.as_ref().map(copy));
+    source.open().await.expect("open");
+    let (mut events, mut state) = (Vec::new(), state);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    let error = loop {
+        assert!(Instant::now() < deadline, "the source did not stop");
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        events.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| (message.id.expect("message id"), event(&message.payload))),
+        );
+        state = batch.state.or(state);
+        if let Err(error) = source.on_batch_result(SourceBatchResult::Ack).await {
+            break error;
+        }
+    };
+    source.close().await.expect("close");
+    Stopped {
+        events,
+        error,
+        state,
+    }
+}
+
+fn copy(state: &ConnectorState) -> ConnectorState {
+    ConnectorState(state.0.clone())
+}
+
+fn stop_position(stopped: &Stopped, command: &str) -> String {
+    let Error::SchemaMismatch(message) = &stopped.error else {
+        panic!("not a schema stop: {:?}", stopped.error);
+    };
+    assert!(message.contains(command), "{message}");
+    message
+        .split("ddl_step_past = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the error does not name the position: {message}"))
+        .to_owned()
+}
+
+/// A destructive statement stops the source before it, a restart stops at the same statement again, and the position
+/// in the error steps past exactly that statement. `RENAME` is not run here, because Oracle accepts it only in a
+/// session of the table owner, which the fixture does not open.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_stop_on_destructive_ddl_when_a_table_is_truncated_and_dropped_should_stop_at_each_until_stepped_past()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\nCOMMIT;\nTRUNCATE TABLE {table};\nINSERT INTO {table} VALUES (2);\nCOMMIT;\nDROP TABLE {table};\n"
+    ));
+    let config = |step_past: Option<&String>| {
+        let mut config = fixture.config(None, None);
+        config.stop_on_destructive_ddl = Some(true);
+        config.ddl_step_past = step_past.cloned();
+        config
+    };
+
+    let truncate = run_to_stop(config(None), None).await;
+    assert_eq!(ops(&truncate.events), ["insert"]);
+    let truncate_position = stop_position(&truncate, "TRUNCATE TABLE");
+
+    let replayed = run_to_stop(config(None), truncate.state.as_ref().map(copy)).await;
+    assert!(replayed.events.is_empty(), "{:?}", replayed.events);
+    assert_eq!(
+        stop_position(&replayed, "TRUNCATE TABLE"),
+        truncate_position
+    );
+
+    let dropped = run_to_stop(config(Some(&truncate_position)), truncate.state).await;
+    assert_eq!(ops(&dropped.events), ["ddl", "insert"]);
+    assert_eq!(dropped.events[0].1["command"], "TRUNCATE TABLE");
+    assert_eq!(dropped.events[0].1["position"], truncate_position.as_str());
+    let drop_position = stop_position(&dropped, "DROP TABLE");
+
+    let mut source = OracleSource::new(1, config(Some(&drop_position)), dropped.state);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 1).await;
+    assert_eq!(events[0].1["command"], "DROP TABLE");
+    assert_eq!(events[0].1["position"], drop_position.as_str());
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }

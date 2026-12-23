@@ -16,12 +16,15 @@
 // under the License.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iggy_connector_sdk::Error;
 use iggy_connector_sdk::retry::retry_backoff;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+
+use crate::stream::{DESTRUCTIVE_DDL, DdlPolicy};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_POLL_BUDGET: Duration = Duration::from_millis(500);
@@ -62,6 +65,14 @@ pub struct OracleSourceConfig {
     /// Resume from the server's own position when the saved position is below its processed low position. That
     /// skips every change in between, so it is off by default and the connector stops instead.
     pub allow_position_reset: Option<bool>,
+    /// DDL commands that are not forwarded, for example `COMMENT`. Replaces the default list of `COMMENT`,
+    /// `CREATE INDEX` and `GRANT OBJECT`. An empty list forwards every statement.
+    pub ddl_skip: Option<Vec<String>>,
+    /// Stop before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` of a captured table. Off by default, which forwards them.
+    pub stop_on_destructive_ddl: Option<bool>,
+    /// Hex position of the one destructive statement that the connector forwards instead of stopping. The stop error
+    /// names it. Remove the setting after the start, because the connector warns at every start while it is set.
+    pub ddl_step_past: Option<String>,
     /// Enable per-batch diagnostics.
     pub verbose_logging: Option<bool>,
 }
@@ -75,6 +86,7 @@ pub struct Settings {
     pub reattach_backoff_max: Option<Duration>,
     pub max_reattach_attempts: u32,
     pub allow_position_reset: bool,
+    pub ddl: Arc<DdlPolicy>,
     pub verbose: bool,
 }
 
@@ -161,8 +173,45 @@ impl OracleSourceConfig {
             reattach_backoff_max,
             max_reattach_attempts,
             allow_position_reset: self.allow_position_reset.unwrap_or(false),
+            ddl: Arc::new(self.ddl_policy()?),
             verbose: self.verbose_logging.unwrap_or(false),
         })
+    }
+}
+
+impl OracleSourceConfig {
+    fn ddl_policy(&self) -> Result<DdlPolicy, Error> {
+        let stop = self.stop_on_destructive_ddl.unwrap_or(false);
+        let step_past = self
+            .ddl_step_past
+            .as_deref()
+            .map(|text| {
+                hex::decode(text)
+                    .ok()
+                    .filter(|position| !position.is_empty())
+                    .ok_or_else(|| {
+                        invalid(&format!(
+                            "ddl_step_past {text:?} must be the hex position that the stop error names"
+                        ))
+                    })
+            })
+            .transpose()?;
+        if step_past.is_some() && !stop {
+            return Err(invalid(
+                "ddl_step_past has no effect without stop_on_destructive_ddl = true",
+            ));
+        }
+        let skipped_destructive = self
+            .ddl_skip
+            .iter()
+            .flatten()
+            .find(|command| stop && DESTRUCTIVE_DDL.contains(&command.to_uppercase().as_str()));
+        if let Some(command) = skipped_destructive {
+            return Err(invalid(&format!(
+                "ddl_skip lists {command}, which stop_on_destructive_ddl stops at, so the statement would be skipped silently"
+            )));
+        }
+        Ok(DdlPolicy::new(self.ddl_skip.as_deref(), stop, step_past))
     }
 }
 
@@ -200,6 +249,7 @@ fn invalid(reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::HARMLESS_DDL;
 
     type Mutation = fn(&mut OracleSourceConfig);
 
@@ -218,6 +268,9 @@ mod tests {
             reattach_backoff_max: None,
             max_reattach_attempts: None,
             allow_position_reset: None,
+            ddl_skip: None,
+            stop_on_destructive_ddl: None,
+            ddl_step_past: None,
             verbose_logging: None,
         }
     }
@@ -286,6 +339,63 @@ mod tests {
         config.reattach_backoff_max = Some("soon".to_owned());
         let malformed = config.settings().expect_err("bad cap").to_string();
         assert!(malformed.contains("reattach_backoff_max"), "{malformed}");
+    }
+
+    #[test]
+    fn given_no_ddl_settings_when_building_settings_should_keep_the_default_policy() {
+        let settings = config().settings().expect("settings");
+        for harmless in HARMLESS_DDL {
+            assert!(settings.ddl.skips(harmless));
+        }
+        assert!(!settings.ddl.skips("TRUNCATE TABLE"));
+        assert_eq!(settings.ddl.step_past(), None);
+    }
+
+    #[test]
+    fn given_ddl_settings_when_building_settings_should_apply_them() {
+        let mut config = config();
+        config.ddl_skip = Some(vec!["alter table".to_owned()]);
+        config.stop_on_destructive_ddl = Some(true);
+        config.ddl_step_past = Some("0aFF".to_owned());
+        let settings = config.settings().expect("settings");
+        assert!(settings.ddl.skips("ALTER TABLE"));
+        assert!(!settings.ddl.skips("COMMENT"));
+        assert_eq!(settings.ddl.step_past(), Some([0x0a, 0xff].as_slice()));
+    }
+
+    #[test]
+    fn given_inconsistent_ddl_settings_when_building_settings_should_name_the_setting() {
+        let rejected = |change: fn(&mut OracleSourceConfig), setting: &str| {
+            let mut config = config();
+            change(&mut config);
+            let error = config.settings().expect_err(setting).to_string();
+            assert!(error.contains(setting), "{error}");
+        };
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_step_past = Some("not hex".to_owned());
+            },
+            "ddl_step_past",
+        );
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_step_past = Some(String::new());
+            },
+            "ddl_step_past",
+        );
+        rejected(
+            |config| config.ddl_step_past = Some("08".to_owned()),
+            "stop_on_destructive_ddl",
+        );
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_skip = Some(vec!["drop table".to_owned()]);
+            },
+            "ddl_skip",
+        );
     }
 
     #[test]

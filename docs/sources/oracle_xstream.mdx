@@ -75,6 +75,9 @@ tables = ["APP.ORDERS"]
 | `reattach_backoff_max` | string | none | Cap of an exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause. The pause before retry n is `reattach_backoff` doubled n-1 times, with up to 20 percent random change, and never above the cap. Must not be below `reattach_backoff`. Applies to attach retries and failed receives |
 | `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
 | `allow_position_reset` | bool | `false` | When the saved position is below the outbound server's processed low position (`ORA-21560`), stop with an error. When `true`, attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it |
+| `ddl_skip` | array of strings | `["COMMENT", "CREATE INDEX", "GRANT OBJECT"]` | DDL commands that are not forwarded. The case does not matter. The list replaces the default one, and an empty list forwards every statement |
+| `stop_on_destructive_ddl` | bool | `false` | Stop before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` on a captured table. `ddl_skip` must not list those commands then. See Schema changes |
+| `ddl_step_past` | string | none | Hex position of the one statement that the connector forwards instead of stopping. The stop error names it. Needs `stop_on_destructive_ddl = true`. Remove it after the connector has passed the statement |
 | `verbose_logging` | bool | `false` | Log every batch |
 
 ## Messages
@@ -102,9 +105,11 @@ A header value is limited to 255 bytes, so a table name that long loses only its
 
 ## Schema changes
 
-A DDL statement on a captured table never stops the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped. Everything else is forwarded in stream order as one message with `op` set to `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE`, `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`. The consumer decides what to do with them.
+By default a DDL statement on a captured table does not stop the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped, or the commands of `ddl_skip`. Everything else is forwarded in stream order as one message with `op` set to `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE`, `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`. The consumer decides what to do with them.
 
-Stopping on DDL is not offered, because Oracle replays the DDL record after a restart.
+Set `stop_on_destructive_ddl = true` to stop before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` on a captured table. The connector delivers every transaction that committed before the statement. The stop follows when the runtime acknowledges that batch. The error names the statement, its position and `ddl_step_past`.
+
+The saved position stays before the statement, and Oracle replays the statement after a restart. A restart stops again. To go on, set `ddl_step_past` to the position in the error and restart. The connector then forwards that statement as a `ddl` message. Remove the setting after that start. The connector warns at every start while the setting is present, and a statement at any other position still stops it. `ALTER TABLE` never stops the connector, also when it renames the table or drops a column. The stop is tested live for `TRUNCATE TABLE` and `DROP TABLE`, and not for `RENAME`.
 
 ## Delivery and state
 

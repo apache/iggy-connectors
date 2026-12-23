@@ -33,7 +33,8 @@ use super::value::{
 };
 use crate::config::OracleSourceConfig;
 use crate::stream::{
-    Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
+    Column, DdlChange, DdlPolicy, LcrStream, Operation, Received, RowChange, StreamError, Value,
+    forwards_ddl,
 };
 
 const OCI_SUCCESS: Sword = 0;
@@ -694,7 +695,11 @@ impl LcrStream for Session {
         (!self.source_database.is_empty()).then_some(self.source_database.as_str())
     }
 
-    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
+    fn receive(
+        &mut self,
+        wanted: &dyn Fn(&str) -> bool,
+        ddl: &DdlPolicy,
+    ) -> Result<Received, StreamError> {
         let mut lcr: Handle = null_mut();
         let (mut lcr_type, mut flags) = (0u8, 0u64);
         let mut fetch_position = [0u8; POSITION_CAPACITY as usize];
@@ -733,7 +738,7 @@ impl LcrStream for Session {
         }
         if lcr_type == LCR_XDDL {
             let table = format!("{}.{}", header.owner, header.object);
-            if !forwards_ddl(wanted, &table, &header.command) {
+            if !forwards_ddl(wanted, ddl, &table, &header.command) {
                 return Ok(Received::Skipped);
             }
             // SAFETY: no OCI call was made since `read_header`.
@@ -807,7 +812,10 @@ impl LcrStream for Session {
     fn detach(&mut self) -> Result<(), StreamError> {
         let deadline = Instant::now() + DETACH_DRAIN_TIMEOUT;
         loop {
-            if matches!(self.receive(&|_| false), Ok(Received::Idle) | Err(_)) {
+            if matches!(
+                self.receive(&|_| false, &DdlPolicy::default()),
+                Ok(Received::Idle) | Err(_)
+            ) {
                 break;
             }
             if Instant::now() >= deadline {

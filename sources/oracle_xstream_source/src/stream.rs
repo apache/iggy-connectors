@@ -160,8 +160,13 @@ impl StreamError {
 /// The seam between the connector and OCI, so tests can replace the database.
 pub trait LcrStream: Send {
     /// `wanted` takes `OWNER.TABLE`. A row for an unwanted table comes back as [`Received::Skipped`] before its
-    /// columns are decoded, because decoding is most of the cost of a row.
-    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
+    /// columns are decoded, because decoding is most of the cost of a row. A DDL record that `ddl` skips comes back
+    /// the same way, before its statement text is read.
+    fn receive(
+        &mut self,
+        wanted: &dyn Fn(&str) -> bool,
+        ddl: &DdlPolicy,
+    ) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
     /// The database of the first LCR of this attachment, or the one it was told to expect. Any LCR sets it, also a
     /// commit or a skipped row.
@@ -208,17 +213,94 @@ pub enum Unsupported {
         "changes of more than one source database ({first} and {other}), capture one PDB per outbound server"
     )]
     Database { first: String, other: String },
+    #[error(
+        "destructive DDL {command} on {table} at position {position}: {statement}. The connector stops before it and \
+         has delivered everything that came earlier. Set ddl_step_past = \"{position}\" to forward this statement and go \
+         on, and remove the setting after the start, because it is meant for this statement only"
+    )]
+    Ddl {
+        table: String,
+        command: String,
+        statement: String,
+        position: String,
+    },
 }
 
 /// DDL that changes neither the shape of a row nor which rows exist. Anything else, including statements not in
 /// this list, is forwarded so that nothing is dropped silently.
-const HARMLESS_DDL: [&str; 3] = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"];
+pub const HARMLESS_DDL: [&str; 3] = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"];
+/// DDL that removes rows or objects that a consumer may still depend on.
+pub const DESTRUCTIVE_DDL: [&str; 3] = ["TRUNCATE TABLE", "DROP TABLE", "RENAME"];
 const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
 
-/// Whether a DDL record is forwarded: its table is wanted and it is not one of the harmless statements. `receive` asks
+/// Which DDL records are forwarded and which of them stop the connector. The default skips the harmless statements and
+/// stops at none.
+#[derive(Debug, Clone)]
+pub struct DdlPolicy {
+    skipped: HashSet<String>,
+    stop_on_destructive: bool,
+    step_past: Option<Vec<u8>>,
+}
+
+impl Default for DdlPolicy {
+    fn default() -> Self {
+        Self::new(None, false, None)
+    }
+}
+
+impl DdlPolicy {
+    /// `skipped` replaces the default list of harmless statements. An empty list forwards every statement.
+    /// `step_past` is the position of the one destructive statement that does not stop the connector.
+    pub fn new(
+        skipped: Option<&[String]>,
+        stop_on_destructive: bool,
+        step_past: Option<Vec<u8>>,
+    ) -> Self {
+        let skipped = skipped.map_or_else(
+            || {
+                HARMLESS_DDL
+                    .iter()
+                    .map(|command| (*command).to_owned())
+                    .collect()
+            },
+            |commands| {
+                commands
+                    .iter()
+                    .map(|command| command.to_uppercase())
+                    .collect()
+            },
+        );
+        Self {
+            skipped,
+            stop_on_destructive,
+            step_past,
+        }
+    }
+
+    pub fn skips(&self, command: &str) -> bool {
+        self.skipped.contains(command)
+    }
+
+    pub fn stops_at(&self, ddl: &DdlChange) -> bool {
+        self.stop_on_destructive
+            && DESTRUCTIVE_DDL.contains(&ddl.command.as_str())
+            && self.step_past.as_deref() != Some(ddl.position.as_slice())
+    }
+
+    pub fn step_past(&self) -> Option<&[u8]> {
+        self.step_past.as_deref()
+    }
+}
+
+/// Whether a DDL record is forwarded: its table is wanted and the policy does not skip its command. `receive` asks
 /// this before it reads the statement text.
-pub fn forwards_ddl(wanted: &dyn Fn(&str) -> bool, table: &str, command: &str) -> bool {
-    wanted(table) && !HARMLESS_DDL.contains(&command)
+pub fn forwards_ddl(
+    wanted: &dyn Fn(&str) -> bool,
+    ddl: &DdlPolicy,
+    table: &str,
+    command: &str,
+) -> bool {
+    wanted(table) && !ddl.skips(command)
 }
 
 /// `OWNER.TABLE` entries, plus `OWNER.*` entries that also cover tables created later. An empty filter allows all.
@@ -268,6 +350,7 @@ pub fn drain_batch(
     stream: &mut dyn LcrStream,
     limits: Limits,
     filter: &TableFilter,
+    ddl: &DdlPolicy,
 ) -> Result<Drained, StreamError> {
     let started = Instant::now();
     let mut drained = Drained::default();
@@ -276,7 +359,7 @@ pub fn drain_batch(
     while drained.changes.len() < limits.max_events
         && (transaction_open || started.elapsed() < limits.budget)
     {
-        match stream.receive(&|table| filter.allows(table))? {
+        match stream.receive(&|table| filter.allows(table), ddl)? {
             Received::Idle => break,
             Received::Skipped => {
                 transaction_open = true;
@@ -308,9 +391,19 @@ pub fn drain_batch(
                 drained.last_commit = Some(position);
                 committed = drained.changes.len();
             }
-            Received::Ddl(ddl) => {
+            Received::Ddl(change) => {
                 transaction_open = true;
-                drained.changes.push(Change::Ddl(ddl));
+                if ddl.stops_at(&change) {
+                    drained.changes.truncate(committed);
+                    drained.blocked = Some(Unsupported::Ddl {
+                        position: hex::encode_upper(&change.position),
+                        table: change.table,
+                        command: change.command,
+                        statement: change.statement,
+                    });
+                    break;
+                }
+                drained.changes.push(Change::Ddl(change));
             }
         }
     }
@@ -406,7 +499,11 @@ pub mod testing {
     }
 
     impl LcrStream for ScriptedStream {
-        fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
+        fn receive(
+            &mut self,
+            wanted: &dyn Fn(&str) -> bool,
+            ddl: &DdlPolicy,
+        ) -> Result<Received, StreamError> {
             std::thread::sleep(self.receive_delay);
             let next = self.script.pop_front().unwrap_or(Ok(Received::Idle));
             if matches!(next, Ok(ref received) if *received != Received::Idle) {
@@ -417,7 +514,9 @@ pub mod testing {
                 Ok(Received::UnsupportedCommand { table, .. }) if !wanted(&table) => {
                     Ok(Received::Skipped)
                 }
-                Ok(Received::Ddl(ddl)) if !forwards_ddl(wanted, &ddl.table, &ddl.command) => {
+                Ok(Received::Ddl(change))
+                    if !forwards_ddl(wanted, ddl, &change.table, &change.command) =>
+                {
                     Ok(Received::Skipped)
                 }
                 received => received,
@@ -460,13 +559,17 @@ pub mod testing {
     }
 
     pub fn ddl(table: &str, command: &str, transaction_id: &str) -> Received {
+        ddl_at(table, command, transaction_id, 8)
+    }
+
+    pub fn ddl_at(table: &str, command: &str, transaction_id: &str, position: u8) -> Received {
         Received::Ddl(DdlChange {
             table: table.to_owned(),
             source_database: TEST_DATABASE.to_owned(),
             command: command.to_owned(),
             statement: format!("{command} {table}"),
             transaction_id: transaction_id.to_owned(),
-            position: vec![8],
+            position: vec![position],
             source_time: Some("2026-11-25T10:11:12".to_owned()),
         })
     }
@@ -484,7 +587,7 @@ pub mod testing {
     reason = "Separate drains exercise different table filters"
 )]
 mod tests {
-    use super::testing::{ScriptedStream, column, commit, ddl, insert};
+    use super::testing::{ScriptedStream, column, commit, ddl, ddl_at, insert};
     use super::*;
 
     const LONG_BUDGET: Duration = Duration::from_secs(30);
@@ -502,7 +605,12 @@ mod tests {
         filter: &TableFilter,
     ) -> Result<Drained, StreamError> {
         let (mut stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
-        drain_batch(&mut stream, limits(max_events), filter)
+        drain_batch(
+            &mut stream,
+            limits(max_events),
+            filter,
+            &DdlPolicy::default(),
+        )
     }
 
     #[test]
@@ -729,11 +837,14 @@ mod tests {
             max_events: 100,
             budget: Duration::from_millis(30),
         };
-        let first = drain_batch(&mut stream, short, &filter).expect("first drain");
+        let first =
+            drain_batch(&mut stream, short, &filter, &DdlPolicy::default()).expect("first drain");
         assert!(first.changes.is_empty() && first.last_commit.is_none() && first.blocked.is_none());
         assert_eq!(stream.source_database(), Some("PDB1"));
-        let second = drain_batch(&mut stream, short, &filter).expect("second drain");
-        let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
+        let second =
+            drain_batch(&mut stream, short, &filter, &DdlPolicy::default()).expect("second drain");
+        let third = drain_batch(&mut stream, limits(100), &filter, &DdlPolicy::default())
+            .expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));
     }
 
@@ -771,7 +882,13 @@ mod tests {
             max_events: 100,
             budget: Duration::from_millis(10),
         };
-        let drained = drain_batch(&mut stream, short, &TableFilter::default()).expect("drain");
+        let drained = drain_batch(
+            &mut stream,
+            short,
+            &TableFilter::default(),
+            &DdlPolicy::default(),
+        )
+        .expect("drain");
         assert_eq!(drained.changes.len(), 2);
         assert_eq!(drained.last_commit, Some(vec![4]));
     }
@@ -789,8 +906,13 @@ mod tests {
             code: 3113,
             message: "end-of-file on communication channel".to_owned(),
         })]);
-        let error =
-            drain_batch(&mut stream, limits(10), &TableFilter::default()).expect_err("error");
+        let error = drain_batch(
+            &mut stream,
+            limits(10),
+            &TableFilter::default(),
+            &DdlPolicy::default(),
+        )
+        .expect_err("error");
         assert_eq!(error.ora_code(), Some(3113));
     }
 
@@ -822,18 +944,159 @@ mod tests {
             max_events: 100,
             budget: Duration::MAX,
         };
-        let drained = drain_batch(&mut stream, unlimited, &TableFilter::default()).expect("drain");
+        let drained = drain_batch(
+            &mut stream,
+            unlimited,
+            &TableFilter::default(),
+            &DdlPolicy::default(),
+        )
+        .expect("drain");
         assert_eq!(drained.last_commit, Some(vec![7]));
     }
 
     #[test]
     fn given_ddl_when_deciding_should_forward_only_wanted_tables_and_meaningful_commands() {
         let wanted = |table: &str| table == "APP.ORDERS";
-        assert!(forwards_ddl(&wanted, "APP.ORDERS", "ALTER TABLE"));
-        assert!(!forwards_ddl(&wanted, "APP.OTHER", "ALTER TABLE"));
+        let policy = DdlPolicy::default();
+        assert!(forwards_ddl(&wanted, &policy, "APP.ORDERS", "ALTER TABLE"));
+        assert!(!forwards_ddl(&wanted, &policy, "APP.OTHER", "ALTER TABLE"));
         for harmless in HARMLESS_DDL {
-            assert!(!forwards_ddl(&wanted, "APP.ORDERS", harmless));
+            assert!(!forwards_ddl(&wanted, &policy, "APP.ORDERS", harmless));
         }
+    }
+
+    fn drain_with(script: Vec<Received>, ddl: &DdlPolicy) -> Drained {
+        let (mut stream, _) = ScriptedStream::new(script.into_iter().map(Ok).collect());
+        drain_batch(&mut stream, limits(100), &TableFilter::default(), ddl).expect("drain")
+    }
+
+    fn stopping(step_past: Option<u8>) -> DdlPolicy {
+        DdlPolicy::new(None, true, step_past.map(|position| vec![position]))
+    }
+
+    fn command_of(change: &Change) -> &str {
+        match change {
+            Change::Ddl(ddl) => &ddl.command,
+            Change::Row(_) => "row",
+        }
+    }
+
+    #[test]
+    fn given_skip_list_when_draining_should_replace_the_default_list() {
+        let only_alter = DdlPolicy::new(Some(&["alter table".to_owned()]), false, None);
+        let drained = drain_with(
+            vec![
+                ddl("APP.T", "ALTER TABLE", "1.1.1"),
+                commit(1),
+                ddl("APP.T", "COMMENT", "2.2.2"),
+                commit(2),
+            ],
+            &only_alter,
+        );
+        let commands: Vec<_> = drained.changes.iter().map(command_of).collect();
+        assert_eq!(commands, ["COMMENT"]);
+
+        let nothing_skipped = DdlPolicy::new(Some(&[]), false, None);
+        let drained = drain_with(
+            vec![ddl("APP.T", "COMMENT", "1.1.1"), commit(1)],
+            &nothing_skipped,
+        );
+        assert_eq!(drained.changes.len(), 1);
+    }
+
+    #[test]
+    fn given_stop_on_destructive_ddl_when_one_arrives_should_stop_before_it_and_keep_earlier_commits()
+     {
+        for command in DESTRUCTIVE_DDL {
+            let drained = drain_with(
+                vec![
+                    insert("APP.T", "1.1.1", 1),
+                    commit(1),
+                    insert("APP.T", "2.2.2", 2),
+                    ddl_at("APP.T", command, "2.2.2", 9),
+                    commit(2),
+                    insert("APP.T", "3.3.3", 3),
+                    commit(3),
+                ],
+                &stopping(None),
+            );
+            assert_eq!(drained.changes.len(), 1, "{command}");
+            assert_eq!(drained.last_commit, Some(vec![1]), "{command}");
+            let blocked = drained.blocked.expect("the drain must stop");
+            assert!(
+                matches!(&blocked, Unsupported::Ddl { command: stopped, position, .. } if stopped == command && position == "09"),
+                "{blocked:?}"
+            );
+            let message = blocked.to_string();
+            assert!(
+                message.contains(command) && message.contains("ddl_step_past = \"09\""),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_stop_on_destructive_ddl_when_other_ddl_arrives_should_forward_it() {
+        let drained = drain_with(
+            vec![
+                ddl("APP.T", "ALTER TABLE", "1.1.1"),
+                commit(1),
+                ddl("APP.NEW_T", "CREATE TABLE", "2.2.2"),
+                commit(2),
+                ddl("APP.T", "COMMENT", "3.3.3"),
+                commit(3),
+            ],
+            &stopping(None),
+        );
+        assert_eq!(drained.changes.len(), 2);
+        assert_eq!(drained.blocked, None);
+    }
+
+    #[test]
+    fn given_stop_on_destructive_ddl_when_the_table_is_not_captured_should_not_stop() {
+        let filter = TableFilter::new(&["APP.ORDERS".to_owned()]);
+        let (mut stream, _) = ScriptedStream::new(vec![
+            Ok(ddl("APP.OTHER", "DROP TABLE", "1.1.1")),
+            Ok(commit(1)),
+        ]);
+        let drained =
+            drain_batch(&mut stream, limits(100), &filter, &stopping(None)).expect("drain");
+        assert_eq!(drained.blocked, None);
+        assert_eq!(drained.last_commit, Some(vec![1]));
+    }
+
+    #[test]
+    fn given_step_past_when_draining_should_forward_only_the_statement_at_that_position() {
+        let drained = drain_with(
+            vec![
+                ddl_at("APP.T", "TRUNCATE TABLE", "1.1.1", 9),
+                commit(1),
+                ddl_at("APP.T", "DROP TABLE", "2.2.2", 10),
+                commit(2),
+            ],
+            &stopping(Some(9)),
+        );
+        let commands: Vec<_> = drained.changes.iter().map(command_of).collect();
+        assert_eq!(commands, ["TRUNCATE TABLE"]);
+        assert_eq!(drained.last_commit, Some(vec![1]));
+        assert!(
+            matches!(&drained.blocked, Some(Unsupported::Ddl { position, .. }) if position == "0A"),
+            "{:?}",
+            drained.blocked
+        );
+    }
+
+    #[test]
+    fn given_no_stop_setting_when_destructive_ddl_arrives_should_forward_it_as_before() {
+        let drained = drain_with(
+            DESTRUCTIVE_DDL
+                .iter()
+                .flat_map(|command| [ddl("APP.T", command, "1.1.1"), commit(1)])
+                .collect(),
+            &DdlPolicy::default(),
+        );
+        assert_eq!(drained.changes.len(), DESTRUCTIVE_DDL.len());
+        assert_eq!(drained.blocked, None);
     }
 
     #[test]

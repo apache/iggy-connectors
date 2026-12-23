@@ -48,4 +48,7 @@ reattach_backoff = "5s"
 # reattach_backoff_max = "1m"
 max_reattach_attempts = 5
 # allow_position_reset = false   # true resumes from the server's position when the saved one is gone, skipping changes
+# ddl_skip = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"]   # replaces this default list, [] forwards every statement
+# stop_on_destructive_ddl = false   # true stops before TRUNCATE TABLE, DROP TABLE and RENAME
+# ddl_step_past = "08"   # hex position from the stop error, remove after the connector passed it
 verbose_logging = false

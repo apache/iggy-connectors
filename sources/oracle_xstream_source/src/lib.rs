@@ -43,7 +43,7 @@ use config::Settings;
 use event::{StagedMessage, build_message};
 use oci::{Client, Session};
 use state::{STATE_VERSION, State};
-use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
+use stream::{DdlPolicy, Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
 source_connector!(OracleSource);
 
@@ -311,7 +311,9 @@ impl OracleSource {
             max_events: settings.max_batch_events,
             budget: settings.poll_budget,
         };
-        Ok(self.receive(receiving, session, limits).await)
+        Ok(self
+            .receive(receiving, session, limits, Arc::clone(&settings.ddl))
+            .await)
     }
 
     async fn receive(
@@ -319,6 +321,7 @@ impl OracleSource {
         receiving: OwnedMutexGuard<()>,
         session: BoxedStream,
         limits: Limits,
+        ddl: Arc<DdlPolicy>,
     ) -> Outcome {
         let filter = Arc::clone(&self.filter);
         let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
@@ -328,7 +331,7 @@ impl OracleSource {
         let task = tokio::task::spawn_blocking(move || {
             let _receiving = receiving;
             let mut session = session;
-            let outcome = drain_batch(session.as_mut(), limits, &filter);
+            let outcome = drain_batch(session.as_mut(), limits, &filter, &ddl);
             // Read before a failed session is dropped: a receive that fails after the first record has bound the
             // stream must not lose the database, or the next session would accept a change of another one.
             let bound = bind_pending
@@ -446,7 +449,13 @@ impl OracleSource {
     }
 
     async fn try_open(&mut self) -> Result<(), Error> {
-        let _: &Settings = self.settings()?;
+        if let Some(position) = self.settings()?.ddl.step_past() {
+            warn!(
+                "{CONNECTOR_NAME} ID: {} forwards the destructive DDL at position {} instead of stopping. Remove ddl_step_past from the configuration once the connector has passed it",
+                self.id,
+                hex::encode_upper(position)
+            );
+        }
         self.validate_state()?;
         self.reset_for_open();
         let client = Client::load(self.config.oci_library_path.as_deref())
@@ -774,6 +783,9 @@ mod tests {
             reattach_backoff_max: None,
             max_reattach_attempts: Some(2),
             allow_position_reset: None,
+            ddl_skip: None,
+            stop_on_destructive_ddl: None,
+            ddl_step_past: None,
             verbose_logging: None,
         }
     }
@@ -797,10 +809,26 @@ mod tests {
     async fn source_with(
         script: Vec<Result<Received, StreamError>>,
     ) -> (OracleSource, ProcessedPositions) {
-        let source = OracleSource::new(1, test_config(), None);
+        source_with_config(test_config(), None, script).await
+    }
+
+    async fn source_with_config(
+        config: OracleSourceConfig,
+        state: Option<ConnectorState>,
+        script: Vec<Result<Received, StreamError>>,
+    ) -> (OracleSource, ProcessedPositions) {
+        let source = OracleSource::new(1, config, state);
         let (stream, processed) = ScriptedStream::new(script);
         *source.session.lock().await = Some(Box::new(stream));
         (source, processed)
+    }
+
+    fn stopping_config(step_past: Option<&str>) -> OracleSourceConfig {
+        OracleSourceConfig {
+            stop_on_destructive_ddl: Some(true),
+            ddl_step_past: step_past.map(str::to_owned),
+            ..test_config()
+        }
     }
 
     fn two_row_transaction() -> Vec<Result<Received, StreamError>> {
@@ -1105,6 +1133,62 @@ mod tests {
             .await
             .expect("ack");
         assert_eq!(*processed.lock().expect("lock"), vec![vec![3u8]]);
+    }
+
+    #[tokio::test]
+    async fn given_destructive_ddl_when_stop_is_set_should_deliver_earlier_commits_then_stop_on_ack()
+     {
+        let (source, processed) = source_with_config(
+            stopping_config(None),
+            None,
+            vec![
+                Ok(insert("APP.T", "1.1.1", 1)),
+                Ok(commit(1)),
+                Ok(ddl("APP.T", "TRUNCATE TABLE", "2.2.2")),
+                Ok(commit(2)),
+                Ok(insert("APP.T", "3.3.3", 2)),
+                Ok(commit(3)),
+            ],
+        )
+        .await;
+        let batch = source
+            .poll()
+            .await
+            .expect("the committed prefix is delivered");
+        assert_eq!(batch.messages.len(), 1);
+        let stop = source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the ack stops the source");
+        assert!(
+            matches!(&stop, Error::SchemaMismatch(reason) if reason.contains("TRUNCATE TABLE") && reason.contains("ddl_step_past = \"08\"")),
+            "{stop:?}"
+        );
+        assert_eq!(*processed.lock().expect("lock"), vec![vec![1u8]]);
+    }
+
+    #[tokio::test]
+    async fn given_stopped_at_ddl_when_restarting_should_stop_again_unless_stepping_past_it() {
+        let saved = || state_with(STATE_VERSION, "IGGY_XOUT", Some(vec![1]), 1);
+        let replay = || vec![Ok(ddl("APP.T", "TRUNCATE TABLE", "2.2.2")), Ok(commit(2))];
+
+        let (source, _) = source_with_config(stopping_config(None), Some(saved()), replay()).await;
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.is_empty());
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the same statement stops the restarted source");
+
+        let (source, processed) =
+            source_with_config(stopping_config(Some("08")), Some(saved()), replay()).await;
+        let batch = source.poll().await.expect("poll");
+        assert_eq!(batch.messages.len(), 1);
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("the statement at the step-past position is forwarded");
+        assert_eq!(*processed.lock().expect("lock"), vec![vec![2u8]]);
     }
 
     #[tokio::test]

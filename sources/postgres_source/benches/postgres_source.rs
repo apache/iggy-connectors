@@ -183,9 +183,7 @@ async fn seed_fixture(
         .map(|column| format!("\"{}\"", column.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let rows_per_insert = (MAX_POSTGRES_PARAMETERS / columns.len())
-        .max(1)
-        .min(INSERT_CHUNK_SIZE);
+    let rows_per_insert = (MAX_POSTGRES_PARAMETERS / columns.len()).clamp(1, INSERT_CHUNK_SIZE);
     let mut transaction = pool.begin().await?;
 
     for start in (0..fixture.batch_size()).step_by(rows_per_insert) {

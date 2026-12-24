@@ -80,7 +80,10 @@ The [README of the Iggy Rust client SDK](https://github.com/apache/iggy/blob/mas
 A sink delivers at most once by default: the offset of a poll is stored when the
 server answers it, so a batch that the plugin fails to write is lost. A message
 whose user headers do not decode goes to the plugin without its user headers and
-counts an error. A `[delivery]` table makes a sink deliver at least once:
+counts an error. With either guarantee, a partition whose messages the server
+cannot read from tiered storage stops the delivery of its topic with an error,
+since no retry changes such a read. Restart the sink once the storage serves
+them again. A `[delivery]` table makes a sink deliver at least once:
 
 ```toml
 [delivery]
@@ -94,7 +97,9 @@ invalid_messages = "stop"    # or "skip"
 ```
 
 Every field is also an environment override, for example
-`IGGY_CONNECTORS_SINK_<KEY>_DELIVERY_GUARANTEE=at_least_once`.
+`IGGY_CONNECTORS_SINK_<KEY>_DELIVERY_GUARANTEE=at_least_once`. The waits
+`retry_initial_backoff`, `retry_max_backoff` and `flush_interval` accept at
+most 24 hours.
 
 At least once, the runtime behaves as follows:
 
@@ -105,7 +110,16 @@ At least once, the runtime behaves as follows:
   `flush_max_messages` unflushed messages, whichever comes first.
 - A batch or flush that fails transiently is handed to the plugin again from
   the first message not yet flushed, after a capped exponential backoff. A
-  message can arrive more than once, but none is skipped.
+  message can arrive more than once, but none is skipped. The failed `consume`
+  and `flush` calls of a partition count together against
+  `retry_max_attempts`, until a flush proves the message that failed. Until
+  then the partition flushes in a call of its own, so a destination that
+  refuses one partition does not hold back the others.
+- A failed offset store is retried after a backoff of its own, which grows from
+  `retry_initial_backoff` to `retry_max_backoff` and does not count against
+  `retry_max_attempts`. A partition is not read again from an earlier offset
+  while the offset that a flush proved is not stored, so the stored offset
+  does not stay behind what the plugin already flushed.
 - A permanent failure, or a transient one past `retry_max_attempts`, stops the
   delivery of that topic with an error naming the stream, the topic, the
   partitions and the offset. The sink reports the error, while its other
@@ -130,7 +144,9 @@ At least once, the runtime behaves as follows:
   it as delivered.
 - A message that the runtime cannot decode, transform or serialize also stops
   the sink, unless `invalid_messages = "skip"`, which skips it with an error
-  count and its offset in the log. A message whose user headers do not decode,
+  count and its offset in the log. Before it skips a message that the Iggy
+  client cannot decode, the topic delivers, flushes and stores the messages
+  before it. A message whose user headers do not decode,
   for example a header kind that this runtime does not know, also stops the
   sink. With `invalid_messages = "skip"`, the runtime delivers it without its
   user headers and counts an error. A message that a transform filters counts
@@ -138,7 +154,10 @@ At least once, the runtime behaves as follows:
 - A partition whose next message no longer exists, after a new partition
   history, stops the sink instead of skipping ahead. Move the stored offset to
   resume.
-- A shutdown flushes once and stores what the flush proved. What it did not
+- A partition that a rebalance moves to another member and back starts over
+  after the offset that the other member stored.
+- A shutdown flushes once and stores what the flush proved. A batch or flush
+  that fails during the shutdown is not retried. What the shutdown did not
   prove is delivered again at the next start.
 
 The guarantee needs a plugin that supports it. A sink configured for it whose
@@ -274,6 +293,23 @@ SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime 
 During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
 
 A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+
+A sink stops at a shutdown or a restart only once the plugin call of each of its
+consume tasks has returned and each consumer has shut down, and only then is its
+plugin closed. The wait has no limit, because the runtime cannot interrupt a
+plugin call, and a plugin closed before it would refuse the batch that the task
+still holds. While it waits the sink is listed as `stopping`, and the runtime
+logs a warning each time the longest shutdown of its consumers passes, about 70
+seconds with the default `max_wait`. All sinks stop at the same time. Give an
+orchestrator a grace period longer than the longest plugin call of a sink, such
+as a slow delivery with its retries.
+
+With at-most-once delivery the reads have already stored the offsets of the
+messages that a consumer holds, and its shutdown moves them back. If that fails,
+for example because the server cannot be reached, those messages are skipped.
+The sink then ends in `error` with a `last_error` that names the stream and the
+topic, an error is counted, and a restart that stopped it answers with the error
+instead of starting the sink again.
 
 ## Configuration Providers
 
@@ -501,6 +537,21 @@ runtime started is listed as stopped and disabled, but the runtime loads plugins
 only when it starts, so a restart that enables it answers `409 Conflict` with
 `plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
 restart keeps its plugin loaded, so a later restart can enable it again.
+
+A restart reads the configuration and checks what needs no connection before it
+stops the running connector, so a configuration that cannot start leaves it
+running. For a sink that is no stream at all or a stream without topics, the same
+stream and topic listed twice, `poll_interval`, an invalid `max_wait` or an
+invalid `[delivery]` setting, answered with `400 Bad Request`. A plugin consumes
+the batches of every entry under the same stream and topic, so it cannot keep
+two consumers of one topic apart. `POST /sinks/{key}/configs` refuses the same
+enabled configurations, and a sink that starts with one is listed as `error`. A
+connector whose plugin did not load keeps its status and `last_error` on a
+restart. A start that fails after the stop leaves the connector in `error`, with
+the reason in `last_error`. A restart of a connector that another restart still
+runs for answers `409 Conflict` with `restart_in_progress`, so repeat it once
+that restart ended to start from a newer configuration. A restart runs to its
+end also when the client stops waiting for the answer.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

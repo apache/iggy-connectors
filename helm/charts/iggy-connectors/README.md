@@ -49,7 +49,7 @@ Run `kubectl logs statefulset/iggy-connectors`. Look for `test_field` and `messa
 | `podSecurityContext`, `securityContext` | Pod and container permissions. To let the cluster assign IDs, set the Pod's `runAsUser`, `runAsGroup` and `fsGroup` to `null`. |
 | `startupProbe` | Defaults to `periodSeconds: 5`, `failureThreshold: 30` and `timeoutSeconds: 3`. Increase the failure threshold for slow plugins. |
 | `podAnnotations` | Extra Pod annotations. |
-| `terminationGracePeriodSeconds` | Time to drain and save state. Defaults to 60 seconds. |
+| `terminationGracePeriodSeconds` | Time to drain and save state. Defaults to 60 seconds. A sink stops only after its running plugin call returns, so set it above the longest call of a sink. |
 
 ## Keep state across upgrades
 

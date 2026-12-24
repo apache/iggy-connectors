@@ -17,3 +17,16 @@
 
 pub mod sink;
 pub mod source;
+
+use crate::error::RuntimeError;
+use std::future::Future;
+
+/// Runs `work` in a task of its own and waits for it, so that a caller that stops waiting, such
+/// as an HTTP request whose client disconnected, does not cancel it halfway.
+pub async fn run_detached<T: Send + 'static>(
+    work: impl Future<Output = Result<T, RuntimeError>> + Send + 'static,
+) -> Result<T, RuntimeError> {
+    tokio::spawn(work)
+        .await
+        .map_err(|error| RuntimeError::TaskFailed(error.to_string()))?
+}

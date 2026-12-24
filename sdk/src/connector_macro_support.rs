@@ -19,11 +19,19 @@
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use dashmap::mapref::entry::Entry;
 use tracing::error;
 
 pub use dashmap::DashMap;
+
+/// The open instances of one plugin library, each behind a lock of its own.
+///
+/// A call clones the instance out of the map and lets go of the map before it runs, so it holds
+/// only its own instance: a map entry held through a call would keep the open or the close of
+/// every other instance in the same part of the map waiting for as long as calls overlap.
+pub type Instances<C> = DashMap<u32, Arc<RwLock<C>>>;
 
 /// The code that an exported function returns after a panic, the one it also returns for an
 /// instance it does not know.
@@ -93,6 +101,56 @@ pub fn open_instance<C>(
     };
     let _: Option<(u32, C)> = instances.remove(&id);
     result
+}
+
+/// A new instance `id` for [`open_instance`] on [`Instances`].
+pub fn new_instance<C>(new: impl Fn(u32) -> C) -> impl Fn(u32) -> Arc<RwLock<C>> {
+    move |id| Arc::new(RwLock::new(new(id)))
+}
+
+/// Runs `call` on the instance `id` of `instances`, or `missing` when no such instance is open.
+/// Calls of one instance run at the same time.
+pub fn with_instance<C>(
+    instances: &Instances<C>,
+    id: u32,
+    missing: impl FnOnce() -> i32,
+    call: impl FnOnce(&C) -> i32,
+) -> i32 {
+    let Some(instance) = instances.get(&id).map(|entry| Arc::clone(entry.value())) else {
+        return missing();
+    };
+    let instance = instance.read().unwrap_or_else(PoisonError::into_inner);
+    call(&instance)
+}
+
+/// [`with_instance`] for a call that changes the instance, which waits for the running calls of
+/// that instance.
+pub fn with_instance_mut<C>(
+    instances: &Instances<C>,
+    id: u32,
+    missing: impl FnOnce() -> i32,
+    call: impl FnOnce(&mut C) -> i32,
+) -> i32 {
+    let Some(instance) = instances.get(&id).map(|entry| Arc::clone(entry.value())) else {
+        return missing();
+    };
+    let mut instance = instance.write().unwrap_or_else(PoisonError::into_inner);
+    call(&mut instance)
+}
+
+/// Removes the instance `id` from `instances` and runs `close` on it once its running calls
+/// have returned, or returns `missing` when no such instance is open.
+pub fn close_instance<C>(
+    instances: &Instances<C>,
+    id: u32,
+    missing: impl FnOnce() -> i32,
+    close: impl FnOnce(&mut C) -> i32,
+) -> i32 {
+    let Some((_, instance)) = instances.remove(&id) else {
+        return missing();
+    };
+    let mut instance = instance.write().unwrap_or_else(PoisonError::into_inner);
+    close(&mut instance)
 }
 
 /// The text of a panic, which `panic!` and `assert!` give as `&str` or `String`.

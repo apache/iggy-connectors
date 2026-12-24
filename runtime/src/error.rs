@@ -42,9 +42,11 @@ pub enum RuntimeError {
         plugin_version: u32,
         runtime_version: u32,
     },
-    /// The delivery of one topic of an at-least-once sink stopped at a message it cannot deliver,
-    /// so that its offset is not stored past it. The other topics of the sink keep delivering,
-    /// and a restart resumes this one at the stored offsets.
+    /// The delivery of one topic of a sink stopped at a message it cannot deliver, so that its
+    /// offset is not stored past it: at least once a message that the plugin refuses for good,
+    /// and with either guarantee a partition that the server cannot read from tiered storage.
+    /// The other topics of the sink keep delivering, and a restart resumes this one at the
+    /// stored offsets.
     #[error(
         "Delivery of stream: {stream}, topic: {topic}, partitions: {partitions:?} stopped before a message it could not deliver, which keeps the stored offsets below it. {reason}"
     )]
@@ -93,6 +95,24 @@ pub enum RuntimeError {
         "No plugin is loaded for connector: {0}, because it was disabled or its plugin did not load when the runtime started. It can start only after a restart of the runtime."
     )]
     PluginNotLoaded(String),
+    /// A restart reads the configuration only once it holds the connector, so the caller has to
+    /// ask again for a configuration that it changed meanwhile to take effect.
+    #[error(
+        "A restart of connector: {0} is already running. Request the restart again once it has ended."
+    )]
+    RestartInProgress(String),
+    /// At most once, the reads stored the offsets of the messages that the consumer held, and
+    /// only its shutdown moves them back.
+    #[error(
+        "The consumer of stream: {stream}, topic: {topic} did not shut down, so the messages that it read but did not hand to the plugin can be skipped. {error}"
+    )]
+    SinkConsumerShutdownFailed {
+        stream: String,
+        topic: String,
+        error: Box<iggy::prelude::IggyError>,
+    },
+    #[error("A task of the runtime did not run to completion: {0}")]
+    TaskFailed(String),
     #[error("Sink not found with key: {0}")]
     SinkNotFound(String),
     #[error("Sink config not found with key: {0}, version: {1}")]
@@ -148,8 +168,11 @@ impl RuntimeError {
             Self::HttpRequestFailed(_) => "http_request_failed",
             Self::ShuttingDown => "shutting_down",
             Self::PluginNotLoaded(_) => "plugin_not_loaded",
+            Self::RestartInProgress(_) => "restart_in_progress",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
+            | Self::SinkConsumerShutdownFailed { .. }
+            | Self::TaskFailed(_)
             | Self::PluginInterfaceMismatch { .. }
             | Self::FailedToSerializeTopicMetadata
             | Self::FailedToSerializeMessagesMetadata

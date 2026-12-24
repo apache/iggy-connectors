@@ -36,5 +36,6 @@ mod schema_tagging;
 #[cfg(unix)]
 mod shutdown;
 mod sink_clients;
+mod sink_lifecycle;
 
 integration::install_log_capture!();

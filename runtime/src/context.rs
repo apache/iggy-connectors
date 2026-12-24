@@ -124,8 +124,11 @@ fn map_sinks(
                 ConnectorStatus::Stopped
             };
 
-            sinks.push(SinkDetails {
-                info: SinkInfo {
+            // A sink whose plugin failed to open or whose setup failed has its instance
+            // closed already.
+            let instance = sink_plugin.error.is_none().then_some(sink_plugin.id);
+            sinks.push(SinkDetails::new(
+                SinkInfo {
                     id: sink_plugin.id,
                     key: sink_plugin.key.clone(),
                     name: sink_plugin.name.clone(),
@@ -139,12 +142,9 @@ fn map_sinks(
                         .map(|err| ConnectorError::new(&err.clone())),
                     plugin_config_format: sink_plugin.config_format,
                 },
-                config: config.clone(),
-                shutdown_tx: None,
-                task_handles: vec![],
-                container: None,
-                restart_guard: Arc::new(Mutex::new(())),
-            });
+                config.clone(),
+                instance,
+            ));
         }
     }
     sinks
@@ -205,23 +205,22 @@ fn map_disabled_sinks(sinks_config: &HashMap<String, SinkConfig>) -> Vec<SinkDet
     sinks_config
         .values()
         .filter(|config| !config.enabled)
-        .map(|config| SinkDetails {
-            info: SinkInfo {
-                id: NO_PLUGIN_ID,
-                key: config.key.clone(),
-                name: config.name.clone(),
-                path: config.path.clone(),
-                version: UNKNOWN_PLUGIN_VERSION.to_owned(),
-                enabled: false,
-                status: ConnectorStatus::Stopped,
-                last_error: None,
-                plugin_config_format: config.plugin_config_format,
-            },
-            config: config.clone(),
-            shutdown_tx: None,
-            task_handles: vec![],
-            container: None,
-            restart_guard: Arc::new(Mutex::new(())),
+        .map(|config| {
+            SinkDetails::new(
+                SinkInfo {
+                    id: NO_PLUGIN_ID,
+                    key: config.key.clone(),
+                    name: config.name.clone(),
+                    path: config.path.clone(),
+                    version: UNKNOWN_PLUGIN_VERSION.to_owned(),
+                    enabled: false,
+                    status: ConnectorStatus::Stopped,
+                    last_error: None,
+                    plugin_config_format: config.plugin_config_format,
+                },
+                config.clone(),
+                None,
+            )
         })
         .collect()
 }
@@ -261,8 +260,8 @@ fn map_failed_sinks(
             error!("Missing sink config for failed plugin: {}", plugin.key);
             continue;
         };
-        sinks.push(SinkDetails {
-            info: SinkInfo {
+        sinks.push(SinkDetails::new(
+            SinkInfo {
                 id: plugin.id,
                 key: plugin.key.clone(),
                 name: plugin.name.clone(),
@@ -273,12 +272,9 @@ fn map_failed_sinks(
                 last_error: Some(ConnectorError::new(&plugin.error)),
                 plugin_config_format: plugin.config_format,
             },
-            config: config.clone(),
-            shutdown_tx: None,
-            task_handles: vec![],
-            container: None,
-            restart_guard: Arc::new(Mutex::new(())),
-        });
+            config.clone(),
+            None,
+        ));
     }
     sinks
 }
@@ -312,4 +308,48 @@ fn map_failed_sources(
         });
     }
     sources
+}
+
+#[cfg(test)]
+pub mod test_support {
+    use super::{
+        AtomicBool, IggyClients, IggyTimestamp, Metrics, RuntimeContext, SecretString, SinkDetails,
+        SinkManager, SourceDetails, SourceManager,
+    };
+    use crate::configs::connectors::create_connectors_config_provider;
+    use crate::configs::runtime::{ConnectorsConfig, IggyConfig, LocalConnectorsConfig};
+    use crate::state::FileStateFactory;
+    use iggy::prelude::IggyClient;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// A context whose configuration provider reads `config_dir` and whose clients reach no
+    /// server, for tests of the connector lifecycle.
+    pub async fn test_context(
+        sinks: Vec<SinkDetails>,
+        sources: Vec<SourceDetails>,
+        config_dir: &Path,
+    ) -> Arc<RuntimeContext> {
+        let config_dir = config_dir.display().to_string();
+        let config_provider =
+            create_connectors_config_provider(&ConnectorsConfig::Local(LocalConnectorsConfig {
+                config_dir: config_dir.clone(),
+            }))
+            .await
+            .expect("the configuration directory should load");
+        Arc::new(RuntimeContext {
+            sinks: SinkManager::new(sinks),
+            sources: SourceManager::new(sources),
+            api_key: SecretString::from(String::new()),
+            config_provider: Arc::from(config_provider),
+            metrics: Arc::new(Metrics::init()),
+            start_time: IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: IggyConfig::default(),
+            }),
+            state_factory: Arc::new(FileStateFactory::new(config_dir)),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
 }

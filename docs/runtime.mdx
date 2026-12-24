@@ -61,6 +61,10 @@ During the shutdown a restart through the HTTP API is refused with `503 Service 
 
 A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
 
+A sink stops at a shutdown or a restart only once the plugin call of each of its consume tasks has returned and each consumer has shut down, and only then is its plugin closed. The wait has no limit, because the runtime cannot interrupt a plugin call, and a plugin closed before it would refuse the batch that the task still holds. While it waits the sink is listed as `stopping`, and the runtime logs a warning each time the longest shutdown of its consumers passes, about 70 seconds with the default `max_wait`. All sinks stop at the same time. Give an orchestrator a grace period longer than the longest plugin call of a sink, such as a slow delivery with its retries.
+
+With at-most-once delivery the reads have already stored the offsets of the messages that a consumer holds, and its shutdown moves them back. If that fails, for example because the server cannot be reached, those messages are skipped. The sink then ends in `error` with a `last_error` that names the stream and the topic, an error is counted, and a restart that stopped it answers with the error instead of starting the sink again.
+
 ## Minimal configuration
 
 The runtime opens two Iggy TCP clients, one for producers and one for consumers. Set credentials matching the broker and a connector configuration provider. Omitted settings use the embedded defaults, including file-based source state storage. Save this example as `connectors.toml` in the repository root and replace `path/to/connectors` with your connector configuration directory.
@@ -263,6 +267,21 @@ only when it starts, so a restart that enables it answers `409 Conflict` with
 `plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
 restart keeps its plugin loaded, so a later restart can enable it again.
 
+A restart reads the configuration and checks what needs no connection before it
+stops the running connector, so a configuration that cannot start leaves it
+running. For a sink that is no stream at all or a stream without topics, the same
+stream and topic listed twice, `poll_interval`, an invalid `max_wait` or an
+invalid `[delivery]` setting, answered with `400 Bad Request`. A plugin consumes
+the batches of every entry under the same stream and topic, so it cannot keep
+two consumers of one topic apart. `POST /sinks/{key}/configs` refuses the same
+enabled configurations, and a sink that starts with one is listed as `error`. A
+connector whose plugin did not load keeps its status and `last_error` on a
+restart. A start that fails after the stop leaves the connector in `error`, with
+the reason in `last_error`. A restart of a connector that another restart still
+runs for answers `409 Conflict` with `restart_in_progress`, so repeat it once
+that restart ended to start from a newer configuration. A restart runs to its
+end also when the client stops waiting for the answer.
+
 The HTTP API exposes these endpoints.
 
 - `GET /`: welcome message.
@@ -308,7 +327,7 @@ max_wait = "5s"
 
 The sink starts processing when the read is ready, its byte budget is reached or the wait ends. Replace the old `poll_interval` field. A sink that still supplies it fails to start, even when `max_wait` is also present.
 
-By default the runtime selects `CommitPolicy::OnRead`. Offsets can advance before a plugin finishes its callback. A failed sink callback is recorded and does not cause the runtime to replay that batch. Deferred reads change waiting and batching, not this delivery guarantee. A `[delivery]` table with `guarantee = "at_least_once"` makes a sink deliver at least once instead, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
+By default the runtime selects `CommitPolicy::OnRead`. Offsets can advance before a plugin finishes its callback. A failed sink callback is recorded and does not cause the runtime to replay that batch. Deferred reads change waiting and batching, not this delivery guarantee. A partition whose messages the server cannot read from tiered storage stops the delivery of its topic with an error under either guarantee, since no retry changes such a read. Restart the sink once the storage serves them again. A `[delivery]` table with `guarantee = "at_least_once"` makes a sink deliver at least once instead, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
 
 ## Exactly-once sources
 

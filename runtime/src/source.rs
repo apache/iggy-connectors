@@ -29,8 +29,8 @@ use iggy_connector_sdk::{
     ConnectorState, DecodedMessage, Error as SdkError, ProducedMessages, Schema, StreamEncoder,
     TopicMetadata,
     source::{
-        BatchResultCallback, HandleCallback, SourceBatchResult, SourceStopReason,
-        SourceStoppedCallback,
+        BATCH_RESULT_STOPS_SOURCE, BatchResultCallback, HandleCallback, SourceBatchResult,
+        SourceStopReason, SourceStoppedCallback,
     },
     transforms::Transform,
 };
@@ -969,7 +969,11 @@ impl SourceForwarder {
         })
         .await
         .unwrap_or(-1);
-        if result_code != 0 {
+        if result_code == BATCH_RESULT_STOPS_SOURCE {
+            debug!(
+                "Source connector with ID: {plugin_id} received {batch_result:?} for batch ID: {batch_id} and stops polling"
+            );
+        } else if result_code != 0 {
             if context.sources.is_stopping_or_stopped(plugin_key).await {
                 trace!(
                     "Source connector with ID: {plugin_id} stopped before {batch_result:?} could be delivered for batch ID: {batch_id}"
@@ -1419,6 +1423,10 @@ mod tests {
         DRAINED_BATCH_RESULT.store(u32::from(result), Ordering::SeqCst);
         DRAINED_BATCH_ID.store(batch_id, Ordering::SeqCst);
         0
+    }
+
+    extern "C" fn stop_after_batch_result(_: u32, _: u64, _: u8) -> i32 {
+        BATCH_RESULT_STOPS_SOURCE
     }
 
     async fn test_source_runtime(
@@ -1877,6 +1885,62 @@ mod tests {
             .get(&plugin_key)
             .expect("source should remain registered");
         assert_eq!(source.lock().await.info.status, ConnectorStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn given_a_result_that_stops_the_source_when_reported_should_not_count_a_delivery_error()
+    {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        sender
+            .send(ProducedBatch {
+                id: 3,
+                messages: ProducedMessages {
+                    schema: Schema::Raw,
+                    messages: vec![],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        let labels = Arc::new(SourceLabels::new(&plugin_key));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: stop_after_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::clone(&labels),
+            }
+            .run(receiver, stop_receiver),
+        )
+        .await
+        .expect("forwarding loop should drain and stop");
+
+        assert_eq!(context.metrics.error_counter(&labels.counter).get(), 0);
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should remain registered");
+        let source = source.lock().await;
+        assert!(
+            source.info.last_error.is_none(),
+            "the plugin received the result, so no delivery failed: {:?}",
+            source.info.last_error
+        );
     }
 
     #[test]

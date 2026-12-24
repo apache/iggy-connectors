@@ -103,7 +103,8 @@ callback, so rebuild older source plugins.
 - Keep `State` small - rewritten every batch. No unbounded vecs.
 
 The SDK allows one in-flight batch. Five consecutive NACKs stop a source using
-the default policy and require a manual restart. Returning `Err` from
+the default policy and require a manual restart. An ACK of a batch with no
+messages and no state does not reset the count. Returning `Err` from
 `on_batch_result` is fatal regardless of the NACK limit, so
 retry transient backend failures inside the callback before returning an error.
 If the runtime has not reported ACK or NACK after 30 seconds, the SDK warns

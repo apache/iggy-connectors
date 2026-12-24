@@ -66,6 +66,12 @@ pub type SendCallback = extern "C" fn(
 
 /// Report the delivery outcome for an outstanding batch.
 pub type BatchResultCallback = extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32;
+/// Returned by `iggy_source_batch_result` when the source received the result and stops polling
+/// after it, at its NACK limit or because it could not apply the result. The stop callback
+/// reports why. A runtime that does not know this code takes it for a failed delivery, as it
+/// took the -1 that earlier SDKs returned for these results.
+pub const BATCH_RESULT_STOPS_SOURCE: i32 = 1;
+
 /// Notify the host that polling stopped and supply the reason.
 pub type SourceStoppedCallback = extern "C" fn(plugin_id: u32, reason: u8);
 
@@ -179,6 +185,9 @@ struct PendingBatch {
     id: u64,
     result_sender: oneshot::Sender<BatchCompletion>,
     result_received: bool,
+    /// The batch has messages or state, so its ACK shows that delivery works. The runtime ACKs
+    /// an empty batch without a send or a save.
+    proves_delivery: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +473,7 @@ async fn reject_batch<T: Source>(
         source,
         consecutive_nacks,
         SourceBatchResult::Nack,
+        false,
         plugin_id,
         policy.max_consecutive_nacks,
     )
@@ -524,7 +534,8 @@ impl BatchTracking {
             let outcome = tokio::select! {
                 biased;
                 result = &mut result_receiver => {
-                    (result.unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)), false)
+                    let stop_pending = shutdown.has_changed().unwrap_or(true);
+                    (result.unwrap_or(BatchCompletion::Stop(SourceStopReason::ResultChannelClosed)), stop_pending)
                 },
                 _ = shutdown.changed() => {
                     let completion = match clear_pending_batch(
@@ -536,6 +547,7 @@ impl BatchTracking {
                             source,
                             &self.consecutive_nacks,
                             SourceBatchResult::Nack,
+                            false,
                             plugin_id,
                             policy.max_consecutive_nacks,
                         ).await,
@@ -576,6 +588,9 @@ where
     let mut batch_id = 1u64;
     loop {
         tokio::select! {
+            // A poll that starts once a stop is pending reads data that the stopping runtime
+            // can no longer take.
+            biased;
             _ = shutdown.changed() => {
                 info!("Shutting down source connector with ID: {plugin_id}");
                 break SourceStopReason::Shutdown;
@@ -589,6 +604,7 @@ where
                     }
                 };
 
+                let proves_delivery = !messages.messages.is_empty() || messages.state.is_some();
                 let messages = match serialize(&messages) {
                     Ok(messages) => messages,
                     Err(err) => {
@@ -600,7 +616,7 @@ where
                     }
                 };
 
-                let result_receiver = register_pending_batch(&tracking.pending_batch, batch_id);
+                let result_receiver = register_pending_batch(&tracking.pending_batch, batch_id, proves_delivery);
 
                 let callback_result = callback(plugin_id, batch_id, messages.as_ptr(), messages.len());
                 drop(messages);
@@ -647,12 +663,14 @@ where
 fn register_pending_batch(
     pending_batch: &Mutex<Option<PendingBatch>>,
     id: u64,
+    proves_delivery: bool,
 ) -> oneshot::Receiver<BatchCompletion> {
     let (result_sender, receiver) = oneshot::channel();
     *lock_pending_batch(pending_batch) = Some(PendingBatch {
         id,
         result_sender,
         result_received: false,
+        proves_delivery,
     });
     receiver
 }
@@ -676,9 +694,10 @@ where
         (SourceBatchResult::Nack, true)
     }, |result| (result, false));
 
-    if !mark_batch_result_received(pending_batch, batch_id, plugin_id) {
+    let Some(proves_delivery) = mark_batch_result_received(pending_batch, batch_id, plugin_id)
+    else {
         return -1;
-    }
+    };
 
     // The batch stays pending until it is taken below, so a panic of the
     // hook must still reach that step, or the poll task and with it `close`
@@ -688,6 +707,7 @@ where
             source,
             consecutive_nacks,
             result,
+            proves_delivery,
             plugin_id,
             max_consecutive_nacks,
         ))
@@ -709,40 +729,45 @@ where
         return -1;
     }
 
-    if invalid_result || matches!(completion, BatchCompletion::Stop(_)) {
+    if invalid_result {
         -1
+    } else if matches!(completion, BatchCompletion::Stop(_)) {
+        BATCH_RESULT_STOPS_SOURCE
     } else {
         0
     }
 }
 
+/// Marks the result of the batch as received and returns whether the batch proves delivery,
+/// or `None` when no such batch waits for a result.
 fn mark_batch_result_received(
     pending_batch: &Mutex<Option<PendingBatch>>,
     batch_id: u64,
     plugin_id: u32,
-) -> bool {
+) -> Option<bool> {
     let mut pending = lock_pending_batch(pending_batch);
     let Some(current) = pending.as_mut() else {
         error!("No batch is awaiting a result for source connector with ID: {plugin_id}");
-        return false;
+        return None;
     };
     if current.id != batch_id {
         error!(
             "Batch result ID mismatch for source connector with ID: {plugin_id}. Expected: {}, received: {batch_id}",
             current.id
         );
-        return false;
+        return None;
     }
     if current.result_received {
         error!(
             "Batch result was already received for source connector with ID: {plugin_id}, batch ID: {batch_id}"
         );
-        return false;
+        return None;
     }
 
     current.result_received = true;
+    let proves_delivery = current.proves_delivery;
     drop(pending);
-    true
+    Some(proves_delivery)
 }
 
 fn take_pending_batch(
@@ -796,10 +821,14 @@ fn lock_pending_batch(
     pending_batch.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Hands the result to the source and counts consecutive NACKs. An ACK resets the count only
+/// when `proves_delivery` is set, so that empty batches between failing ones do not keep a
+/// failing source below its limit.
 async fn apply_batch_result<T: Source>(
     source: &Arc<T>,
     consecutive_nacks: &AtomicU32,
     result: SourceBatchResult,
+    proves_delivery: bool,
     plugin_id: u32,
     max_consecutive_nacks: Option<NonZeroU32>,
 ) -> BatchCompletion {
@@ -809,10 +838,11 @@ async fn apply_batch_result<T: Source>(
     }
 
     let consecutive_nacks = match result {
-        SourceBatchResult::Ack => {
+        SourceBatchResult::Ack if proves_delivery => {
             consecutive_nacks.store(0, Ordering::Relaxed);
             0
         }
+        SourceBatchResult::Ack => consecutive_nacks.load(Ordering::Relaxed),
         SourceBatchResult::Nack => consecutive_nacks
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.saturating_add(1))
@@ -835,6 +865,7 @@ async fn sleep_after_nack(
     shutdown: &mut watch::Receiver<()>,
 ) -> bool {
     tokio::select! {
+        biased;
         _ = shutdown.changed() => true,
         () = tokio::time::sleep(nack_retry_delay(consecutive_nacks, policy)) => false,
     }
@@ -971,7 +1002,9 @@ macro_rules! source_connector {
 )]
 mod tests {
     use super::*;
+    use crate::{ConnectorState, ProducedMessage};
     use crate::{ProducedMessages, Schema};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::{Notify, mpsc};
@@ -1082,7 +1115,10 @@ mod tests {
 
         let status = container.complete_batch(1, SourceBatchResult::Ack as u8);
 
-        assert_eq!(status, -1, "a panicking result hook must fail the call");
+        assert_eq!(
+            status, BATCH_RESULT_STOPS_SOURCE,
+            "a panicking result hook must stop the source"
+        );
         get_runtime().block_on(async {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while RESULT_PANIC_STOP_COUNT.load(Ordering::SeqCst) == 0 {
@@ -1387,6 +1423,7 @@ mod tests {
         batch_result_delay: Duration,
         batch_policy: BatchPolicy,
         nack_pause: Option<(Arc<Notify>, Arc<Notify>)>,
+        batches: Mutex<VecDeque<ProducedMessages>>,
     }
 
     #[async_trait::async_trait]
@@ -1402,11 +1439,16 @@ mod tests {
         async fn poll(&self) -> Result<ProducedMessages, crate::Error> {
             self.polls.fetch_add(1, Ordering::SeqCst);
             assert!(!self.panic_on_poll.load(Ordering::SeqCst));
-            Ok(ProducedMessages {
+            let planned = self
+                .batches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            Ok(planned.unwrap_or_else(|| ProducedMessages {
                 schema: Schema::Raw,
                 messages: Vec::new(),
                 state: None,
-            })
+            }))
         }
 
         async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), crate::Error> {
@@ -1498,6 +1540,7 @@ mod tests {
                 id: batch_id,
                 result_sender,
                 result_received: false,
+                proves_delivery: true,
             });
             assert_eq!(
                 container.complete_batch(batch_id, SourceBatchResult::Nack as u8),
@@ -1684,6 +1727,7 @@ mod tests {
             id: 41,
             result_sender,
             result_received: false,
+            proves_delivery: true,
         });
 
         assert_eq!(
@@ -1730,6 +1774,7 @@ mod tests {
             id: 51,
             result_sender,
             result_received: false,
+            proves_delivery: true,
         });
 
         assert_eq!(
@@ -1936,7 +1981,7 @@ mod tests {
                     13,
                 )
                 .await,
-                -1
+                BATCH_RESULT_STOPS_SOURCE
             );
             tokio::time::timeout(Duration::from_secs(1), task)
                 .await
@@ -1967,6 +2012,7 @@ mod tests {
                         &source,
                         &consecutive_nacks,
                         SourceBatchResult::Nack,
+                        false,
                         23,
                         test_nack_limit(),
                     )
@@ -1981,6 +2027,7 @@ mod tests {
                     &source,
                     &consecutive_nacks,
                     SourceBatchResult::Nack,
+                    false,
                     23,
                     test_nack_limit(),
                 )
@@ -2007,6 +2054,7 @@ mod tests {
                         &source,
                         &consecutive_nacks,
                         SourceBatchResult::Nack,
+                        false,
                         23,
                         None,
                     )
@@ -2033,6 +2081,7 @@ mod tests {
                     &source,
                     &consecutive_nacks,
                     SourceBatchResult::Nack,
+                    false,
                     23,
                     None,
                 )
@@ -2276,6 +2325,7 @@ mod tests {
                     &source,
                     &consecutive_nacks,
                     SourceBatchResult::Nack,
+                    false,
                     23,
                     NonZeroU32::new(2),
                 )
@@ -2297,6 +2347,7 @@ mod tests {
                     &source,
                     &consecutive_nacks,
                     SourceBatchResult::Ack,
+                    true,
                     29,
                     test_nack_limit(),
                 )
@@ -2305,6 +2356,206 @@ mod tests {
             );
             assert_eq!(consecutive_nacks.load(Ordering::Relaxed), 0);
         });
+    }
+
+    #[test]
+    fn given_an_empty_ack_between_nacks_when_the_limit_is_reached_should_stop_the_source() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        let reason = runtime.block_on(run_batches(&[
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (0, None, SourceBatchResult::Ack),
+            (1, None, SourceBatchResult::Nack),
+        ]));
+
+        assert_eq!(
+            reason,
+            Some(SourceStopReason::NackLimit),
+            "an acknowledged batch without messages or state proves no delivery"
+        );
+    }
+
+    #[test]
+    fn given_an_empty_ack_with_state_between_nacks_should_reset_the_limit() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        let reason = runtime.block_on(run_batches(&[
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (1, None, SourceBatchResult::Nack),
+            (0, Some(1), SourceBatchResult::Ack),
+            (1, None, SourceBatchResult::Nack),
+        ]));
+
+        assert_eq!(
+            reason, None,
+            "a saved checkpoint shows that the state store works again"
+        );
+    }
+
+    #[test]
+    fn given_the_nack_that_reaches_the_limit_when_completed_should_report_it_applied() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        runtime.block_on(async {
+            let source = Arc::new(TestSource::default());
+            let pending_batch = Arc::new(Mutex::new(None));
+            let consecutive_nacks = Arc::new(AtomicU32::new(MAX_CONSECUTIVE_NACKS - 1));
+            let _receiver = register_pending_batch(&pending_batch, 7, true);
+
+            let result_code = complete_test_batch(
+                pending_batch,
+                Arc::clone(&source),
+                consecutive_nacks,
+                7,
+                SourceBatchResult::Nack,
+                42,
+            )
+            .await;
+
+            assert_eq!(result_code, BATCH_RESULT_STOPS_SOURCE);
+            assert_eq!(
+                *source
+                    .results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                vec![SourceBatchResult::Nack]
+            );
+        });
+    }
+
+    #[test]
+    fn given_a_result_and_a_stop_ready_together_should_not_poll_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create test runtime");
+        for _ in 0..40 {
+            runtime.block_on(async {
+                let source = Arc::new(TestSource::default());
+                let pending_batch = Arc::new(Mutex::new(None));
+                let consecutive_nacks = Arc::new(AtomicU32::new(0));
+                let (shutdown_sender, shutdown_receiver) = watch::channel(());
+                let (batch_sender, mut batch_receiver) = mpsc::unbounded_channel();
+                let task = tokio::spawn(handle_messages(
+                    43,
+                    Arc::clone(&source),
+                    move |_, batch_id, _, _| {
+                        batch_sender
+                            .send(batch_id)
+                            .expect("batch receiver should remain open");
+                        0
+                    },
+                    shutdown_receiver,
+                    Arc::clone(&pending_batch),
+                    Arc::clone(&consecutive_nacks),
+                    test_policy(),
+                ));
+                assert_eq!(batch_receiver.recv().await, Some(1));
+
+                // The thread of this runtime blocks until both are ready, so the poll task sees
+                // them together.
+                let completion = std::thread::spawn({
+                    let source = Arc::clone(&source);
+                    move || {
+                        complete_pending_batch(
+                            &pending_batch,
+                            &source,
+                            &consecutive_nacks,
+                            1,
+                            SourceBatchResult::Ack as u8,
+                            43,
+                            test_nack_limit(),
+                        )
+                    }
+                });
+                assert_eq!(completion.join().expect("the result should complete"), 0);
+                shutdown_sender
+                    .send(())
+                    .expect("source task should still be running");
+
+                let reason = tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("the source should stop")
+                    .expect("the poll task should not panic");
+                assert_eq!(reason, SourceStopReason::Shutdown);
+                assert_eq!(
+                    source.polls.load(Ordering::SeqCst),
+                    1,
+                    "no poll may start once the stop is pending"
+                );
+            });
+        }
+    }
+
+    fn planned_batch(message_count: usize, state: Option<u8>) -> ProducedMessages {
+        ProducedMessages {
+            schema: Schema::Raw,
+            messages: (0..message_count)
+                .map(|_| ProducedMessage {
+                    id: None,
+                    checksum: None,
+                    timestamp: None,
+                    origin_timestamp: None,
+                    headers: None,
+                    payload: vec![1],
+                })
+                .collect(),
+            state: state.map(|marker| ConnectorState(vec![marker])),
+        }
+    }
+
+    /// Polls batches of the planned message count and state with the default NACK limit and
+    /// answers each one with its result. Returns the reason the source stopped for, or `None`
+    /// while it still runs.
+    async fn run_batches(
+        plan: &[(usize, Option<u8>, SourceBatchResult)],
+    ) -> Option<SourceStopReason> {
+        let source = Arc::new(TestSource {
+            batches: Mutex::new(
+                plan.iter()
+                    .map(|(message_count, state, _)| planned_batch(*message_count, *state))
+                    .collect(),
+            ),
+            ..TestSource::default()
+        });
+        let pending_batch = Arc::new(Mutex::new(None));
+        let consecutive_nacks = Arc::new(AtomicU32::new(0));
+        let (_shutdown_sender, shutdown_receiver) = watch::channel(());
+        let (batch_sender, mut batch_receiver) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(handle_messages(
+            44,
+            Arc::clone(&source),
+            move |_, batch_id, _, _| {
+                let _ = batch_sender.send(batch_id);
+                0
+            },
+            shutdown_receiver,
+            Arc::clone(&pending_batch),
+            Arc::clone(&consecutive_nacks),
+            test_policy(),
+        ));
+        for (_, _, result) in plan {
+            let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())
+                .await
+                .expect("the source should poll the planned batch")
+                .expect("batch channel closed");
+            complete_test_batch(
+                Arc::clone(&pending_batch),
+                Arc::clone(&source),
+                Arc::clone(&consecutive_nacks),
+                batch_id,
+                *result,
+                44,
+            )
+            .await;
+        }
+        let stopped = tokio::time::timeout(Duration::from_millis(200), &mut task).await;
+        task.abort();
+        stopped
+            .ok()
+            .map(|joined| joined.expect("the poll task should not panic"))
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::configs::connectors::{
     SourceConfig,
 };
 use crate::error::RuntimeError;
+use crate::state::{FileStateProvider, tmp_path_for};
 use ::configs::{ConfigProvider, FileConfigProvider, PLUGIN_CONFIG_ENV_SEGMENT, TypedEnvProvider};
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -29,7 +30,9 @@ use figment::{Metadata, Profile, Provider};
 use iggy_common::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 const PLUGIN_CONFIG_FORMAT_ENV_SUFFIX: &str = "FORMAT";
@@ -134,6 +137,9 @@ impl ProviderState for Created {}
 #[derive(Default)]
 pub struct Initialized {
     connectors_config: ImportedConfigurations,
+    /// Held from the read to the write of `.active_versions.toml`, so two
+    /// selections cannot overwrite each other.
+    active_versions_lock: Mutex<()>,
 }
 
 impl ProviderState for Initialized {}
@@ -205,6 +211,7 @@ impl LocalConnectorsConfigProvider<Created> {
             config_dir: self.config_dir.clone(),
             state: Initialized {
                 connectors_config: ImportedConfigurations { sinks, sources },
+                active_versions_lock: Mutex::default(),
             },
         })
     }
@@ -302,13 +309,9 @@ impl LocalConnectorsConfigProvider<Initialized> {
         format!("{}/.active_versions.toml", self.config_dir)
     }
 
-    fn load_active_versions(&self) -> ActiveConfigVersions {
+    async fn load_active_versions(&self) -> ActiveConfigVersions {
         let path = self.active_versions_file_path();
-        if !Path::new(&path).exists() {
-            return ActiveConfigVersions::default();
-        }
-
-        match std::fs::read(&path) {
+        match tokio::fs::read(&path).await {
             Ok(data) => toml::from_slice(&data).unwrap_or_else(|err| {
                 warn!(
                     "Failed to parse active versions file '{}': {}",
@@ -317,6 +320,7 @@ impl LocalConnectorsConfigProvider<Initialized> {
                 );
                 ActiveConfigVersions::default()
             }),
+            Err(err) if err.kind() == ErrorKind::NotFound => ActiveConfigVersions::default(),
             Err(err) => {
                 warn!("Failed to read active versions file '{}': {}", path, err);
                 ActiveConfigVersions::default()
@@ -324,14 +328,32 @@ impl LocalConnectorsConfigProvider<Initialized> {
         }
     }
 
-    fn save_active_versions(&self, versions: &ActiveConfigVersions) -> Result<(), RuntimeError> {
-        let path = self.active_versions_file_path();
+    async fn update_active_versions(
+        &self,
+        update: impl FnOnce(&mut ActiveConfigVersions) + Send,
+    ) -> Result<(), RuntimeError> {
+        let _guard = self.state.active_versions_lock.lock().await;
+        let mut versions = self.load_active_versions().await;
+        update(&mut versions);
+        self.save_active_versions(&versions).await
+    }
+
+    /// Writes a temporary file and renames it over the selection, so a
+    /// concurrent read gets the old or the new file, never a partial one.
+    async fn save_active_versions(
+        &self,
+        versions: &ActiveConfigVersions,
+    ) -> Result<(), RuntimeError> {
+        let path = PathBuf::from(self.active_versions_file_path());
         let content = toml::to_string(versions).map_err(|err| {
             RuntimeError::InvalidConfiguration(format!(
                 "Failed to serialize active versions: {err}"
             ))
         })?;
-        std::fs::write(&path, content)?;
+        let tmp_path = tmp_path_for(&path);
+        let tmp = tokio::fs::File::create(&tmp_path).await?;
+        FileStateProvider::write_and_sync(tmp, content.as_bytes()).await?;
+        tokio::fs::rename(&tmp_path, &path).await?;
         Ok(())
     }
 }
@@ -540,7 +562,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
 
     async fn get_active_configs(&self) -> Result<ConnectorsConfig, RuntimeError> {
         let all_configs = &self.state.connectors_config;
-        let active_versions = self.load_active_versions();
+        let active_versions = self.load_active_versions().await;
 
         let sinks = all_configs
             .sinks_grouped_by_key()
@@ -573,7 +595,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
 
     async fn get_active_configs_versions(&self) -> Result<ConnectorConfigVersions, RuntimeError> {
         let all_configs = &self.state.connectors_config;
-        let active_versions = self.load_active_versions();
+        let active_versions = self.load_active_versions().await;
 
         let sinks = all_configs
             .sinks_grouped_by_key()
@@ -627,9 +649,10 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             return Err(RuntimeError::SinkConfigNotFound(key.to_owned(), version));
         }
 
-        let mut active_versions = self.load_active_versions();
-        let _: Option<_> = active_versions.sinks.insert(key.to_owned(), version);
-        self.save_active_versions(&active_versions)
+        self.update_active_versions(|active_versions| {
+            let _: Option<_> = active_versions.sinks.insert(key.to_owned(), version);
+        })
+        .await
     }
 
     async fn set_active_source_version(&self, key: &str, version: u64) -> Result<(), RuntimeError> {
@@ -647,9 +670,10 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             return Err(RuntimeError::SourceConfigNotFound(key.to_owned(), version));
         }
 
-        let mut active_versions = self.load_active_versions();
-        let _: Option<_> = active_versions.sources.insert(key.to_owned(), version);
-        self.save_active_versions(&active_versions)
+        self.update_active_versions(|active_versions| {
+            let _: Option<_> = active_versions.sources.insert(key.to_owned(), version);
+        })
+        .await
     }
 
     async fn get_sink_configs(&self, key: &str) -> Result<Vec<SinkConfig>, RuntimeError> {
@@ -671,15 +695,17 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         version: Option<u64>,
     ) -> Result<Option<SinkConfig>, RuntimeError> {
         let sinks = self.state.connectors_config.sinks();
-        let Some(version) = version.or_else(|| {
-            active_version(
-                self.load_active_versions().sinks.get(key).copied(),
+        let version = match version {
+            Some(version) => Some(version),
+            None => active_version(
+                self.load_active_versions().await.sinks.get(key).copied(),
                 sinks
                     .iter()
                     .filter(|entry| entry.key().key == key)
                     .map(|entry| entry.key().version),
-            )
-        }) else {
+            ),
+        };
+        let Some(version) = version else {
             return Ok(None);
         };
         let connector_id = ConnectorId {
@@ -708,15 +734,17 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         version: Option<u64>,
     ) -> Result<Option<SourceConfig>, RuntimeError> {
         let sources = self.state.connectors_config.sources();
-        let Some(version) = version.or_else(|| {
-            active_version(
-                self.load_active_versions().sources.get(key).copied(),
+        let version = match version {
+            Some(version) => Some(version),
+            None => active_version(
+                self.load_active_versions().await.sources.get(key).copied(),
                 sources
                     .iter()
                     .filter(|entry| entry.key().key == key)
                     .map(|entry| entry.key().version),
-            )
-        }) else {
+            ),
+        };
+        let Some(version) = version else {
             return Ok(None);
         };
         let connector_id = ConnectorId {
@@ -733,7 +761,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
     ) -> Result<(), RuntimeError> {
         debug!("Deleting sink config: {}@{:?}", &key, &version);
         let sinks = self.state.connectors_config.sinks();
-        let current_versions = self.load_active_versions();
+        let current_versions = self.load_active_versions().await;
 
         let version_to_delete = version
             .or_else(|| current_versions.sinks.get(key).copied())
@@ -755,13 +783,12 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         std::fs::remove_file(&config_file.path)?;
         let _: Option<_> = sinks.remove(&connector_id);
 
-        let mut active_versions = self.load_active_versions();
         let latest_version = sinks
             .iter()
             .filter(|entry| entry.key().key == key)
             .map(|entry| entry.key().version)
             .max();
-        match latest_version {
+        self.update_active_versions(|active_versions| match latest_version {
             None => {
                 let _: Option<_> = active_versions.sinks.remove(key);
             }
@@ -771,9 +798,8 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
                 let _: Option<_> = active_versions.sinks.insert(key.to_owned(), latest_version);
             }
             Some(_) => {}
-        }
-
-        self.save_active_versions(&active_versions)?;
+        })
+        .await?;
         debug!("Deleted sink configuration: {}@{:?}", &key, &version);
         Ok(())
     }
@@ -785,7 +811,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
     ) -> Result<(), RuntimeError> {
         debug!("Deleting source config: {}@{:?}", &key, &version);
         let sources = self.state.connectors_config.sources();
-        let current_versions = self.load_active_versions();
+        let current_versions = self.load_active_versions().await;
 
         let version_to_delete = version
             .or_else(|| current_versions.sources.get(key).copied())
@@ -809,13 +835,12 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         std::fs::remove_file(&config_file.path)?;
         let _: Option<_> = sources.remove(&connector_id);
 
-        let mut active_versions = self.load_active_versions();
         let latest_version = sources
             .iter()
             .filter(|entry| entry.key().key == key)
             .map(|entry| entry.key().version)
             .max();
-        match latest_version {
+        self.update_active_versions(|active_versions| match latest_version {
             None => {
                 let _: Option<_> = active_versions.sources.remove(key);
             }
@@ -827,9 +852,8 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
                     .insert(key.to_owned(), latest_version);
             }
             Some(_) => {}
-        }
-
-        self.save_active_versions(&active_versions)?;
+        })
+        .await?;
         debug!("Deleted source configuration: {}@{:?}", &key, &version);
         Ok(())
     }
@@ -914,6 +938,7 @@ impl Provider for ConnectorEnvProvider {
 )]
 mod tests {
     use std::process::Command;
+    use std::sync::Arc;
 
     use tempfile::TempDir;
 
@@ -1111,6 +1136,67 @@ mod tests {
         assert!(source.is_none(), "{source:?}");
         assert!(active_configs.sinks().is_empty());
         assert!(active_configs.sources().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_concurrent_selections_when_saved_should_keep_each() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        let keys: Vec<String> = (0..8)
+            .map(|index| format!("{VERSIONED_KEY}_{index}"))
+            .collect();
+        for key in &keys {
+            write_connector_versions(dir.path(), key, &[0, 1]);
+        }
+        let provider = init_provider(dir.path()).await;
+
+        let selections = keys
+            .iter()
+            .map(|key| provider.set_active_sink_version(key, 0));
+        for result in futures::future::join_all(selections).await {
+            result.expect("Sink version 0 should be activated");
+        }
+
+        for key in &keys {
+            let sink = provider
+                .get_sink_config(key, None)
+                .await
+                .expect("Sink config lookup should succeed");
+            assert_eq!(sink.map(|config| config.version), Some(0), "{key}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn given_selection_rewritten_when_read_concurrently_should_return_saved_version() {
+        const OTHER_KEY: &str = "other";
+        const REWRITES: u64 = 100;
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1]);
+        write_connector_versions(dir.path(), OTHER_KEY, &[0, 1]);
+        let provider = Arc::new(init_provider(dir.path()).await);
+        provider
+            .set_active_sink_version(VERSIONED_KEY, 0)
+            .await
+            .expect("Sink version 0 should be activated");
+
+        let writer = {
+            let provider = Arc::clone(&provider);
+            tokio::spawn(async move {
+                for round in 0..REWRITES {
+                    provider
+                        .set_active_sink_version(OTHER_KEY, round % 2)
+                        .await
+                        .expect("Other sink version should be activated");
+                }
+            })
+        };
+        while !writer.is_finished() {
+            let sink = provider
+                .get_sink_config(VERSIONED_KEY, None)
+                .await
+                .expect("Sink config lookup should succeed");
+            assert_eq!(sink.map(|config| config.version), Some(0));
+        }
+        writer.await.expect("Writer should finish");
     }
 
     #[test]

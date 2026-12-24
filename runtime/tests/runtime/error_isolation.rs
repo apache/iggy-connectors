@@ -473,3 +473,66 @@ async fn given_sink_with_missing_stream_when_runtime_starts_should_expose_iggy_e
         "Healthy sibling sink should have no last_error"
     );
 }
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/sink_panic.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_running(
+    harness: &TestHarness,
+) {
+    const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    const LOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
+    let mut messages = vec![IggyMessage::from(r#"{"message":"valid"}"#)];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("message should reach Iggy");
+
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+    timeout(DELIVERY_TIMEOUT, async {
+        loop {
+            let logs = runtime.collect_logs().0;
+            if logs.contains("panicked in iggy_sink_consume")
+                && logs.contains("received: 1 messages")
+            {
+                break;
+            }
+            sleep(LOG_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("both the healthy and the panicking sink should get the message");
+
+    let api_address = runtime.http_url();
+    let http_client = Client::new();
+    assert_runtime_healthy(&http_client, &api_address).await;
+    let sinks = fetch_sinks(&http_client, &api_address).await;
+    let status_of = |key: &str| {
+        sinks
+            .iter()
+            .find(|sink| sink.key == key)
+            .unwrap_or_else(|| panic!("sink {key} should be reported"))
+    };
+    let failed_open = status_of("faulty_open");
+    assert_eq!(failed_open.status, ConnectorStatus::Error);
+    assert!(
+        failed_open.last_error.is_some(),
+        "the sink that panicked in open should expose a last_error"
+    );
+    assert_eq!(status_of("stdout_valid").status, ConnectorStatus::Running);
+}

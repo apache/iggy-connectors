@@ -62,9 +62,7 @@ pub use log::LogCallback;
 pub use transforms::Transform;
 
 #[doc(hidden)]
-pub mod connector_macro_support {
-    pub use dashmap::DashMap;
-}
+pub mod connector_macro_support;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 

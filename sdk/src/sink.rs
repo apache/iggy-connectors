@@ -510,24 +510,9 @@ macro_rules! sink_connector {
             log_callback: LogCallback,
             at_least_once: bool,
         ) -> i32 {
-            if INSTANCES.contains_key(&id) {
-                // Duplicate id: caller did not close before reopening. Without
-                // this guard the existing entry would be silently overwritten,
-                // discarding any in-flight buffered data and orphaning tasks.
-                return -1;
-            }
-
-            let mut container = SinkContainer::new(id);
-            let result = unsafe { container.open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new) };
-            if result != 0 {
-                // Rolled back rather than registered, for the reason the
-                // source macro gives: a failed open is still stored on the
-                // container, and registering it strands an instance nothing
-                // outside can name to close.
-                return result;
-            }
-            INSTANCES.insert(id, container);
-            result
+            $crate::connector_macro_support::open_instance(&INSTANCES, id, SinkContainer::new, |container| unsafe {
+                container.open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new)
+            })
         }
 
         #[cfg(not(test))]
@@ -541,32 +526,38 @@ macro_rules! sink_connector {
             messages_ptr: *const u8,
             messages_len: usize,
         ) -> i32 {
-            let Some(instance) = INSTANCES.get(&id) else {
-                tracing::error!(
-                    "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
-                );
-                return -1;
-            };
-            instance.consume(
-                topic_meta_ptr,
-                topic_meta_len,
-                messages_meta_ptr,
-                messages_meta_len,
-                messages_ptr,
-                messages_len,
-            )
+            $crate::connector_macro_support::catch_panic("iggy_sink_consume", id, || {
+                let Some(instance) = INSTANCES.get(&id) else {
+                    tracing::error!(
+                        "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
+                    );
+                    return -1;
+                };
+                unsafe {
+                    instance.consume(
+                        topic_meta_ptr,
+                        topic_meta_len,
+                        messages_meta_ptr,
+                        messages_meta_len,
+                        messages_ptr,
+                        messages_len,
+                    )
+                }
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         extern "C" fn iggy_sink_enable_at_least_once(id: u32, version: u32) -> i32 {
-            let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                tracing::error!(
-                    "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
-                );
-                return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-            };
-            instance.enable_at_least_once(version)
+            $crate::connector_macro_support::catch_panic("iggy_sink_enable_at_least_once", id, || {
+                let Some(mut instance) = INSTANCES.get_mut(&id) else {
+                    tracing::error!(
+                        "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
+                    );
+                    return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
+                };
+                instance.enable_at_least_once(version)
+            })
         }
 
         #[cfg(not(test))]
@@ -578,21 +569,25 @@ macro_rules! sink_connector {
             partitions_ptr: *const u8,
             partitions_len: usize,
         ) -> i32 {
-            let Some(instance) = INSTANCES.get(&id) else {
-                tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
-                return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-            };
-            instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len)
+            $crate::connector_macro_support::catch_panic("iggy_sink_flush", id, || {
+                let Some(instance) = INSTANCES.get(&id) else {
+                    tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
+                    return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
+                };
+                unsafe { instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len) }
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_sink_close(id: u32) -> i32 {
-            let Some(mut instance) = INSTANCES.remove(&id) else {
-                tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
-                return -1;
-            };
-            instance.1.close()
+            $crate::connector_macro_support::catch_panic("iggy_sink_close", id, || {
+                let Some((_, mut instance)) = INSTANCES.remove(&id) else {
+                    tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
+                    return -1;
+                };
+                unsafe { instance.close() }
+            })
         }
 
         #[cfg(not(test))]

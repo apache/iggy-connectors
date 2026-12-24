@@ -57,6 +57,14 @@ const COMMAND_INSERT: &str = "INSERT";
 const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
+/// Why a session attaches. Only `Open` checks the outbound server and the tables, and a `Reattach` after a lost
+/// session does not repeat the checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    Open,
+    Reattach,
+}
+
 /// One attached `XStream` Out session. All raw handles are owned here and released in `Drop`.
 ///
 /// OCI calls are made from whichever blocking thread the caller picks, one call at a time: the source moves the
@@ -149,14 +157,14 @@ impl PendingDetails {
 impl Session {
     /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
     /// server derive the start from its processed low position. `expected_database` is the database that the saved
-    /// state belongs to, and without it the outbound server names it when `check` is set: a change from any other
+    /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
     /// database ends the stream with an error.
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
         position: Option<&[u8]>,
         expected_database: Option<&str>,
-        check: bool,
+        attach: Attach,
     ) -> Result<Self, StreamError> {
         let credentials = if config.uses_external_auth() {
             Credentials::External
@@ -171,7 +179,7 @@ impl Session {
         };
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
-        if check {
+        if attach == Attach::Open {
             let server_database = checks::outbound_server(&connection, &config.outbound_server)?;
             if source_database.is_empty() {
                 source_database = server_database.unwrap_or_default();

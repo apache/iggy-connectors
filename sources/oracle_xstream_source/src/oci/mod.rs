@@ -29,4 +29,4 @@ mod value;
 
 pub use install::check_configured_client;
 pub use loader::Client;
-pub use session::Session;
+pub use session::{Attach, Session};

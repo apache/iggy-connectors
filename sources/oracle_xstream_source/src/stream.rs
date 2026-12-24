@@ -197,12 +197,17 @@ impl StreamError {
         }
     }
 
-    pub fn is_login_rejected(&self) -> bool {
+    /// An error that no retry can clear: a rejected login, which can also lock the account, or a refused setup.
+    pub fn is_permanent(&self) -> bool {
+        self.is_login_rejected() || self.is_setup_refusal()
+    }
+
+    fn is_login_rejected(&self) -> bool {
         self.ora_code()
             .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
     }
 
-    pub const fn is_setup_refusal(&self) -> bool {
+    const fn is_setup_refusal(&self) -> bool {
         matches!(self, Self::Setup(_))
     }
 
@@ -947,5 +952,24 @@ mod tests {
         }
         assert!(oci(ORA_POSITION_BELOW_LOW_POSITION).is_position_below_low_position());
         assert!(!StreamError::Library("x".to_owned()).is_login_rejected());
+    }
+
+    #[test]
+    fn given_a_rejected_login_or_a_setup_refusal_when_classifying_should_be_permanent_and_not_a_timeout()
+     {
+        let oci = |code| StreamError::Oci {
+            operation: "attach",
+            code,
+            message: String::new(),
+        };
+        assert!(oci(1017).is_permanent());
+        assert!(
+            StreamError::Setup(SetupError::MissingServer {
+                name: "S".to_owned()
+            })
+            .is_permanent()
+        );
+        assert!(!oci(3156).is_permanent());
+        assert!(!StreamError::Library("x".to_owned()).is_permanent());
     }
 }

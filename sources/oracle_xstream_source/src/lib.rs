@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Client, Session, check_configured_client};
+use oci::{Attach, Client, Session, check_configured_client};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -205,7 +205,7 @@ impl OracleSource {
             return Ok((receiving, session));
         }
         // The slot lock must be free here: the attach task stores its session in the slot.
-        let receiving = self.connect(receiving, false).await?;
+        let receiving = self.connect(receiving, Attach::Reattach).await?;
         let attached = self.session.lock().await.take();
         let session = attached.ok_or_else(|| {
             Error::Connection(
@@ -223,7 +223,7 @@ impl OracleSource {
     async fn connect(
         &self,
         mut receiving: OwnedMutexGuard<()>,
-        check: bool,
+        attach: Attach,
     ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
@@ -247,9 +247,14 @@ impl OracleSource {
             );
             let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
             let (guard, outcome) = blocking("attach", move || {
-                let outcome =
-                    Session::connect(client, &config, from.as_deref(), database.as_deref(), check)
-                        .map(|session| store_session(&slot, &closed, Box::new(session)));
+                let outcome = Session::connect(
+                    client,
+                    &config,
+                    from.as_deref(),
+                    database.as_deref(),
+                    attach,
+                )
+                .map(|session| store_session(&slot, &closed, Box::new(session)));
                 (receiving, outcome)
             })
             .await?;
@@ -274,10 +279,7 @@ impl OracleSource {
                 position = None;
                 continue;
             }
-            if !error.is_login_rejected()
-                && !error.is_setup_refusal()
-                && attempt < settings.max_reattach_attempts
-            {
+            if !error.is_permanent() && attempt < settings.max_reattach_attempts {
                 warn!(
                     "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
                     self.id, settings.reattach_backoff
@@ -462,7 +464,7 @@ impl OracleSource {
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
         drop(
-            self.connect(receiving, true)
+            self.connect(receiving, Attach::Open)
                 .await
                 .map_err(|error| Error::InitError(error.to_string()))?,
         );

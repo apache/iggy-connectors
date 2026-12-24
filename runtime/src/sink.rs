@@ -2350,19 +2350,19 @@ mod tests {
         let metrics = Arc::new(Metrics::init());
         let after_range = LOST_OFFSETS.end() + 1;
         let received = |offset| {
-            Ok(iggy::prelude::ReceivedMessage::new(
+            iggy::prelude::ReceivedMessage::new(
                 test_message(offset, br#"{"id":1}"#.to_vec()),
                 after_range + 1,
                 PARTITION_ID,
                 iggy::prelude::PartitionContext::default(),
-            ))
+            )
         };
         let mut messages = FakeMessages {
             drops_on_seek: true,
             ..FakeMessages::new(futures::stream::iter([
                 Err(lost_range(PARTITION_ID)),
-                received(after_range),
-                received(after_range + 1),
+                Ok(received(after_range)),
+                Ok(received(after_range + 1)),
             ]))
         };
 
@@ -2443,23 +2443,23 @@ mod tests {
         const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
         let received = |offset, current_offset| {
-            Ok(iggy::prelude::ReceivedMessage::new(
+            iggy::prelude::ReceivedMessage::new(
                 test_message(offset, br#"{"id":1}"#.to_vec()),
                 current_offset,
                 PARTITION_ID,
                 iggy::prelude::PartitionContext::default(),
-            ))
+            )
         };
         // A byte-limited reply ends short of the head, then the partition is recreated and
         // starts again at offset 0.
         let mut messages = FakeMessages::new(futures::stream::iter([
-            received(0, 10),
-            received(1, 10),
+            Ok(received(0, 10)),
+            Ok(received(1, 10)),
             Err(ReadError::new(
                 Some(PARTITION_ID),
                 IggyError::HistoryUnavailable,
             )),
-            received(0, 0),
+            Ok(received(0, 0)),
         ]));
 
         consume_reads(plugin_id, &mut messages, &Arc::new(Metrics::init())).await;
@@ -2481,17 +2481,11 @@ mod tests {
         let plugin_id = next_plugin_id();
         let metrics = Arc::new(Metrics::init());
         // The reader fails the same way after every seek.
-        let failed_read = || {
-            Err::<iggy::prelude::ReceivedMessage, _>(ReadError::new(
-                Some(PARTITION_ID),
-                IggyError::TieredReadFailed,
-            ))
-        };
-        let mut messages = FakeMessages::new(futures::stream::iter([
-            failed_read(),
-            failed_read(),
-            failed_read(),
-        ]));
+        let failed_read = || ReadError::new(Some(PARTITION_ID), IggyError::TieredReadFailed);
+        let mut messages = FakeMessages::new(futures::stream::iter(
+            [failed_read(), failed_read(), failed_read()]
+                .map(Err::<iggy::prelude::ReceivedMessage, _>),
+        ));
         let (_shutdown, shutdown_rx) = watch::channel(());
 
         let result = consume_messages(

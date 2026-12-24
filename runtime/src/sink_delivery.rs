@@ -22,7 +22,9 @@
 use crate::SinkApi;
 use crate::configs::connectors::{DeliveryGuarantee, InvalidMessages, SinkDeliveryConfig};
 use crate::error::RuntimeError;
-use crate::sink::{BatchPolicy, SinkMessages, SinkOffsets, SinkTask, StoppedRead, stopped_read};
+use crate::sink::{
+    BatchPolicy, SinkMessages, SinkOffsets, SinkTask, StoppedRead, stopped_read, unreadable_reason,
+};
 use dlopen2::wrapper::Container;
 use futures::StreamExt;
 use iggy::prelude::{
@@ -645,12 +647,12 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let plugin_id = task.plugin_id;
         let TopicMetadata { stream, topic } = &task.topic_metadata;
         match stopped_read(self.messages, &error, plugin_id, &task.topic_metadata).await {
-            // Only a read that stores its offset can lose a range, so `Lost` does not occur here.
-            Some(
-                StoppedRead::Abandoned(partition_id)
-                | StoppedRead::Refused(partition_id)
-                | StoppedRead::Lost { partition_id, .. },
-            ) => self.rewind(partition_id, PollingStrategy::next()).await,
+            Some(StoppedRead::Abandoned(partition_id) | StoppedRead::Refused(partition_id)) => {
+                self.rewind(partition_id, PollingStrategy::next()).await
+            }
+            Some(StoppedRead::Unreadable(partition_id)) => Err(self
+                .stop(vec![partition_id], unreadable_reason(&error))
+                .await),
             Some(StoppedRead::Undecodable { partition_id, skip }) => {
                 let at = error
                     .offset
@@ -1427,6 +1429,24 @@ mod tests {
 
         assert_eq!(stopped_partitions(result), [0]);
         assert!(log.seeks.is_empty(), "no seek to the next message");
+    }
+
+    #[tokio::test]
+    async fn given_a_failed_read_from_tiered_storage_when_read_should_stop_instead_of_resuming() {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        // The reader fails the same way after every seek.
+        for _ in 0..3 {
+            log.errors
+                .push_back(ReadError::new(Some(0), IggyError::TieredReadFailed));
+        }
+
+        let result = deliver_all(plugin_id, &mut log, test_delivery()).await;
+
+        let (partitions, reason) = stopped(result);
+        assert_eq!(partitions, [0]);
+        assert!(reason.contains("tiered storage"), "{reason}");
+        assert!(log.seeks.is_empty(), "no seek polls the partition again");
     }
 
     #[tokio::test]

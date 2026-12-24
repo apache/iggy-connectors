@@ -496,7 +496,20 @@ pub async fn consume_messages(
                 Some(Ok(message)) => Some(message),
                 Some(Err(error)) => {
                     metrics.inc_errors_with_labels(&labels.counter);
-                    handle_read_error(messages, error, plugin_id, topic_metadata).await;
+                    // The poll committed the held batch, so it goes to the plugin before a seek
+                    // of the error can read later messages into it, and without waiting for a
+                    // message that may never come.
+                    if let Some((partition_id, current_offset)) = buffered.take() {
+                        let _: SinkBatchTiming = task
+                            .send_batch(
+                                partition_id,
+                                current_offset,
+                                &mut batch,
+                                BatchPolicy::AtMostOnce,
+                            )
+                            .await?;
+                    }
+                    handle_read_error(messages, error, plugin_id, topic_metadata).await?;
                     continue;
                 }
                 None => None,
@@ -669,32 +682,19 @@ impl SinkTask {
 /// sink starts at `Next`, so `Next` is where it reads on. The reader retries any other error by
 /// itself.
 ///
-/// The report of a lost range comes before the batch after that range, and a seek drops that
-/// batch. A seek to the `skip` of the report stores the offset before the batch, so the sink
-/// reads it again. That seek writes an offset, which fails for a partition that the reader
-/// stopped for refusals or a new history. The sink then resumes it at `Next` and loses the batch.
+/// A read from tiered storage that failed stops the partition at once and no retry changes it,
+/// so resuming it would poll the server without a pause. It stops the consume task instead.
 async fn handle_read_error(
     messages: &mut impl SinkMessages,
     error: ReadError,
     plugin_id: u32,
     topic_metadata: &TopicMetadata,
-) {
+) -> Result<(), RuntimeError> {
     let TopicMetadata { stream, topic } = topic_metadata;
     let (partition_id, start) = match stopped_read(messages, &error, plugin_id, topic_metadata)
         .await
     {
         Some(StoppedRead::Abandoned(partition_id) | StoppedRead::Refused(partition_id)) => {
-            (partition_id, PollingStrategy::next())
-        }
-        Some(StoppedRead::Lost { partition_id, skip }) => {
-            if let Some(skip) = skip {
-                match messages.seek(partition_id, skip).await {
-                    Ok(()) => return,
-                    Err(seek_error) => warn!(
-                        "Failed to read on after the lost offsets of partition: {partition_id} of sink connector with ID: {plugin_id} from stream: {stream}, topic: {topic}: {seek_error}. It resumes after its stored offset."
-                    ),
-                }
-            }
             (partition_id, PollingStrategy::next())
         }
         Some(StoppedRead::Undecodable { partition_id, skip }) => {
@@ -711,25 +711,36 @@ async fn handle_read_error(
             );
             (partition_id, PollingStrategy::next())
         }
-        None => return,
+        Some(StoppedRead::Unreadable(partition_id)) => {
+            return Err(RuntimeError::DeliveryStopped {
+                stream: stream.clone(),
+                topic: topic.clone(),
+                partitions: vec![partition_id],
+                reason: unreadable_reason(&error),
+            });
+        }
+        None => return Ok(()),
     };
     if let Err(seek_error) = messages.seek(partition_id, start).await {
         error!(
             "Failed to resume partition: {partition_id} of sink connector with ID: {plugin_id} from stream: {stream}, topic: {topic}: {seek_error}"
         );
     }
+    Ok(())
+}
+
+/// Why a partition stops when the server cannot read its messages from tiered storage.
+pub fn unreadable_reason(error: &ReadError) -> String {
+    format!(
+        "The server cannot read the next messages of the partition from tiered storage, and no retry changes that. Restart the sink once the storage serves them again. {}",
+        error.error
+    )
 }
 
 /// A partition that the reader stopped, as [`stopped_read`] found it.
 pub enum StoppedRead {
     /// A read with an unknown outcome blocked the partition, and its operation was abandoned.
     Abandoned(u32),
-    /// The reader could not read again the messages that a lost read committed, and `skip`
-    /// reads on after them. The report does not say whether the reader stopped the partition.
-    Lost {
-        partition_id: u32,
-        skip: Option<PollingStrategy>,
-    },
     /// The reader stopped at a message that does not decode, and `skip` reads on after it.
     Undecodable {
         partition_id: u32,
@@ -739,11 +750,16 @@ pub enum StoppedRead {
     NewHistory(u32),
     /// The reader stopped the partition after refusals in a row.
     Refused(u32),
+    /// The server could not read the messages of the partition from tiered storage.
+    Unreadable(u32),
 }
 
 /// Finds the partition that a read error stopped, for either delivery guarantee. It abandons
 /// the operation that blocks a partition and logs what needs no decision of the caller. `None`
 /// is an error that the reader retries by itself.
+///
+/// The report of a lost range stops nothing. The reader hands over the batch that it holds
+/// after the range next, and a seek would drop that batch.
 pub async fn stopped_read(
     messages: &mut impl SinkMessages,
     error: &ReadError,
@@ -760,10 +776,7 @@ pub async fn stopped_read(
             lost.end(),
             error.error
         );
-        return Some(StoppedRead::Lost {
-            partition_id,
-            skip: error.skip,
-        });
+        return None;
     }
     match (error.partition_id, &error.error, error.skip) {
         (
@@ -791,6 +804,10 @@ pub async fn stopped_read(
         }
         (Some(partition_id), IggyError::HistoryUnavailable, None) => {
             Some(StoppedRead::NewHistory(partition_id))
+        }
+        // The reader counts it as a lasting refusal, but stops the partition at the first one.
+        (Some(partition_id), IggyError::TieredReadFailed, None) => {
+            Some(StoppedRead::Unreadable(partition_id))
         }
         (Some(partition_id), _, None) if error.is_lasting_refusal() => {
             warn!(
@@ -1828,6 +1845,10 @@ mod tests {
         abandon: Result<(), IggyError>,
         seek: Result<(), IggyError>,
         calls: Vec<Recovery>,
+        /// As the client does, a seek drops the messages of its partition that the reads still
+        /// hold. Off by default, where every read after a seek stands for a new read.
+        drops_on_seek: bool,
+        sought: Vec<u32>,
     }
 
     impl<S> FakeMessages<S> {
@@ -1837,6 +1858,8 @@ mod tests {
                 abandon: Ok(()),
                 seek: Ok(()),
                 calls: Vec::new(),
+                drops_on_seek: false,
+                sought: Vec::new(),
             }
         }
     }
@@ -1861,7 +1884,15 @@ mod tests {
         type Item = S::Item;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.reads.poll_next_unpin(cx)
+            loop {
+                let read = self.reads.poll_next_unpin(cx);
+                if let Poll::Ready(Some(Ok(message))) = &read
+                    && self.sought.contains(&message.partition_id)
+                {
+                    continue;
+                }
+                return read;
+            }
         }
     }
 
@@ -1895,6 +1926,9 @@ mod tests {
             start: PollingStrategy,
         ) -> Result<(), IggyError> {
             self.calls.push(Recovery::Seek(partition_id, start));
+            if self.drops_on_seek {
+                self.sought.push(partition_id);
+            }
             self.seek.clone()
         }
 
@@ -2278,64 +2312,184 @@ mod tests {
     const LOST_OFFSETS: RangeInclusive<u64> = 5..=6;
 
     /// The report of [`LOST_OFFSETS`] of `partition_id`, which a lost read committed.
-    fn lost_range(partition_id: u32, skip: Option<PollingStrategy>) -> ReadError {
+    fn lost_range(partition_id: u32) -> ReadError {
         const OPERATION: u64 = 7;
         let mut read_error = ReadError::new(
             Some(partition_id),
             IggyError::FetchProgressUncertain(OPERATION),
         );
         read_error.lost = Some(LOST_OFFSETS);
-        read_error.skip = skip;
         read_error
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_when_consumed_should_seek_its_skip_without_an_abandon() {
+    async fn given_a_lost_range_before_a_held_batch_when_consumed_should_hand_over_the_batch_without_a_seek()
+     {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
         let metrics = Arc::new(Metrics::init());
-        let skip = PollingStrategy::offset(LOST_OFFSETS.end() + 1);
-        let mut messages =
-            FakeMessages::new(futures::stream::iter([Err(lost_range(1, Some(skip)))]));
+        let after_range = LOST_OFFSETS.end() + 1;
+        let received = |offset| {
+            Ok(iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                after_range + 1,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            ))
+        };
+        let mut messages = FakeMessages {
+            drops_on_seek: true,
+            ..FakeMessages::new(futures::stream::iter([
+                Err(lost_range(PARTITION_ID)),
+                received(after_range),
+                received(after_range + 1),
+            ]))
+        };
 
         consume_reads(plugin_id, &mut messages, &metrics).await;
 
+        assert_eq!(messages.calls, [], "the report stops nothing");
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
         assert_eq!(
-            messages.calls,
-            [Recovery::Seek(1, skip)],
-            "the reader abandoned the operation, and the seek reads the batch after the range again"
+            batches,
+            [(PARTITION_ID, vec![after_range, after_range + 1])],
+            "the server stored the offsets of the batch after the range, so only the plugin can deliver it"
         );
         assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_when_the_seek_to_its_skip_fails_should_resume_at_next() {
+    async fn given_a_batch_short_of_the_partition_head_when_a_read_error_arrives_should_send_it_at_once()
+     {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
-        let skip = PollingStrategy::offset(LOST_OFFSETS.end() + 1);
-        let mut messages = FakeMessages {
-            seek: Err(IggyError::Unauthorized),
-            ..FakeMessages::new(futures::stream::iter([Err(lost_range(1, Some(skip)))]))
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let received = |offset| {
+            iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                TEST_CURRENT_OFFSET,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            )
         };
+        let delivered_before_wait = Arc::new(AtomicUsize::new(usize::MAX));
+        let delivered = Arc::clone(&delivered_before_wait);
+        // The reads wait after the error, so only the error can send the held batch before the
+        // shutdown does.
+        let messages = Box::pin(
+            futures::stream::iter([
+                Ok(received(0)),
+                Ok(received(1)),
+                Err(ReadError::new(None, IggyError::Disconnected)),
+            ])
+            .chain(futures::stream::once(async move {
+                delivered.store(
+                    CONSUMED.get(&plugin_id).map_or(0, |batches| batches.len()),
+                    Ordering::Relaxed,
+                );
+                shutdown_tx
+                    .send(())
+                    .expect("the sink loop should still listen for shutdown");
+                std::future::pending().await
+            })),
+        );
+
+        consume_messages(
+            &test_task(plugin_id, capturing_consume, &Arc::new(Metrics::init())),
+            &mut FakeMessages::new(messages),
+            shutdown_rx,
+        )
+        .await
+        .expect("consuming the stream should succeed");
+
+        assert_eq!(
+            delivered_before_wait.load(Ordering::Relaxed),
+            1,
+            "the batch reached the plugin before the reads waited"
+        );
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
+        assert_eq!(batches, [(PARTITION_ID, vec![0, 1])]);
+    }
+
+    #[tokio::test]
+    async fn given_a_held_batch_when_its_partition_gets_a_new_history_should_not_mix_the_histories()
+    {
+        const PARTITION_ID: u32 = 1;
+        let plugin_id = next_plugin_id();
+        let received = |offset, current_offset| {
+            Ok(iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                current_offset,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            ))
+        };
+        // A byte-limited reply ends short of the head, then the partition is recreated and
+        // starts again at offset 0.
+        let mut messages = FakeMessages::new(futures::stream::iter([
+            received(0, 10),
+            received(1, 10),
+            Err(ReadError::new(
+                Some(PARTITION_ID),
+                IggyError::HistoryUnavailable,
+            )),
+            received(0, 0),
+        ]));
 
         consume_reads(plugin_id, &mut messages, &Arc::new(Metrics::init())).await;
 
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
         assert_eq!(
-            messages.calls,
-            [
-                Recovery::Seek(1, skip),
-                Recovery::Seek(1, PollingStrategy::next())
-            ],
-            "a seek to `Next` stores nothing, so it resumes a partition that the reader stopped"
+            batches,
+            [(PARTITION_ID, vec![0, 1]), (PARTITION_ID, vec![0])],
+            "offsets rise within a batch"
         );
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_without_a_skip_when_consumed_should_resume_at_next() {
+    async fn given_a_failed_read_from_tiered_storage_when_consumed_should_stop_without_resuming() {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
-        let mut messages = FakeMessages::new(futures::stream::iter([Err(lost_range(1, None))]));
+        let metrics = Arc::new(Metrics::init());
+        // The reader fails the same way after every seek.
+        let failed_read = || {
+            Err::<iggy::prelude::ReceivedMessage, _>(ReadError::new(
+                Some(PARTITION_ID),
+                IggyError::TieredReadFailed,
+            ))
+        };
+        let mut messages = FakeMessages::new(futures::stream::iter([
+            failed_read(),
+            failed_read(),
+            failed_read(),
+        ]));
+        let (_shutdown, shutdown_rx) = watch::channel(());
 
-        consume_reads(plugin_id, &mut messages, &Arc::new(Metrics::init())).await;
+        let result = consume_messages(
+            &test_task(plugin_id, capturing_consume, &metrics),
+            &mut messages,
+            shutdown_rx,
+        )
+        .await;
 
-        assert_eq!(messages.calls, [Recovery::Seek(1, PollingStrategy::next())]);
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::DeliveryStopped { partitions, .. }) if partitions == &[PARTITION_ID]
+            ),
+            "{result:?}"
+        );
+        assert_eq!(messages.calls, [], "no seek polls the partition again");
+        assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
     }
 
     #[tokio::test]

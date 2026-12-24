@@ -80,7 +80,10 @@ The [README of the Iggy Rust client SDK](https://github.com/apache/iggy/blob/mas
 A sink delivers at most once by default: the offset of a poll is stored when the
 server answers it, so a batch that the plugin fails to write is lost. A message
 whose user headers do not decode goes to the plugin without its user headers and
-counts an error. A `[delivery]` table makes a sink deliver at least once:
+counts an error. With either guarantee, a partition whose messages the server
+cannot read from tiered storage stops the delivery of its topic with an error,
+since no retry changes such a read. Restart the sink once the storage serves
+them again. A `[delivery]` table makes a sink deliver at least once:
 
 ```toml
 [delivery]

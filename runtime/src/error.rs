@@ -42,9 +42,11 @@ pub enum RuntimeError {
         plugin_version: u32,
         runtime_version: u32,
     },
-    /// The delivery of one topic of an at-least-once sink stopped at a message it cannot deliver,
-    /// so that its offset is not stored past it. The other topics of the sink keep delivering,
-    /// and a restart resumes this one at the stored offsets.
+    /// The delivery of one topic of a sink stopped at a message it cannot deliver, so that its
+    /// offset is not stored past it: at least once a message that the plugin refuses for good,
+    /// and with either guarantee a partition that the server cannot read from tiered storage.
+    /// The other topics of the sink keep delivering, and a restart resumes this one at the
+    /// stored offsets.
     #[error(
         "Delivery of stream: {stream}, topic: {topic}, partitions: {partitions:?} stopped before a message it could not deliver, which keeps the stored offsets below it. {reason}"
     )]

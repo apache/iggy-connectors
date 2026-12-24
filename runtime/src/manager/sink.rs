@@ -79,35 +79,6 @@ impl SinkManager {
         results
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep the guard through the complete state transition and its reporting"
-    )]
-    pub async fn update_status(
-        &self,
-        key: &str,
-        status: ConnectorStatus,
-        metrics: Option<&Arc<Metrics>>,
-    ) {
-        if let Some(sink) = self.sinks.get(key) {
-            let mut sink = sink.lock().await;
-            let old_status = sink.info.status;
-            sink.info.status = status;
-            if matches!(status, ConnectorStatus::Running | ConnectorStatus::Stopped) {
-                sink.info.last_error = None;
-            }
-            if let Some(metrics) = metrics {
-                if old_status != ConnectorStatus::Running && status == ConnectorStatus::Running {
-                    metrics.increment_sinks_running();
-                } else if old_status == ConnectorStatus::Running
-                    && status != ConnectorStatus::Running
-                {
-                    metrics.decrement_sinks_running();
-                }
-            }
-        }
-    }
-
     pub async fn set_error(&self, key: &str, error_message: &str, metrics: Option<&Arc<Metrics>>) {
         if let Some(sink) = self.sinks.get(key) {
             let mut sink = sink.lock().await;
@@ -197,10 +168,6 @@ impl SinkManager {
         Ok(())
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep the guard through the complete state transition and its reporting"
-    )]
     pub async fn start_connector(
         &self,
         key: &str,
@@ -276,13 +243,8 @@ impl SinkManager {
                 metrics,
                 context,
             );
-            details.info.id = plugin_id;
-            details.info.status = ConnectorStatus::Running;
-            details.info.last_error = None;
             details.config = config.clone();
-            details.shutdown_tx = Some(shutdown_tx);
-            details.task_handles = task_handles;
-            metrics.increment_sinks_running();
+            details.record_running(plugin_id, shutdown_tx, task_handles, metrics);
         }
         // `details.info.id` now names this instance, so a later stop reaches it.
         instance_guard.disarm();
@@ -346,6 +308,29 @@ pub struct SinkDetails {
     pub task_handles: Vec<JoinHandle<()>>,
     pub container: Option<Arc<Container<SinkApi>>>,
     pub restart_guard: Arc<Mutex<()>>,
+}
+
+impl SinkDetails {
+    /// Records the consume tasks of the instance `plugin_id` and marks the sink as Running.
+    ///
+    /// Call it under the lock that was taken before the tasks started. A task that fails at
+    /// once then records its error after this, where it stays, and not before it.
+    pub fn record_running(
+        &mut self,
+        plugin_id: u32,
+        shutdown_tx: watch::Sender<()>,
+        task_handles: Vec<JoinHandle<()>>,
+        metrics: &Metrics,
+    ) {
+        if self.info.status != ConnectorStatus::Running {
+            metrics.increment_sinks_running();
+        }
+        self.info.id = plugin_id;
+        self.info.status = ConnectorStatus::Running;
+        self.info.last_error = None;
+        self.shutdown_tx = Some(shutdown_tx);
+        self.task_handles = task_handles;
+    }
 }
 
 impl fmt::Debug for SinkDetails {
@@ -487,43 +472,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_update_status() {
-        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
-
-        manager
-            .update_status("es", ConnectorStatus::Stopped, None)
-            .await;
-
-        let sink = manager.get("es").unwrap();
-        let details = sink.lock().await;
-        assert_eq!(details.info.status, ConnectorStatus::Stopped);
-    }
-
-    #[tokio::test]
     async fn should_increment_metrics_when_transitioning_to_running() {
-        let metrics = Arc::new(Metrics::init());
+        let metrics = Metrics::init();
         let mut details = create_test_sink_details("es", 1);
         details.info.status = ConnectorStatus::Stopped;
-        let manager = SinkManager::new(vec![details]);
 
-        manager
-            .update_status("es", ConnectorStatus::Running, Some(&metrics))
-            .await;
+        details.record_running(2, watch::channel(()).0, vec![], &metrics);
+        details.record_running(2, watch::channel(()).0, vec![], &metrics);
 
         assert_eq!(metrics.get_sinks_running(), 1);
-    }
-
-    #[tokio::test]
-    async fn should_decrement_metrics_when_leaving_running() {
-        let metrics = Arc::new(Metrics::init());
-        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
-        metrics.increment_sinks_running();
-
-        manager
-            .update_status("es", ConnectorStatus::Stopped, Some(&metrics))
-            .await;
-
-        assert_eq!(metrics.get_sinks_running(), 0);
     }
 
     #[tokio::test]
@@ -531,12 +488,10 @@ mod tests {
         let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
         manager.set_error("es", "some error", None).await;
 
-        manager
-            .update_status("es", ConnectorStatus::Running, None)
-            .await;
-
         let sink = manager.get("es").unwrap();
-        let details = sink.lock().await;
+        let mut details = sink.lock().await;
+        details.record_running(2, watch::channel(()).0, vec![], &Metrics::init());
+        assert_eq!(details.info.status, ConnectorStatus::Running);
         assert!(details.info.last_error.is_none());
     }
 
@@ -643,21 +598,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_clear_error_when_status_becomes_stopped() {
-        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
-        manager.set_error("es", "some error", None).await;
-
-        manager
-            .update_status("es", ConnectorStatus::Stopped, None)
-            .await;
-
-        let sink = manager.get("es").unwrap();
-        let details = sink.lock().await;
-        assert_eq!(details.info.status, ConnectorStatus::Stopped);
-        assert!(details.info.last_error.is_none());
-    }
-
-    #[tokio::test]
     async fn stop_should_clear_last_error() {
         let metrics = Arc::new(Metrics::init());
         let mut details = create_test_sink_details("es", 1);
@@ -685,19 +625,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_status_should_be_noop_for_unknown_key() {
-        let manager = SinkManager::new(vec![]);
-
-        manager
-            .update_status("nonexistent", ConnectorStatus::Running, None)
-            .await;
-    }
-
-    #[tokio::test]
     async fn set_error_should_be_noop_for_unknown_key() {
         let manager = SinkManager::new(vec![]);
 
         manager.set_error("nonexistent", "some error", None).await;
+    }
+
+    #[tokio::test]
+    async fn given_sink_that_fails_at_once_when_startup_marks_it_running_should_keep_the_error() {
+        let metrics = Arc::new(Metrics::init());
+        let mut details = create_test_sink_details("failing", 1);
+        details.info.status = ConnectorStatus::Starting;
+        let manager = Arc::new(SinkManager::new(vec![details]));
+        let details = manager.get("failing").expect("the sink should exist");
+
+        {
+            let mut details = details.lock().await;
+            let (shutdown_tx, _) = watch::channel(());
+            let failing_manager = manager.clone();
+            let failing_metrics = metrics.clone();
+            // Fails on its first batch, as a sink does that cannot decode the first message.
+            let task = tokio::spawn(async move {
+                failing_manager
+                    .set_error(
+                        "failing",
+                        "cannot decode the first message",
+                        Some(&failing_metrics),
+                    )
+                    .await;
+            });
+            tokio::task::yield_now().await;
+            details.record_running(2, shutdown_tx, vec![task], &metrics);
+        }
+        let task = details
+            .lock()
+            .await
+            .task_handles
+            .pop()
+            .expect("the task should be recorded");
+        task.await.expect("the task should end");
+
+        let info = manager.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert!(info.last_error.is_some(), "the error must stay visible");
+        assert_eq!(metrics.get_sinks_running(), 0);
     }
 
     #[tokio::test]

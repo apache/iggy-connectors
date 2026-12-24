@@ -41,7 +41,6 @@ use error::RuntimeError;
 use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
     PLUGIN_INTERFACE_VERSION, StreamDecoder, StreamEncoder,
-    api::ConnectorStatus,
     sink::ConsumeCallback,
     source::{BatchResultCallback, HandleCallback, SendCallback, SourceStoppedCallback},
     transforms::Transform,
@@ -398,18 +397,7 @@ async fn start_connectors(
         }
     }
 
-    let sink_handles = sink::consume(sink_wrappers, context);
-    for (key, shutdown_tx, task_handles) in sink_handles {
-        if let Some(details) = context.sinks.get(&key) {
-            let mut details = details.lock().await;
-            details.shutdown_tx = Some(shutdown_tx);
-            details.task_handles = task_handles;
-        }
-        context
-            .sinks
-            .update_status(&key, ConnectorStatus::Running, Some(&context.metrics))
-            .await;
-    }
+    sink::consume(sink_wrappers, context).await;
 
     info!("All sources and sinks spawned.");
 }

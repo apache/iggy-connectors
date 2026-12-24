@@ -251,11 +251,8 @@ async fn initialize_plugin(
     plugin
 }
 
-pub fn consume(
-    sinks: Vec<SinkConnectorWrapper>,
-    context: &Arc<RuntimeContext>,
-) -> Vec<(String, watch::Sender<()>, Vec<JoinHandle<()>>)> {
-    let mut handles = Vec::new();
+/// Starts the consume tasks of every sink that started and marks it as Running.
+pub async fn consume(sinks: Vec<SinkConnectorWrapper>, context: &Arc<RuntimeContext>) {
     for sink in sinks {
         for plugin in sink.plugins {
             // Only a sink whose setup failed has no client, and its error says why.
@@ -267,12 +264,20 @@ pub fn consume(
                 );
                 continue;
             };
+            let Some(details) = context.sinks.get(&plugin.key) else {
+                error!(
+                    "Sink connector with ID: {} has no entry for its key: {}. Skipping...",
+                    plugin.id, plugin.key
+                );
+                continue;
+            };
             info!("Starting consume for sink with ID: {}...", plugin.id);
             let consumers = plugin
                 .consumers
                 .into_iter()
                 .map(|c| (c.consumer, c.decoder, c.batch_size, c.transforms))
                 .collect();
+            let mut details = details.lock().await;
             let (shutdown_tx, task_handles) = spawn_consume_tasks(
                 plugin.id,
                 &plugin.key,
@@ -285,10 +290,9 @@ pub fn consume(
                 &context.metrics,
                 context,
             );
-            handles.push((plugin.key, shutdown_tx, task_handles));
+            details.record_running(plugin.id, shutdown_tx, task_handles, &context.metrics);
         }
     }
-    handles
 }
 
 /// Every task holds a reference to the `client` of this start, and the task

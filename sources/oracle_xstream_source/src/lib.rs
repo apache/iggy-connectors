@@ -68,6 +68,16 @@ enum Accepted {
     Unstageable,
 }
 
+/// The SDK writes `Connection error:` or `Init error:` in front of the error that ends the source, so a cause that
+/// carries its own prefix would show it twice.
+fn connection_cause(error: &Error) -> String {
+    if let Error::Connection(cause) = error {
+        cause.clone()
+    } else {
+        error.to_string()
+    }
+}
+
 /// Plain mutexes guard the state that `accept` writes. No guard lives across an await, so the section that takes the
 /// drained rows and stages them has no point where a cancelled poll could stop it.
 fn locked<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
@@ -235,9 +245,8 @@ impl OracleSource {
                 state.source_database.clone(),
             )
         };
-        let mut attempt = 0u32;
+        let mut attempt = 1u32;
         loop {
-            attempt += 1;
             let (client, config, from, database) = (
                 Arc::clone(client),
                 Arc::clone(&self.config),
@@ -280,6 +289,7 @@ impl OracleSource {
                     self.id
                 );
                 sleep(delay).await;
+                attempt += 1;
                 continue;
             }
             let reason = if error.is_login_rejected() {
@@ -493,13 +503,14 @@ impl OracleSource {
         error: Error,
     ) -> Result<ProducedMessages, Error> {
         let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        let cause = connection_cause(&error);
         warn!(
-            "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
+            "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {cause}",
             self.id, settings.max_reattach_attempts
         );
         if failures >= settings.max_reattach_attempts {
             *locked(&self.fatal) = Some(Error::Connection(format!(
-                "gave up, receive failure {failures} of {} in a row: {error}",
+                "gave up, receive failure {failures} of {} in a row: {cause}",
                 settings.max_reattach_attempts
             )));
             return Ok(produced(Vec::new(), None));
@@ -574,7 +585,7 @@ impl Source for OracleSource {
         drop(
             self.connect(receiving)
                 .await
-                .map_err(|error| Error::InitError(error.to_string()))?,
+                .map_err(|error| Error::InitError(connection_cause(&error)))?,
         );
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
@@ -788,7 +799,7 @@ mod tests {
             max_batch_events: None,
             max_batch_bytes: None,
             reattach_backoff: Some("1ms".to_owned()),
-            reattach_backoff_max: None,
+            max_reattach_backoff: None,
             max_reattach_attempts: Some(2),
             allow_position_reset: None,
             ddl_skip: None,
@@ -845,6 +856,14 @@ mod tests {
             Ok(insert("APP.T", "1.1.1", 2)),
             Ok(commit(7)),
         ]
+    }
+
+    #[test]
+    fn given_a_connection_error_when_naming_the_cause_should_drop_the_sdk_prefix() {
+        let connection = Error::Connection("gave up".to_owned());
+        assert_eq!(connection_cause(&connection), "gave up");
+        let other = Error::InitError("x".to_owned());
+        assert_eq!(connection_cause(&other), other.to_string());
     }
 
     #[tokio::test]
@@ -1361,6 +1380,11 @@ mod tests {
                 && reason.contains("ORA-03113"),
             "{reason}"
         );
+        assert_eq!(
+            stop.to_string().matches("Connection error").count(),
+            1,
+            "the SDK prefix must appear once: {stop}"
+        );
     }
 
     #[tokio::test]
@@ -1567,7 +1591,7 @@ mod tests {
     async fn given_backoff_cap_when_receives_keep_failing_should_wait_longer_after_each_failure() {
         let mut config = test_config();
         config.reattach_backoff = Some("40ms".to_owned());
-        config.reattach_backoff_max = Some("1s".to_owned());
+        config.max_reattach_backoff = Some("1s".to_owned());
         config.max_reattach_attempts = Some(5);
         let mut source = OracleSource::new(1, config, None);
         source.receive_wait = Duration::from_millis(5);

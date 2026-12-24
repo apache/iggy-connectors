@@ -695,7 +695,7 @@ async fn given_no_listener_when_opening_should_back_off_longer_each_time_then_st
     let extra = json!({
         "max_reattach_attempts": 3,
         "reattach_backoff": "1s",
-        "reattach_backoff_max": "4s",
+        "max_reattach_backoff": "4s",
     });
     let config = config_for(
         &env,

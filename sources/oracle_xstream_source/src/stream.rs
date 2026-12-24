@@ -192,8 +192,8 @@ pub struct Drained {
     pub changes: Vec<StagedMessage>,
     /// Position of the last commit LCR seen. Rows after it belong to a transaction still in progress.
     pub last_commit: Option<Vec<u8>>,
-    /// Set when a forwarded row has a column or a command the connector cannot decode, or when an LCR comes from
-    /// another database. `changes` then ends at `last_commit`, so the commits read before it can still be delivered
+    /// Set when a forwarded row has a column or a command the connector cannot decode, when an LCR comes from another
+    /// database, or when a destructive DDL statement stops the connector. `changes` then ends at `last_commit`, so the commits read before it can still be delivered
     /// and acknowledged.
     pub blocked: Option<Unsupported>,
 }
@@ -221,7 +221,7 @@ pub enum Unsupported {
     #[error(
         "destructive DDL {command} on {table} at position {position}: {statement}. The connector stops before it and \
          has delivered everything that came earlier. Set ddl_step_past = \"{position}\" to forward this statement and go \
-         on, and remove the setting after the start, because it is meant for this statement only"
+         on, and remove the setting once the connector has passed this statement, because it is meant for this statement only"
     )]
     Ddl {
         table: String,
@@ -345,10 +345,10 @@ impl TableFilter {
     }
 }
 
-/// Reads LCRs until the batch is full, the stream is idle, a row has an unsupported column, or the time budget is
-/// spent. The budget starts before the first receive, which can block, so it only ends a batch between transactions or
-/// while records are being skipped: forwarded rows of an open transaction are read through to their commit, and
-/// `max_events` bounds that. Skipped records do not count toward `max_events`, so the deadline is what stops a long
+/// Reads LCRs until the batch is full, the stream is idle, a row has an unsupported column, a destructive DDL statement
+/// stops the connector, or the time budget is spent. The budget starts before the first receive, which can block, so it
+/// only ends a batch between transactions or while records are being skipped: forwarded rows of an open transaction are
+/// read through to their commit, and `max_events` and `max_bytes` bound that. Skipped records do not count toward `max_events`, so the deadline is what stops a long
 /// excluded transaction from holding earlier commits back. A batch that ends mid-transaction keeps its `last_commit` at
 /// the previous commit, so acknowledging it never moves the processed low position into the open transaction.
 pub fn drain_batch(
@@ -1036,7 +1036,9 @@ mod tests {
             );
             let message = blocked.to_string();
             assert!(
-                message.contains(command) && message.contains("ddl_step_past = \"09\""),
+                message.contains(command)
+                    && message.contains("ddl_step_past = \"09\"")
+                    && message.contains("once the connector has passed this statement"),
                 "{message}"
             );
         }

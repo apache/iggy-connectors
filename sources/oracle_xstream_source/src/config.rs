@@ -36,7 +36,11 @@ const SCHEMA_WILDCARD: &str = "*";
 const MAX_SERVER_NAME_BYTES: usize = 30;
 
 /// Connection, filtering and retry settings supplied by the runtime.
+///
+/// An unknown key fails `open`, because a misspelled `stop_on_destructive_ddl` would otherwise read as `false` and
+/// forward a `TRUNCATE TABLE` without a word.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleSourceConfig {
     /// Easy Connect string, for example `dbhost:1521/ORCLCDB?connect_timeout=10`. The outbound server lives in the root of a CDB.
     /// Without a connect timeout, a connect to a listener that never answers waits without end.
@@ -63,7 +67,7 @@ pub struct OracleSourceConfig {
     /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
     /// Upper bound of the exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause.
-    pub reattach_backoff_max: Option<String>,
+    pub max_reattach_backoff: Option<String>,
     /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Resume from the server's own position when the saved position is below its processed low position. That
@@ -88,7 +92,7 @@ pub struct Settings {
     pub max_batch_events: usize,
     pub max_batch_bytes: Option<usize>,
     pub reattach_backoff: Duration,
-    pub reattach_backoff_max: Option<Duration>,
+    pub max_reattach_backoff: Option<Duration>,
     pub max_reattach_attempts: u32,
     pub allow_position_reset: bool,
     pub ddl: Arc<DdlPolicy>,
@@ -100,7 +104,7 @@ impl Settings {
     /// it doubles from `reattach_backoff` with jitter and never exceeds the cap.
     #[must_use]
     pub fn reattach_delay(&self, retry: u32) -> Duration {
-        self.reattach_backoff_max
+        self.max_reattach_backoff
             .map_or(self.reattach_backoff, |cap| {
                 retry_backoff(self.reattach_backoff, retry, cap)
             })
@@ -159,14 +163,14 @@ impl OracleSourceConfig {
             "reattach_backoff",
             DEFAULT_REATTACH_BACKOFF,
         )?;
-        let reattach_backoff_max = self
-            .reattach_backoff_max
+        let max_reattach_backoff = self
+            .max_reattach_backoff
             .as_deref()
-            .map(|text| parse_duration(text, "reattach_backoff_max"))
+            .map(|text| parse_duration(text, "max_reattach_backoff"))
             .transpose()?;
-        if let Some(cap) = reattach_backoff_max.filter(|cap| *cap < reattach_backoff) {
+        if let Some(cap) = max_reattach_backoff.filter(|cap| *cap < reattach_backoff) {
             return Err(invalid(&format!(
-                "reattach_backoff_max {cap:?} must not be below reattach_backoff {reattach_backoff:?}"
+                "max_reattach_backoff {cap:?} must not be below reattach_backoff {reattach_backoff:?}"
             )));
         }
         Ok(Settings {
@@ -179,7 +183,7 @@ impl OracleSourceConfig {
             max_batch_events,
             max_batch_bytes: self.max_batch_bytes,
             reattach_backoff,
-            reattach_backoff_max,
+            max_reattach_backoff,
             max_reattach_attempts,
             allow_position_reset: self.allow_position_reset.unwrap_or(false),
             ddl: Arc::new(self.ddl_policy()?),
@@ -207,6 +211,16 @@ impl OracleSourceConfig {
             return Err(invalid(
                 "ddl_step_past has no effect without stop_on_destructive_ddl = true",
             ));
+        }
+        if let Some(entry) = self
+            .ddl_skip
+            .iter()
+            .flatten()
+            .find(|entry| entry.is_empty() || entry.trim() != entry.as_str())
+        {
+            return Err(invalid(&format!(
+                "ddl_skip entry {entry:?} must not be empty and must not start or end with a space, it would match no statement"
+            )));
         }
         let skipped_destructive = self
             .ddl_skip
@@ -275,7 +289,7 @@ mod tests {
             max_batch_events: None,
             max_batch_bytes: None,
             reattach_backoff: None,
-            reattach_backoff_max: None,
+            max_reattach_backoff: None,
             max_reattach_attempts: None,
             allow_position_reset: None,
             ddl_skip: None,
@@ -311,7 +325,7 @@ mod tests {
     #[test]
     fn given_no_backoff_cap_when_asking_for_delays_should_return_the_fixed_pause() {
         let settings = config().settings().expect("settings");
-        assert_eq!(settings.reattach_backoff_max, None);
+        assert_eq!(settings.max_reattach_backoff, None);
         for retry in [1, 2, 10, u32::MAX] {
             assert_eq!(settings.reattach_delay(retry), DEFAULT_REATTACH_BACKOFF);
         }
@@ -321,7 +335,7 @@ mod tests {
     fn given_backoff_cap_when_asking_for_delays_should_double_with_jitter_and_stay_under_the_cap() {
         let mut config = config();
         config.reattach_backoff = Some("100ms".to_owned());
-        config.reattach_backoff_max = Some("1s".to_owned());
+        config.max_reattach_backoff = Some("1s".to_owned());
         let settings = config.settings().expect("settings");
         let window = |target_ms: u64| {
             Duration::from_millis(target_ms * 4 / 5)..=Duration::from_millis(target_ms * 6 / 5)
@@ -340,18 +354,18 @@ mod tests {
     fn given_backoff_cap_below_the_base_when_building_settings_should_name_both_fields() {
         let mut config = config();
         config.reattach_backoff = Some("2s".to_owned());
-        config.reattach_backoff_max = Some("1s".to_owned());
+        config.max_reattach_backoff = Some("1s".to_owned());
         let error = config.settings().expect_err("cap below base").to_string();
         assert!(
-            error.contains("reattach_backoff_max")
+            error.contains("max_reattach_backoff")
                 && error.contains("reattach_backoff")
                 && error.contains("1s")
                 && error.contains("2s"),
             "{error}"
         );
-        config.reattach_backoff_max = Some("soon".to_owned());
+        config.max_reattach_backoff = Some("soon".to_owned());
         let malformed = config.settings().expect_err("bad cap").to_string();
-        assert!(malformed.contains("reattach_backoff_max"), "{malformed}");
+        assert!(malformed.contains("max_reattach_backoff"), "{malformed}");
     }
 
     #[test]
@@ -423,6 +437,21 @@ mod tests {
             },
             "ddl_skip",
         );
+        for entry in ["", " ", "comment ", " comment"] {
+            let mut config = config();
+            config.ddl_skip = Some(vec!["CREATE INDEX".to_owned(), entry.to_owned()]);
+            let error = config.settings().expect_err("entry").to_string();
+            assert!(error.contains("ddl_skip"), "{entry:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_key_when_parsing_the_configuration_should_name_it() {
+        let text = r#"{"connect_string":"h:1521/S","username":"u","password":"p","outbound_server":"X","stop_on_destructive_dll":true}"#;
+        let error = serde_json::from_str::<OracleSourceConfig>(text)
+            .expect_err("a misspelled key must be rejected")
+            .to_string();
+        assert!(error.contains("stop_on_destructive_dll"), "{error}");
     }
 
     #[test]

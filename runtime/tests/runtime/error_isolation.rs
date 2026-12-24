@@ -431,6 +431,76 @@ async fn given_sink_transform_error_when_batch_processed_should_not_count_filter
 
 #[iggy_harness(
     server(connectors_runtime(
+        config_path = "tests/runtime/sink_delivery_stop.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_at_least_once_sink_when_a_message_stops_its_delivery_should_count_one_error(
+    harness: &TestHarness,
+) {
+    const SINK_KEY: &str = "http_delivery_stop";
+    const STATS_TIMEOUT: Duration = Duration::from_secs(10);
+    const STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
+    let mut messages = vec![IggyMessage::from("not JSON")];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("messages should reach Iggy");
+
+    let stats_url = format!(
+        "{}/stats",
+        harness
+            .connectors_runtime()
+            .expect("connector runtime should be available")
+            .http_url()
+    );
+    let http_client = Client::new();
+    let sink = timeout(STATS_TIMEOUT, async {
+        loop {
+            let snapshot: ConnectorRuntimeStats = http_client
+                .get(&stats_url)
+                .send()
+                .await
+                .expect("stats request should complete")
+                .error_for_status()
+                .expect("stats endpoint should succeed")
+                .json()
+                .await
+                .expect("stats response should decode");
+            let sink = snapshot
+                .connectors
+                .into_iter()
+                .find(|connector| connector.key == SINK_KEY)
+                .expect("sink should be reported");
+            if sink.status == ConnectorStatus::Error {
+                break sink;
+            }
+            sleep(STATS_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the message that does not decode should stop the delivery");
+
+    assert_eq!(
+        sink.errors, 1,
+        "the message that stopped the delivery counts once"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
         config_path = "tests/runtime/sink_missing_stream.toml"
     )),
     seed = seeds::connector_stream

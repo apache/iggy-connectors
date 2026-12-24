@@ -87,8 +87,8 @@ pub enum InvalidMessages {
 pub struct SinkDeliveryConfig {
     #[config_env(leaf)]
     pub guarantee: DeliveryGuarantee,
-    /// Attempts of a batch that fails transiently before the delivery stops. Unset retries until
-    /// the destination recovers.
+    /// Failed attempts in a row to deliver the messages of a partition, in `consume` and `flush`
+    /// alike, before the delivery stops. Unset retries until the destination recovers.
     #[config_env(leaf)]
     pub retry_max_attempts: Option<NonZeroU32>,
     pub retry_initial_backoff: String,

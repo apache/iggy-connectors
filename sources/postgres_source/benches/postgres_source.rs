@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::io;
 
@@ -58,44 +59,67 @@ fn postgres_source(c: &mut Criterion) {
         .enable_all()
         .build()
         .unwrap_or_else(|error| panic!("failed to create benchmark runtime: {error}"));
-    let container = runtime
-        .block_on(PostgresContainer::start())
-        .unwrap_or_else(|error| panic!("failed to start PostgreSQL fixture: {error}"));
-    let pool = runtime
-        .block_on(container.create_pool())
-        .unwrap_or_else(|error| panic!("failed to connect to PostgreSQL fixture: {error}"));
+    let _runtime_guard = runtime.enter();
+    let mut container = None;
+    let mut pool = None;
+    let mut seeded_shapes = HashSet::new();
 
     for shape in FixtureShape::ALL {
-        let fixture = BenchmarkFixture::new(shape, MAX_BATCH_SIZE);
-        runtime
-            .block_on(seed_fixture(&pool, &fixture))
-            .unwrap_or_else(|error| panic!("failed to seed {shape:?} fixture: {error}"));
-
         for batch_size in BATCH_SIZES {
             let benchmark_fixture = BenchmarkFixture::new(shape, batch_size);
-            let mut source = runtime
-                .block_on(open_source(
-                    &container.connection_string,
-                    TABLE_NAME,
-                    batch_size,
-                ))
-                .unwrap_or_else(|error| {
-                    panic!("failed to open source for {shape:?}/{batch_size}: {error}")
-                });
+            benchmark_source(c, &runtime, "postgres_source", &benchmark_fixture, || {
+                if container.is_none() {
+                    container = Some(runtime.block_on(PostgresContainer::start()).unwrap_or_else(
+                        |error| panic!("failed to start PostgreSQL fixture: {error}"),
+                    ));
+                }
+                if pool.is_none() {
+                    pool = Some(
+                        runtime
+                            .block_on(
+                                container
+                                    .as_ref()
+                                    .expect("PostgreSQL container was just initialized")
+                                    .create_pool(),
+                            )
+                            .unwrap_or_else(|error| {
+                                panic!("failed to connect to PostgreSQL fixture: {error}")
+                            }),
+                    );
+                }
+                if seeded_shapes.insert(shape) {
+                    let fixture = BenchmarkFixture::new(shape, MAX_BATCH_SIZE);
+                    runtime
+                        .block_on(seed_fixture(
+                            pool.as_ref().expect("PostgreSQL pool was just initialized"),
+                            &fixture,
+                        ))
+                        .unwrap_or_else(|error| {
+                            panic!("failed to seed {shape:?} fixture: {error}")
+                        });
+                }
 
-            benchmark_source(c, &runtime, "postgres_source", &benchmark_fixture, &source);
-
-            runtime.block_on(source.close()).unwrap_or_else(|error| {
-                panic!("failed to close source for {shape:?}/{batch_size}: {error}")
+                runtime
+                    .block_on(open_source(
+                        &container
+                            .as_ref()
+                            .expect("PostgreSQL container was just initialized")
+                            .connection_string,
+                        TABLE_NAME,
+                        batch_size,
+                    ))
+                    .unwrap_or_else(|error| {
+                        panic!("failed to open source for {shape:?}/{batch_size}: {error}")
+                    })
             });
         }
     }
 
-    runtime.block_on(async move {
-        pool.close().await;
+    if let Some(pool) = pool {
+        runtime.block_on(pool.close());
         drop(pool);
-        drop(container);
-    });
+    }
+    drop(container);
 }
 
 async fn open_source(
@@ -180,13 +204,13 @@ async fn seed_fixture(
                         row.push_bind(*value);
                     }
                     FixtureColumnValue::Text(value) => {
-                        row.push_bind(value.clone());
+                        row.push_bind(value.as_str());
                     }
                     FixtureColumnValue::Binary(value) => {
-                        row.push_bind(value.clone());
+                        row.push_bind(value.as_slice());
                     }
                     FixtureColumnValue::Json(value) => {
-                        row.push_bind(value.clone());
+                        row.push_bind(value);
                     }
                 }
             }

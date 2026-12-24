@@ -127,13 +127,14 @@ To select only the 1,000-record flat case, use a regex filter anchored at the en
 
 ```bash
 cargo bench -p iggy_connector_postgres_source --bench postgres_source -- \
-  'records/flat/1000$' \
+  'postgres_source/flat/1000$' \
   --sample-size 10 --warm-up-time 0.5 --measurement-time 1
 ```
 
-The adapter still prepares all fixtures before Criterion applies its filter, but Criterion
-will measure only the matching benchmark. Reports and saved comparison data are written
-under `target/criterion`.
+The adapter starts PostgreSQL, seeds the selected shape, and opens its source only after
+Criterion selects a benchmark. Batch sizes for the same shape reuse the seeded table.
+Each benchmark reports records per second and bytes per second from the same samples.
+Reports and saved comparison data are written under `target/criterion`.
 
 Criterion's `change` section compares the current run with the previous saved result for that benchmark. A named baseline can be saved with `--save-baseline NAME` and selected for
 comparison with `--baseline NAME`. Keep the machine load and benchmark settings similar when comparing results. Short samples are useful for checking that a benchmark runs, but
@@ -155,10 +156,13 @@ add Criterion as a dev-dependency, and enable the `benchmark` feature on its `ig
 the shared `FixtureShape` and `BATCH_SIZES`, or map `BenchmarkFixture::record(index)` into the source's native fixture format.
 3. Prepare the upstream data before the timed section. Start any container or local test
 service, seed the required number of rows/messages, construct the source, and call its public `open()` method first.
-4. Call `benchmark_source` for each shape and batch size, passing a reference to the opened
-source. The shared runner times `Source::poll()`, consumes its result, and sends a NACK outside the timer.
-5. Ensure each poll sees equivalent work after a NACK. For a read-only source, the rows can
-remain unchanged. If the source consumes input in a way that NACK cannot restore, reset or recreate equivalent fixture state outside the timed interval.
+4. Call `benchmark_source` for each shape and batch size with a closure that prepares and
+returns the opened source. Criterion invokes that closure only for a selected case. The
+shared runner times `Source::poll()`, consumes its result, and sends a NACK outside the timer.
+5. Ensure each source restores equivalent work after `on_batch_result(Nack)`, because the
+shared runner sends a NACK after every measured poll. For a read-only source, rows can remain
+unchanged. If the source consumes input in a way that NACK cannot restore, reset or recreate
+equivalent fixture state outside the timed interval.
 6. Close the source and upstream fixture after measurement. Keep all source-specific setup and teardown in the benchmark adapter, not in production connector code.
 
 The shared runner targets the public SDK `Source` interface, so source-specific differences do not require production hooks or benchmark traits. If a new record shape is generally

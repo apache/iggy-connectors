@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::cell::RefCell;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -29,7 +28,7 @@ const LARGE_VALUE_BYTES: usize = 1024;
 
 pub const BATCH_SIZES: [usize; 3] = [1_000, 10_000, 100_000];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FixtureShape {
     Flat,
     Nested,
@@ -103,37 +102,45 @@ pub fn benchmark_source<S>(
     runtime: &Runtime,
     source_name: &str,
     fixture: &BenchmarkFixture,
-    source: &S,
+    source_factory: impl FnOnce() -> S,
 ) where
     S: Source,
 {
     let benchmark_id = BenchmarkId::new(fixture.shape.name(), fixture.batch_size);
-    let samples = RefCell::new(Vec::new());
-
-    let mut records = criterion.benchmark_group(format!("{source_name}/records"));
-    records.throughput(Throughput::Elements(fixture.batch_size as u64));
-    records.bench_function(benchmark_id.clone(), |bencher| {
+    let mut group = criterion.benchmark_group(source_name);
+    group.throughput(Throughput::ElementsAndBytes {
+        elements: fixture.batch_size as u64,
+        bytes: fixture.total_bytes(),
+    });
+    let mut source = None;
+    let mut source_factory = Some(source_factory);
+    let mut samples = Vec::new();
+    group.bench_function(benchmark_id, |bencher| {
+        if source.is_none() {
+            source = Some(source_factory
+                .take()
+                .expect("Criterion invokes each benchmark setup at least once")(
+            ));
+        }
         bencher.iter_custom(|iterations| {
             run_iterations(
                 runtime,
                 iterations,
-                source,
+                source
+                    .as_ref()
+                    .expect("source is initialized before the benchmark runs"),
                 fixture.batch_size,
-                Some(&samples),
+                Some(&mut samples),
             )
         });
     });
-    records.finish();
-    report_latency_percentiles(source_name, fixture, &samples.borrow());
-
-    let mut bytes = criterion.benchmark_group(format!("{source_name}/bytes"));
-    bytes.throughput(Throughput::Bytes(fixture.total_bytes()));
-    bytes.bench_function(benchmark_id, |bencher| {
-        bencher.iter_custom(|iterations| {
-            run_iterations(runtime, iterations, source, fixture.batch_size, None)
-        });
-    });
-    bytes.finish();
+    group.finish();
+    report_latency_percentiles(source_name, fixture, &mut samples);
+    if let Some(mut source) = source {
+        runtime
+            .block_on(source.close())
+            .unwrap_or_else(|error| panic!("source benchmark close failed: {error}"));
+    }
 }
 
 fn run_iterations<S>(
@@ -141,7 +148,7 @@ fn run_iterations<S>(
     iterations: u64,
     source: &S,
     expected_batch_size: usize,
-    samples: Option<&RefCell<Vec<Duration>>>,
+    mut samples: Option<&mut Vec<Duration>>,
 ) -> Duration
 where
     S: Source,
@@ -166,21 +173,25 @@ where
                 .unwrap_or_else(|error| panic!("source benchmark NACK failed: {error}"));
 
             elapsed += batch_elapsed;
-            if let Some(samples) = samples {
-                samples.borrow_mut().push(batch_elapsed);
+            if let Some(samples) = samples.as_deref_mut() {
+                samples.push(batch_elapsed);
             }
         }
         elapsed
     })
 }
 
-fn report_latency_percentiles(source_name: &str, fixture: &BenchmarkFixture, samples: &[Duration]) {
-    let Some(p50) = latency_percentile(samples, 50) else {
+fn report_latency_percentiles(
+    source_name: &str,
+    fixture: &BenchmarkFixture,
+    samples: &mut [Duration],
+) {
+    if samples.is_empty() {
         return;
-    };
-    let Some(p99) = latency_percentile(samples, 99) else {
-        return;
-    };
+    }
+    samples.sort_unstable();
+    let p50 = latency_percentile(samples, 50);
+    let p99 = latency_percentile(samples, 99);
 
     eprintln!(
         "{source_name}/{}/{}/latency: batch p50={p50:?}, p99={p99:?} ({} measured polls)",
@@ -190,14 +201,11 @@ fn report_latency_percentiles(source_name: &str, fixture: &BenchmarkFixture, sam
     );
 }
 
-fn latency_percentile(samples: &[Duration], percentile: usize) -> Option<Duration> {
-    if samples.is_empty() {
-        return None;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let index = (percentile * sorted.len()).div_ceil(100).saturating_sub(1);
-    sorted.get(index).copied()
+fn latency_percentile(sorted_samples: &[Duration], percentile: usize) -> Duration {
+    let index = (percentile * sorted_samples.len())
+        .div_ceil(100)
+        .saturating_sub(1);
+    sorted_samples[index]
 }
 
 fn fixture_record(shape: FixtureShape) -> Value {

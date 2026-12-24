@@ -29,9 +29,9 @@ use figment::{Metadata, Profile, Provider};
 use iggy_common::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -338,7 +338,7 @@ impl LocalConnectorsConfigProvider<Initialized> {
                 "Failed to serialize active versions: {err}"
             ))
         })?;
-        std::fs::write(&path, content)?;
+        write_file_with(Path::new(&path), |file| file.write_all(content.as_bytes()))?;
         Ok(())
     }
 }
@@ -879,8 +879,85 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
 /// Refuses a file that already exists: the provider never knew it, so it
 /// is not one of its versions to replace.
 fn write_new_config_file(path: &str, contents: &str) -> Result<(), RuntimeError> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(contents.as_bytes())?;
+    write_new_file_with(Path::new(path), |file| file.write_all(contents.as_bytes()))?;
+    Ok(())
+}
+
+fn write_new_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    // The rename below replaces a file, so the check stands in for
+    // create-new. Every writer of the directory holds the change lock.
+    if path.try_exists()? {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} already exists", path.display()),
+        ));
+    }
+    write_file_with(path, write)
+}
+
+/// Writes `path` through a temporary file in the same directory, so that
+/// a crash or a failed write leaves the old file or the complete new one.
+/// The temporary name is hidden and does not end in `.toml`, so the
+/// discovery walk skips a leftover.
+fn write_file_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let temp_path = temp_path_for(path);
+    if let Err(error) = write_and_rename(&temp_path, path, write) {
+        if let Err(cleanup_error) = std::fs::remove_file(&temp_path)
+            && cleanup_error.kind() != ErrorKind::NotFound
+        {
+            warn!(
+                "Failed to remove temporary file: {}. {cleanup_error}",
+                temp_path.display()
+            );
+        }
+        return Err(error);
+    }
+    if let Err(error) = sync_parent_dir(path) {
+        warn!(
+            "Saved {} but could not sync its directory, so the save may not survive a power loss. {error}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_and_rename(
+    temp_path: &Path,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = File::create(temp_path)?;
+    write(&mut file)?;
+    file.sync_all()?;
+    // Closed first, because Windows cannot rename a file that is open.
+    drop(file);
+    std::fs::rename(temp_path, path)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map_or_default(|name| name.to_string_lossy());
+    path.with_file_name(format!(".{}.tmp", file_name.trim_start_matches('.')))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => File::open(parent)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+const fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    // Directory fsync is POSIX-only.
     Ok(())
 }
 
@@ -1255,6 +1332,78 @@ mod tests {
                 .await
                 .expect("Sink configs should be listed")
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_config_save_that_fails_midway_when_configs_load_should_load_the_others() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_config_versions(dir.path(), "kept", &[0]);
+        let path = dir.path().join("sink_cut_0.toml");
+        let contents = "type = \"sink\"\nkey = \"cut\"\nenabled = true\nversion = 0\n\
+                        name = \"cut\"\npath = \"unused\"\nstreams = []\n";
+        std::fs::write(
+            temp_path_for(&dir.path().join("sink_cut_1.toml")),
+            "type = \"si",
+        )
+        .expect("Leftover of an interrupted save should be written");
+
+        let result = write_new_file_with(&path, |file| {
+            file.write_all(&contents.as_bytes()[..contents.len() / 2])?;
+            Err(std::io::Error::other("no space left on device"))
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            !temp_path_for(&path).exists(),
+            "a failed save should clean up"
+        );
+        let mut loaded_names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("Config directory should be listed")
+            .map(|entry| {
+                entry
+                    .expect("Config directory entry should be readable")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| {
+                !name.starts_with('.')
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|extension| extension == "toml")
+            })
+            .collect();
+        loaded_names.sort_unstable();
+        assert_eq!(loaded_names, ["sink_kept_0.toml", "source_kept_0.toml"]);
+        let provider = provider_in(dir.path()).await;
+        let kept = provider
+            .get_sink_config("kept", Some(0))
+            .await
+            .expect("Sink config lookup should succeed");
+        assert!(kept.is_some(), "the saved config should load");
+    }
+
+    #[tokio::test]
+    async fn given_selection_save_that_fails_midway_when_loaded_should_keep_the_previous() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_config_versions(dir.path(), "selected", &[0, 1]);
+        let provider = provider_in(dir.path()).await;
+        provider
+            .set_active_sink_version("selected", 0)
+            .await
+            .expect("Sink version should be selected");
+        let path = Path::new(&provider.active_versions_file_path()).to_path_buf();
+
+        let result = write_file_with(&path, |file| {
+            file.write_all(b"[sinks]\nsel")?;
+            Err(std::io::Error::other("no space left on device"))
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            provider.load_active_versions().sinks.get("selected"),
+            Some(&0)
         );
     }
 

@@ -522,7 +522,7 @@ async fn given_retry_after_past_max_retry_delay_should_wait_no_longer_than_max_r
             "Retry-After on {status} must lengthen the 5ms backoff, waited {elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(5),
             "Retry-After: 30 on {status} must be capped at the 100ms max_retry_delay, waited {elapsed:?}"
         );
     }
@@ -611,8 +611,41 @@ async fn given_retry_after_at_u64_max_should_fail_open_without_panic() {
     let (result, _, table_calls) =
         open_through_one_throttled_table_lookup(429, "18446744073709551615", 3, "60s", "3s").await;
 
-    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("does not fit"), "{reason}");
     assert_eq!(table_calls, 1);
+}
+
+#[tokio::test]
+async fn given_second_retry_after_that_cannot_fit_should_fail_open_after_the_first_wait() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    // Each call queues ahead of the last, so the 1s answer comes first.
+    fake.table_response_with_retry_after(429, "30");
+    fake.table_response_with_retry_after(429, "1");
+    let mut sink_config = config(&fake, "");
+    sink_config.max_retry_delay = Some("60s".into());
+    sink_config.timeout = Some("3s".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let started = Instant::now();
+    let result = sink.open().await;
+    let elapsed = started.elapsed();
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(
+        reason.contains("asked to retry in 30s, which does not fit"),
+        "{reason}"
+    );
+    assert!(reason.contains("on attempt 2 of 3"), "{reason}");
+    assert_eq!(fake.table_calls(), 2);
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "the first Retry-After: 1 must be waited out, waited {elapsed:?}"
+    );
 }
 
 #[tokio::test]

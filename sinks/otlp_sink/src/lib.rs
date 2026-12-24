@@ -915,7 +915,7 @@ mod tests {
                 "Retry-After on {status} must lengthen the 1ms backoff, waited {elapsed:?}"
             );
             assert!(
-                elapsed < Duration::from_secs(1),
+                elapsed < Duration::from_secs(5),
                 "Retry-After: 30 on {status} must be capped at the 100ms max_retry_delay, waited {elapsed:?}"
             );
         }

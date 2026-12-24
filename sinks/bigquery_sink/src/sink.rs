@@ -16,10 +16,12 @@
 // under the License.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_async_with_retry_after};
+use iggy_connector_sdk::retry::{
+    RetryFailure, RetryPolicy, retry_async, retry_async_with_retry_after,
+};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, error, info, warn};
@@ -175,16 +177,12 @@ impl BigQuerySink {
 
         let context = format!("BigQuery sink ID: {} tables.get", self.id);
         let max_attempts = policy.max_attempts.max(1);
-        let attempts = AtomicU32::new(0);
         // A requested `Retry-After` delay that cannot end before the deadline would
         // turn the server's answer into a bare timeout, so stop with that answer
         // instead. The retry loop caps the delay at `max_delay`, hence the same cap
-        // here. After the last attempt nothing waits, so the spent budget is the
-        // reason to report.
+        // here.
         let can_wait = |error: &TableError| match (error.retry_after(), deadline) {
-            (Some(requested), Some(deadline))
-                if attempts.load(Ordering::Relaxed) < max_attempts =>
-            {
+            (Some(requested), Some(deadline)) => {
                 requested.min(policy.max_delay) < deadline.saturating_duration_since(Instant::now())
             }
             _ => true,
@@ -194,17 +192,14 @@ impl BigQuerySink {
             &context,
             |error: &TableError| error.is_retryable() && can_wait(error),
             TableError::retry_after,
-            || {
-                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
-                client.fetch_table()
-            },
+            || client.fetch_table(),
         )
         .await
         .map_err(|failure| {
-            let error = &failure.error;
-            match error.retry_after() {
-                // Retryable, yet the loop refused to retry: the delay did not fit.
-                Some(requested) if error.is_retryable() && !failure.exhausted => {
+            let refused_wait = failure.error.is_retryable() && !failure.exhausted;
+            match failure.error.retry_after() {
+                Some(requested) if refused_wait && failure.attempts < max_attempts => {
+                    let error = &failure.error;
                     let cap = policy.max_delay;
                     let capped = if requested > cap {
                         format!(" (capped at {cap:?} by max_retry_delay)")
@@ -215,6 +210,15 @@ impl BigQuerySink {
                     Error::InitError(format!(
                         "cannot read the table schema: {error}. The server asked to retry in {requested:?}{capped}, which does not fit before the startup timeout (timeout = {startup_timeout:?}), on attempt {attempt} of {max_attempts}"
                     ))
+                }
+                // After the last attempt nothing waits, so the spent budget is the
+                // reason to report, not the delay that did not fit.
+                Some(_) if refused_wait => {
+                    let failure = RetryFailure {
+                        exhausted: true,
+                        ..failure
+                    };
+                    Error::InitError(format!("cannot read the table schema: {failure}"))
                 }
                 _ => Error::InitError(format!("cannot read the table schema: {failure}")),
             }

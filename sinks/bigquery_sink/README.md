@@ -155,6 +155,7 @@ UTF-8 is written with replacement characters.
 - When a retried `tables.get` response carries a `Retry-After` header in whole seconds, the sink waits at least that long before the next attempt. A value shorter than the computed backoff keeps the backoff. A value longer than `max_retry_delay` is not followed: the wait is then just under `max_retry_delay`, within 20% below it.
 - `timeout` still bounds the whole `open()`. When the requested delay, cut to `max_retry_delay`, cannot end before the deadline and attempts remain, `open()` fails at once with the HTTP error, without waiting for the timeout.
 - With the defaults, `max_retry_delay` and `timeout` are both 30 s, so a `Retry-After` of about 30 s or more fails `open()` on the first throttled answer. To wait through it, give `timeout` one `max_retry_delay` of headroom for each throttled retry you expect, plus the time the requests and the write stream setup take. `timeout` is also the deadline for each request, including `AppendRows`, so raising it also delays the detection of a stalled write.
+- The runtime opens connectors one after another, so while this sink waits in `open()`, the connectors after it wait too, for up to `timeout`.
 - `AppendRows` and the write stream setup use gRPC and have no `Retry-After`.
 
 ### Bad rows

@@ -64,6 +64,14 @@ pub use transforms::Transform;
 #[doc(hidden)]
 pub mod connector_macro_support;
 
+/// The version of the interface between the runtime and a plugin library.
+///
+/// The interface is the set of functions that `sink_connector!` and `source_connector!` export,
+/// and the meaning of the data they exchange. It changes when a plugin built with an older SDK
+/// would misread what the runtime sends, so the runtime refuses a plugin that reports another
+/// version.
+pub const PLUGIN_INTERFACE_VERSION: u32 = 1;
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Return the Tokio runtime shared by this plugin's connector instances.

@@ -49,11 +49,11 @@ use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
 use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
-use crate::metrics::SourceLabels;
+use crate::metrics::{ConnectorType, SourceLabels};
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SourceApi, SourceConnector, SourceConnectorPlugin,
-    SourceConnectorProducer, SourceConnectorWrapper, resolve_plugin_path,
+    SourceConnectorProducer, SourceConnectorWrapper, check_plugin_interface, resolve_plugin_path,
     state::{StateStorage, StateStorageFactory},
     transform,
 };
@@ -170,15 +170,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SourceApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message =
-                            format!("Failed to load source container from {path}: {error}");
+                    Err(message) => {
                         error!("Source: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -214,6 +208,23 @@ pub async fn init(
     }
 
     Ok((source_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SourceApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SourceApi>::load(path) }
+        .map_err(|error| format!("Failed to load source container from {path}: {error}"))?;
+    let reported = container
+        .iggy_source_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Source, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn load_plugin_state(

@@ -45,7 +45,11 @@ pub trait Sink: Send + Sync {
 
 Expose the implementation with `sink_connector!(MySink)` or `source_connector!(MySource)`. The sink constructor has the signature `new(id: u32, config: MySinkConfig) -> Self`. The source constructor also takes `state: Option<ConnectorState>`. The **[sink guide](/docs/connectors/sinks/sink)** and **[source guide](/docs/connectors/sources/source)** provide complete plugin implementations and build setup.
 
-The macros generate the C FFI symbols loaded by the runtime: `iggy_sink_open`, `iggy_sink_consume`, `iggy_sink_close`, and `iggy_sink_version` for sinks, and `iggy_source_open`, `iggy_source_handle_v2`, `iggy_source_batch_result`, `iggy_source_close`, and `iggy_source_version` for sources. Configurations cross FFI as JSON, message batches and metadata use postcard, and source checkpoint bytes are opaque. The SDK creates one Tokio runtime per loaded plugin library, shared by that library's connector instances.
+The macros generate the C FFI symbols loaded by the runtime: `iggy_sink_open`, `iggy_sink_consume`, `iggy_sink_close`, `iggy_sink_version`, and `iggy_sink_interface_version` for sinks, and `iggy_source_open`, `iggy_source_handle_v2`, `iggy_source_batch_result`, `iggy_source_close`, `iggy_source_version`, and `iggy_source_interface_version` for sources. Configurations cross FFI as JSON, message batches and metadata use postcard, and source checkpoint bytes are opaque. The SDK creates one Tokio runtime per loaded plugin library, shared by that library's connector instances.
+
+The generated functions catch a panic of the plugin, log it and return a failure, so one faulty plugin does not abort the runtime and the connectors next to it. A close that fails in the plugin returns a failure too, and the runtime logs a warning for it.
+
+`iggy_*_interface_version` reports `PLUGIN_INTERFACE_VERSION` of the SDK that built the plugin. The runtime refuses a plugin that reports another version and shows that connector with status `error`. A plugin built before the SDK exported this symbol still loads, with a warning that asks to rebuild it, because it can misread what the runtime sends it.
 
 ## State
 

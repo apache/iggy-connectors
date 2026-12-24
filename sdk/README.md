@@ -130,7 +130,9 @@ Two symbols were removed and one field changed meaning, each in a way that break
 
 Both types carry `(u32, Duration, Duration)` and the two delay roles cross over, so a field-by-field rename compiles and swaps the base delay for the cap. Map the fields by name.
 
-`MessagesMetadata.schema` and `RawMessages.schema` now name the variant the `Payload` holds rather than the wire format the stream's decoder reads. `Schema::Proto` means a `Payload::Proto` string on the sink path where it meant protobuf wire bytes before, so a plugin built against 0.4.0 rebuilds the run as the wrong variant with no error anywhere.
+`MessagesMetadata.schema` and `RawMessages.schema` now name the variant the `Payload` holds rather than the wire format the stream's decoder reads. `Schema::Proto` means a `Payload::Proto` string on the sink path where it meant protobuf wire bytes before, so a plugin built against 0.4.0 rebuilds the run as the wrong variant.
+
+A plugin now reports the `PLUGIN_INTERFACE_VERSION` of the SDK that built it, and the runtime refuses a plugin that reports another version. A plugin built before that, such as one against 0.4.0, reports nothing. The runtime still loads it and logs a warning that asks to rebuild it.
 
 ## Protocol Buffers Support
 

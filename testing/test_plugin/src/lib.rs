@@ -28,6 +28,8 @@ use iggy_connector_sdk::{
 use serde::Deserialize;
 use tracing::info;
 
+pub mod foreign_source;
+
 sink_connector!(FaultySink);
 
 /// A sink call that a [`FaultySink`] can be told to panic in.

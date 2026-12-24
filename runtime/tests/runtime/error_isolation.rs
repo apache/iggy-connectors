@@ -536,3 +536,42 @@ async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_r
     );
     assert_eq!(status_of("stdout_valid").status, ConnectorStatus::Running);
 }
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/source_interface.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_source_of_another_plugin_interface_when_runtime_starts_should_refuse_it(
+    harness: &TestHarness,
+) {
+    let api_address = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available")
+        .http_url();
+    let http_client = Client::new();
+
+    assert_runtime_healthy(&http_client, &api_address).await;
+    let sources = fetch_sources(&http_client, &api_address).await;
+
+    let foreign = sources
+        .iter()
+        .find(|source| source.key == "foreign_interface")
+        .expect("Source of another plugin interface should be reported");
+    assert_eq!(foreign.status, ConnectorStatus::Error);
+    let last_error = foreign
+        .last_error
+        .as_ref()
+        .expect("Source of another plugin interface should expose a last_error");
+    assert!(
+        last_error.message.contains("plugin interface version 2")
+            && last_error.message.contains("version 1"),
+        "last_error should name both plugin interface versions, got: {}",
+        last_error.message
+    );
+
+    let valid_source = sources
+        .iter()
+        .find(|source| source.key == "random_valid")
+        .expect("Healthy sibling source should be reported");
+    assert_eq!(valid_source.status, ConnectorStatus::Running);
+}

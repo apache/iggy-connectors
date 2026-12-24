@@ -601,6 +601,12 @@ macro_rules! sink_connector {
             static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
             VERSION.as_ptr() as *const std::ffi::c_char
         }
+
+        #[cfg(not(test))]
+        #[unsafe(no_mangle)]
+        extern "C" fn iggy_sink_interface_version() -> u32 {
+            $crate::PLUGIN_INTERFACE_VERSION
+        }
     };
 }
 

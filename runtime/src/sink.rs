@@ -26,8 +26,8 @@ use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SinkApi, SinkConnector, SinkConnectorConsumer,
-    SinkConnectorPlugin, SinkConnectorWrapper, close_plugin_instance, resolve_plugin_path,
-    transform,
+    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, close_plugin_instance,
+    resolve_plugin_path, transform,
 };
 use bytes::Bytes;
 use dlopen2::wrapper::Container;
@@ -118,14 +118,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SinkApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message = format!("Failed to load sink container from {path}: {error}");
+                    Err(message) => {
                         error!("Sink: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -153,6 +148,23 @@ pub async fn init(
     }
 
     Ok((sink_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SinkApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SinkApi>::load(path) }
+        .map_err(|error| format!("Failed to load sink container from {path}: {error}"))?;
+    let reported = container
+        .iggy_sink_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Sink, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn initialize_plugin(

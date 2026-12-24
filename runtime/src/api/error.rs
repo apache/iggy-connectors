@@ -54,6 +54,7 @@ impl IntoResponse for ApiError {
                     | RuntimeError::SourceConfigNotFound(..) => StatusCode::NOT_FOUND,
                     RuntimeError::AtLeastOnceUnsupported(..)
                     | RuntimeError::DeliveryStopped { .. }
+                    | RuntimeError::PluginInterfaceMismatch { .. }
                     | RuntimeError::FailedToSerializeTopicMetadata
                     | RuntimeError::FailedToSerializeMessagesMetadata
                     | RuntimeError::FailedToSerializeRawMessages

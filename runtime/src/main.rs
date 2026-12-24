@@ -40,7 +40,7 @@ use dotenvy::dotenv;
 use error::RuntimeError;
 use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
-    StreamDecoder, StreamEncoder,
+    PLUGIN_INTERFACE_VERSION, StreamDecoder, StreamEncoder,
     api::ConnectorStatus,
     sink::ConsumeCallback,
     source::{BatchResultCallback, HandleCallback, SendCallback, SourceStoppedCallback},
@@ -138,6 +138,8 @@ pub(crate) struct SourceApi {
     iggy_source_batch_result: extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32,
     iggy_source_close: extern "C" fn(id: u32) -> i32,
     iggy_source_version: extern "C" fn() -> *const std::ffi::c_char,
+    // Optional, so that plugins built before the plugin interface version still load.
+    iggy_source_interface_version: Option<extern "C" fn() -> u32>,
 }
 
 #[expect(
@@ -171,6 +173,8 @@ pub(crate) struct SinkApi {
     ) -> i32,
     iggy_sink_close: extern "C" fn(id: u32) -> i32,
     iggy_sink_version: extern "C" fn() -> *const std::ffi::c_char,
+    // Optional, so that plugins built before the plugin interface version still load.
+    iggy_sink_interface_version: Option<extern "C" fn() -> u32>,
     // Optional, so that plugins built before the delivery contract still load.
     iggy_sink_enable_at_least_once: Option<extern "C" fn(id: u32, version: u32) -> i32>,
     iggy_sink_flush: Option<
@@ -641,6 +645,31 @@ pub(crate) fn close_plugin_instance(
     }
 }
 
+/// Checks the plugin interface version that a plugin library at `path` reports. `reported` is
+/// `None` for a library built before plugins reported it. Such a library still loads, with a
+/// warning, so that an update of the runtime does not stop every plugin that was not rebuilt.
+pub(crate) fn check_plugin_interface(
+    kind: ConnectorType,
+    path: &str,
+    reported: Option<u32>,
+) -> Result<(), RuntimeError> {
+    match reported {
+        Some(version) if version == PLUGIN_INTERFACE_VERSION => Ok(()),
+        Some(version) => Err(RuntimeError::PluginInterfaceMismatch {
+            path: path.to_owned(),
+            plugin_version: version,
+            runtime_version: PLUGIN_INTERFACE_VERSION,
+        }),
+        None => {
+            warn!(
+                "The {} plugin {path} does not report its plugin interface version, so an SDK from before plugin interface version {PLUGIN_INTERFACE_VERSION} built it. It still loads, but it can misread what this runtime sends it. Rebuild it with the current SDK.",
+                kind.as_label()
+            );
+            Ok(())
+        }
+    }
+}
+
 struct SourceConnector {
     container: Arc<Container<SourceApi>>,
     plugins: Vec<SourceConnectorPlugin>,
@@ -768,6 +797,36 @@ mod tests {
         let result = resolve_plugin_path(plugin_path.to_str().unwrap())
             .expect("should resolve existing file");
         assert_eq!(result, plugin_path.to_str().unwrap());
+    }
+
+    #[test]
+    fn given_plugin_without_interface_version_when_checked_should_load_it() {
+        let checked = check_plugin_interface(ConnectorType::Sink, "libold_sink.so", None);
+
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    #[test]
+    fn given_plugin_of_another_interface_version_when_checked_should_refuse_it() {
+        let reported = PLUGIN_INTERFACE_VERSION + 1;
+
+        let checked = check_plugin_interface(ConnectorType::Sink, "libnew_sink.so", Some(reported));
+
+        let error = checked.expect_err("another interface version must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("plugin interface version {reported}"))
+                && message.contains(&format!("implements version {PLUGIN_INTERFACE_VERSION}")),
+            "the error should name both versions, got: {message}"
+        );
+        assert!(
+            check_plugin_interface(
+                ConnectorType::Sink,
+                "libsink.so",
+                Some(PLUGIN_INTERFACE_VERSION)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

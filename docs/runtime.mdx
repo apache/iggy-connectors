@@ -51,7 +51,7 @@ The `path` field of a connector configuration accepts both `plugin.so` and `plug
 
 To require your own plugin, set an absolute path inside the container. For example, if the mount is missing, `path = "/plugins/libiggy_connector_stdout_sink.so"` fails to load. With `path = "plugins/libiggy_connector_stdout_sink.so"`, the search continues and can load the copy in the fat image.
 
-A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors.
+A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors. A plugin built with an SDK of another plugin interface version is refused the same way. One built before the SDK reported that version still loads, with a warning to rebuild it.
 
 ## Shutdown
 

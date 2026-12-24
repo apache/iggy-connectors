@@ -66,27 +66,56 @@ struct OracleRuntimeFixture {
     oracle: Option<OracleFixture>,
 }
 
+/// Same as `OracleRuntimeFixture`, with the plugin set to stop at a destructive DDL.
+struct DdlStopRuntimeFixture {
+    oracle: Option<OracleFixture>,
+}
+
+fn start_oracle() -> Option<OracleFixture> {
+    OracleEnv::require()
+        .map(|env| OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")]))
+}
+
+fn runtime_envs(oracle: Option<&OracleFixture>, extra: &[(&str, &str)]) -> HashMap<String, String> {
+    let mut envs = HashMap::new();
+    let Some(oracle) = oracle else {
+        return envs;
+    };
+    for (field, value) in oracle.plugin_settings(&[&oracle.table("T")]) {
+        envs.insert(format!("{ENV_PREFIX}_{field}"), value);
+    }
+    for (field, value) in extra {
+        envs.insert(format!("{ENV_PREFIX}_{field}"), (*value).to_owned());
+    }
+    envs.insert(ENV_STREAM.to_string(), seeds::names::STREAM.to_string());
+    envs.insert(ENV_TOPIC.to_string(), seeds::names::TOPIC.to_string());
+    envs.insert(ENV_SCHEMA.to_string(), STREAM_SCHEMA.to_string());
+    envs
+}
+
 #[async_trait]
 impl TestFixture for OracleRuntimeFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let oracle = OracleEnv::require().map(|env| {
-            OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")])
-        });
-        Ok(Self { oracle })
+        Ok(Self {
+            oracle: start_oracle(),
+        })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        let mut envs = HashMap::new();
-        let Some(oracle) = &self.oracle else {
-            return envs;
-        };
-        for (field, value) in oracle.plugin_settings(&[&oracle.table("T")]) {
-            envs.insert(format!("{ENV_PREFIX}_{field}"), value);
-        }
-        envs.insert(ENV_STREAM.to_string(), seeds::names::STREAM.to_string());
-        envs.insert(ENV_TOPIC.to_string(), seeds::names::TOPIC.to_string());
-        envs.insert(ENV_SCHEMA.to_string(), STREAM_SCHEMA.to_string());
-        envs
+        runtime_envs(self.oracle.as_ref(), &[])
+    }
+}
+
+#[async_trait]
+impl TestFixture for DdlStopRuntimeFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            oracle: start_oracle(),
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        runtime_envs(self.oracle.as_ref(), &[("STOP_ON_DESTRUCTIVE_DDL", "true")])
     }
 }
 
@@ -265,6 +294,71 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
     );
 }
 
+const STOP_REPORT: &str = "batch result could not be applied; restart required";
+const STOP_ERROR: &str = "Failed to process Ack for source connector";
+const DDL_STOP_MESSAGE: &str = "destructive DDL TRUNCATE TABLE";
+const STEP_PAST_HINT: &str = "ddl_step_past";
+
+/// The stop at a destructive DDL as an operator sees it: the rows before the statement reach the topic, the source goes
+/// to the status `error`, the runtime log names the statement and the setting that steps past it, and a restart stops
+/// at the same statement again. The step-past is covered by the tests that run the source without the runtime.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/oracle/runtime.toml")),
+    seed = seeds::connector_stream
+)]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_stop_on_destructive_ddl_when_a_table_is_truncated_should_stop_the_source_and_say_why(
+    harness: &mut TestHarness,
+    fixture: DdlStopRuntimeFixture,
+) {
+    let Some(oracle) = &fixture.oracle else {
+        return;
+    };
+    assert!(
+        std::env::var_os(VERBOSE_ENV).is_none(),
+        "this test reads the runtime log, and {VERBOSE_ENV} sends that log to the terminal: unset it"
+    );
+    let table = oracle.table("T");
+    oracle.sql(&format!(
+        "{}TRUNCATE TABLE {table};\n",
+        insert_script(&table, 1..=1)
+    ));
+
+    let client = harness.root_client().await.expect("root client");
+    let events = poll_events(&client, 1).await;
+    assert_eq!(events[0]["op"], "insert");
+
+    let runtime = harness
+        .server_mut()
+        .connectors_runtime_mut()
+        .expect("connectors runtime");
+    wait_for_status(runtime.http_address(), "error").await;
+    let logs = runtime_logs(runtime);
+    for expected in [STOP_REPORT, STOP_ERROR, DDL_STOP_MESSAGE, STEP_PAST_HINT] {
+        assert!(
+            logs.contains(expected),
+            "the runtime log lacks {expected:?}"
+        );
+    }
+    assert!(
+        poll_once(&client).await.expect("poll").is_empty(),
+        "the statement or a later row reached the topic"
+    );
+
+    stop_gracefully(runtime);
+    runtime.start().expect("start the runtime");
+    wait_for_status(runtime.http_address(), "error").await;
+    assert_eq!(
+        runtime_logs(runtime).matches(STOP_ERROR).count(),
+        2,
+        "the restart must stop at the same statement"
+    );
+    assert!(
+        poll_once(&client).await.expect("poll").is_empty(),
+        "the restart delivered the rows of the first run again"
+    );
+}
+
 /// A forced stop (`SIGKILL` after the grace period) skips the shutdown and returns success from the harness, so the
 /// runtime log must name the completed shutdown.
 fn stop_gracefully(runtime: &mut ConnectorsRuntimeHandle) {
@@ -290,8 +384,14 @@ fn saved_position(state_file: &std::path::Path) -> Vec<u8> {
 /// The runtime counts the rows that the source returned to it. The counter lives in the process, so it starts at
 /// zero after a restart. A plain request keeps the test free of an HTTP client dependency.
 fn messages_produced(address: SocketAddr) -> u64 {
-    let mut stream =
-        TcpStream::connect_timeout(&address, STATS_TIMEOUT).expect("connect to the runtime API");
+    connector_stats(address).expect("the Oracle source in the runtime stats")["messages_produced"]
+        .as_u64()
+        .expect("messages_produced of the Oracle source")
+}
+
+/// `None` while the runtime API does not answer yet, as right after a start.
+fn connector_stats(address: SocketAddr) -> Option<Value> {
+    let mut stream = TcpStream::connect_timeout(&address, STATS_TIMEOUT).ok()?;
     stream
         .set_read_timeout(Some(STATS_TIMEOUT))
         .expect("set the read timeout");
@@ -311,8 +411,22 @@ fn messages_produced(address: SocketAddr) -> u64 {
                 .iter()
                 .find(|connector| connector["key"] == CONNECTOR_KEY)
         })
-        .and_then(|connector| connector["messages_produced"].as_u64())
-        .expect("messages_produced of the Oracle source")
+        .cloned()
+}
+
+async fn wait_for_status(address: SocketAddr, status: &str) {
+    timeout(DELIVERY_DEADLINE, async {
+        while !connector_stats(address).is_some_and(|stats| stats["status"] == status) {
+            sleep(RETRY_INTERVAL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the source did not reach the status {status} within {DELIVERY_DEADLINE:?}: {:?}",
+            connector_stats(address)
+        )
+    });
 }
 
 fn event_position(event: &Value) -> Vec<u8> {

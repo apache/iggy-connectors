@@ -39,6 +39,10 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Configuration of a [`SlowSource`]. Without any field it polls one message every 50 ms.
 #[derive(Debug, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Each field names the unit that the configuration gives it in"
+)]
 pub struct SlowSourceConfig {
     /// How long `open` takes, in milliseconds.
     open_delay_ms: Option<u64>,

@@ -20,7 +20,6 @@
 
 #![expect(
     unsafe_code,
-    clippy::expect_used,
     reason = "The test calls the C entry points that the plugin exports and fails fast"
 )]
 

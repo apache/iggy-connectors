@@ -66,10 +66,11 @@ pub type SendCallback = extern "C" fn(
 
 /// Report the delivery outcome for an outstanding batch.
 pub type BatchResultCallback = extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32;
-/// Returned by `iggy_source_batch_result` when the source received the result and stops polling
-/// after it, at its NACK limit or because it could not apply the result. The stop callback
-/// reports why. A runtime that does not know this code takes it for a failed delivery, as it
-/// took the -1 that earlier SDKs returned for these results.
+/// Returned by `iggy_source_batch_result` when the source received the result and stops polling.
+///
+/// The source stops at its NACK limit or because it could not apply the result, and the stop
+/// callback reports why. A runtime that does not know this code takes it for a failed delivery,
+/// as it took the -1 that earlier SDKs returned for these results.
 pub const BATCH_RESULT_STOPS_SOURCE: i32 = 1;
 
 /// Notify the host that polling stopped and supply the reason.
@@ -2550,8 +2551,11 @@ mod tests {
             44,
             Arc::clone(&source),
             move |_, batch_id, _, _| {
-                let _ = batch_sender.send(batch_id);
-                0
+                if batch_sender.send(batch_id).is_ok() {
+                    0
+                } else {
+                    -1
+                }
             },
             shutdown_receiver,
             Arc::clone(&pending_batch),

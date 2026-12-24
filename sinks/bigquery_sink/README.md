@@ -55,7 +55,7 @@ include_metadata = true
 | `max_request_bytes` | usize | `8388608` | Upper bound for one `AppendRows` request, clamped to 64 KiB..9 MiB |
 | `max_retries` | u32 | `3` | Total attempts per call, including the first |
 | `retry_delay` | string | `"1s"` | Base retry delay |
-| `max_retry_delay` | string | `"30s"` | Upper bound for one retry delay |
+| `max_retry_delay` | string | `"30s"` | Upper bound for one retry delay. A `Retry-After` header on `tables.get` can lengthen a delay up to this bound, never past it |
 | `timeout` | string | `"30s"` | Overall startup timeout and deadline for each `tables.get`, write-stream setup and `AppendRows` operation |
 | `verbose_logging` | bool | `false` | Log each batch at info level instead of debug |
 | `emulator_endpoint` | string | none | REST endpoint override for local fakes and emulators. Must be set with `emulator_grpc_endpoint`; no credentials are used |
@@ -152,6 +152,10 @@ UTF-8 is written with replacement characters.
 - `UNAVAILABLE`, `UNKNOWN`, `CANCELLED`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `RESOURCE_EXHAUSTED` and `UNAUTHENTICATED` are retried up to `max_retries` attempts in total. This covers connection resets and transient token refresh failures; the configured timeout keeps permanently invalid credentials bounded.
 - Every other gRPC error, including `INVALID_ARGUMENT` and `PERMISSION_DENIED`, fails the request without a retry.
 - `tables.get` retries HTTP 429, 5xx and transport errors. A 403 or 404 fails `open()` immediately.
+- When a retried `tables.get` response carries a `Retry-After` header in whole seconds, the sink waits at least that long before the next attempt. A value shorter than the computed backoff keeps the backoff. A value longer than `max_retry_delay` is not followed: the wait is then just under `max_retry_delay`, within 20% below it.
+- `timeout` still bounds the whole `open()`. When the requested delay, cut to `max_retry_delay`, cannot end before the deadline and attempts remain, `open()` fails at once with the HTTP error, without waiting for the timeout.
+- With the defaults, `max_retry_delay` and `timeout` are both 30 s, so a `Retry-After` of about 30 s or more fails `open()` on the first throttled answer. To wait through it, give `timeout` one `max_retry_delay` of headroom for each throttled retry you expect, plus the time the requests and the write stream setup take. `timeout` is also the deadline for each request, including `AppendRows`, so raising it also delays the detection of a stalled write.
+- `AppendRows` and the write stream setup use gRPC and have no `Retry-After`.
 
 ### Bad rows
 

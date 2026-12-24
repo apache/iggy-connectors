@@ -16,12 +16,12 @@
 // under the License.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_async_with_retry_after};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::client::{AppendOutcome, BigQueryClient};
@@ -156,7 +156,10 @@ impl BigQuerySink {
     async fn try_open(&mut self) -> Result<(), Error> {
         self.config.validate()?;
         let timeout_duration = self.settings.timeout;
-        timeout(timeout_duration, self.try_open_inner())
+        // A timeout past the clock's range means no deadline. Adding it unchecked
+        // panics, and a panic in `open()` aborts the runtime.
+        let deadline = Instant::now().checked_add(timeout_duration);
+        timeout(timeout_duration, self.try_open_inner(deadline))
             .await
             .map_err(|_| {
                 Error::InitError(format!(
@@ -165,16 +168,55 @@ impl BigQuerySink {
             })?
     }
 
-    async fn try_open_inner(&mut self) -> Result<(), Error> {
+    async fn try_open_inner(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
         let mut client = BigQueryClient::connect(self.id, &self.config, &self.settings).await?;
         let policy = self.retry_policy();
 
         let context = format!("BigQuery sink ID: {} tables.get", self.id);
-        let body = retry_async(policy, &context, TableError::is_retryable, || {
-            client.fetch_table()
-        })
+        let max_attempts = policy.max_attempts.max(1);
+        let attempts = AtomicU32::new(0);
+        // A requested `Retry-After` delay that cannot end before the deadline would
+        // turn the server's answer into a bare timeout, so stop with that answer
+        // instead. The retry loop caps the delay at `max_delay`, hence the same cap
+        // here. After the last attempt nothing waits, so the spent budget is the
+        // reason to report.
+        let can_wait = |error: &TableError| match (error.retry_after(), deadline) {
+            (Some(requested), Some(deadline))
+                if attempts.load(Ordering::Relaxed) < max_attempts =>
+            {
+                requested.min(policy.max_delay) < deadline.saturating_duration_since(Instant::now())
+            }
+            _ => true,
+        };
+        let body = retry_async_with_retry_after(
+            policy,
+            &context,
+            |error: &TableError| error.is_retryable() && can_wait(error),
+            TableError::retry_after,
+            || {
+                let _: u32 = attempts.fetch_add(1, Ordering::Relaxed);
+                client.fetch_table()
+            },
+        )
         .await
-        .map_err(|failure| Error::InitError(format!("cannot read the table schema: {failure}")))?;
+        .map_err(|failure| {
+            let error = &failure.error;
+            match error.retry_after() {
+                // Retryable, yet the loop refused to retry: the delay did not fit.
+                Some(requested) if error.is_retryable() && !failure.exhausted => {
+                    let cap = policy.max_delay;
+                    let capped = if requested > cap {
+                        format!(" (capped at {cap:?} by max_retry_delay)")
+                    } else {
+                        String::new()
+                    };
+                    Error::InitError(format!(
+                        "cannot read the table schema: {error}. The server asked to retry in {requested:?}{capped}, which does not fit before the startup timeout"
+                    ))
+                }
+                _ => Error::InitError(format!("cannot read the table schema: {failure}")),
+            }
+        })?;
 
         let columns = parse_table_schema(&body).map_err(|e| Error::InitError(e.to_string()))?;
         let layout = TableLayout::build(&columns, &self.settings)

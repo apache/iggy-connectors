@@ -21,6 +21,7 @@
 //! schema, missing permission) cannot succeed and only delays the error.
 
 use std::fmt;
+use std::time::Duration;
 
 use gcloud_gax::grpc::{Code, Status};
 use iggy_connector_sdk::Error;
@@ -41,7 +42,12 @@ pub enum AppendError {
 /// A `tables.get` call that did not return a usable schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
-    Http { status: u16, body: String },
+    /// `retry_after` is the delay the response asked for in `Retry-After`.
+    Http {
+        status: u16,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     Transport(String),
     Token(String),
 }
@@ -63,6 +69,14 @@ impl TableError {
         match self {
             Self::Http { status, .. } => *status == 429 || *status >= 500,
             Self::Transport(_) | Self::Token(_) => true,
+        }
+    }
+
+    /// The delay the failed response asked for in `Retry-After`, if any.
+    pub(crate) const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Http { retry_after, .. } => *retry_after,
+            Self::Transport(_) | Self::Token(_) => None,
         }
     }
 }
@@ -116,7 +130,7 @@ impl fmt::Display for AppendError {
 impl fmt::Display for TableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Http { status, body } => {
+            Self::Http { status, body, .. } => {
                 write!(f, "tables.get returned HTTP {status}: {body}")
             }
             Self::Transport(reason) => write!(f, "tables.get failed: {reason}"),
@@ -199,6 +213,7 @@ mod tests {
         let http = |status| TableError::Http {
             status,
             body: String::new(),
+            retry_after: None,
         };
         assert!(http(429).is_retryable());
         assert!(http(503).is_retryable());
@@ -206,5 +221,19 @@ mod tests {
         assert!(!http(404).is_retryable());
         assert!(TableError::Transport("reset".into()).is_retryable());
         assert!(TableError::Token("token service unavailable".into()).is_retryable());
+    }
+
+    #[test]
+    fn given_http_table_failure_should_return_the_recorded_retry_after() {
+        let requested = Some(Duration::from_secs(7));
+        let throttled = TableError::Http {
+            status: 429,
+            body: String::new(),
+            retry_after: requested,
+        };
+
+        assert_eq!(throttled.retry_after(), requested);
+        assert_eq!(TableError::Transport("reset".into()).retry_after(), None);
+        assert_eq!(TableError::Token("expired".into()).retry_after(), None);
     }
 }

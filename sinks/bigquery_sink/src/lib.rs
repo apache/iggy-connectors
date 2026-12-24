@@ -372,6 +372,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     use super::*;
     use crate::test_support::config as test_config;
@@ -500,6 +501,16 @@ mod tests {
         config.timeout = Some("soon".into());
         let settings = Settings::from_config(1, &config);
         assert_eq!(settings.timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn given_timeout_past_the_clock_range_should_parse_and_overflow_an_instant() {
+        let mut config = test_config();
+        config.timeout = Some("500000000000y".into());
+        let settings = Settings::from_config(1, &config);
+
+        assert!(settings.timeout > Duration::from_secs(u64::from(u32::MAX)));
+        assert_eq!(Instant::now().checked_add(settings.timeout), None);
     }
 
     #[test]

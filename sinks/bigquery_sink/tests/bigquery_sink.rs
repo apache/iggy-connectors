@@ -26,6 +26,8 @@
 )]
 mod common;
 
+use std::time::{Duration, Instant};
+
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::Int64Type;
 use common::{AppendScript, FakeBigQuery};
@@ -464,6 +466,158 @@ async fn given_table_lookup_unavailable_once_should_retry_and_open() {
     sink.open().await.expect("second tables.get succeeds");
 
     assert_eq!(fake.table_calls(), 2);
+}
+
+/// Answers the first `tables.get` with `status` and a `Retry-After` header, then the schema.
+/// Returns the result of `open()`, how long it took and the number of `tables.get` calls.
+async fn open_through_one_throttled_table_lookup(
+    status: u16,
+    retry_after: &'static str,
+    max_retries: u32,
+    max_retry_delay: &str,
+    timeout: &str,
+) -> (Result<(), Error>, Duration, usize) {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_with_retry_after(status, retry_after);
+    let mut sink_config = config(&fake, "");
+    sink_config.max_retries = Some(max_retries);
+    sink_config.max_retry_delay = Some(max_retry_delay.into());
+    sink_config.timeout = Some(timeout.into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let started = Instant::now();
+    let result = sink.open().await;
+
+    (result, started.elapsed(), fake.table_calls())
+}
+
+#[tokio::test]
+async fn given_retry_after_within_max_retry_delay_should_wait_the_requested_delay_and_open() {
+    let (result, elapsed, table_calls) =
+        open_through_one_throttled_table_lookup(429, "1", 3, "5s", "10s").await;
+
+    result.expect("second tables.get succeeds");
+    assert_eq!(table_calls, 2);
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "Retry-After: 1 must not wait the 5s max_retry_delay, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_retry_after_past_max_retry_delay_should_wait_no_longer_than_max_retry_delay() {
+    for status in [429, 503] {
+        let (result, elapsed, table_calls) =
+            open_through_one_throttled_table_lookup(status, "30", 3, "100ms", "10s").await;
+
+        result.expect("second tables.get succeeds");
+        assert_eq!(table_calls, 2);
+        // Past the cap the wait is drawn from the jitter window just below it.
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "Retry-After on {status} must lengthen the 5ms backoff, waited {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Retry-After: 30 on {status} must be capped at the 100ms max_retry_delay, waited {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_retry_after_that_cannot_fit_before_timeout_should_fail_open_at_once() {
+    let (result, elapsed, table_calls) =
+        open_through_one_throttled_table_lookup(429, "30", 3, "60s", "3s").await;
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("HTTP 429"), "{reason}");
+    assert!(
+        reason.contains("asked to retry in 30s, which does not fit"),
+        "{reason}"
+    );
+    assert_eq!(table_calls, 1);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "open() must not wait for the 3s timeout, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_short_retry_after_with_max_retry_delay_past_timeout_should_wait_and_open() {
+    let (result, elapsed, table_calls) =
+        open_through_one_throttled_table_lookup(429, "1", 3, "60s", "3s").await;
+
+    result.expect("a 1s wait fits before the 3s timeout");
+    assert_eq!(table_calls, 2);
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_unfitting_retry_after_past_max_retry_delay_should_name_the_capped_wait() {
+    let (result, _, table_calls) =
+        open_through_one_throttled_table_lookup(429, "3600", 3, "60s", "3s").await;
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(
+        reason.contains("asked to retry in 3600s (capped at 60s by max_retry_delay)"),
+        "{reason}"
+    );
+    assert_eq!(table_calls, 1);
+}
+
+#[tokio::test]
+async fn given_unfitting_retry_after_on_last_attempt_should_report_the_spent_attempts() {
+    let (result, _, table_calls) =
+        open_through_one_throttled_table_lookup(429, "30", 1, "60s", "3s").await;
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("ran out of attempts"), "{reason}");
+    assert!(!reason.contains("does not fit"), "{reason}");
+    assert_eq!(table_calls, 1);
+}
+
+#[tokio::test]
+async fn given_retry_after_on_permanent_status_should_fail_open_without_naming_the_wait() {
+    let (result, _, table_calls) =
+        open_through_one_throttled_table_lookup(403, "30", 3, "60s", "3s").await;
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("HTTP 403"), "{reason}");
+    assert!(!reason.contains("does not fit"), "{reason}");
+    assert_eq!(table_calls, 1);
+}
+
+#[tokio::test]
+async fn given_retry_after_at_u64_max_should_fail_open_without_panic() {
+    let (result, _, table_calls) =
+        open_through_one_throttled_table_lookup(429, "18446744073709551615", 3, "60s", "3s").await;
+
+    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    assert_eq!(table_calls, 1);
+}
+
+#[tokio::test]
+async fn given_timeout_past_the_clock_range_should_open_without_panic() {
+    let (result, _, table_calls) =
+        open_through_one_throttled_table_lookup(429, "30", 3, "100ms", "500000000000y").await;
+
+    result.expect("a timeout this large means no deadline");
+    assert_eq!(table_calls, 2);
 }
 
 #[tokio::test]

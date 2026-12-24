@@ -541,6 +541,10 @@ async fn given_retry_after_that_cannot_fit_before_timeout_should_fail_open_at_on
         reason.contains("asked to retry in 30s, which does not fit"),
         "{reason}"
     );
+    assert!(
+        reason.contains("(timeout = 3s), on attempt 1 of 3"),
+        "{reason}"
+    );
     assert_eq!(table_calls, 1);
     assert!(
         elapsed < Duration::from_secs(2),

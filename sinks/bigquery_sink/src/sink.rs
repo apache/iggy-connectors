@@ -171,6 +171,7 @@ impl BigQuerySink {
     async fn try_open_inner(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
         let mut client = BigQueryClient::connect(self.id, &self.config, &self.settings).await?;
         let policy = self.retry_policy();
+        let startup_timeout = self.settings.timeout;
 
         let context = format!("BigQuery sink ID: {} tables.get", self.id);
         let max_attempts = policy.max_attempts.max(1);
@@ -210,8 +211,9 @@ impl BigQuerySink {
                     } else {
                         String::new()
                     };
+                    let attempt = failure.attempts;
                     Error::InitError(format!(
-                        "cannot read the table schema: {error}. The server asked to retry in {requested:?}{capped}, which does not fit before the startup timeout"
+                        "cannot read the table schema: {error}. The server asked to retry in {requested:?}{capped}, which does not fit before the startup timeout (timeout = {startup_timeout:?}), on attempt {attempt} of {max_attempts}"
                     ))
                 }
                 _ => Error::InitError(format!("cannot read the table schema: {failure}")),

@@ -39,8 +39,9 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
 pub enum ExportError {
-    /// `retry_after` is the delay the response asked for in `Retry-After`, which the
-    /// OTLP/HTTP specification says a client should honor on 429 and 503.
+    /// `retry_after` is the delay the response asked for in `Retry-After`. It is kept for
+    /// every retried status, though the OTLP/HTTP specification asks a client to honor it
+    /// on 429 and 503 only.
     Transient {
         message: String,
         retry_after: Option<Duration>,

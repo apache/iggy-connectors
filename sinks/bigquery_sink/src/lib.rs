@@ -372,7 +372,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
 
     use super::*;
     use crate::test_support::config as test_config;
@@ -510,7 +509,10 @@ mod tests {
         let settings = Settings::from_config(1, &config);
 
         assert!(settings.timeout > Duration::from_secs(u64::from(u32::MAX)));
-        assert_eq!(Instant::now().checked_add(settings.timeout), None);
+        assert_eq!(
+            tokio::time::Instant::now().checked_add(settings.timeout),
+            None
+        );
     }
 
     #[test]

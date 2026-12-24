@@ -609,7 +609,8 @@ impl SinkTask {
             .process_messages(partition_id, current_offset, messages, policy)
             .await;
         let elapsed = start.elapsed();
-        // Total always records; sub-stages only on success (no 0-sample skew).
+        // Total always records. The sub-stages record only for a processed batch, and the
+        // ffi stage only when the plugin was called, so no zero sample skews them.
         self.metrics
             .observe_stage_with_labels(&self.labels.stage_total, elapsed);
 
@@ -622,10 +623,12 @@ impl SinkTask {
                     .observe_stage_with_labels(&self.labels.stage_decode, timing.decode_elapsed);
                 self.metrics
                     .observe_stage_with_labels(&self.labels.stage_prepare, prepare_elapsed);
-                self.metrics
-                    .observe_stage_with_labels(&self.labels.stage_ffi, timing.ffi_elapsed);
+                if timing.runs > 0 {
+                    self.metrics
+                        .observe_stage_with_labels(&self.labels.stage_ffi, timing.ffi_elapsed);
+                }
                 (
-                    timing.processed_count,
+                    timing.delivered_count(),
                     timing.runs,
                     benchmark::as_micros(timing.decode_elapsed),
                     benchmark::as_micros(prepare_elapsed),
@@ -655,6 +658,9 @@ impl SinkTask {
                 "Failed to process {messages_count} messages for sink connector with ID: {plugin_id}. {error}",
             );
         })?;
+        if timing.failure.is_some() {
+            return Ok(timing);
+        }
 
         self.metrics
             .inc_messages_processed_with_labels(&self.labels.counter, processed_count as u64);
@@ -1489,6 +1495,19 @@ pub struct SinkBatchTiming {
     pub(crate) failure: Option<BatchFailure>,
 }
 
+impl SinkBatchTiming {
+    /// The messages that the batch delivered. An at-least-once batch with a failure delivers
+    /// none, since the plugin may have dropped what its earlier calls accepted and the whole
+    /// batch goes again.
+    const fn delivered_count(&self) -> usize {
+        if self.failure.is_some() {
+            0
+        } else {
+            self.processed_count
+        }
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
@@ -1498,6 +1517,7 @@ pub struct SinkBatchTiming {
 )]
 mod tests {
     use super::*;
+    use crate::metrics::Stage;
     use dashmap::{DashMap, DashSet};
     use iggy::prelude::{Identifier, IggyMessageHeader};
     use iggy_connector_sdk::transforms::TransformType;
@@ -2532,6 +2552,84 @@ mod tests {
         assert_eq!(batches[2].offsets, vec![3]);
         assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
         assert_eq!(metrics.get_sink_runs("test_sink"), 3);
+    }
+
+    /// Sends one batch at least once, with the given stub sink and transforms, through the
+    /// path that records the batch metrics.
+    async fn send_at_least_once(
+        plugin_id: u32,
+        consume: ConsumeCallback,
+        transforms: Vec<Arc<dyn Transform>>,
+        mut messages: Vec<IggyMessage>,
+    ) -> (SinkBatchTiming, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::init());
+        let task = SinkTask {
+            transforms,
+            ..test_task(plugin_id, consume, &metrics)
+        };
+        let timing = task
+            .send_batch(
+                0,
+                TEST_CURRENT_OFFSET,
+                &mut messages,
+                BatchPolicy::AtLeastOnce(InvalidMessages::Stop),
+            )
+            .await
+            .expect("sending the batch should succeed");
+        (timing, metrics)
+    }
+
+    #[tokio::test]
+    async fn given_a_failing_run_when_an_at_least_once_batch_is_split_should_count_no_processed_messages()
+     {
+        let plugin_id = next_plugin_id();
+        FAILING_SCHEMAS.insert(plugin_id, Schema::Raw);
+        let (transform, messages) = split_batch();
+
+        let (timing, metrics) = send_at_least_once(
+            plugin_id,
+            selectively_failing_consume,
+            vec![transform],
+            messages,
+        )
+        .await;
+
+        assert!(timing.failure.is_some(), "the batch goes again");
+        assert_eq!(
+            captured(plugin_id).len(),
+            2,
+            "the batch stops at the failed run"
+        );
+        assert_eq!(
+            metrics.get_messages_processed("test_sink"),
+            0,
+            "the retry delivers the run that the plugin accepted again"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_invalid_message_when_an_at_least_once_batch_stops_before_the_plugin_should_record_no_plugin_call()
+     {
+        let plugin_id = next_plugin_id();
+        let messages = vec![
+            test_message(0, br#"{"id":1}"#.to_vec()),
+            test_message(1, b"{not json".to_vec()),
+        ];
+
+        let (timing, metrics) =
+            send_at_least_once(plugin_id, capturing_consume, Vec::new(), messages).await;
+
+        assert!(
+            timing.failure.is_some(),
+            "the batch stops at the invalid message"
+        );
+        assert!(captured(plugin_id).is_empty(), "nothing reaches the plugin");
+        assert_eq!(metrics.get_messages_processed("test_sink"), 0);
+        assert_eq!(
+            metrics.get_stage_duration_sample_count("test_sink", ConnectorType::Sink, Stage::Ffi),
+            0,
+            "no plugin call took place"
+        );
     }
 
     #[tokio::test]

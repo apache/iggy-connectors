@@ -27,6 +27,7 @@ use crate::{OpenSearchSource, OpenSearchSourceConfig};
 use axum::Router;
 use axum::extract::Request;
 use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::routing::{get, head, post};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessages, Source, source::SourceBatchResult,
@@ -35,6 +36,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const TEST_INDEX: &str = "test_documents";
@@ -444,6 +446,250 @@ async fn given_stalled_response_when_poll_should_time_out_and_fail() {
     assert!(started.elapsed() < STALL);
     let (_, _, errors) = source.test_metrics().await;
     assert_eq!(errors, 1);
+}
+
+/// Answers the first search with `status` and a `Retry-After` header, and the second with an
+/// empty page. Returns how long the poll took, which is the one wait between them.
+async fn poll_through_one_throttled_search(
+    status: StatusCode,
+    retry_after: &'static str,
+    retry_max_delay: &str,
+) -> Duration {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/test_documents/_search",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (status, [(RETRY_AFTER, retry_after)], String::new());
+                        }
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/json")],
+                            search_response(vec![]).to_string(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route("/test_documents", head(|| async { StatusCode::OK }));
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.max_retries = Some(2);
+    config.retry_max_delay = Some(retry_max_delay.to_string());
+    let mut source = OpenSearchSource::new(1, config, None);
+    source.open().await.unwrap();
+
+    let started = Instant::now();
+    source.poll().await.expect("retry should recover the poll");
+    let elapsed = started.elapsed();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    elapsed
+}
+
+#[tokio::test]
+async fn given_retry_after_within_retry_max_delay_when_poll_should_wait_the_requested_delay() {
+    let elapsed = poll_through_one_throttled_search(StatusCode::TOO_MANY_REQUESTS, "1", "5s").await;
+
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "Retry-After: 1 must not wait the 5s retry_max_delay, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_retry_after_past_retry_max_delay_when_poll_should_wait_no_longer_than_it() {
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let elapsed = poll_through_one_throttled_search(status, "30", "100ms").await;
+
+        // Past the cap the wait is drawn from the jitter window just below it.
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "Retry-After on {status} must lengthen the 1ms backoff, waited {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Retry-After: 30 on {status} must be capped at the 100ms retry_max_delay, waited {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_retry_after_on_throttled_index_check_when_open_should_keep_the_computed_backoff() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/test_documents",
+        head({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "30")]);
+                    }
+                    (StatusCode::OK, [(RETRY_AFTER, "0")])
+                }
+            }
+        }),
+    );
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.max_open_retries = Some(2);
+    // Room for a honored header to show: with the 10ms of `base_config` a wait capped at
+    // `open_retry_max_delay` looks the same as the computed backoff.
+    config.open_retry_max_delay = Some("5s".to_string());
+    let mut source = OpenSearchSource::new(1, config, None);
+
+    let started = Instant::now();
+    source
+        .open()
+        .await
+        .expect("the retried check should succeed");
+    let elapsed = started.elapsed();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "open() must keep the 1ms backoff and ignore Retry-After: 30, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_retry_after_on_throttled_mapping_check_when_open_should_keep_the_computed_backoff() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mapping = json!({
+        TEST_INDEX: { "mappings": { "event_id": {
+            "full_name": "event_id",
+            "mapping": { "event_id": { "type": "keyword" } }
+        } } }
+    });
+    let app = Router::new()
+        .route("/test_documents", head(|| async { StatusCode::OK }))
+        .route(
+            "/test_documents/_mapping/field/event_id",
+            get({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    let mapping = mapping.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(RETRY_AFTER, "30")],
+                                String::new(),
+                            );
+                        }
+                        (StatusCode::OK, [(RETRY_AFTER, "0")], mapping.to_string())
+                    }
+                }
+            }),
+        );
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.tiebreaker_field = Some("event_id".to_string());
+    config.max_open_retries = Some(2);
+    config.open_retry_max_delay = Some("5s".to_string());
+    let mut source = OpenSearchSource::new(1, config, None);
+
+    let started = Instant::now();
+    source
+        .open()
+        .await
+        .expect("the retried check should succeed");
+    let elapsed = started.elapsed();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "open() must keep the 1ms backoff and ignore Retry-After: 30, waited {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_poll_dropped_while_waiting_to_retry_should_change_no_state() {
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/test_documents/_search",
+            post({
+                let bodies = captured_bodies.clone();
+                move |request: Request| {
+                    let bodies = bodies.clone();
+                    async move {
+                        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let mut bodies = bodies.lock().await;
+                        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                            bodies.push(body);
+                        }
+                        if bodies.len() == 1 {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(RETRY_AFTER, "30")],
+                                String::new(),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/json")],
+                            search_response(vec![search_hit(
+                                "doc-1",
+                                "2024-01-01T00:00:00Z",
+                                json!({}),
+                            )])
+                            .to_string(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route("/test_documents", head(|| async { StatusCode::OK }));
+    let base = start_server(app).await;
+    let mut config = base_config(&base);
+    config.max_retries = Some(2);
+    config.retry_max_delay = Some("5s".to_string());
+    // One recorded failure would open the breaker, so a closed one proves none was recorded.
+    config.circuit_breaker_threshold = Some(1);
+    let mut source = OpenSearchSource::new(1, config, None);
+    source.open().await.unwrap();
+
+    // A stop drops the poll future the same way this timeout does.
+    tokio::time::timeout(Duration::from_millis(200), source.poll())
+        .await
+        .expect_err("the poll should still be waiting out Retry-After");
+
+    assert_eq!(source.test_metrics().await, (0, 0, 0));
+    assert!(
+        source.pending_state.lock().await.is_none(),
+        "a dropped poll must not stage a state"
+    );
+    assert!(
+        !source.circuit_breaker.is_open().await,
+        "a dropped poll must not count as a failure"
+    );
+
+    let produced = source.poll().await.expect("the next poll should succeed");
+    assert_eq!(produced.messages.len(), 1);
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0], bodies[1],
+        "the next poll must send the search the dropped poll sent"
+    );
 }
 
 #[tokio::test]

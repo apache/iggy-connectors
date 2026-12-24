@@ -16,9 +16,10 @@
 // under the License.
 
 use iggy_connector_sdk::Error;
-use iggy_connector_sdk::retry::is_transient_status;
+use iggy_connector_sdk::retry::{is_transient_status, requested_retry_after};
 use opensearch::http::{StatusCode, response::Response};
 use std::fmt;
+use std::time::Duration;
 
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_DELAY: &str = "1s";
@@ -34,7 +35,12 @@ const UNREADABLE_BODY: &str = "unknown error";
 #[derive(Debug)]
 pub enum RequestFailure {
     Transport(String),
-    Status { status: StatusCode, body: String },
+    /// `retry_after` is the delay the response asked for in `Retry-After`.
+    Status {
+        status: StatusCode,
+        body: String,
+        retry_after: Option<Duration>,
+    },
 }
 
 impl From<opensearch::Error> for RequestFailure {
@@ -49,11 +55,16 @@ impl RequestFailure {
         if status.is_success() {
             return Ok(response);
         }
+        let retry_after = requested_retry_after(response.headers());
         let body = response
             .text()
             .await
             .unwrap_or_else(|_| UNREADABLE_BODY.to_string());
-        Err(Self::Status { status, body })
+        Err(Self::Status {
+            status,
+            body,
+            retry_after,
+        })
     }
 
     /// Like `check`, but also reads the body so a transport failure while receiving it is
@@ -71,6 +82,14 @@ impl RequestFailure {
         match self {
             Self::Transport(_) => true,
             Self::Status { status, .. } => is_transient_status(*status),
+        }
+    }
+
+    /// The delay the failed response asked for in `Retry-After`, if any.
+    pub(crate) const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Transport(_) => None,
+            Self::Status { retry_after, .. } => *retry_after,
         }
     }
 }
@@ -97,7 +116,7 @@ impl fmt::Display for RequestFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(message) => f.write_str(message),
-            Self::Status { status, body } => write!(f, "HTTP {}: {body}", status.as_u16()),
+            Self::Status { status, body, .. } => write!(f, "HTTP {}: {body}", status.as_u16()),
         }
     }
 }
@@ -110,6 +129,7 @@ mod tests {
         RequestFailure::Status {
             status: StatusCode::from_u16(code).expect("valid status code"),
             body: String::new(),
+            retry_after: None,
         }
     }
 
@@ -128,6 +148,23 @@ mod tests {
     #[test]
     fn given_transport_failure_when_check_transient_should_return_true() {
         assert!(RequestFailure::Transport("connection reset".to_string()).is_transient());
+    }
+
+    #[test]
+    fn given_status_failure_when_asked_for_retry_after_should_return_the_recorded_delay() {
+        let requested = Some(Duration::from_secs(7));
+        let failure = RequestFailure::Status {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: String::new(),
+            retry_after: requested,
+        };
+
+        assert_eq!(failure.retry_after(), requested);
+        assert_eq!(status_failure(429).retry_after(), None);
+        assert_eq!(
+            RequestFailure::Transport("reset".to_string()).retry_after(),
+            None
+        );
     }
 
     #[test]
@@ -165,6 +202,7 @@ mod tests {
         let failure = RequestFailure::Status {
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: "temporary".to_string(),
+            retry_after: None,
         };
         assert_eq!(failure.to_string(), "HTTP 503: temporary");
     }

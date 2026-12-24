@@ -19,7 +19,9 @@
 
 use async_trait::async_trait;
 use iggy_common::{DateTime, HeaderKey, HeaderValue, Utc};
-use iggy_connector_sdk::retry::{CircuitBreaker, RetryPolicy, parse_duration, retry_async};
+use iggy_connector_sdk::retry::{
+    CircuitBreaker, RetryPolicy, parse_duration, retry_async, retry_async_with_retry_after,
+};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::SourceBatchResult, source_connector,
@@ -335,6 +337,8 @@ impl OpenSearchSource {
         Ok(OpenSearch::new(transport))
     }
 
+    // The checks in `open()` ignore `Retry-After` and keep the computed backoff: the runtime
+    // opens sources one after another, so a longer wait here delays every later connector.
     async fn check_index_exists_with_retry(&self, client: &OpenSearch) -> Result<(), Error> {
         let index = &self.config.index;
         retry_async(
@@ -410,10 +414,11 @@ impl OpenSearchSource {
         client: &OpenSearch,
         search_body: &Value,
     ) -> Result<String, Error> {
-        retry_async(
+        retry_async_with_retry_after(
             self.poll_retry_policy,
             &format!("{CONNECTOR_NAME} ID {} search", self.id),
             RequestFailure::is_transient,
+            RequestFailure::retry_after,
             || async {
                 let response = client
                     .search(SearchParts::Index(&[&self.config.index]))

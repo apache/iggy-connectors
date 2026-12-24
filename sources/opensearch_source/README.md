@@ -59,9 +59,9 @@ query = { match_all = {} }
 | `request_timeout` | `30s` | Limit per HTTP request, from connecting to the last byte of the response. A timeout counts as a failed attempt and is retried. |
 | `max_retries` | `3` | Total HTTP attempts per search, not the number of retries. |
 | `retry_delay` | `1s` | Base delay for exponential backoff, in `open()` as well as in polls. |
-| `retry_max_delay` | `30s` | Backoff cap. |
+| `retry_max_delay` | `30s` | Upper bound on one wait between search attempts. A `Retry-After` header can lengthen a wait up to this bound, never past it. |
 | `max_open_retries` | `5` | Total attempts for each check in `open()`: the index check and, when `tiebreaker_field` is set to a field other than `_id`, the mapping check. |
-| `open_retry_max_delay` | `30s` | Backoff cap during `open()`. |
+| `open_retry_max_delay` | `30s` | Backoff cap during `open()`, where `Retry-After` is ignored. |
 | `circuit_breaker_threshold` | `5` | Consecutive failed polls before the breaker opens. |
 | `circuit_breaker_cool_down` | `60s` | How long polls are skipped while the breaker is open. |
 | `verbose_logging` | `false` | Log batch counts at `info` instead of `debug`. |
@@ -174,8 +174,21 @@ message `id` downstream, or bound the rescan with a time-window `query`.
 ## Failures and retries
 
 Network errors, HTTP `429` and `5xx` are retried with exponential backoff and
-jitter. Other `4xx` responses and unparsable search responses fail at once. A
-`Retry-After` header is ignored: the delay is always computed locally.
+jitter. Other `4xx` responses and unparsable search responses fail at once.
+
+When a retried search response carries a `Retry-After` header in whole seconds,
+the source waits at least that long before the next attempt, up to
+`retry_max_delay`. A value shorter than the computed backoff keeps the backoff.
+A value longer than `retry_max_delay` is not followed: the wait is then just
+under `retry_max_delay`, within 20% below it, so the retry arrives before the
+cluster asked for it and is likely refused again, which spends an attempt.
+Raise `retry_max_delay`, `max_retries` or both to cover the windows you expect.
+A stop or shutdown cancels a search that is waiting to retry, and the cancelled
+poll changes no state.
+
+The checks in `open()` ignore `Retry-After` and keep the computed backoff, up
+to `open_retry_max_delay`. The runtime opens sources one after another, so a
+throttled cluster must not hold up the connectors that start after this one.
 
 Searches are sent with `allow_partial_search_results=false`, and a response that
 reports `timed_out` or failed shards is rejected before the state changes. A

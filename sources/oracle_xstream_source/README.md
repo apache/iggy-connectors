@@ -148,6 +148,9 @@ A change from another database ends the stream with an error, also after a recon
   Bound the connect in the connect string: add `?connect_timeout=10` to an Easy Connect string, or set `CONNECT_TIMEOUT` in the descriptor or `SQLNET.OUTBOUND_CONNECT_TIMEOUT` in `sqlnet.ora`.
   The connect then fails with `ORA-12170` and counts toward `max_reattach_attempts`.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
+- After a network drop that the database does not notice, the old session stays attached, so each attach fails with `ORA-26812` until the database closes it.
+  The connector retries up to `max_reattach_attempts` with `reattach_backoff` and then stops.
+  Set the attempts and `reattach_backoff_max` to cover the time that your database needs to detect a dead connection, for example with `SQLNET.EXPIRE_TIME` in the `sqlnet.ora` of the database host. That time was not measured. The live test closes the dropped connection towards the database to model the detection.
 - Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet.
 - On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - An excluded row can carry LOB data. Oracle requires all pending chunks of an LCR before the next LCR, so the connector reads them first, and a very large excluded LOB can keep the drain past `poll_budget` until the chunks end. Commits read before it are held back for that time.

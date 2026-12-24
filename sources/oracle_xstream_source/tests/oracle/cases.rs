@@ -510,6 +510,74 @@ async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at
     source.close().await.expect("close");
 }
 
+const OVERSIZED_ROWS: i64 = 5;
+
+/// A row above the limit is never held back or split, so with a limit below every row each row is a batch of its own.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_byte_limit_below_every_row_when_polling_should_deliver_each_row_in_a_batch_of_its_own()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), OVERSIZED_ROWS));
+    let mut config = fixture.config(None, None);
+    config.max_batch_bytes = Some(1);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let mut ids = Vec::new();
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while ids.len() < usize::try_from(OVERSIZED_ROWS).expect("row count")
+        && Instant::now() < deadline
+    {
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        assert!(
+            batch.messages.len() <= 1,
+            "{} messages in one batch",
+            batch.messages.len()
+        );
+        ids.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| row_id(&message.payload)),
+        );
+        acknowledge(&source).await;
+    }
+    assert_eq!(ids, (1..=OVERSIZED_ROWS).collect::<Vec<_>>());
+    settle(&source, &mut None).await;
+    source.close().await.expect("close");
+}
+
+/// Without `stop_on_destructive_ddl` the source forwards `TRUNCATE TABLE` and `DROP TABLE` between the rows, as
+/// it did before the setting existed.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_destructive_ddl_without_the_stop_setting_when_polling_should_deliver_it_in_order() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\nCOMMIT;\nTRUNCATE TABLE {table};\nINSERT INTO {table} VALUES (2);\nCOMMIT;\nDROP TABLE {table};\n"
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 4).await;
+    assert_eq!(ops(&events), ["insert", "ddl", "insert", "ddl"]);
+    assert_eq!(events[1].1["command"], "TRUNCATE TABLE");
+    assert_eq!(events[3].1["command"], "DROP TABLE");
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
 const CONNECT_TIMEOUT_SECONDS: u64 = 2;
 const CONNECT_BOUND: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * 3);
 const LONG_BACKOFF_SECONDS: u64 = 10;

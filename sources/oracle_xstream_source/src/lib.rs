@@ -36,7 +36,7 @@ use iggy_connector_sdk::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{sleep, timeout};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 pub use config::OracleSourceConfig;
 use config::Settings;
@@ -282,7 +282,15 @@ impl OracleSource {
                 sleep(delay).await;
                 continue;
             }
-            return Err(Error::Connection(error.to_string()));
+            let reason = if error.is_login_rejected() {
+                format!("login rejected, not retried because retries can lock the account: {error}")
+            } else {
+                format!(
+                    "gave up, attempt {attempt} of {} failed: {error}",
+                    settings.max_reattach_attempts
+                )
+            };
+            return Err(Error::Connection(reason));
         }
     }
 
@@ -445,35 +453,6 @@ impl OracleSource {
         Ok(batch)
     }
 
-    async fn try_open(&mut self) -> Result<(), Error> {
-        if let Some(position) = self.settings()?.ddl.step_past() {
-            warn!(
-                "{CONNECTOR_NAME} ID: {} forwards the destructive DDL at position {} instead of stopping. Remove ddl_step_past from the configuration once the connector has passed it",
-                self.id,
-                hex::encode_upper(position)
-            );
-        }
-        self.validate_state()?;
-        self.reset_for_open();
-        let client = Client::load(self.config.oci_library_path.as_deref())
-            .map_err(|error| Error::InitError(error.to_string()))?;
-        self.client = Some(Arc::new(client));
-        let receiving = self
-            .lock_receiving()
-            .await
-            .map_err(|error| Error::InitError(error.to_string()))?;
-        drop(
-            self.connect(receiving)
-                .await
-                .map_err(|error| Error::InitError(error.to_string()))?,
-        );
-        info!(
-            "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
-            self.id, self.config.outbound_server, self.config.tables
-        );
-        Ok(())
-    }
-
     /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session
     /// after the source is opened again, and its rows do not reach the new open.
     fn reset_for_open(&mut self) {
@@ -512,7 +491,10 @@ impl OracleSource {
             self.id, settings.max_reattach_attempts
         );
         if failures >= settings.max_reattach_attempts {
-            *locked(&self.fatal) = Some(error);
+            *locked(&self.fatal) = Some(Error::Connection(format!(
+                "gave up, receive failure {failures} of {} in a row: {error}",
+                settings.max_reattach_attempts
+            )));
             return Ok(produced(Vec::new(), None));
         }
         sleep(settings.reattach_delay(failures)).await;
@@ -566,11 +548,32 @@ impl Staged {
 #[async_trait]
 impl Source for OracleSource {
     async fn open(&mut self) -> Result<(), Error> {
-        let opened = self.try_open().await;
-        if let Err(error) = &opened {
-            error!("{CONNECTOR_NAME} ID: {} failed to open: {error}", self.id);
+        if let Some(position) = self.settings()?.ddl.step_past() {
+            warn!(
+                "{CONNECTOR_NAME} ID: {} forwards the destructive DDL at position {} instead of stopping. Remove ddl_step_past from the configuration once the connector has passed it",
+                self.id,
+                hex::encode_upper(position)
+            );
         }
-        opened
+        self.validate_state()?;
+        self.reset_for_open();
+        let client = Client::load(self.config.oci_library_path.as_deref())
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        self.client = Some(Arc::new(client));
+        let receiving = self
+            .lock_receiving()
+            .await
+            .map_err(|error| Error::InitError(error.to_string()))?;
+        drop(
+            self.connect(receiving)
+                .await
+                .map_err(|error| Error::InitError(error.to_string()))?,
+        );
+        info!(
+            "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
+            self.id, self.config.outbound_server, self.config.tables
+        );
+        Ok(())
     }
 
     #[expect(
@@ -1341,7 +1344,14 @@ mod tests {
             .on_batch_result(SourceBatchResult::Ack)
             .await
             .expect_err("the ack stops the source");
-        assert!(matches!(stop, Error::Connection(_)), "{stop:?}");
+        let Error::Connection(reason) = &stop else {
+            panic!("{stop:?}");
+        };
+        assert!(
+            reason.starts_with("gave up, receive failure 2 of 2 in a row")
+                && reason.contains("ORA-03113"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]

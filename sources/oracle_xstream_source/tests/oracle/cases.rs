@@ -512,6 +512,36 @@ async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at
 
 const CONNECT_TIMEOUT_SECONDS: u64 = 2;
 const CONNECT_BOUND: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * 3);
+const LONG_BACKOFF_SECONDS: u64 = 10;
+const NO_RETRY_BOUND: Duration = Duration::from_secs(LONG_BACKOFF_SECONDS / 2);
+const NO_SUCH_USER: &str = "IGGYT_NO_SUCH_USER";
+
+fn config_for(
+    env: &OracleEnv,
+    connect_string: &str,
+    user: &str,
+    extra: &Value,
+) -> OracleSourceConfig {
+    let mut value = json!({
+        "connect_string": connect_string,
+        "username": user,
+        "password": env.password,
+        "outbound_server": "UNREACHABLE",
+        "oci_library_path": env.library,
+    });
+    value
+        .as_object_mut()
+        .expect("a JSON object")
+        .extend(extra.as_object().expect("a JSON object").clone());
+    serde_json::from_value(value).expect("valid source configuration")
+}
+
+async fn failed_open(config: OracleSourceConfig) -> (String, Duration) {
+    let mut source = OracleSource::new(1, config, None);
+    let started = Instant::now();
+    let error = source.open().await.expect_err("the open must fail");
+    (error.to_string(), started.elapsed())
+}
 
 /// A listener that accepts the connection and never answers keeps the attach of the OCI client waiting without end,
 /// unless the connect string sets `CONNECT_TIMEOUT` (measured on 19c: no end after 250 seconds).
@@ -524,33 +554,80 @@ async fn given_a_listener_that_never_answers_when_opening_should_fail_within_the
     };
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a silent listener");
     let port = listener.local_addr().expect("listener address").port();
-    let config: OracleSourceConfig = serde_json::from_value(json!({
-        "connect_string": format!(
-            "(DESCRIPTION=(CONNECT_TIMEOUT={CONNECT_TIMEOUT_SECONDS})(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={port}))\
-             (CONNECT_DATA=(SERVICE_NAME=SILENT)))"
-        ),
-        "username": env.user,
-        "password": env.password,
-        "outbound_server": "SILENT",
-        "oci_library_path": env.library,
-        "max_reattach_attempts": 1,
-    }))
-    .expect("valid source configuration");
+    let connect_string = format!(
+        "(DESCRIPTION=(CONNECT_TIMEOUT={CONNECT_TIMEOUT_SECONDS})(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={port}))\
+         (CONNECT_DATA=(SERVICE_NAME=SILENT)))"
+    );
+    let config = config_for(
+        &env,
+        &connect_string,
+        &env.user,
+        &json!({"max_reattach_attempts": 1}),
+    );
 
-    let mut source = OracleSource::new(1, config, None);
-    let started = Instant::now();
-    let error = source
-        .open()
-        .await
-        .expect_err("a listener that never answers must fail the open");
+    let (error, elapsed) = failed_open(config).await;
 
     assert!(
-        started.elapsed() < CONNECT_BOUND,
-        "open took {:?}, more than {CONNECT_BOUND:?}",
-        started.elapsed()
+        elapsed < CONNECT_BOUND,
+        "open took {elapsed:?}, more than {CONNECT_BOUND:?}"
     );
     assert!(
-        error.to_string().contains("ORA-12170"),
+        error.contains("ORA-12170"),
         "expected the connect timeout, got: {error}"
+    );
+}
+
+/// A login that the database rejects is not retried, because retries can lock the account. The user does not exist,
+/// so no real account counts a failed attempt.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_rejected_login_when_opening_should_stop_at_once_and_say_so() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let extra = json!({
+        "max_reattach_attempts": 3,
+        "reattach_backoff": format!("{LONG_BACKOFF_SECONDS}s"),
+    });
+    let config = config_for(&env, &env.connect_string, NO_SUCH_USER, &extra);
+
+    let (error, elapsed) = failed_open(config).await;
+
+    assert!(
+        elapsed < NO_RETRY_BOUND,
+        "open took {elapsed:?}, so the login was retried"
+    );
+    assert!(error.contains("login rejected, not retried"), "{error}");
+    assert!(error.contains("ORA-01017"), "{error}");
+}
+
+/// Without a listener every attach fails at once, so the last failure ends the open and says how many attempts it took.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_no_listener_when_opening_should_stop_after_the_attempt_limit_and_say_so() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("find a free port")
+        .local_addr()
+        .expect("listener address")
+        .port();
+    let extra = json!({"max_reattach_attempts": 2, "reattach_backoff": "100ms"});
+    let config = config_for(
+        &env,
+        &format!("127.0.0.1:{port}/NOLISTENER"),
+        &env.user,
+        &extra,
+    );
+
+    let (error, _) = failed_open(config).await;
+
+    assert!(error.contains("gave up, attempt 2 of 2 failed"), "{error}");
+    assert!(
+        error.contains("ORA-12541"),
+        "expected no listener, got: {error}"
     );
 }

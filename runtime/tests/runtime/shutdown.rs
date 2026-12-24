@@ -19,19 +19,13 @@
 //! source and then a sink that opens and closes slowly, which holds its startup and its shutdown
 //! open long enough to send a signal or a request in between.
 
-use std::net::TcpListener;
-use std::os::unix::process::ExitStatusExt;
-use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use integration::harness::{TestHarness, seeds};
+use integration::harness::seeds;
 use integration::iggy_harness;
 use reqwest::{Client, StatusCode};
-use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::time::{Instant, sleep, timeout};
+
+use crate::runtime_process::{API_STARTED, RuntimeProcess};
 
 const CONFIG_PATH: &str = "tests/runtime/shutdown.toml";
 const SOURCE_KEY: &str = "random_shutdown";
@@ -40,9 +34,6 @@ const SOURCE_CLOSED: &str = "Random source connector with ID: ";
 const SINK_OPENED: &str = "Opened faulty sink connector with ID: ";
 const SINK_CLOSING: &str = "Closing faulty sink connector with ID: ";
 const SINK_CLOSED: &str = "Faulty sink connector with ID: ";
-const API_STARTED: &str = "Started iggy-connectors HTTP API on: ";
-const LOG_BUDGET: Duration = Duration::from_secs(60);
-const LOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Longer than the 8 s that the slow sink takes to close, so the runtime exits within it only
 /// once its shutdown is complete.
 const EXIT_BUDGET: Duration = Duration::from_secs(30);
@@ -54,7 +45,7 @@ const FORCED_EXIT_CODE: i32 = 130;
 async fn given_signal_while_plugins_open_when_runtime_stops_should_close_every_opened_plugin(
     harness: &TestHarness,
 ) {
-    let mut runtime = RuntimeProcess::start(harness);
+    let mut runtime = RuntimeProcess::start(harness, CONFIG_PATH, &[]);
     runtime.wait_for_log(SOURCE_OPENED).await;
 
     runtime.signal("TERM").await;
@@ -81,7 +72,7 @@ async fn given_signal_while_plugins_open_when_runtime_stops_should_close_every_o
 async fn given_stopped_source_when_restarted_during_shutdown_should_refuse_the_restart(
     harness: &TestHarness,
 ) {
-    let mut runtime = RuntimeProcess::start(harness);
+    let mut runtime = RuntimeProcess::start(harness, CONFIG_PATH, &[]);
     runtime.wait_for_log(API_STARTED).await;
     runtime.signal("TERM").await;
     // Sources stop before sinks, so the source is stopped while the sink still closes.
@@ -116,7 +107,7 @@ async fn given_stopped_source_when_restarted_during_shutdown_should_refuse_the_r
 
 #[iggy_harness(seed = seeds::connector_stream)]
 async fn given_hanging_shutdown_when_interrupted_again_should_exit_at_once(harness: &TestHarness) {
-    let mut runtime = RuntimeProcess::start(harness);
+    let mut runtime = RuntimeProcess::start(harness, CONFIG_PATH, &[]);
     runtime.wait_for_log(API_STARTED).await;
     runtime.signal("TERM").await;
     runtime.wait_for_log(SINK_CLOSING).await;
@@ -136,7 +127,7 @@ async fn given_hanging_shutdown_when_interrupted_again_should_exit_at_once(harne
 async fn given_hanging_shutdown_when_terminated_again_should_finish_the_shutdown(
     harness: &TestHarness,
 ) {
-    let mut runtime = RuntimeProcess::start(harness);
+    let mut runtime = RuntimeProcess::start(harness, CONFIG_PATH, &[]);
     runtime.wait_for_log(API_STARTED).await;
     runtime.signal("TERM").await;
     runtime.wait_for_log(SINK_CLOSING).await;
@@ -161,98 +152,4 @@ fn count_closes(logs: &str, prefix: &str) -> usize {
     logs.lines()
         .filter(|line| line.contains(prefix) && line.contains("closed."))
         .count()
-}
-
-/// A runtime process with its output collected as it arrives.
-struct RuntimeProcess {
-    child: Child,
-    http_url: String,
-    logs: Arc<Mutex<String>>,
-    _state_dir: TempDir,
-}
-
-impl RuntimeProcess {
-    fn start(harness: &TestHarness) -> Self {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("reserve the HTTP address")
-            .to_string();
-        let server = harness.server().tcp_addr().expect("server TCP address");
-        let state_dir = TempDir::new().expect("create the state directory");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iggy-connectors"))
-            .env("IGGY_CONNECTORS_CONFIG_PATH", CONFIG_PATH)
-            .env("IGGY_CONNECTORS_STATE_PATH", state_dir.path())
-            .env("IGGY_CONNECTORS_IGGY_ADDRESS", server.to_string())
-            .env("IGGY_CONNECTORS_HTTP_ADDRESS", &address)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn iggy-connectors");
-        let logs = Arc::new(Mutex::new(String::new()));
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        for output in [
-            Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-            Box::new(stderr),
-        ] {
-            let logs = logs.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(output).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut logs = logs.lock().unwrap();
-                    logs.push_str(&line);
-                    logs.push('\n');
-                }
-            });
-        }
-        Self {
-            child,
-            http_url: format!("http://{address}"),
-            logs,
-            _state_dir: state_dir,
-        }
-    }
-
-    fn logs(&self) -> String {
-        self.logs.lock().unwrap().clone()
-    }
-
-    async fn wait_for_log(&self, expected: &str) {
-        let deadline = Instant::now() + LOG_BUDGET;
-        while !self.logs().contains(expected) {
-            assert!(
-                Instant::now() < deadline,
-                "the runtime should log {expected:?}: {}",
-                self.logs()
-            );
-            sleep(LOG_POLL_INTERVAL).await;
-        }
-    }
-
-    async fn signal(&self, name: &str) {
-        let pid = self.child.id().expect("the runtime should still run");
-        let status = Command::new("kill")
-            .arg(format!("-{name}"))
-            .arg(pid.to_string())
-            .status()
-            .await
-            .expect("run kill");
-        assert!(status.success(), "kill -{name} {pid} failed");
-    }
-
-    async fn wait_for_exit(&mut self, budget: Duration) -> ExitStatus {
-        let status = timeout(budget, self.child.wait())
-            .await
-            .unwrap_or_else(|_| {
-                panic!("the runtime should exit within {budget:?}: {}", self.logs())
-            })
-            .expect("wait for the runtime");
-        // The readers may still hold the last lines.
-        sleep(LOG_POLL_INTERVAL).await;
-        if let Some(signal) = status.signal() {
-            println!("The runtime ended by signal {signal}");
-        }
-        status
-    }
 }

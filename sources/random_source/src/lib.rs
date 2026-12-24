@@ -181,6 +181,13 @@ impl Source for RandomSource {
             .max_count
             .map(|max_count| max_count.saturating_sub(messages_produced));
         let messages = self.generate_messages(remaining)?;
+        if messages.is_empty() {
+            return Ok(ProducedMessages {
+                schema: Schema::Json,
+                messages,
+                state: None,
+            });
+        }
         let candidate_state = State {
             messages_produced: messages_produced + messages.len(),
         };
@@ -261,6 +268,23 @@ mod tests {
             assert_eq!(source.state.lock().await.messages_produced, 0);
             assert!(source.pending_state.lock().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn given_a_range_that_starts_at_zero_when_a_poll_produces_nothing_should_return_no_state()
+    {
+        let mut config = test_config();
+        config.messages_range = Some((0, 1));
+        let source = RandomSource::new(1, config, None);
+
+        let produced = source.poll().await.expect("poll should succeed");
+
+        assert!(produced.messages.is_empty());
+        assert!(
+            produced.state.is_none(),
+            "a poll without messages made no progress, so it must not save a checkpoint"
+        );
+        assert!(source.pending_state.lock().await.is_none());
     }
 
     #[test]

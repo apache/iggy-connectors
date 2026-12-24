@@ -115,6 +115,11 @@ At least once, the runtime behaves as follows:
   `retry_max_attempts`, until a flush proves the message that failed. Until
   then the partition flushes in a call of its own, so a destination that
   refuses one partition does not hold back the others.
+- A failed offset store is retried after a backoff of its own, which grows from
+  `retry_initial_backoff` to `retry_max_backoff` and does not count against
+  `retry_max_attempts`. A partition is not read again from an earlier offset
+  while the offset that a flush proved is not stored, so the stored offset
+  does not stay behind what the plugin already flushed.
 - A permanent failure, or a transient one past `retry_max_attempts`, stops the
   delivery of that topic with an error naming the stream, the topic, the
   partitions and the offset. The sink reports the error, while its other
@@ -151,7 +156,8 @@ At least once, the runtime behaves as follows:
   resume.
 - A partition that a rebalance moves to another member and back starts over
   after the offset that the other member stored.
-- A shutdown flushes once and stores what the flush proved. What it did not
+- A shutdown flushes once and stores what the flush proved. A batch or flush
+  that fails during the shutdown is not retried. What the shutdown did not
   prove is delivered again at the next start.
 
 The guarantee needs a plugin that supports it. A sink configured for it whose

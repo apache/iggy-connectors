@@ -164,8 +164,11 @@ pub async fn deliver_messages<M: SinkMessages>(
         next: None,
         partitions: BTreeMap::new(),
         retries: BTreeMap::new(),
+        rewinds: 0,
         flush_due: None,
         flush_timer: Box::pin(sleep_until(Instant::now())),
+        store_due: None,
+        store_timer: Box::pin(sleep_until(Instant::now())),
         storing: None,
         stopping: false,
     };
@@ -187,6 +190,10 @@ struct PartitionProgress {
     unflushed_messages: usize,
     /// The last message a flush proved, while storing its offset has not succeeded.
     unstored: Option<Checkpoint>,
+    /// Stores of the partition that failed in a row.
+    store_failures: u32,
+    /// When the next store of the partition may go out after a failed one.
+    store_due: Option<Instant>,
 }
 
 /// Transient failures in a row of the calls that deliver one partition, its consume calls and
@@ -214,6 +221,7 @@ type StoreOutcome = Vec<(Checkpoint, Result<(), IggyError>)>;
 enum Event {
     Message(ReceivedMessage),
     FlushDue,
+    StoreDue,
     Stored(Result<StoreOutcome, JoinError>),
     ReadError(ReadError),
     End,
@@ -231,9 +239,15 @@ struct Deliverer<'a, M: SinkMessages> {
     partitions: BTreeMap<u32, PartitionProgress>,
     /// Per partition, the calls in a row that failed transiently.
     retries: BTreeMap<u32, Retry>,
+    /// Seeks that a failed delivery or a stopped read started, so that a step that waits for
+    /// one can tell whether the partition is read again.
+    rewinds: u64,
     /// When `flush_timer` runs out, or `None` while no flush waits.
     flush_due: Option<Instant>,
     flush_timer: Pin<Box<Sleep>>,
+    /// When `store_timer` runs out, or `None` while no store waits for its backoff.
+    store_due: Option<Instant>,
+    store_timer: Pin<Box<Sleep>>,
     /// The store in flight. A later store covers an earlier one, so one at a time is enough.
     storing: Option<JoinHandle<StoreOutcome>>,
     stopping: bool,
@@ -242,7 +256,6 @@ struct Deliverer<'a, M: SinkMessages> {
 impl<M: SinkMessages> Deliverer<'_, M> {
     async fn run(&mut self) -> Result<(), RuntimeError> {
         loop {
-            // Set by a shutdown that arrived during a retry backoff.
             if self.stopping {
                 self.finish().await;
                 return Ok(());
@@ -253,6 +266,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                     Event::Message(message) => Some(message),
                     Event::FlushDue => {
                         self.flush().await?;
+                        continue;
+                    }
+                    Event::StoreDue => {
+                        self.store_due = None;
+                        self.store();
                         continue;
                     }
                     Event::Stored(outcome) => {
@@ -269,13 +287,14 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                     Event::End => None,
                 },
             };
-            let ended = message.is_none();
+            // Set before the last batch goes out, so that its failure does not start a retry
+            // that no read follows.
+            if message.is_none() {
+                self.stopping = true;
+            }
             let ready = message.is_none_or(|message| self.add(message));
             if ready && let Some(batch) = self.batch.take() {
                 self.send(batch).await?;
-            }
-            if ended {
-                self.stopping = true;
             }
         }
     }
@@ -290,6 +309,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 Event::End
             }
             () = &mut self.flush_timer, if self.flush_due.is_some() => Event::FlushDue,
+            () = &mut self.store_timer, if self.store_due.is_some() => Event::StoreDue,
             outcome = store_finished(&mut self.storing) => Event::Stored(outcome),
             read = self.messages.next() => match read {
                 Some(Ok(message)) => Event::Message(message),
@@ -532,18 +552,21 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         }
     }
 
-    /// Starts storing the offsets that flushes proved. A store in flight starts the next one
-    /// when it ends.
+    /// Starts storing the offsets that flushes proved, leaving out a partition whose last store
+    /// failed until its backoff is over. A store in flight starts the next one when it ends.
     fn store(&mut self) {
-        if self.storing.is_some() {
-            return;
-        }
+        let now = Instant::now();
         let checkpoints: Vec<Checkpoint> = self
             .partitions
             .values()
+            .filter(|progress| progress.store_due.is_none_or(|due| due <= now))
             .filter_map(|progress| progress.unstored)
             .collect();
-        if checkpoints.is_empty() {
+        self.spawn_store(checkpoints);
+    }
+
+    fn spawn_store(&mut self, checkpoints: Vec<Checkpoint>) {
+        if self.storing.is_some() || checkpoints.is_empty() {
             return;
         }
         let offsets = self.offsets.clone();
@@ -556,8 +579,8 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         }));
     }
 
-    /// Records what a store did. A failed store is retried, since storing a later offset covers
-    /// it as well.
+    /// Records what a store did. A failed store of a partition goes again after a backoff that
+    /// grows with each failure in a row, since storing a later offset covers it as well.
     fn stored(&mut self, outcome: Result<StoreOutcome, JoinError>) {
         let plugin_id = self.task.plugin_id;
         let outcome = match outcome {
@@ -566,15 +589,36 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 error!(
                     "Failed to store offsets for sink connector with ID: {plugin_id}, which is retried. {error}"
                 );
-                self.retry_store();
+                let failed: Vec<u32> = self
+                    .partitions
+                    .iter()
+                    .filter(|(_, progress)| progress.unstored.is_some())
+                    .map(|(&partition_id, _)| partition_id)
+                    .collect();
+                for partition_id in failed {
+                    self.store_failed(partition_id);
+                }
+                self.arm_store_timer();
                 return;
             }
         };
-        let mut failed = false;
         for (checkpoint, result) in outcome {
             let partition_id = checkpoint.partition_id();
             match result {
                 Ok(()) => {
+                    if let Some(progress) = self.partitions.get_mut(&partition_id) {
+                        progress.store_failures = 0;
+                        progress.store_due = None;
+                        if progress.unstored == Some(checkpoint) {
+                            progress.unstored = None;
+                        }
+                    }
+                }
+                Err(error) if store_refused_for_good(&error) => {
+                    warn!(
+                        "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which no longer stores offsets of this partition. Its next reader delivers again from the stored offset. {error}",
+                        checkpoint.offset()
+                    );
                     if let Some(progress) = self.partitions.get_mut(&partition_id)
                         && progress.unstored == Some(checkpoint)
                     {
@@ -582,36 +626,97 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                     }
                 }
                 Err(error) => {
-                    failed = true;
                     warn!(
                         "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which is retried. {error}",
                         checkpoint.offset()
                     );
+                    self.store_failed(partition_id);
                 }
             }
         }
-        if failed {
-            self.retry_store();
-        } else {
-            self.store();
-        }
-    }
-
-    fn retry_store(&mut self) {
-        self.flush_by(deadline_after(self.delivery.options.retry_initial_backoff));
-    }
-
-    /// Waits for the store in flight, then stores what it left, so that a seek or a stop does
-    /// not leave a proven offset unsent.
-    async fn store_now(&mut self) {
-        if let Some(storing) = self.storing.take() {
-            let outcome = storing.await;
-            self.stored(outcome);
-        }
         self.store();
-        if let Some(storing) = self.storing.take() {
+        self.arm_store_timer();
+    }
+
+    fn store_failed(&mut self, partition_id: u32) {
+        let options = self.delivery.options;
+        if let Some(progress) = self.partitions.get_mut(&partition_id) {
+            progress.store_failures = progress.store_failures.saturating_add(1);
+            let backoff = retry_backoff(
+                options.retry_initial_backoff,
+                progress.store_failures,
+                options.retry_max_backoff,
+            );
+            progress.store_due = Some(deadline_after(backoff));
+        }
+    }
+
+    /// Makes the store timer run out when the first backoff of a failed store is over. A store
+    /// in flight arms it again when it ends.
+    fn arm_store_timer(&mut self) {
+        let now = Instant::now();
+        let first_due = self
+            .partitions
+            .values()
+            .filter(|progress| progress.unstored.is_some())
+            .filter_map(|progress| progress.store_due)
+            .filter(|&due| due > now)
+            .min();
+        self.store_due = first_due.filter(|_| self.storing.is_none());
+        if let Some(due) = self.store_due {
+            self.store_timer.as_mut().reset(due);
+        }
+    }
+
+    /// Waits until no store is in flight.
+    async fn wait_for_store(&mut self) {
+        while let Some(storing) = self.storing.take() {
             let outcome = storing.await;
             self.stored(outcome);
+        }
+    }
+
+    /// Waits for the stores in flight, then stores every proven offset once more, also one
+    /// whose backoff is not over, so that a stop leaves no proven offset unsent.
+    async fn store_now(&mut self) {
+        self.wait_for_store().await;
+        let checkpoints: Vec<Checkpoint> = self
+            .partitions
+            .values()
+            .filter_map(|progress| progress.unstored)
+            .collect();
+        self.spawn_store(checkpoints);
+        self.wait_for_store().await;
+    }
+
+    /// Stores the proven offsets of `partitions` before a seek, which starts a new generation
+    /// of their reads that can no longer store them. A failed store goes again after its
+    /// backoff, until it succeeds. `false` when a shutdown arrived meanwhile, which leaves the
+    /// seek to the next start.
+    async fn store_before_seek(&mut self, partitions: &[u32]) -> bool {
+        loop {
+            self.wait_for_store().await;
+            let pending: Vec<Option<Instant>> = partitions
+                .iter()
+                .filter_map(|partition_id| self.partitions.get(partition_id))
+                .filter(|progress| progress.unstored.is_some())
+                .map(|progress| progress.store_due)
+                .collect();
+            if pending.is_empty() {
+                return true;
+            }
+            if let Some(due) = pending.into_iter().flatten().min()
+                && due > Instant::now()
+            {
+                tokio::select! {
+                    () = sleep_until(due) => {}
+                    _ = self.shutdown_rx.changed() => {
+                        self.stopping = true;
+                        return false;
+                    }
+                }
+            }
+            self.store();
         }
     }
 
@@ -646,6 +751,10 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         if status == SinkCallStatus::PermanentFailure {
             return Err(self.stop(partitions, reason).await);
         }
+        // A shutdown flushes once and leaves the rest to the next start, which reads it again.
+        if self.stopping {
+            return Ok(());
+        }
         if self
             .delivery
             .options
@@ -669,11 +778,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             self.task.plugin_id,
             attempts.saturating_add(1)
         );
-        // Stored before the seeks, which would make these checkpoints stale.
-        self.store_now().await;
+        self.store();
         tokio::select! {
             () = sleep(backoff) => {}
-            _ = self.shutdown_rx.changed() => self.stopping = true,
+            _ = self.shutdown_rx.changed() => {
+                self.stopping = true;
+                return Ok(());
+            }
+        }
+        if !self.store_before_seek(&partitions).await {
+            return Ok(());
         }
         for (partition_id, first) in resume {
             // The history of the first message, so that a partition recreated meanwhile is
@@ -717,13 +831,13 @@ impl<M: SinkMessages> Deliverer<'_, M> {
 
     /// Reads `partition_id` again from `start`, forgetting what was accepted from it since its
     /// last flush. A seek that fails would let the reads continue past undelivered messages,
-    /// so it stops the delivery.
+    /// so it stops the delivery. The caller stores the proven offset of the partition first.
     async fn rewind(
         &mut self,
         partition_id: u32,
         start: PollingStrategy,
     ) -> Result<(), RuntimeError> {
-        let _: Option<_> = self.partitions.remove(&partition_id);
+        self.forget(partition_id);
         if self
             .batch
             .as_ref()
@@ -738,10 +852,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         {
             self.next = None;
         }
+        self.rewinds = self.rewinds.wrapping_add(1);
         match self.messages.seek(partition_id, start).await {
-            Ok(()) => Ok(()),
+            // The seek starts a new generation of the reads, which the notes do not cover.
+            Ok(()) => {
+                let _: Option<_> = self.partitions.remove(&partition_id);
+                Ok(())
+            }
             // A rebalance moved the partition, and its new owner resumes at the stored offset.
             Err(IggyError::InvalidCommand) => {
+                let _: Option<_> = self.partitions.remove(&partition_id);
                 let _: Option<_> = self.retries.remove(&partition_id);
                 info!(
                     "Partition: {partition_id} is no longer read by sink connector with ID: {}, its new owner resumes at the stored offset.",
@@ -768,11 +888,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let TopicMetadata { stream, topic } = &task.topic_metadata;
         match stopped_read(self.messages, &error, plugin_id, &task.topic_metadata).await {
             Some(StoppedRead::Abandoned(partition_id) | StoppedRead::Refused(partition_id)) => {
+                if !self.store_before_seek(&[partition_id]).await {
+                    return Ok(());
+                }
                 self.rewind(partition_id, PollingStrategy::next()).await
             }
-            Some(StoppedRead::Unreadable(partition_id)) => Err(self
-                .stop(vec![partition_id], unreadable_reason(&error))
-                .await),
             Some(StoppedRead::Undecodable { partition_id, skip }) => {
                 let at = error
                     .offset
@@ -785,11 +905,17 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                     "Skipping a message{at} that does not decode in partition: {partition_id} of sink connector with ID: {plugin_id} from stream: {stream}, topic: {topic}. {}",
                     error.error
                 );
-                // A failed seek leaves the reader on the message, so it stops again.
-                if let Err(seek_error) = self.messages.seek(partition_id, skip).await {
-                    error!(
+                if !self.settle(partition_id).await? {
+                    return Ok(());
+                }
+                match self.messages.seek(partition_id, skip).await {
+                    Ok(()) => {
+                        let _: Option<_> = self.partitions.remove(&partition_id);
+                    }
+                    // A failed seek leaves the reader on the message, so it stops again.
+                    Err(seek_error) => error!(
                         "Failed to skip a message of partition: {partition_id} of sink connector with ID: {plugin_id}: {seek_error}"
-                    );
+                    ),
                 }
                 Ok(())
             }
@@ -800,8 +926,37 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 );
                 Err(self.stop(vec![partition_id], reason).await)
             }
+            Some(StoppedRead::Unreadable(partition_id)) => Err(self
+                .stop(vec![partition_id], unreadable_reason(&error))
+                .await),
             None => Ok(()),
         }
+    }
+
+    /// Hands the messages of `partition_id` read before a skip to the plugin, flushes them and
+    /// stores their offset, since the seek of the skip makes their checkpoints stale. `false`
+    /// when a retry took over, which reads the skipped message again, or a shutdown did.
+    async fn settle(&mut self, partition_id: u32) -> Result<bool, RuntimeError> {
+        let rewinds = self.rewinds;
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.partition_id == partition_id)
+            && let Some(batch) = self.batch.take()
+        {
+            self.send(batch).await?;
+        }
+        let unflushed = self
+            .partitions
+            .get(&partition_id)
+            .is_some_and(|progress| progress.last_unflushed.is_some());
+        if unflushed && self.rewinds == rewinds && !self.stopping {
+            self.flush().await?;
+        }
+        if self.rewinds != rewinds || self.stopping {
+            return Ok(false);
+        }
+        Ok(self.store_before_seek(&[partition_id]).await)
     }
 
     /// Flushes once before stopping, without retrying, and stores every proven offset. What
@@ -856,6 +1011,26 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             }
         }
     }
+}
+
+/// A store refusal that no retry changes: the partition left this member, or its history or
+/// the checkpoint is no longer valid. A later reader of the partition delivers again from the
+/// stored offset.
+const fn store_refused_for_good(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::InvalidCommand
+            | IggyError::HistoryUnavailable
+            | IggyError::ConsumerGroupPartitionNotOwned(..)
+            | IggyError::ConsumerGroupMemberNotFound(..)
+            | IggyError::ConsumerGroupIdNotFound(..)
+            | IggyError::ConsumerGroupNameNotFound(..)
+            | IggyError::PartitionNotFound(..)
+            | IggyError::StreamIdNotFound(..)
+            | IggyError::StreamNameNotFound(..)
+            | IggyError::TopicIdNotFound(..)
+            | IggyError::TopicNameNotFound(..)
+    )
 }
 
 /// Waits for the store in flight, or forever without one.
@@ -969,6 +1144,9 @@ mod tests {
         partitions: BTreeMap<u32, Vec<Vec<u8>>>,
         positions: BTreeMap<u32, usize>,
         errors: VecDeque<ReadError>,
+        /// Errors that come once this many messages were read, in order.
+        scheduled_errors: VecDeque<(usize, ReadError)>,
+        read: usize,
         /// Reads take one message of each partition in turn instead of one partition after
         /// another.
         alternate: bool,
@@ -1000,6 +1178,10 @@ mod tests {
         commits: Arc<Mutex<Vec<(u32, u64)>>>,
         /// Failures the next stores return, in order. A store after they ran out succeeds.
         failures: Arc<Mutex<VecDeque<IggyError>>>,
+        /// Failures of the next stores of one partition, before `failures`.
+        partition_failures: Arc<Mutex<BTreeMap<u32, VecDeque<IggyError>>>>,
+        /// Each store with when it was sent.
+        attempts: Arc<Mutex<Vec<(u32, Instant)>>>,
         /// The owner generation of the current reads of each partition. As the client does, a
         /// store of a checkpoint of an older one succeeds without storing.
         current: Arc<Mutex<BTreeMap<u32, u64>>>,
@@ -1011,11 +1193,22 @@ mod tests {
             checkpoint: Checkpoint,
         ) -> impl Future<Output = Result<(), IggyError>> + Send {
             let partition_id = checkpoint.partition_id();
+            self.attempts
+                .lock()
+                .expect("the attempts were poisoned")
+                .push((partition_id, Instant::now()));
             let failure = self
-                .failures
+                .partition_failures
                 .lock()
                 .expect("the failures were poisoned")
-                .pop_front();
+                .get_mut(&partition_id)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| {
+                    self.failures
+                        .lock()
+                        .expect("the failures were poisoned")
+                        .pop_front()
+                });
             let stale = self
                 .current
                 .lock()
@@ -1052,6 +1245,8 @@ mod tests {
                     .collect(),
                 positions: BTreeMap::new(),
                 errors: VecDeque::new(),
+                scheduled_errors: VecDeque::new(),
+                read: 0,
                 alternate: false,
                 last_read: None,
                 head: None,
@@ -1090,6 +1285,28 @@ mod tests {
                 .lock()
                 .expect("the failures were poisoned")
                 .extend(failures);
+        }
+
+        fn fail_stores_of(&self, partition_id: u32, failures: impl IntoIterator<Item = IggyError>) {
+            self.offsets
+                .partition_failures
+                .lock()
+                .expect("the failures were poisoned")
+                .entry(partition_id)
+                .or_default()
+                .extend(failures);
+        }
+
+        /// When the stores of `partition_id` were sent.
+        fn store_attempts(&self, partition_id: u32) -> Vec<Instant> {
+            self.offsets
+                .attempts
+                .lock()
+                .expect("the attempts were poisoned")
+                .iter()
+                .filter(|&&(partition, _)| partition == partition_id)
+                .map(|&(_, at)| at)
+                .collect()
         }
 
         /// The context of the current reads of `partition_id`.
@@ -1140,6 +1357,14 @@ mod tests {
             if let Some(error) = self.errors.pop_front() {
                 return Poll::Ready(Some(Err(error)));
             }
+            if self
+                .scheduled_errors
+                .front()
+                .is_some_and(|&(after, _)| after <= self.read)
+                && let Some((_, error)) = self.scheduled_errors.pop_front()
+            {
+                return Poll::Ready(Some(Err(error)));
+            }
             let log = &mut *self;
             for partition_id in log.read_order() {
                 let mut position = log.positions.get(&partition_id).copied().unwrap_or(0);
@@ -1171,6 +1396,7 @@ mod tests {
                     log.context_of(partition_id),
                 );
                 log.positions.insert(partition_id, position + 1);
+                log.read += 1;
                 log.last_read = Some(partition_id);
                 return Poll::Ready(Some(Ok(received)));
             }
@@ -2198,6 +2424,245 @@ mod tests {
 
         assert_eq!(consumed(plugin_id), vec![(vec![5, 6, 7], 0)]);
         assert_eq!(log.commits(), vec![(1, 4), (1, 7)]);
+    }
+
+    #[tokio::test]
+    async fn given_a_proven_offset_whose_stores_fail_when_a_retry_stops_for_good_should_store_it_first()
+     {
+        // Offsets 0 and 1 are flushed and their store fails twice. Offsets 2 and 3 fail once,
+        // then for good.
+        let plugin_id = plugin(&[0, 1, 2], &[]);
+        let mut log = FakeLog::json(&[(0, 4)]);
+        log.fail_stores([
+            IggyError::TransientNotCommitted,
+            IggyError::TransientNotCommitted,
+        ]);
+        let (_shutdown, shutdown_rx) = watch::channel(());
+
+        let result = deliver(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            2,
+            shutdown_rx,
+        )
+        .await;
+
+        assert_eq!(stopped_partitions(result), [0]);
+        assert_eq!(
+            log.commits(),
+            vec![(0, 1)],
+            "the flush proved offset 1, so a restart must not deliver it again"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_shutdown_during_a_retry_backoff_when_stopping_should_store_the_proven_offset_without_a_seek()
+     {
+        let plugin_id = plugin(&[0, 1], &[]);
+        let mut log = FakeLog::json(&[(0, 4)]);
+        log.endless = true;
+        log.fail_stores([IggyError::TransientNotCommitted]);
+        let delivery = delivery(DeliveryOptions {
+            retry_initial_backoff: Duration::from_secs(5),
+            retry_max_backoff: Duration::from_secs(5),
+            ..test_options()
+        });
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            shutdown
+        });
+
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+            .await
+            .expect("a shutdown stops cleanly");
+        let _shutdown = stop.await.expect("the stop task should finish");
+
+        assert!(log.seeks.is_empty(), "no read follows the shutdown");
+        assert_eq!(log.commits(), vec![(0, 1)]);
+    }
+
+    #[tokio::test]
+    async fn given_a_last_batch_that_fails_transiently_when_the_reads_end_should_stop_without_a_retry()
+     {
+        let plugin_id = plugin(&[1], &[]);
+        let mut log = FakeLog::json(&[(0, 2)]);
+        // The head lies ahead, so the batch is still held when the reads end.
+        log.head = Some(10);
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(1),
+            retry_initial_backoff: Duration::from_secs(5),
+            retry_max_backoff: Duration::from_secs(5),
+            ..test_options()
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            deliver_all(plugin_id, &mut log, delivery),
+        )
+        .await
+        .expect("the stop waits for no backoff");
+
+        result.expect("a transient failure at the stop is left to the next start");
+        assert!(log.seeks.is_empty(), "no read follows the stop");
+        assert_eq!(consumed(plugin_id).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_a_proven_offset_whose_store_failed_when_the_reader_refuses_the_partition_should_store_it_before_the_seek()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        log.fail_stores([IggyError::TransientNotCommitted]);
+        log.scheduled_errors
+            .push_back((3, ReadError::new(Some(0), IggyError::Unauthorized)));
+
+        deliver_all(plugin_id, &mut log, test_delivery())
+            .await
+            .expect("the delivery should resume the partition");
+
+        assert_eq!(log.commits(), vec![(0, 2)]);
+        assert_eq!(
+            consumed(plugin_id),
+            vec![(vec![0, 1, 2], 0)],
+            "the seek reads on after the stored offset"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_messages_before_an_undecodable_one_when_it_is_skipped_should_store_their_offset()
+    {
+        let undecodable = |offset| {
+            let mut error = ReadError::new(Some(0), IggyError::CannotDecryptData);
+            error.skip = Some(PollingStrategy::offset(offset + 1));
+            error.offset = Some(offset);
+            error
+        };
+        for flush_interval in [None, Some(Duration::from_secs(3600))] {
+            let plugin_id = plugin(&[], &[]);
+            let mut log = FakeLog::json(&[(0, 5)]);
+            // Without a flush interval the batch waits for the head, with one the flush waits.
+            if flush_interval.is_none() {
+                log.head = Some(10);
+            }
+            log.scheduled_errors.push_back((5, undecodable(5)));
+            let delivery = delivery(DeliveryOptions {
+                invalid_messages: InvalidMessages::Skip,
+                flush_interval,
+                ..test_options()
+            });
+
+            deliver_all(plugin_id, &mut log, delivery)
+                .await
+                .expect("the delivery should skip the message");
+
+            assert_eq!(consumed(plugin_id), vec![(vec![0, 1, 2, 3, 4], 0)]);
+            assert_eq!(
+                log.commits(),
+                vec![(0, 4)],
+                "the skip makes the checkpoints before it stale, flush interval: {flush_interval:?}"
+            );
+            assert_eq!(log.seeks, vec![(0, PollingStrategy::offset(6))]);
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_store_that_fails_when_a_flush_interval_is_set_should_not_flush_early() {
+        let plugin_id = plugin(&[], &[]);
+        // Partition 0 reaches the cap and flushes, and its stores fail for a while. Partition 1
+        // holds accepted messages below the cap meanwhile.
+        let mut log = FakeLog::json(&[(0, 3), (1, 1)]);
+        log.endless = true;
+        log.fail_stores_of(0, std::iter::repeat_n(IggyError::TransientNotCommitted, 3));
+        let delivery = delivery(DeliveryOptions {
+            retry_initial_backoff: Duration::from_millis(10),
+            retry_max_backoff: Duration::from_millis(40),
+            flush_interval: Some(Duration::from_secs(3600)),
+            flush_max_messages: 3,
+            ..test_options()
+        });
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let flushes_before_stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(300)).await;
+            let flushes = FLUSHED.get(&plugin_id).map_or(0, |calls| calls.len());
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            (flushes, shutdown)
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            delivery,
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("the delivery should stop cleanly");
+        let (flushes, _shutdown) = flushes_before_stop
+            .await
+            .expect("the stop task should finish");
+
+        assert_eq!(flushes, 1, "only the cap flushed before the stop");
+        assert_eq!(
+            log.stored(0),
+            Some(2),
+            "the store went through after its retries"
+        );
+        assert_eq!(log.store_attempts(0).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn given_a_store_that_keeps_failing_when_other_partitions_flush_should_retry_it_after_its_backoff()
+     {
+        const BACKOFF: Duration = Duration::from_millis(50);
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 1), (1, 40)]);
+        log.endless = true;
+        log.fail_stores_of(0, std::iter::repeat_n(IggyError::TransientNotCommitted, 2));
+        let delivery = delivery(DeliveryOptions {
+            retry_initial_backoff: BACKOFF,
+            retry_max_backoff: Duration::from_secs(1),
+            ..test_options()
+        });
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(500)).await;
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            shutdown
+        });
+
+        // Batches of one message, each flushed and stored on its own.
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 1, shutdown_rx)
+            .await
+            .expect("the delivery should stop cleanly");
+        let _shutdown = stop.await.expect("the stop task should finish");
+
+        let attempts = log.store_attempts(0);
+        assert_eq!(
+            attempts.len(),
+            3,
+            "two failures, then the store that succeeds"
+        );
+        for pair in attempts.windows(2) {
+            // The backoff draws within 20 percent of its target.
+            assert!(
+                pair[1] - pair[0] >= BACKOFF.mul_f64(0.8),
+                "stores of partition 0 went out {:?} apart",
+                pair[1] - pair[0]
+            );
+        }
+        assert_eq!(log.stored(0), Some(0));
+        assert_eq!(log.stored(1), Some(39));
     }
 
     #[test]

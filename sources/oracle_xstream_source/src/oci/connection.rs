@@ -252,7 +252,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let client = &self.client;
-        // SAFETY: each handle is released at most once, in reverse order of creation, and only if it was created.
+        // SAFETY: each handle is released at most once, and only if it was created.
         unsafe {
             if self.session_begun {
                 let _: Sword =

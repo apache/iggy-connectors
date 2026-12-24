@@ -38,6 +38,7 @@ linger_time = "5ms"
 connect_string = "dbhost:1521/ORCLCDB"
 username = "c##xstrmadmin"
 password = "change-me"
+# external_auth = true   # log in with the wallet of the Oracle client; remove username and password
 outbound_server = "IGGY_XOUT"
 # oci_library_path = "/opt/oracle/instantclient/libclntsh.so"
 # tables = ["APP.ORDERS", "APP.CUSTOMERS"]   # "APP.*" also covers tables created later

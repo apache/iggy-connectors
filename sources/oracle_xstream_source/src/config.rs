@@ -101,10 +101,14 @@ impl OracleSourceConfig {
             return Ok(());
         }
         if username.trim().is_empty() {
-            return Err(invalid("username must not be empty"));
+            return Err(invalid(
+                "username must not be empty unless external_auth is true",
+            ));
         }
         if password.is_empty() {
-            return Err(invalid("password must not be empty"));
+            return Err(invalid(
+                "password must not be empty unless external_auth is true",
+            ));
         }
         Ok(())
     }
@@ -274,13 +278,38 @@ mod tests {
     }
 
     #[test]
+    fn given_external_auth_when_credentials_are_absent_should_build_settings() {
+        let mut config = config();
+        config.external_auth = Some(true);
+        config.username = None;
+        config.password = None;
+        assert!(config.settings().is_ok());
+    }
+
+    #[test]
+    fn given_external_auth_when_a_username_or_password_is_set_should_refuse() {
+        let mutations: [Mutation; 2] = [|c| c.password = None, |c| c.username = None];
+        for mutate in mutations {
+            let mut config = config();
+            config.external_auth = Some(true);
+            mutate(&mut config);
+            let error = config.settings().expect_err("must be rejected");
+            assert!(
+                matches!(&error, Error::InvalidConfigValue(reason) if reason.contains("external_auth = true")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn given_invalid_values_when_building_settings_should_name_the_field() {
-        let cases: [(&str, Mutation); 10] = [
+        let cases: [(&str, Mutation); 11] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
             ("username", |c| c.username = Some(String::new())),
             ("password", |c| {
                 c.password = Some(SecretString::from(String::new()));
             }),
+            ("external_auth", |c| c.username = None),
             ("outbound_server", |c| c.outbound_server = "S".repeat(31)),
             ("outbound_server", |c| c.outbound_server.clear()),
             ("max_batch_events", |c| c.max_batch_events = Some(0)),

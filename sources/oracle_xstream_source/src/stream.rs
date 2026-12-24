@@ -113,7 +113,7 @@ pub enum Received {
     /// A row LCR, or an LCR with a command the connector does not decode, for a table that `receive` was told it
     /// does not want. The columns were not read.
     Skipped,
-    /// An LCR from another database than the one of the first LCR of the attachment. Its columns were not read.
+    /// An LCR from another database than the one that the attachment accepts. Its columns were not read.
     OtherDatabase {
         first: String,
         other: String,
@@ -227,8 +227,8 @@ pub trait LcrStream: Send {
     /// columns are decoded, because decoding is most of the cost of a row.
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
-    /// The database of the first LCR of this attachment, or the one it was told to expect. Any LCR sets it, also a
-    /// commit or a skipped row.
+    /// The database that this attachment accepts: the one it was told to expect, else the one of the outbound server,
+    /// else that of the first LCR, also a commit or a skipped row.
     fn source_database(&self) -> Option<&str>;
     /// Receives until the stream is idle, then detaches. A receive that last returned an LCR is still
     /// active, and Oracle refuses to detach it (ORA-03127).

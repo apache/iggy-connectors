@@ -64,7 +64,8 @@ const COMMAND_DELETE: &str = "DELETE";
 pub struct Session {
     connection: Connection,
     buffers: ColumnBuffers,
-    /// Database that this attachment accepts: the saved one, or the one named by the first LCR. An empty name means
+    /// Database that this attachment accepts: the saved one, else the one of the outbound server, else the one named by
+    /// the first LCR. An empty name means
     /// that none is known yet.
     source_database: String,
 }
@@ -106,7 +107,7 @@ impl ColumnBuffers {
 }
 
 struct Header {
-    /// The database of this LCR, when it differs from the one of the first LCR.
+    /// The database of this LCR, when it differs from the one that the attachment accepts.
     other_database: Option<String>,
     command: String,
     owner: String,
@@ -148,7 +149,8 @@ impl PendingDetails {
 impl Session {
     /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
     /// server derive the start from its processed low position. `expected_database` is the database that the saved
-    /// state belongs to: a change from any other database ends the stream with an error.
+    /// state belongs to, and without it the outbound server names it when `check` is set: a change from any other
+    /// database ends the stream with an error.
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
@@ -316,7 +318,7 @@ impl Session {
         }
     }
 
-    /// Remembers the database of the first LCR and returns the name of any other one. Comparing bytes keeps the
+    /// Takes the database of the first LCR when none is known yet, and returns the name of any other one. Comparing bytes keeps the
     /// common case free of allocations.
     fn note_database(&mut self, name: &[u8]) -> Option<String> {
         if self.source_database.is_empty() {

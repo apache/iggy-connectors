@@ -35,7 +35,7 @@ Before you use the connector for an application, test it against your own licens
 - `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
 - `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent or empty. It is a separate field so that a forgotten password cannot become an external login.
-- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
+- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`, not tested) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
 - Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
@@ -90,18 +90,19 @@ One connector reads one PDB. For a CDB with several PDBs, create one outbound se
 
 A new PDB needs a `USERS` tablespace. Without it the PDB opens restricted (`ORA-959`), because the common administrator cannot synchronize. [`scripts/oracle/create_second_pdb.sql`](scripts/oracle/create_second_pdb.sql) shows the steps.
 
-One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the first PDB it sees and stops at the first change of another one, with an error that names both.
+One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the PDB that the outbound server reports as its source database, and stops at the first change of another one, with an error that names both. A saved state keeps its PDB.
 
 ## Checks at open
 
 At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
 
+- On Linux, when `oci_library_path` is set, the connector refuses an Oracle client installation that would crash the whole process at the first OCI call: an Instant Client without its data library (`libociei.so`), or a database home without `ORACLE_HOME`, `nls/data` or `oracore/zoneinfo`. This was measured on 19c. A layout that was not seen failing passes.
 - The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
 - Every `tables` entry is checked in the PDB that the outbound server captures. A table with support mode `NONE` in `CDB_XSTREAM_OUT_SUPPORT_MODE` is refused. A table with support mode `ID KEY` is not refused. Its columns of a type that the connector cannot decode, for example `ROWID` or a nested table, are named in the warning below. What XStream sends for such a table was not tested.
 - A column of a type that is not listed under [Limits](#limits) does not stop `open`. A warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
 - The column check reads every table that an entry matches, and the outbound server may capture only some of them, so the warning can name a column of a table whose rows never arrive. List tables by name in `tables`, or drop the column, to avoid the warning.
 - An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits).
-- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. On 19.3 the setup above leaves the administrator with `SELECT_CATALOG_ROLE`, which covers them. Without the grant, `open` fails with the name of the view.
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. Grants for another login user were not tested. Without the grant, `open` fails with the name of the view.
 - With no `tables`, only the outbound server is checked.
 
 ## Delivery

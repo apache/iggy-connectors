@@ -36,7 +36,8 @@ Before you use the connector for an application, test it against your own licens
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
 - `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent or empty. It is a separate field so that a forgotten password cannot become an external login.
 - Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`, not tested) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
-- Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
+- Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once.
+- ORA-12578 also stops a running connector that has lost its session and reattaches, so a wallet that is replaced while the connector runs can stop it. Restart it then. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
@@ -143,7 +144,15 @@ At `open` the connector refuses a setup that cannot work and does not retry it. 
 
 The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit, the source database that the outbound server reports at open and a counter.
 
-A change from another database ends the stream with an error, also after a reconnect. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
+A change from another database ends the stream with an error, also after a reconnect.
+
+The database name is compared byte for byte with the name that the outbound server reported at the first open (or with the name of the first change, when the server reported none).
+
+This was checked only on 19.3, where both names are the same.
+
+A saved checkpoint is not compared with the database that the outbound server reports now.
+
+A checkpoint of another database fails at the first change of the stream, not at `open`. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
 
 ## Limits
 
@@ -192,7 +201,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
+The live tests in `tests/oracle/` and two tests of the statement layer in `src/oci/statement.rs` run against a real database and are ignored by default. The command below runs both sets. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
 The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and prints the `xstream_teardown.sql` command that removes each one. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
 Run the live tests with `cargo test`, as below, and not with `cargo nextest`: nextest starts one process for each test, every process names its first fixture `IGGYT_0`, and the processes would see each other's objects as leftovers.
 
@@ -201,7 +210,7 @@ ORACLE_XSTREAM_CONNECT=localhost:15211/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
 ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" ORACLE_XSTREAM_SQLPLUS_CONNECT=localhost:1521/ORCLCDB \
 ORACLE_XSTREAM_PDB2=ORCLPDB2 ORACLE_XSTREAM_REQUIRE_ALL=1 LD_LIBRARY_PATH=/opt/oracle/instantclient \
-cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+cargo test -p iggy_connector_oracle_xstream_source --lib --test oracle -- --ignored --test-threads=1 --show-output
 ```
 
 The example uses the port that [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) publishes (15211, or the value of `ORACLE_PORT`). `sqlplus` runs inside the container, where the listener port is 1521, so it needs its own connect string. Install the client `sqlnet.ora` of [Requirements](#requirements) as well.
@@ -260,7 +269,7 @@ docker run --rm --network container:iggy-test-oracle-19c --security-opt seccomp=
   -e ORACLE_XSTREAM_CONNECT=localhost:1521/ORCLCDB -e ORACLE_XSTREAM_USER=c##xstrmadmin -e ORACLE_XSTREAM_PASSWORD=... \
   -e ORACLE_XSTREAM_PDB=ORCLPDB1 -e ORACLE_XSTREAM_PDB2=ORCLPDB2 \
   -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" \
-  iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+  iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --lib --test oracle -- --ignored --test-threads=1 --show-output
 ```
 
 The container shares the network of the database container, so the connect string is `localhost:1521`.

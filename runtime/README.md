@@ -484,6 +484,8 @@ Currently, it does expose the following endpoints:
 
 If the connector exists but the requested configuration version does not, the API returns
 `404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
+If a restart finds no active configuration, the API returns `404 Not Found` with
+`sink_not_found` or `source_not_found`, and the connector keeps running.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

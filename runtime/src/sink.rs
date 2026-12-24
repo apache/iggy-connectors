@@ -389,7 +389,10 @@ pub fn spawn_consume_tasks(
                 error!(
                     "Failed to consume messages for sink connector with ID: {plugin_id}: {error}"
                 );
-                metrics.inc_errors_with_labels(&labels.counter);
+                // The step that stopped a delivery counted its error already.
+                if !matches!(error, RuntimeError::DeliveryStopped { .. }) {
+                    metrics.inc_errors_with_labels(&labels.counter);
+                }
                 context
                     .sinks
                     .set_error(&plugin_key, &error.to_string(), Some(&metrics))

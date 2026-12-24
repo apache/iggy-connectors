@@ -326,7 +326,12 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             .await
         {
             Ok(timing) => timing,
-            Err(error) => return Err(self.stop(vec![partition_id], error.to_string()).await),
+            Err(error) => {
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                return Err(self.stop(vec![partition_id], error.to_string()).await);
+            }
         };
         if let Some(failure) = timing.failure {
             // The plugin may have dropped what it held, so the unflushed messages go again.
@@ -633,6 +638,9 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 Ok(())
             }
             Err(error) => {
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
                 let reason = format!("Failed to read the partition again from {start:?}. {error}");
                 Err(self.stop(vec![partition_id], reason).await)
             }

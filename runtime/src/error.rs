@@ -85,6 +85,8 @@ pub enum RuntimeError {
     MissingIggyCredentials,
     #[error("Missing TLS certificate file")]
     MissingTlsCertificateFile,
+    #[error("The runtime is shutting down and does not restart connectors any more")]
+    ShuttingDown,
     #[error("Sink not found with key: {0}")]
     SinkNotFound(String),
     #[error("Sink config not found with key: {0}, version: {1}")]
@@ -138,6 +140,7 @@ impl RuntimeError {
             | Self::TokenFileEmpty(_) => "invalid_configuration",
             Self::InvalidConnectorKey(_) => "invalid_connector_key",
             Self::HttpRequestFailed(_) => "http_request_failed",
+            Self::ShuttingDown => "shutting_down",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
             | Self::PluginInterfaceMismatch { .. }

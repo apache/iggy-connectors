@@ -27,12 +27,14 @@ use std::time::Duration;
 
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
+use reqwest::{Client, StatusCode};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, timeout};
 
 const CONFIG_PATH: &str = "tests/runtime/shutdown.toml";
+const SOURCE_KEY: &str = "random_shutdown";
 const SOURCE_OPENED: &str = "Opened random source connector with ID: ";
 const SOURCE_CLOSED: &str = "Random source connector with ID: ";
 const SINK_OPENED: &str = "Opened faulty sink connector with ID: ";
@@ -72,6 +74,43 @@ async fn given_signal_while_plugins_open_when_runtime_stops_should_close_every_o
         logs.matches(SINK_OPENED).count(),
         count_closes(&logs, SINK_CLOSED),
         "every opened sink should be closed: {logs}"
+    );
+}
+
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_stopped_source_when_restarted_during_shutdown_should_refuse_the_restart(
+    harness: &TestHarness,
+) {
+    let mut runtime = RuntimeProcess::start(harness);
+    runtime.wait_for_log(API_STARTED).await;
+    runtime.signal("TERM").await;
+    // Sources stop before sinks, so the source is stopped while the sink still closes.
+    runtime.wait_for_log(SINK_CLOSING).await;
+
+    let response = Client::new()
+        .post(format!("{}/sources/{SOURCE_KEY}/restart", runtime.http_url))
+        .send()
+        .await
+        .expect("restart request should complete");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+
+    let exit = runtime.wait_for_exit(EXIT_BUDGET).await;
+    let logs = runtime.logs();
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a restart during the shutdown should be refused, got: {body}"
+    );
+    assert!(body.contains("shutting_down"), "unexpected reply: {body}");
+    assert_eq!(
+        logs.matches(SOURCE_OPENED).count(),
+        count_closes(&logs, SOURCE_CLOSED),
+        "every opened source should be closed: {logs}"
+    );
+    assert!(
+        exit.success(),
+        "the runtime should stop cleanly, got {exit:?}: {logs}"
     );
 }
 
@@ -127,6 +166,7 @@ fn count_closes(logs: &str, prefix: &str) -> usize {
 /// A runtime process with its output collected as it arrives.
 struct RuntimeProcess {
     child: Child,
+    http_url: String,
     logs: Arc<Mutex<String>>,
     _state_dir: TempDir,
 }
@@ -168,6 +208,7 @@ impl RuntimeProcess {
         }
         Self {
             child,
+            http_url: format!("http://{address}"),
             logs,
             _state_dir: state_dir,
         }

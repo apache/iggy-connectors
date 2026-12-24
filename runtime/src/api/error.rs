@@ -52,6 +52,7 @@ impl IntoResponse for ApiError {
                     | RuntimeError::SourceNotFound(_)
                     | RuntimeError::SinkConfigNotFound(..)
                     | RuntimeError::SourceConfigNotFound(..) => StatusCode::NOT_FOUND,
+                    RuntimeError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
                     RuntimeError::AtLeastOnceUnsupported(..)
                     | RuntimeError::DeliveryStopped { .. }
                     | RuntimeError::PluginInterfaceMismatch { .. }

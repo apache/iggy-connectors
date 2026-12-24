@@ -233,6 +233,7 @@ mod tests {
     use secrecy::SecretString;
     use std::fmt::Write as _;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
     use tracing::Level;
     use tracing::field::{Field, Visit};
@@ -378,6 +379,7 @@ mod tests {
             state_factory: Arc::new(FileStateFactory::new(
                 directory.path().display().to_string(),
             )),
+            shutting_down: AtomicBool::new(false),
         };
         (Arc::new(context), directory)
     }

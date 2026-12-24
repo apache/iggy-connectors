@@ -1386,7 +1386,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
@@ -1475,6 +1475,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
+            shutting_down: AtomicBool::new(false),
         });
         (context, state_storage, producer)
     }

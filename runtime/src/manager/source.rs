@@ -354,9 +354,17 @@ impl SourceManager {
             details.restart_guard.clone()
         };
         let Ok(_lock) = guard.try_lock() else {
+            if context.is_shutting_down() {
+                return Err(RuntimeError::ShuttingDown);
+            }
             info!("Restart already in progress for source connector: {key}, skipping.");
             return Ok(());
         };
+        // The shutdown takes this guard for each connector that it stops, so a restart that
+        // holds the guard and finds no shutdown yet starts its instance before that stop.
+        if context.is_shutting_down() {
+            return Err(RuntimeError::ShuttingDown);
+        }
 
         info!("Restarting source connector: {key}");
         self.stop_connector(key, metrics).await?;

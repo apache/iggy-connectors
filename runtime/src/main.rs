@@ -420,6 +420,7 @@ async fn serve_until_shutdown(
 }
 
 async fn stop_connectors(context: &context::RuntimeContext) {
+    context.begin_shutdown();
     let source_keys: Vec<String> = context
         .sources
         .get_all()

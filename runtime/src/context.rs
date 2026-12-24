@@ -33,6 +33,7 @@ use iggy_connector_sdk::api::ConnectorStatus;
 use secrecy::SecretString;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tracing::error;
 
@@ -45,6 +46,19 @@ pub struct RuntimeContext {
     pub start_time: IggyTimestamp,
     pub iggy_clients: Arc<IggyClients>,
     pub state_factory: Arc<dyn StateStorageFactory>,
+    pub shutting_down: AtomicBool,
+}
+
+impl RuntimeContext {
+    /// Marks the runtime as shutting down, after which it refuses to restart a connector. Call
+    /// it before the shutdown stops the first connector.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
 }
 
 #[expect(
@@ -84,6 +98,7 @@ pub fn init(
         start_time: IggyTimestamp::now(),
         iggy_clients,
         state_factory,
+        shutting_down: AtomicBool::new(false),
     }
 }
 

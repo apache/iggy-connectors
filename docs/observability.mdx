@@ -46,11 +46,11 @@ Per-connector counters, labeled with `connector_key` and `connector_type` (`sour
 - `iggy_connector_messages_produced_total` - messages received from a source plugin's poll.
 - `iggy_connector_messages_sent_total` - messages sent to Iggy (source).
 - `iggy_connector_messages_consumed_total` - messages consumed from Iggy (sink).
-- `iggy_connector_messages_processed_total` - messages passed to the sink plugin in batches that returned success. A failed batch adds an error and no processed messages. The runtime cannot infer partial delivery inside the plugin.
+- `iggy_connector_messages_processed_total` - messages passed to the sink plugin in batches that returned success. A failed batch adds an error and no processed messages, also when the plugin accepted a part of it before the failure, since an at-least-once sink hands the whole batch over again. At most once, a batch split into calls by payload type counts the calls that succeeded. The runtime cannot infer partial delivery inside the plugin.
 - `iggy_connector_messages_filtered_total` - messages intentionally dropped by transforms returning `Ok(None)`, excluding transform errors.
 - `iggy_connector_errors_total` - errors encountered.
 
-Per-batch stage timings are recorded in the `iggy_connector_stage_duration_seconds` histogram independently of the `benchmark` flag, labeled with `connector_key`, `connector_type`, and `stage`. Both connector types record `decode`, `prepare`, and `total`. Sinks also record `ffi`, while sources record `iggy_send` and successful checkpoint writes record `state_save`. Finite buckets range from 50 microseconds to 5 seconds.
+Per-batch stage timings are recorded in the `iggy_connector_stage_duration_seconds` histogram independently of the `benchmark` flag, labeled with `connector_key`, `connector_type`, and `stage`. Both connector types record `decode`, `prepare`, and `total`. Sinks also record `ffi` for each batch that reached the plugin, while sources record `iggy_send` and successful checkpoint writes record `state_save`. Finite buckets range from 50 microseconds to 5 seconds.
 
 ## Runtime stats
 

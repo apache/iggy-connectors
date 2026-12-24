@@ -69,7 +69,9 @@ callback, so rebuild older source plugins.
 - `Ack` means the runtime sent the batch **and** persisted its state. `Nack` means it could not
   confirm both, which is **not** the same as neither happening: a batch that reached the topic but
   whose state save failed is NACKed. A missing runtime result leaves the batch pending; it does not
-  produce a synthetic NACK. A source that replays on `Nack` is at-least-once, not exactly-once.
+  produce a synthetic NACK. A stop closes the plugin only after the runtime reported the result of
+  every batch that it took. A batch handed over after the stop began is refused and NACKed, since
+  nothing sent it. A source that replays on `Nack` is at-least-once, not exactly-once.
 - The trait has a **default no-op**, which suits only a source with no staged cursor and no
   destructive work. If `poll()` advances a cursor, deletes rows, or drains an in-memory buffer,
   omitting this loses data silently and nothing will tell you. `random_source` and `http_source`
@@ -103,7 +105,8 @@ callback, so rebuild older source plugins.
 - Keep `State` small - rewritten every batch. No unbounded vecs.
 
 The SDK allows one in-flight batch. Five consecutive NACKs stop a source using
-the default policy and require a manual restart. Returning `Err` from
+the default policy and require a manual restart. An ACK of a batch with no
+messages and no state does not reset the count. Returning `Err` from
 `on_batch_result` is fatal regardless of the NACK limit, so
 retry transient backend failures inside the callback before returning an error.
 If the runtime has not reported ACK or NACK after 30 seconds, the SDK warns

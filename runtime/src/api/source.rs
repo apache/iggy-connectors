@@ -23,6 +23,7 @@ use super::{
 };
 use crate::api::models::SourceConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSourceConfig};
+use crate::manager::run_detached;
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -269,15 +270,18 @@ async fn restart_source(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<StatusCode, ApiError> {
-    context
-        .sources
-        .restart_connector(
-            &key,
-            context.config_provider.as_ref(),
-            &context.iggy_clients.producer,
-            &context.metrics,
-            &context,
-        )
-        .await?;
+    run_detached(async move {
+        context
+            .sources
+            .restart_connector(
+                &key,
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

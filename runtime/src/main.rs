@@ -429,7 +429,9 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         .into_iter()
         .map(|s| s.key)
         .collect();
-    for key in &source_keys {
+    // A stop waits for the batch that its source forwards, so the sources stop together as the
+    // sinks do below.
+    let _: Vec<()> = join_all(source_keys.iter().map(|key| async move {
         if let Err(err) = context
             .sources
             .stop_connector_with_guard(key, &context.metrics)
@@ -437,7 +439,8 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         {
             error!("Failed to stop source connector: {key}. {err}");
         }
-    }
+    }))
+    .await;
 
     let sink_keys: Vec<String> = context
         .sinks

@@ -53,6 +53,7 @@ members = [
     "sources/random_source",
     "testing",
     "testing/test_plugin",
+    "testing/test_source_plugin",
 ]
 resolver = "3"
 

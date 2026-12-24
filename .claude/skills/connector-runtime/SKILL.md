@@ -117,9 +117,12 @@ Don't mix.
 
 **Shutdown ordering (`manager/source.rs::stop_connector`):**
 
-1. Call `iggy_source_close` FIRST. It blocks until the plugin's polling task stops, so no new send callbacks fire after it returns.
-2. `cleanup_sender(plugin_id)` NEXT - dropping the channel sender lets the forwarding task finish any queued batches before `recv_async()` resolves with `Disconnected` and exits cleanly, instead of blocking until the abort timeout.
-3. Finally await spawned handlers with `tokio::time::timeout`. On timeout, `handle.abort()` + drain - prevents leaked tasks colliding with the next `start_connector` (a late `file.save()` could otherwise race the new instance). The silent-drop branch in `handle_produced_messages` only covers the window between close and cleanup.
+1. Set `Stopping` under the details lock, and take the tasks, the instance id and the container.
+2. `cleanup_sender(plugin_id)` FIRST. The forwarding task finishes the batches it already took and exits when `recv_async()` resolves with `Disconnected`. A batch that the plugin hands over after this point gets `-1` from `handle_produced_messages`, and the SDK NACKs it, since nothing sent it.
+3. Await the tasks with no time limit, logging a warning every 5 seconds. An abort would leave a send or a state save running that the next instance does not know about. The plugin is still open, so the batch in flight gets its real result.
+4. Only then call `iggy_source_close`, on the blocking pool, and set `Stopped` through `apply_status` so the running gauge follows the status.
+
+The forwarding task changes the status only for its own instance id and never once a stop began: `record_started`, `record_drained`, `set_error`, `report_unexpected_stop` and `recover_from_error` all take the id. A restart runs through `run_detached`, so a client that disconnects does not cancel it halfway.
 
 Gotchas:
 
@@ -250,11 +253,11 @@ Filter case bumps `messages_filtered` via `inc_messages_filtered_with_labels`. A
 
 ## Hard rules
 
-1. **Never block the executor.** All I/O async. `spawn_blocking` only for FFI registration (already in place).
+1. **Never block the executor.** All I/O async. Plugin calls that run plugin code to its end (open, close, registration) go to `spawn_blocking`.
 2. **Plugin ID counter is monotonic.** No reset, no reuse.
 3. **FFI return codes:** `0` success, non-zero failure.
 4. **Don't add static mutable state** beyond `LOG_CALLBACK`, `PLUGIN_ID`, `SOURCE_SENDERS`.
-5. **Pair `cleanup_sender(id)` with shutdown** for sources (avoid flume leak). Order: close FFI -> cleanup sender -> drain/abort tasks.
+5. **Pair `cleanup_sender(id)` with shutdown** for sources (avoid flume leak). Order: cleanup sender -> drain tasks without a limit -> close FFI.
 6. **Restart uses `restart_guard.try_lock()`** - no thundering-herd regression.
 7. **No timeouts on plugin FFI calls without a kill-task strategy.** A timeout that returns from the runtime but leaves the plugin running has the worst of both worlds.
 

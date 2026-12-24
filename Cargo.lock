@@ -6909,6 +6909,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy_connector_test_source_plugin"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "iggy_connector_sdk",
+ "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "iggy_connector_testing"
 version = "0.0.1"
 dependencies = [

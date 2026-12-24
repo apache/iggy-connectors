@@ -19,14 +19,18 @@ mod http;
 
 use crate::configs::runtime::{StateConfig, StateStorageKind};
 use crate::error::RuntimeError;
+use dashmap::DashMap;
 use iggy_connector_sdk::{ConnectorState, Error};
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use strum::Display;
-use tokio::fs::{self, OpenOptions};
-use tokio::io::AsyncWriteExt;
+use tokio::fs;
 use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
 use tracing::{debug, error, info, warn};
 
 pub use http::{HttpStateFactory, HttpStateProvider};
@@ -126,11 +130,15 @@ impl StateStorageFactory for FileStateFactory {
     }
 }
 
+/// One lock for each state file in the process. Every start of a source builds a new provider,
+/// and the save of a stopped instance may still run when its successor loads or saves.
+static STATE_FILE_LOCKS: LazyLock<DashMap<PathBuf, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+
 #[derive(Debug)]
 pub struct FileStateProvider {
     path: PathBuf,
     tmp_path: PathBuf,
-    save_lock: Mutex<()>,
+    file_lock: Arc<Mutex<()>>,
 }
 
 impl FileStateProvider {
@@ -142,42 +150,19 @@ impl FileStateProvider {
             path.display()
         );
         let tmp_path = tmp_path_for(&path);
+        let file_lock = Arc::clone(&STATE_FILE_LOCKS.entry(path.clone()).or_default());
         Self {
             path,
             tmp_path,
-            save_lock: Mutex::new(()),
+            file_lock,
         }
-    }
-
-    /// Writes + fdatasyncs the tmp file, cleaning it up on its own failures.
-    async fn write_tmp(&self, bytes: &[u8]) -> Result<(), Error> {
-        let result = match open_options_for_state().open(&self.tmp_path).await {
-            Ok(tmp) => Self::write_and_sync(tmp, bytes).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            error!(
-                "Cannot persist temp state file: {}. {error}.",
-                self.tmp_path.display()
-            );
-            cleanup_tmp(&self.tmp_path).await;
-            return Err(Error::CannotWriteStateFile);
-        }
-        Ok(())
-    }
-
-    async fn write_and_sync(mut tmp: fs::File, bytes: &[u8]) -> std::io::Result<()> {
-        tmp.write_all(bytes).await?;
-        // Tokio can defer the final write error until flush, even when sync_data succeeds.
-        tmp.flush().await?;
-        tmp.sync_data().await
     }
 }
 
 impl StateProvider for FileStateProvider {
     async fn load(&self) -> Result<Option<ConnectorState>, Error> {
-        // Orphan tmps are reclaimed by the next save's truncate; deleting
-        // here would race a still-draining save across provider instances.
+        let _file_guard = self.file_lock.lock().await;
+        // Orphan tmps are reclaimed by the next save's truncate.
         match fs::read(&self.path).await {
             Ok(buffer) if buffer.is_empty() => {
                 info!("State file is empty: {}", self.path.display());
@@ -210,27 +195,67 @@ impl StateProvider for FileStateProvider {
     }
 
     async fn save(&self, state: ConnectorState) -> Result<(), Error> {
-        let _guard = self.save_lock.lock().await;
-
-        self.write_tmp(&state.0).await?;
-
-        if let Err(error) = fs::rename(&self.tmp_path, &self.path).await {
+        // The guard moves into the blocking task, so a save whose caller is cancelled keeps the
+        // file to itself until its last file operation ends.
+        let file_guard = Arc::clone(&self.file_lock).lock_owned().await;
+        let path = self.path.clone();
+        let tmp_path = self.tmp_path.clone();
+        spawn_blocking(move || {
+            let _file_guard = file_guard;
+            write_state_file(&path, &tmp_path, &state.0)
+        })
+        .await
+        .unwrap_or_else(|error| {
             error!(
-                "Cannot rename {} -> {}. {error}.",
-                self.tmp_path.display(),
+                "The save of state file: {} did not run to its end. {error}.",
                 self.path.display()
             );
-            cleanup_tmp(&self.tmp_path).await;
-            return Err(Error::CannotWriteStateFile);
-        }
-
-        // Make the rename durable. A failure here means the new dentry may not
-        // survive a power loss, so surface it rather than silently succeeding.
-        sync_parent_dir(&self.path).await?;
-
-        debug!("Saved state file: {}", self.path.display());
-        Ok(())
+            Err(Error::CannotWriteStateFile)
+        })
     }
+}
+
+/// Writes the state to the tmp file and renames it over the state file.
+fn write_state_file(path: &Path, tmp_path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    write_tmp(tmp_path, bytes)?;
+
+    if let Err(error) = std::fs::rename(tmp_path, path) {
+        error!(
+            "Cannot rename {} -> {}. {error}.",
+            tmp_path.display(),
+            path.display()
+        );
+        cleanup_tmp(tmp_path);
+        return Err(Error::CannotWriteStateFile);
+    }
+
+    // Make the rename durable. A failure here means the new dentry may not
+    // survive a power loss, so surface it rather than silently succeeding.
+    sync_parent_dir(path)?;
+
+    debug!("Saved state file: {}", path.display());
+    Ok(())
+}
+
+/// Writes + fdatasyncs the tmp file, cleaning it up on its own failures.
+fn write_tmp(tmp_path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let result = open_options_for_state()
+        .open(tmp_path)
+        .and_then(|tmp| write_and_sync(tmp, bytes));
+    if let Err(error) = result {
+        error!(
+            "Cannot persist temp state file: {}. {error}.",
+            tmp_path.display()
+        );
+        cleanup_tmp(tmp_path);
+        return Err(Error::CannotWriteStateFile);
+    }
+    Ok(())
+}
+
+fn write_and_sync(mut tmp: File, bytes: &[u8]) -> std::io::Result<()> {
+    tmp.write_all(bytes)?;
+    tmp.sync_data()
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
@@ -249,8 +274,8 @@ fn open_options_for_state() -> OpenOptions {
     options
 }
 
-async fn cleanup_tmp(tmp_path: &Path) {
-    if let Err(error) = fs::remove_file(tmp_path).await
+fn cleanup_tmp(tmp_path: &Path) {
+    if let Err(error) = std::fs::remove_file(tmp_path)
         && error.kind() != ErrorKind::NotFound
     {
         warn!(
@@ -261,18 +286,18 @@ async fn cleanup_tmp(tmp_path: &Path) {
 }
 
 #[cfg(unix)]
-async fn sync_parent_dir(path: &Path) -> Result<(), Error> {
+fn sync_parent_dir(path: &Path) -> Result<(), Error> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let dir = fs::File::open(parent).await.map_err(|error| {
+    let dir = File::open(parent).map_err(|error| {
         error!(
             "Failed to open state directory for fsync: {}. {error}.",
             parent.display()
         );
         Error::CannotWriteStateFile
     })?;
-    dir.sync_all().await.map_err(|error| {
+    dir.sync_all().map_err(|error| {
         error!(
             "Failed to fsync state directory: {}. {error}.",
             parent.display()
@@ -282,7 +307,7 @@ async fn sync_parent_dir(path: &Path) -> Result<(), Error> {
 }
 
 #[cfg(not(unix))]
-async fn sync_parent_dir(_path: &Path) -> Result<(), Error> {
+const fn sync_parent_dir(_path: &Path) -> Result<(), Error> {
     // Directory fsync is POSIX-only.
     Ok(())
 }
@@ -290,7 +315,10 @@ async fn sync_parent_dir(_path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tempfile::TempDir;
+
+    const LARGE_STATE: usize = 8 << 20;
 
     fn provider_in(dir: &TempDir, name: &str) -> FileStateProvider {
         FileStateProvider::new(dir.path().join(name).to_string_lossy().to_string())
@@ -301,12 +329,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("checkpoint");
         fs::write(&path, b"previous").await.unwrap();
-        let read_only = fs::File::open(&path).await.unwrap();
+        let read_only = File::open(&path).unwrap();
         assert!(
-            FileStateProvider::write_and_sync(read_only, b"next")
-                .await
-                .is_err(),
-            "sync_data alone can succeed after a deferred write failure"
+            write_and_sync(read_only, b"next").is_err(),
+            "sync_data alone can succeed after a failed write"
         );
         assert_eq!(fs::read(path).await.unwrap(), b"previous");
     }
@@ -439,6 +465,65 @@ mod tests {
         assert_eq!(loaded.0.len(), 64);
         assert!(loaded.0.iter().all(|byte| *byte == loaded.0[0]));
         assert!(!provider.tmp_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn given_two_providers_of_one_path_when_saving_at_once_should_keep_one_whole_state() {
+        for _ in 0..20 {
+            let dir = TempDir::new().unwrap();
+            let older = Arc::new(provider_in(&dir, "source_test.state"));
+            let newer = Arc::new(provider_in(&dir, "source_test.state"));
+
+            let older_save = tokio::spawn({
+                let older = Arc::clone(&older);
+                async move { older.save(ConnectorState(vec![1; LARGE_STATE])).await }
+            });
+            let newer_save = tokio::spawn({
+                let newer = Arc::clone(&newer);
+                async move { newer.save(ConnectorState(vec![2; LARGE_STATE])).await }
+            });
+            let older_saved = older_save.await.unwrap();
+            let newer_saved = newer_save.await.unwrap();
+
+            assert!(older_saved.is_ok(), "{older_saved:?}");
+            assert!(newer_saved.is_ok(), "{newer_saved:?}");
+            let loaded = newer.load().await.unwrap().unwrap();
+            assert_eq!(loaded.0.len(), LARGE_STATE);
+            assert!(
+                loaded.0.iter().all(|byte| *byte == loaded.0[0]),
+                "the state must be the bytes of one save"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn given_an_aborted_save_when_a_new_provider_saves_should_keep_the_new_state() {
+        for round in 0..10 {
+            let dir = TempDir::new().unwrap();
+            let older = Arc::new(provider_in(&dir, "source_test.state"));
+            let newer = provider_in(&dir, "source_test.state");
+
+            let older_save = tokio::spawn({
+                let older = Arc::clone(&older);
+                async move { older.save(ConnectorState(vec![1; LARGE_STATE])).await }
+            });
+            // The older save writes its tmp file when it is aborted, as a stopped source whose
+            // save stalls on the disk.
+            while !older.tmp_path.exists() {
+                tokio::task::yield_now().await;
+            }
+            older_save.abort();
+            newer.save(ConnectorState(vec![2; 64])).await.unwrap();
+            // The file operations of the aborted save that already started run to their end.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let loaded = newer.load().await.unwrap().unwrap();
+            assert_eq!(
+                loaded.0,
+                vec![2; 64],
+                "round {round}: the aborted save must not reach the newer state"
+            );
+        }
     }
 
     #[tokio::test]

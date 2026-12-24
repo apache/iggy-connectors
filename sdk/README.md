@@ -40,6 +40,9 @@ A source with `exactly_once = true` removes the duplicates of the second and thi
 If that batch has the same message count, the runtime sends it with the stored values. The partition then answers with the offset of the first write and writes nothing. The plugin must produce the same messages from the same state, because the partition keeps the first copy. The [runtime README](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#exactly-once-sources) describes the configuration and the limits.
 
 Source-side ACK work should be idempotent because process termination can interrupt it. NACK handling must discard staged cursor changes and staged delete or mark operations so polling can redeliver the batch. The SDK retries NACKed batches with capped exponential backoff and stops after five consecutive NACKs by default.
+An ACK of a batch without messages and without state does not reset that count or the backoff, because the runtime ACKs such a batch without a send or a save. When a transform drops every message of a batch, the runtime ACKs it the same way, but that ACK still resets the count.
+
+Once a stop is pending, the SDK polls no further batch, even when the result of the batch in flight arrives with the stop. A source that stops at its NACK limit, or because `on_batch_result()` failed, answers that last result with `BATCH_RESULT_STOPS_SOURCE` (1) instead of -1, so the runtime does not count a delivery failure on top of the stop. Older runtimes take the 1 for a failed delivery, as they took the -1.
 
 A source whose accepted input cannot be re-read after a restart can override `Source::batch_policy()` and call `BatchPolicy::with_max_consecutive_nacks(None)` to keep retrying until shutdown. The SDK warns after 30 seconds without a batch result, but keeps that batch in flight until the runtime replies or the source shuts down.
 

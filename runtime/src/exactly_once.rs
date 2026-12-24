@@ -50,6 +50,16 @@ const HEADER_SIZE: usize = MAGIC.len() + 8 + 2 + 4 + 4 + 1;
 /// Sends of one batch after an unknown outcome or a lost producer, before the batch fails.
 const RESENDS: usize = 3;
 
+/// Why a batch did not go out.
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    #[error(transparent)]
+    Iggy(#[from] IggyError),
+    /// The save of the producer before the send failed, so nothing went out.
+    #[error("the producer could not be stored before the send: {0}")]
+    State(SdkError),
+}
+
 /// Where an exactly-once source writes.
 #[derive(Debug, Clone)]
 pub struct ExactlyOnceTarget {
@@ -171,6 +181,9 @@ pub struct ExactlyOnce {
     stored: Option<ProducerRecord>,
     /// The record of this run, set at the first batch.
     record: Option<ProducerRecord>,
+    /// No save confirmed `record` yet, so the next batch saves it again before it goes. A save
+    /// whose answer got lost may still land, so the record keeps its producer id.
+    record_unsaved: bool,
     /// The plugin's bytes of the last save. A save of a new record keeps them.
     plugin: Option<Vec<u8>>,
     /// The batch that went out and its message count, until a save settles it.
@@ -189,6 +202,7 @@ impl ExactlyOnce {
             target,
             stored: stored.record,
             record: None,
+            record_unsaved: false,
             plugin: stored.plugin.map(|state| state.0),
             sent: None,
             fence: false,
@@ -203,7 +217,7 @@ impl ExactlyOnce {
         client: &IggyClient,
         storage: &StateStorage,
         messages: &mut [IggyMessage],
-    ) -> Result<(), IggyError> {
+    ) -> Result<(), SendError> {
         if messages.is_empty() {
             return Ok(());
         }
@@ -249,7 +263,8 @@ impl ExactlyOnce {
                 }
                 // The partition forgot the producer, or holds other batches than the state
                 // names. The next epoch starts at sequence 0, and a batch that the last run wrote
-                // can then land twice.
+                // can then land twice. Until the next save, a restart also sends the batches
+                // acknowledged without state at the new epoch, where they are new.
                 Err(
                     error @ (IggyError::ProducerUnknown | IggyError::ProducerSequenceOutOfOrder),
                 ) if attempts <= RESENDS => {
@@ -258,11 +273,11 @@ impl ExactlyOnce {
                         self.key
                     );
                     record = self.next_epoch(client, record).await?;
-                    self.store(storage, &record).await?;
                     self.fence = false;
+                    self.store(storage, &record).await?;
                     producer = record.producer()?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -288,7 +303,10 @@ impl ExactlyOnce {
         };
         let record = match self.record(client, storage).await {
             Ok(record) => record,
-            Err(error) => return Some(Err(SdkError::TransientState(error.to_string()))),
+            Err(SendError::State(error)) => return Some(Err(error)),
+            Err(SendError::Iggy(error)) => {
+                return Some(Err(SdkError::TransientState(error.to_string())));
+            }
         };
         let mut record = match sent {
             Some((producer, count)) => record.settled(producer, count),
@@ -325,8 +343,11 @@ impl ExactlyOnce {
         &mut self,
         client: &IggyClient,
         storage: &StateStorage,
-    ) -> Result<ProducerRecord, IggyError> {
+    ) -> Result<ProducerRecord, SendError> {
         if let Some(record) = self.record {
+            if self.record_unsaved {
+                self.store(storage, &record).await?;
+            }
             return Ok(record);
         }
         let record = match self.stored {
@@ -382,12 +403,15 @@ impl ExactlyOnce {
         }
     }
 
-    /// Saves `record` with the plugin's last bytes, before a batch goes out with it.
+    /// Saves `record` with the plugin's last bytes, before a batch goes out with it. The record
+    /// stays the record of this run also when the save fails, because the save may still land.
     async fn store(
         &mut self,
         storage: &StateStorage,
         record: &ProducerRecord,
-    ) -> Result<(), IggyError> {
+    ) -> Result<(), SendError> {
+        self.record = Some(*record);
+        self.record_unsaved = true;
         storage
             .save(encode(record, self.plugin.as_deref()))
             .await
@@ -396,9 +420,9 @@ impl ExactlyOnce {
                     "Exactly-once source {} could not store its producer before the send: {error}",
                     self.key
                 );
-                IggyError::Error
+                SendError::State(error)
             })?;
-        self.record = Some(*record);
+        self.record_unsaved = false;
         Ok(())
     }
 }

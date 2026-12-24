@@ -37,5 +37,7 @@ mod schema_tagging;
 mod shutdown;
 mod sink_clients;
 mod sink_lifecycle;
+mod source_lifecycle;
+mod source_restart;
 
 integration::install_log_capture!();

@@ -107,12 +107,21 @@ pub(super) fn outbound_server(
 /// and not at the first row that carries such a column. A table that only a wildcard entry matches is named in a
 /// warning instead, because the entry also covers tables created later, which no check can see, and one unrelated
 /// table of a schema must not block the others. An entry that matches no table passes, because the table may be
-/// created later.
+/// created later. An empty database name skips the check, because Oracle reads an empty bind as NULL and the filter would
+/// match nothing.
 pub(super) fn tables(
     connection: &Connection,
     entries: &[String],
     source_database: &str,
 ) -> Result<(), StreamError> {
+    if source_database.is_empty() {
+        if !entries.is_empty() {
+            warn!(
+                "the outbound server reports no source database and no state is saved, so the `tables` entries are not checked at open"
+            );
+        }
+        return Ok(());
+    }
     let pdb = pdb_name(source_database);
     let mut undecoded = Vec::new();
     let mut unsupported = Vec::new();

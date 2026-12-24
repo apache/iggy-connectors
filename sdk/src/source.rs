@@ -382,6 +382,15 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             );
             return -1;
         };
+        if self.task.is_some() {
+            // A second poll task would share the pending batch of the first,
+            // so batch results could reach the wrong batch.
+            error!(
+                "Source connector with ID: {} is already started - cannot handle it again.",
+                self.id
+            );
+            return -1;
+        }
 
         let runtime = get_runtime();
         let (shutdown_tx, shutdown_rx) = watch::channel(());
@@ -971,6 +980,7 @@ mod tests {
     static PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
     static RESULT_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
     static RESULT_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static SENT_BATCHES: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn record_stop(plugin_id: u32, reason: u8) {
         STOPPED_PLUGIN.store(plugin_id, Ordering::SeqCst);
@@ -1006,6 +1016,11 @@ mod tests {
     extern "C" fn record_result_panic_stop(_: u32, reason: u8) {
         RESULT_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
         RESULT_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn count_sent_batch(_: u32, _: u64, _: *const u8, _: usize) -> i32 {
+        SENT_BATCHES.fetch_add(1, Ordering::SeqCst);
+        0
     }
 
     fn open_test_source(container: &mut SourceContainer<TestSource>, source: TestSource) {
@@ -1092,6 +1107,26 @@ mod tests {
         let status = unsafe { container.close() };
 
         assert_ne!(status, 0, "a failed close must not read as a clean one");
+    }
+
+    #[test]
+    fn given_running_source_when_handled_again_should_refuse_the_second_start() {
+        SENT_BATCHES.store(0, Ordering::SeqCst);
+        let mut container = SourceContainer::<TestSource>::new(43);
+        open_test_source(&mut container, TestSource::default());
+        assert_eq!(unsafe { container.handle(count_sent_batch) }, 0);
+        wait_for_pending_batch(&container, 1);
+
+        let second = unsafe { container.handle(count_sent_batch) };
+        get_runtime().block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+
+        assert_eq!(second, -1, "a running source must refuse a second start");
+        assert_eq!(
+            SENT_BATCHES.load(Ordering::SeqCst),
+            1,
+            "only one poll task may send batches"
+        );
+        assert_eq!(unsafe { container.close() }, 0);
     }
 
     #[test]

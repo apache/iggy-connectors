@@ -6902,6 +6902,7 @@ dependencies = [
  "async-trait",
  "dashmap",
  "iggy_connector_sdk",
+ "postcard",
  "serde",
  "tokio",
  "tracing",

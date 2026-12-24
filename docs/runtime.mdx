@@ -53,6 +53,12 @@ To require your own plugin, set an absolute path inside the container. For examp
 
 A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors.
 
+## Shutdown
+
+SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime exits with status 0. The runtime listens for both from before it opens the first plugin. A signal during the startup lets the plugins that are opening finish, skips the connectors not opened yet, and then stops the rest like any other shutdown.
+
+A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+
 ## Minimal configuration
 
 The runtime opens two Iggy TCP clients, one for producers and one for consumers. Set credentials matching the broker and a connector configuration provider. Omitted settings use the embedded defaults, including file-based source state storage. Save this example as `connectors.toml` in the repository root and replace `path/to/connectors` with your connector configuration directory.

@@ -49,15 +49,19 @@ pub enum SinkCall {
 pub struct FaultySinkConfig {
     /// The call that panics.
     panic_in: Option<SinkCall>,
+    /// How long `open` takes, in milliseconds.
+    open_delay_ms: Option<u64>,
     /// How long `close` takes, in milliseconds.
     close_delay_ms: Option<u64>,
 }
 
-/// A sink that accepts every batch, unless its configuration makes it panic or close slowly.
+/// A sink that accepts every batch, unless its configuration makes it panic, open slowly or
+/// close slowly.
 #[derive(Debug)]
 pub struct FaultySink {
     id: u32,
     panic_in: Option<SinkCall>,
+    open_delay: Duration,
     close_delay: Duration,
 }
 
@@ -72,6 +76,7 @@ impl FaultySink {
         Self {
             id,
             panic_in: config.panic_in,
+            open_delay: Duration::from_millis(config.open_delay_ms.unwrap_or_default()),
             close_delay: Duration::from_millis(config.close_delay_ms.unwrap_or_default()),
         }
     }
@@ -89,6 +94,11 @@ impl FaultySink {
 #[async_trait]
 impl Sink for FaultySink {
     async fn open(&mut self) -> Result<(), Error> {
+        info!(
+            "Opening faulty sink connector with ID: {} in {:?}",
+            self.id, self.open_delay
+        );
+        tokio::time::sleep(self.open_delay).await;
         self.panic_if_told(SinkCall::Open);
         info!("Opened faulty sink connector with ID: {}", self.id);
         Ok(())

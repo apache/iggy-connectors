@@ -267,6 +267,12 @@ format = "json"
 
 `RUST_LOG` controls verbosity and per-target filtering (e.g. `RUST_LOG=info,iggy_connectors::benchmark=info`).
 
+## Shutdown
+
+SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime exits with status 0. The runtime listens for both from before it opens the first plugin. A signal during the startup lets the plugins that are opening finish, skips the connectors not opened yet, and then stops the rest like any other shutdown.
+
+A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+
 ## Configuration Providers
 
 The runtime supports two types of configuration providers for managing connector configurations:

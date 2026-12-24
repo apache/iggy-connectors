@@ -22,6 +22,7 @@ use crate::configs::connectors::{
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
+use crate::shutdown::ShutdownSignal;
 use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
@@ -76,12 +77,17 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SinkConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut sink_connectors: HashMap<String, SinkConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in sink_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so sink: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Sink: {name} is disabled ({key})");
             continue;

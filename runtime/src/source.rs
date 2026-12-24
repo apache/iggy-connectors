@@ -51,6 +51,7 @@ use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
 use crate::metrics::{ConnectorType, SourceLabels};
 use crate::plugin_instance::PluginInstanceGuard;
+use crate::shutdown::ShutdownSignal;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SourceApi, SourceConnector, SourceConnectorPlugin,
     SourceConnectorProducer, SourceConnectorWrapper, check_plugin_interface, resolve_plugin_path,
@@ -116,12 +117,17 @@ pub async fn init(
     source_configs: HashMap<String, SourceConfig>,
     iggy_client: &IggyClient,
     state_factory: &Arc<dyn StateStorageFactory>,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SourceConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut source_connectors: HashMap<String, SourceConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in source_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so source: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Source: {name} is disabled ({key})");
             continue;

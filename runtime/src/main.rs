@@ -22,6 +22,7 @@
     reason = "WrapperApi generates the fixed seven-argument consume symbol with a receiver"
 )]
 
+use crate::api::config::HttpConfig;
 use crate::configs::connectors::{
     ConnectorKey, ConnectorsConfig, ConnectorsConfigProvider, SinkConfig, SourceConfig,
     create_connectors_config_provider,
@@ -46,6 +47,7 @@ use iggy_connector_sdk::{
     transforms::Transform,
 };
 use mimalloc::MiMalloc;
+use shutdown::ShutdownSignal;
 use source::RegisterStopCallback;
 use state::StateStorage;
 use std::{
@@ -55,8 +57,6 @@ use std::{
 };
 use system_stats::capture_allowed_cpus;
 use tokio::runtime::Builder;
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
 mod api;
@@ -69,6 +69,7 @@ mod log;
 mod manager;
 pub(crate) mod metrics;
 mod plugin_instance;
+mod shutdown;
 mod sink;
 mod sink_delivery;
 mod source;
@@ -267,16 +268,19 @@ async fn run() -> Result<(), RuntimeError> {
         connectors_config.sinks().len()
     );
     warn_on_unaddressable_keys(&connectors_config);
+    let mut shutdown_signal = ShutdownSignal::listen()?;
     let sources_config = connectors_config.sources();
     let (sources, failed_sources) = source::init(
         sources_config.clone(),
         &iggy_clients.producer,
         &state_factory,
+        &shutdown_signal,
     )
     .await?;
 
     let sinks_config = connectors_config.sinks();
-    let (sinks, failed_sinks) = sink::init(sinks_config.clone(), &iggy_clients).await?;
+    let (sinks, failed_sinks) =
+        sink::init(sinks_config.clone(), &iggy_clients, &shutdown_signal).await?;
 
     let mut sink_wrappers = vec![];
     let mut sink_containers_by_key: HashMap<String, Arc<Container<SinkApi>>> = HashMap::new();
@@ -338,16 +342,11 @@ async fn run() -> Result<(), RuntimeError> {
 
     let context = Arc::new(context);
 
+    // Started even after a signal, so that the stop below releases what the startup opened
+    // the same way as on any other shutdown.
     start_connectors(source_wrappers, sink_wrappers, &context).await;
 
-    // At-most-once polls can already have committed offsets when API setup fails.
-    let result = match api::init(&config.http, context.clone()).await {
-        Ok(()) => wait_for_signal().await,
-        Err(error) => {
-            error!("{error}");
-            Err(error)
-        }
-    };
+    let result = serve_until_shutdown(&config.http, &context, &mut shutdown_signal).await;
     stop_connectors(&context).await;
     let shutdown = iggy_clients.producer.shutdown().await;
     result?;
@@ -402,27 +401,21 @@ async fn start_connectors(
     info!("All sources and sinks spawned.");
 }
 
-async fn wait_for_signal() -> Result<(), RuntimeError> {
-    #[cfg(unix)]
-    let (mut ctrl_c, mut sigterm) = {
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-        )
+/// Serves the HTTP API until a signal asks the runtime to shut down. A signal while the API
+/// starts ends the wait without it.
+async fn serve_until_shutdown(
+    config: &HttpConfig,
+    context: &Arc<context::RuntimeContext>,
+    shutdown_signal: &mut ShutdownSignal,
+) -> Result<(), RuntimeError> {
+    let started = tokio::select! {
+        biased;
+        () = shutdown_signal.requested() => return Ok(()),
+        started = api::init(config, context.clone()) => started,
     };
-
-    #[cfg(unix)]
-    tokio::select! {
-        _ = ctrl_c.recv() => {
-            info!("Received SIGINT. Shutting down connectors runtime...");
-        },
-        _ = sigterm.recv() => {
-            info!("Received SIGTERM. Shutting down connectors runtime...");
-        }
-    }
-
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
+    // At-most-once polls can already have committed offsets when API setup fails.
+    started.inspect_err(|error| error!("{error}"))?;
+    shutdown_signal.requested().await;
     Ok(())
 }
 

@@ -149,6 +149,8 @@ At least once, the runtime behaves as follows:
 - A partition whose next message no longer exists, after a new partition
   history, stops the sink instead of skipping ahead. Move the stored offset to
   resume.
+- A partition that a rebalance moves to another member and back starts over
+  after the offset that the other member stored.
 - A shutdown flushes once and stores what the flush proved. What it did not
   prove is delivered again at the next start.
 

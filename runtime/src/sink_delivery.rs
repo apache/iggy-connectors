@@ -177,6 +177,8 @@ pub async fn deliver_messages<M: SinkMessages>(
 /// Progress of a partition between what the plugin accepted and what the server stored.
 #[derive(Debug, Default)]
 struct PartitionProgress {
+    /// The generation of the reads that these notes come from.
+    generation: Option<u64>,
     /// The first message accepted since the last flush, where a failed delivery resumes.
     first_unflushed: Option<Checkpoint>,
     /// The last message accepted since the last flush.
@@ -312,6 +314,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let offset = message.message.header.offset;
         let current_offset = message.current_offset;
         let checkpoint = message.checkpoint();
+        self.renew(message.partition_id, self.messages.generation(&checkpoint));
         let capacity = self.task.batch_size;
         let batch = self.batch.get_or_insert_with(|| Batch {
             partition_id: message.partition_id,
@@ -324,6 +327,40 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         batch.last = checkpoint;
         batch.messages.push(message.message);
         current_offset == offset || batch.messages.len() >= self.task.batch_size
+    }
+
+    /// Starts the notes of `partition_id` over when its reads went on in another `generation`
+    /// than theirs without a seek of this delivery. A rebalance then moved the partition away
+    /// and back, and the reads go on after the offset that its other owner stored. So neither
+    /// the messages read before, nor the failures of their calls, nor an offset that their
+    /// generation can no longer store apply to it.
+    fn renew(&mut self, partition_id: u32, generation: Option<u64>) {
+        let Some(generation) = generation else {
+            return;
+        };
+        let progress = self.partitions.entry(partition_id).or_default();
+        let Some(known) = progress.generation.replace(generation) else {
+            return;
+        };
+        if known == generation {
+            return;
+        }
+        *progress = PartitionProgress {
+            generation: Some(generation),
+            ..PartitionProgress::default()
+        };
+        let _: Option<_> = self.retries.remove(&partition_id);
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.partition_id == partition_id)
+        {
+            self.batch = None;
+        }
+        info!(
+            "Partition: {partition_id} of sink connector with ID: {} was assigned to it again, so its delivery starts over after the stored offset.",
+            self.task.plugin_id
+        );
     }
 
     async fn send(&mut self, batch: Batch) -> Result<(), RuntimeError> {
@@ -926,7 +963,8 @@ mod tests {
     }
 
     /// A topic whose partitions hold offsets from 0, read one partition after another. A seek
-    /// moves the read position, so a message read again after a failure shows up twice.
+    /// moves the read position and starts a new generation of the partition, as the client
+    /// does, so a message read again after a failure shows up twice.
     struct FakeLog {
         partitions: BTreeMap<u32, Vec<Vec<u8>>>,
         positions: BTreeMap<u32, usize>,
@@ -935,14 +973,23 @@ mod tests {
         /// another.
         alternate: bool,
         last_read: Option<u32>,
+        /// The partition head that the reads report instead of the last offset, so that a
+        /// batch waits for more messages.
+        head: Option<u64>,
         /// Reads wait instead of ending once every partition was read.
         endless: bool,
         /// Partitions that a rebalance moves to another member when they are sought.
         moved_on_seek: Vec<u32>,
         /// Partitions whose seeks fail.
         failing_seeks: Vec<u32>,
-        /// The partition history that every message is read under.
+        /// Rebalances that move a partition to another member and back once the reads reach a
+        /// position: the other member delivers up to the offset, stores it, and the reads go on
+        /// after it in a new generation.
+        reassignments: Vec<(u32, usize, u64)>,
+        /// The partition history that every message is read under. Its owner generation grows
+        /// with the generation of the reads, which the fake reports as their generation.
         context: PartitionContext,
+        generations: BTreeMap<u32, u64>,
         seeks: Vec<(u32, PollingStrategy)>,
         offsets: FakeOffsets,
     }
@@ -953,6 +1000,9 @@ mod tests {
         commits: Arc<Mutex<Vec<(u32, u64)>>>,
         /// Failures the next stores return, in order. A store after they ran out succeeds.
         failures: Arc<Mutex<VecDeque<IggyError>>>,
+        /// The owner generation of the current reads of each partition. As the client does, a
+        /// store of a checkpoint of an older one succeeds without storing.
+        current: Arc<Mutex<BTreeMap<u32, u64>>>,
     }
 
     impl SinkOffsets for FakeOffsets {
@@ -960,17 +1010,26 @@ mod tests {
             &self,
             checkpoint: Checkpoint,
         ) -> impl Future<Output = Result<(), IggyError>> + Send {
+            let partition_id = checkpoint.partition_id();
             let failure = self
                 .failures
                 .lock()
                 .expect("the failures were poisoned")
                 .pop_front();
+            let stale = self
+                .current
+                .lock()
+                .expect("the generations were poisoned")
+                .get(&partition_id)
+                .is_some_and(|&current| checkpoint.context().owner_generation < current);
             let result = failure.map_or_else(
                 || {
-                    self.commits
-                        .lock()
-                        .expect("the commits were poisoned")
-                        .push((checkpoint.partition_id(), checkpoint.offset()));
+                    if !stale {
+                        self.commits
+                            .lock()
+                            .expect("the commits were poisoned")
+                            .push((partition_id, checkpoint.offset()));
+                    }
                     Ok(())
                 },
                 Err,
@@ -995,10 +1054,13 @@ mod tests {
                 errors: VecDeque::new(),
                 alternate: false,
                 last_read: None,
+                head: None,
                 endless: false,
                 moved_on_seek: Vec::new(),
                 failing_seeks: Vec::new(),
+                reassignments: Vec::new(),
                 context: PartitionContext::default(),
+                generations: BTreeMap::new(),
                 seeks: Vec::new(),
                 offsets: FakeOffsets::default(),
             }
@@ -1028,6 +1090,26 @@ mod tests {
                 .lock()
                 .expect("the failures were poisoned")
                 .extend(failures);
+        }
+
+        /// The context of the current reads of `partition_id`.
+        fn context_of(&self, partition_id: u32) -> PartitionContext {
+            PartitionContext {
+                owner_generation: self.context.owner_generation
+                    + self.generations.get(&partition_id).copied().unwrap_or(0),
+                ..self.context
+            }
+        }
+
+        /// Starts a new generation of the reads of `partition_id`.
+        fn next_generation(&mut self, partition_id: u32) {
+            *self.generations.entry(partition_id).or_default() += 1;
+            let owner_generation = self.context_of(partition_id).owner_generation;
+            self.offsets
+                .current
+                .lock()
+                .expect("the generations were poisoned")
+                .insert(partition_id, owner_generation);
         }
 
         /// The partitions in the order the next read tries them.
@@ -1060,21 +1142,37 @@ mod tests {
             }
             let log = &mut *self;
             for partition_id in log.read_order() {
-                let position = log.positions.entry(partition_id).or_default();
+                let mut position = log.positions.get(&partition_id).copied().unwrap_or(0);
+                if let Some(index) = log
+                    .reassignments
+                    .iter()
+                    .position(|&(partition, at, _)| partition == partition_id && at == position)
+                {
+                    let (_, _, stored) = log.reassignments.remove(index);
+                    log.offsets
+                        .commits
+                        .lock()
+                        .expect("the commits were poisoned")
+                        .push((partition_id, stored));
+                    position = usize::try_from(stored).unwrap() + 1;
+                    log.next_generation(partition_id);
+                }
                 let payloads = &log.partitions[&partition_id];
-                let Some(payload) = payloads.get(*position) else {
+                let Some(payload) = payloads.get(position) else {
+                    log.positions.insert(partition_id, position);
                     continue;
                 };
-                let offset = *position as u64;
-                *position += 1;
-                let head = payloads.len() as u64 - 1;
-                log.last_read = Some(partition_id);
-                return Poll::Ready(Some(Ok(ReceivedMessage::new(
+                let offset = position as u64;
+                let head = log.head.unwrap_or(payloads.len() as u64 - 1);
+                let received = ReceivedMessage::new(
                     message(offset, payload),
                     head,
                     partition_id,
-                    log.context,
-                ))));
+                    log.context_of(partition_id),
+                );
+                log.positions.insert(partition_id, position + 1);
+                log.last_read = Some(partition_id);
+                return Poll::Ready(Some(Ok(received)));
             }
             if log.endless {
                 Poll::Pending
@@ -1112,6 +1210,7 @@ mod tests {
             if self.failing_seeks.contains(&partition_id) {
                 return Err(IggyError::Disconnected);
             }
+            self.next_generation(partition_id);
             let position = match start.kind {
                 PollingKind::Offset => start.value,
                 PollingKind::Timestamp
@@ -1126,6 +1225,10 @@ mod tests {
 
         fn offsets(&self) -> FakeOffsets {
             self.offsets.clone()
+        }
+
+        fn generation(&self, checkpoint: &Checkpoint) -> Option<u64> {
+            Some(checkpoint.context().owner_generation)
         }
     }
 
@@ -2030,6 +2133,71 @@ mod tests {
             vec![(0, 1)],
             "partition 0 flushes apart from partition 1 after their joint flush failed"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_assigned_again_when_its_retry_resumes_should_start_after_the_other_owner()
+     {
+        // Offsets 0 and 1 fail once and are accepted again. The partition then moves to
+        // another member, which stores offset 4, and back. Offsets 5 and 6 fail once.
+        let plugin_id = plugin(&[1, 0, 1, 0], &[]);
+        let mut log = FakeLog::json(&[(1, 7)]);
+        log.reassignments = vec![(1, 2, 4)];
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            flush_interval: Some(Duration::from_secs(3600)),
+            ..test_options()
+        });
+        let (_shutdown, shutdown_rx) = watch::channel(());
+        let first_context = log.context_of(1);
+
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+            .await
+            .expect("a failure before the move does not count after it");
+
+        let returned = PartitionContext {
+            owner_generation: first_context.owner_generation + 2,
+            ..first_context
+        };
+        assert_eq!(
+            log.seeks,
+            vec![
+                (1, resume_at(1, 0, first_context)),
+                (1, resume_at(1, 5, returned)),
+            ],
+            "the retry after the return starts at its first message"
+        );
+        assert_eq!(
+            consumed(plugin_id),
+            vec![
+                (vec![0, 1], 1),
+                (vec![0, 1], 0),
+                (vec![5, 6], 1),
+                (vec![5, 6], 0)
+            ]
+        );
+        assert_eq!(
+            log.commits(),
+            vec![(1, 4), (1, 6)],
+            "the stored offset never moves back"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_held_batch_when_its_partition_is_assigned_again_should_not_mix_the_generations()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(1, 8)]);
+        // The head lies ahead, so the batch waits for more messages when the partition moves.
+        log.head = Some(100);
+        log.reassignments = vec![(1, 2, 4)];
+
+        deliver_all(plugin_id, &mut log, test_delivery())
+            .await
+            .expect("the delivery should succeed");
+
+        assert_eq!(consumed(plugin_id), vec![(vec![5, 6, 7], 0)]);
+        assert_eq!(log.commits(), vec![(1, 4), (1, 7)]);
     }
 
     #[test]

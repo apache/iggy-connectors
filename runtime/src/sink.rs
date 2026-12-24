@@ -451,6 +451,13 @@ pub trait SinkMessages:
     /// A handle that stores the offsets of checkpoints that the reads yielded, from a task of
     /// its own while the reads go on.
     fn offsets(&self) -> Self::Offsets;
+
+    /// The generation of the reads of its partition that yielded `checkpoint`. The reader starts
+    /// a new one at each seek and each new assignment of the partition to this member, and
+    /// stores nothing for a checkpoint of an older one.
+    fn generation(&self, checkpoint: &Checkpoint) -> Option<u64> {
+        checkpoint.stamp().map(|stamp| stamp.generation)
+    }
 }
 
 /// Stores the offsets of checkpoints that the reads of a sink task yielded.

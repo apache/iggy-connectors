@@ -15,6 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Each test sets config_dir to its own copy of config_versions_config/.
 [connectors]
 config_type = "local"
-config_dir = "tests/runtime/config_versions_config"

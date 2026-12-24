@@ -20,6 +20,7 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use dashmap::mapref::entry::Entry;
 use tracing::error;
 
 pub use dashmap::DashMap;
@@ -43,16 +44,24 @@ pub fn catch_panic(call: &str, id: u32, body: impl FnOnce() -> i32) -> i32 {
 }
 
 /// Opens an instance with `open` and registers it under `id`, refusing an `id` that is
-/// already registered.
+/// registered or still opening.
+///
+/// The `id` is reserved before `open` runs, so two opens of one `id` that overlap cannot both
+/// register an instance, which would drop one of them without its close.
 pub fn open_instance<C>(
     instances: &DashMap<u32, C>,
     id: u32,
     new: impl Fn(u32) -> C,
     open: impl FnOnce(&mut C) -> i32,
 ) -> i32 {
-    if instances.contains_key(&id) {
-        error!("Connector with ID: {id} is already open and cannot be opened again.");
-        return -1;
+    match instances.entry(id) {
+        Entry::Occupied(_) => {
+            error!("Connector with ID: {id} is already open and cannot be opened again.");
+            return -1;
+        }
+        Entry::Vacant(entry) => {
+            let _: dashmap::mapref::one::RefMut<'_, u32, C> = entry.insert(new(id));
+        }
     }
 
     let opened = catch_unwind(AssertUnwindSafe(|| {
@@ -60,10 +69,10 @@ pub fn open_instance<C>(
         let result = open(&mut container);
         (container, result)
     }));
-    match opened {
+    let result = match opened {
         Ok((container, 0)) => {
             let _: Option<C> = instances.insert(id, container);
-            0
+            return 0;
         }
         // Dropped rather than registered. `open` stores the instance on the
         // container whatever it returns, and the host gets an error back
@@ -81,7 +90,9 @@ pub fn open_instance<C>(
             );
             PANIC_FAILURE
         }
-    }
+    };
+    let _: Option<(u32, C)> = instances.remove(&id);
+    result
 }
 
 /// The text of a panic, which `panic!` and `assert!` give as `&str` or `String`.

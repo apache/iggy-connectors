@@ -606,13 +606,16 @@ macro_rules! sink_connector {
 
 #[cfg(test)]
 mod tests {
+    use crate::connector_macro_support::{DashMap, open_instance};
     use crate::sink::{DELIVERY_CONTRACT_VERSION, SinkCallStatus, SinkContainer};
     use crate::{
         ConsumedMessage, Error, FlushPartition, MessagesMetadata, Payload, RawMessage, RawMessages,
         Schema, Sink, TopicMetadata,
     };
     use async_trait::async_trait;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, BarrierWaitResult, Mutex};
+    use std::time::Duration;
 
     /// Keeps the payloads the container rebuilt, which is the only observable
     /// the FFI entry point produces.
@@ -1077,5 +1080,88 @@ mod tests {
         let status = unsafe { container.close() };
 
         assert_ne!(status, 0, "a failed close must not read as a clean one");
+    }
+
+    /// A sink whose `open` takes long enough for a second open of the same ID
+    /// to arrive while it runs.
+    #[derive(Debug)]
+    struct SlowOpenSink {
+        opened: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Sink for SlowOpenSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _: usize = self.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            let _: usize = self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    extern "C" fn ignore_log(
+        _level: u8,
+        _target_ptr: *const u8,
+        _target_len: usize,
+        _message_ptr: *const u8,
+        _message_len: usize,
+    ) {
+    }
+
+    #[test]
+    fn given_two_opens_of_one_id_at_once_when_both_finish_should_open_only_one_instance() {
+        const ID: u32 = 7;
+        let instances = Arc::new(DashMap::<u32, SinkContainer<SlowOpenSink>>::new());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let spawn_open = || {
+            let instances = Arc::clone(&instances);
+            let opened = Arc::clone(&opened);
+            let closed = Arc::clone(&closed);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let config = b"{}";
+                let _: BarrierWaitResult = start.wait();
+                open_instance(&instances, ID, SinkContainer::new, |container| unsafe {
+                    container.open(
+                        ID,
+                        config.as_ptr(),
+                        config.len(),
+                        ignore_log,
+                        |_, _: serde_json::Value| SlowOpenSink { opened, closed },
+                    )
+                })
+            })
+        };
+        let opens = [spawn_open(), spawn_open()];
+        let mut results = opens.map(|open| open.join().expect("open thread panicked"));
+        results.sort_unstable();
+        let (_, mut registered) = instances
+            .remove(&ID)
+            .expect("one instance should be registered");
+        assert_eq!(unsafe { registered.close() }, 0);
+
+        assert_eq!(results, [-1, 0], "only one open of the ID may succeed");
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            closed.load(Ordering::SeqCst),
+            "every opened instance must be closed"
+        );
     }
 }

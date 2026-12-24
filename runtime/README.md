@@ -110,7 +110,11 @@ At least once, the runtime behaves as follows:
   `flush_max_messages` unflushed messages, whichever comes first.
 - A batch or flush that fails transiently is handed to the plugin again from
   the first message not yet flushed, after a capped exponential backoff. A
-  message can arrive more than once, but none is skipped.
+  message can arrive more than once, but none is skipped. The failed `consume`
+  and `flush` calls of a partition count together against
+  `retry_max_attempts`, until a flush proves the message that failed. Until
+  then the partition flushes in a call of its own, so a destination that
+  refuses one partition does not hold back the others.
 - A permanent failure, or a transient one past `retry_max_attempts`, stops the
   delivery of that topic with an error naming the stream, the topic, the
   partitions and the offset. The sink reports the error, while its other

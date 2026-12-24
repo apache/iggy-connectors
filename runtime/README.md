@@ -306,6 +306,20 @@ seconds with the default `max_wait`. All sinks stop at the same time. Give an
 orchestrator a grace period longer than the longest plugin call of a sink, such
 as a slow delivery with its retries.
 
+A source stops at a shutdown or a restart once its forwarding task has sent the
+batches it took and saved their state, and only then is its plugin closed, so
+the plugin gets the real result of the batch in flight. A batch that the plugin
+hands over after the stop began is refused, and the plugin gets a NACK for it,
+since nothing sent it. The wait has no limit either, because a send or a state
+save that is cut off can still change the topic or the state after the next
+instance started. While it waits the source is listed as `stopping`, and the
+runtime logs a warning every 5 seconds. All sources stop at the same time,
+before the sinks. Plugins open and close on the blocking pool, so a slow plugin
+does not hold up the HTTP API or the other connectors.
+A panic while the runtime forwards a batch of a source ends its forwarding. The
+source is then listed as `error`, with the panic in `last_error`, until it is
+restarted.
+
 With at-most-once delivery the reads have already stored the offsets of the
 messages that a consumer holds, and its shutdown moves them back. If that fails,
 for example because the server cannot be reached, those messages are skipped.

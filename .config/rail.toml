@@ -46,6 +46,7 @@ cargo_prerequisites = [
         { package = "iggy_connector_random_source", target = { name = "iggy_connector_random_source", kind = "cdylib" } },
         { package = "iggy_connector_stdout_sink", target = { name = "iggy_connector_stdout_sink", kind = "cdylib" } },
         { package = "iggy_connector_test_plugin", target = { name = "iggy_connector_test_plugin", kind = "cdylib" } },
+        { package = "iggy_connector_test_source_plugin", target = { name = "iggy_connector_test_source_plugin", kind = "cdylib" } },
     ] },
     { source_work = "cargo.test", when = [
         { package = "iggy_connector_clickhouse_sink", target = { name = "clickhouse", kind = "test" } },

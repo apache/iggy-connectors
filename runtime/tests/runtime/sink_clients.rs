@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use iggy::prelude::{Identifier, IggyClient, StreamClient, SystemClient};
 use iggy_common::ClientInfo;
-use iggy_connector_sdk::api::{ConnectorStatus, SinkInfoResponse};
+use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStatus, SinkInfoResponse};
 use integration::harness::{seeds, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
 use reqwest::Client;
@@ -49,6 +49,7 @@ const CLIENTS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INSTANCE_CLOSE_BUDGET: Duration = Duration::from_secs(10);
 const STARTUP_FAILURE_BUDGET: Duration = Duration::from_secs(60);
 const STDOUT_SINK_OPENED: &str = "Opened stdout sink connector with ID: ";
+const INSTANCE_ALREADY_CLOSED: &str = "was not found and cannot be closed";
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/runtime/sink_clients.toml")),
@@ -220,6 +221,126 @@ async fn given_running_sink_when_restart_setup_fails_should_close_the_new_plugin
         runtime.collect_logs().0.contains(&closed),
         "the failed restart should close its plugin instance, expected: {closed}"
     );
+
+    let sink = sink_info(&runtime.http_url(), RESTART_SINK_KEY).await;
+    assert_eq!(
+        sink.status,
+        ConnectorStatus::Error,
+        "a sink that failed to start again should not look stopped on purpose"
+    );
+    let last_error = sink
+        .last_error
+        .expect("the failed restart should leave its reason");
+    assert!(
+        last_error.message.contains(seeds::names::STREAM),
+        "last_error should name the missing stream, got: {}",
+        last_error.message
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/sink_restart.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_failed_restart_when_restarted_again_should_not_close_the_old_instance_twice(
+    harness: &TestHarness,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    wait_for_sink_group(&client, RESTART_SINK_KEY, 1, MEMBERSHIP_BUDGET).await;
+    client
+        .delete_stream(&Identifier::named(seeds::names::STREAM).expect("valid stream name"))
+        .await
+        .expect("stream should be deleted");
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    // The first restart closes the old instance and fails to start a new one, so the second
+    // has no instance to close.
+    for _ in 0..2 {
+        let response = Client::new()
+            .post(format!(
+                "{}/sinks/{RESTART_SINK_KEY}/restart",
+                runtime.http_url()
+            ))
+            .send()
+            .await
+            .expect("restart request should complete");
+        assert!(
+            !response.status().is_success(),
+            "the restart should fail without its stream, got: {}",
+            response.status()
+        );
+    }
+
+    let logs = runtime.collect_logs().0;
+    assert!(
+        !logs.contains(INSTANCE_ALREADY_CLOSED),
+        "a stop should not close a closed plugin instance again: {logs}"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/sink_streams.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_sinks_without_topics_or_with_a_topic_twice_when_runtime_starts_should_fail_them(
+    harness: &TestHarness,
+) {
+    let api_url = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available")
+        .http_url();
+    for (key, reason) in [
+        ("stdout_no_streams", "lists no stream"),
+        ("stdout_stream_twice", "more than once"),
+        ("stdout_topic_twice", "more than once"),
+    ] {
+        let sink = sink_info(&api_url, key).await;
+        assert_eq!(sink.status, ConnectorStatus::Error, "{key}");
+        let message = sink
+            .last_error
+            .unwrap_or_else(|| panic!("{key} should expose a last_error"))
+            .message;
+        assert!(
+            message.contains(reason),
+            "{key}: last_error should say why, got: {message}"
+        );
+        if reason == "more than once" {
+            assert!(
+                message.contains(seeds::names::STREAM) && message.contains(seeds::names::TOPIC),
+                "{key}: last_error should name the stream and the topic, got: {message}"
+            );
+        }
+    }
+    let stats: ConnectorRuntimeStats = Client::new()
+        .get(format!("{api_url}/stats"))
+        .send()
+        .await
+        .expect("stats request should complete")
+        .json()
+        .await
+        .expect("stats response should decode");
+    assert_eq!(
+        stats.sinks_running, 0,
+        "no failed sink should count as running"
+    );
+
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    let clients = wait_for_clients(&client, |clients| {
+        clients.iter().all(|info| info.consumer_groups_count == 0)
+    })
+    .await;
+    assert!(
+        clients.iter().all(|info| info.consumer_groups_count == 0),
+        "no failed sink should stay a group member, got: {clients:?}"
+    );
 }
 
 #[iggy_harness(seed = seeds::connector_stream)]
@@ -257,6 +378,19 @@ async fn given_running_sink_when_http_bind_fails_should_close_the_plugin_before_
     let closed = expected_close_log(&logs)
         .unwrap_or_else(|| panic!("sink must open before the bind failure: {logs}"));
     assert!(logs.contains(&closed), "missing {closed} in {logs}");
+}
+
+async fn sink_info(api_url: &str, key: &str) -> SinkInfoResponse {
+    Client::new()
+        .get(format!("{api_url}/sinks/{key}"))
+        .send()
+        .await
+        .expect("sink request should complete")
+        .error_for_status()
+        .expect("sink endpoint should succeed")
+        .json()
+        .await
+        .expect("sink response should decode")
 }
 
 fn expected_close_log(logs: &str) -> Option<String> {

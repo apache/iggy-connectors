@@ -39,6 +39,7 @@ use configs::runtime::ConnectorsRuntimeConfig;
 use dlopen2::wrapper::{Container, WrapperApi};
 use dotenvy::dotenv;
 use error::RuntimeError;
+use futures::future::join_all;
 use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
     PLUGIN_INTERFACE_VERSION, StreamDecoder, StreamEncoder,
@@ -285,7 +286,7 @@ async fn run() -> Result<(), RuntimeError> {
     let mut sink_wrappers = vec![];
     let mut sink_containers_by_key: HashMap<String, Arc<Container<SinkApi>>> = HashMap::new();
     for (_path, sink) in sinks {
-        let container = Arc::new(sink.container);
+        let container = sink.container;
         let callback = container.iggy_sink_consume;
         for plugin in &sink.plugins {
             let _: Option<_> = sink_containers_by_key.insert(plugin.key.clone(), container.clone());
@@ -445,7 +446,9 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         .into_iter()
         .map(|s| s.key)
         .collect();
-    for key in &sink_keys {
+    // A stop waits for the plugin call that its sink is in, so the sinks stop together: one
+    // sink in a long call would otherwise keep every sink after it consuming.
+    let _: Vec<()> = join_all(sink_keys.iter().map(|key| async move {
         if let Err(err) = context
             .sinks
             .stop_connector_with_guard(key, &context.metrics)
@@ -453,7 +456,8 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         {
             error!("Failed to stop sink connector: {key}. {err}");
         }
-    }
+    }))
+    .await;
 }
 
 /// Keys loaded from a provider are not held to `ConnectorKey`, so existing
@@ -574,7 +578,7 @@ pub(crate) fn resolve_plugin_path(path: &str) -> Result<String, RuntimeError> {
 }
 
 struct SinkConnector {
-    container: Container<SinkApi>,
+    container: Arc<Container<SinkApi>>,
     plugins: Vec<SinkConnectorPlugin>,
 }
 

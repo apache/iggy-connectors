@@ -22,8 +22,7 @@ use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::sink;
-use crate::sink_delivery;
+use crate::sink::{self, ConsumeTask};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use futures::future::join_all;
@@ -31,13 +30,14 @@ use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyDuration, PollOptions};
 use iggy_connector_sdk::api::{ConnectorError, ConnectorStatus};
 use std::collections::HashMap;
 use std::fmt;
+use std::pin::pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tokio::task::spawn_blocking;
+use tracing::{error, info, warn};
 
 #[derive(Debug)]
 pub struct SinkManager {
@@ -79,17 +79,30 @@ impl SinkManager {
         results
     }
 
-    pub async fn set_error(&self, key: &str, error_message: &str, metrics: Option<&Arc<Metrics>>) {
-        if let Some(sink) = self.sinks.get(key) {
-            let mut sink = sink.lock().await;
-            if sink.info.status == ConnectorStatus::Running
-                && let Some(metrics) = metrics
-            {
-                metrics.decrement_sinks_running();
-            }
-            sink.info.status = ConnectorStatus::Error;
-            sink.info.last_error = Some(ConnectorError::new(error_message));
+    /// Records an error that a consume task of the plugin instance `plugin_id` reports. A stop
+    /// collects the errors of the tasks that it ends itself, so the report of a sink that is
+    /// stopping or stopped changes nothing, and neither does one of an instance that a restart
+    /// replaced.
+    pub async fn set_error(
+        &self,
+        key: &str,
+        plugin_id: u32,
+        error_message: &str,
+        metrics: Option<&Arc<Metrics>>,
+    ) {
+        let Some(sink) = self.get(key) else {
+            return;
+        };
+        let mut sink = sink.lock().await;
+        if sink.info.id != plugin_id
+            || matches!(
+                sink.info.status,
+                ConnectorStatus::Stopping | ConnectorStatus::Stopped
+            )
+        {
+            return;
         }
+        sink.record_error(error_message, metrics.map(Arc::as_ref));
     }
 
     pub async fn stop_connector_with_guard(
@@ -110,29 +123,29 @@ impl SinkManager {
         self.stop_connector(key, metrics).await
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep the guard through the complete state transition and its reporting"
-    )]
+    /// Stops the consume tasks of the sink, waits until each one has ended and then closes its
+    /// plugin instance. A failure of a task to shut down its consumer stays the error of the
+    /// sink and is returned.
     pub async fn stop_connector(
         &self,
         key: &str,
         metrics: &Arc<Metrics>,
     ) -> Result<(), RuntimeError> {
         let details = self
-            .sinks
             .get(key)
-            .map(|e| e.value().clone())
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
 
-        let (shutdown_tx, task_handles, plugin_id, container, budget) = {
+        let (shutdown_tx, task_handles, instance, container, budget) = {
             let mut details = details.lock().await;
+            if details.info.status == ConnectorStatus::Running {
+                metrics.decrement_sinks_running();
+            }
+            details.info.status = ConnectorStatus::Stopping;
             (
                 details.shutdown_tx.take(),
                 std::mem::take(&mut details.task_handles),
-                details.info.id,
-                // A disabled sink has no plugin instance open.
-                details.container.clone().filter(|_| details.info.enabled),
+                details.instance.take(),
+                details.container.clone(),
                 close_budget(&details.config),
             )
         };
@@ -140,33 +153,22 @@ impl SinkManager {
         if let Some(tx) = shutdown_tx {
             let _shutdown = tx.send(());
         }
-
-        // The consumers close at the same time, so one budget covers them all.
-        let _drained = tokio::time::timeout(budget, join_all(task_handles)).await;
-
-        if let Some(container) = &container {
-            info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
-            let close_result = (container.iggy_sink_close)(plugin_id);
-            if close_result == 0 {
-                info!("Closed sink connector with ID: {plugin_id} for plugin: {key}");
-            } else {
-                warn!(
-                    "Sink connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_sink_close returned {close_result}"
-                );
-            }
+        let failures = drain_consume_tasks(key, task_handles, budget).await;
+        if let (Some(plugin_id), Some(container)) = (instance, container) {
+            close_instance(container, plugin_id, key).await;
         }
 
-        {
-            let mut details = details.lock().await;
-            let old_status = details.info.status;
-            details.info.status = ConnectorStatus::Stopped;
-            details.info.last_error = None;
-            if old_status == ConnectorStatus::Running {
-                metrics.decrement_sinks_running();
-            }
-        }
-
-        Ok(())
+        let mut failures = failures.into_iter();
+        let Some(first) = failures.next() else {
+            details.lock().await.record_stopped();
+            return Ok(());
+        };
+        let message = failures.fold(first.to_string(), |message, failure| {
+            format!("{message} {failure}")
+        });
+        error!("Sink connector: {key} stopped with an error. {message}");
+        details.lock().await.record_error(&message, None);
+        Err(first)
     }
 
     pub async fn start_connector(
@@ -195,12 +197,14 @@ impl SinkManager {
         // Connected before the plugin starts, so a refused connection leaves no
         // plugin instance behind.
         let client = context.iggy_clients.connect_sink_client().await?;
-        if let Err(error) = sink::init_sink(
-            &container,
-            &config.plugin_config.clone().unwrap_or_default(),
+        if let Err(error) = sink::open_sink(
+            container.clone(),
+            config.plugin_config.clone().unwrap_or_default(),
             config.delivery.guarantee,
             plugin_id,
-        ) {
+        )
+        .await
+        {
             sink::release_sink_client(client, plugin_id).await;
             return Err(error);
         }
@@ -209,7 +213,14 @@ impl SinkManager {
         // carries why that window strands the instance.
         let instance_guard = PluginInstanceGuard::for_sink(container.clone(), plugin_id, key);
 
-        let delivery = match sink_delivery::enable(&container, plugin_id, key, &config.delivery) {
+        let delivery = match sink::enable_delivery(
+            container.clone(),
+            plugin_id,
+            key,
+            &config.delivery,
+        )
+        .await
+        {
             Ok(delivery) => delivery,
             Err(error) => {
                 sink::release_sink_client(client, plugin_id).await;
@@ -249,7 +260,7 @@ impl SinkManager {
             details.info.enabled = true;
             details.record_running(plugin_id, shutdown_tx, task_handles, metrics);
         }
-        // `details.info.id` now names this instance, so a later stop reaches it.
+        // `details.instance` now names this instance, so a later stop reaches it.
         instance_guard.disarm();
 
         Ok(())
@@ -265,6 +276,9 @@ impl SinkManager {
         }
     }
 
+    /// Restarts the sink with its newest configuration. The configuration is read and checked
+    /// before the running instance stops, so one that cannot start leaves that instance running.
+    /// A start that fails after the stop leaves the sink in Error with the reason.
     pub async fn restart_connector(
         &self,
         key: &str,
@@ -272,21 +286,15 @@ impl SinkManager {
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
-        let guard = {
-            let details = self
-                .sinks
-                .get(key)
-                .map(|e| e.value().clone())
-                .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
-            let details = details.lock().await;
-            details.restart_guard.clone()
-        };
+        let details = self
+            .get(key)
+            .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        let guard = details.lock().await.restart_guard.clone();
         let Ok(_lock) = guard.try_lock() else {
             if context.is_shutting_down() {
                 return Err(RuntimeError::ShuttingDown);
             }
-            info!("Restart already in progress for sink connector: {key}, skipping.");
-            return Ok(());
+            return Err(RuntimeError::RestartInProgress(key.to_owned()));
         };
         // The shutdown takes this guard for each connector that it stops, so a restart that
         // holds the guard and finds no shutdown yet starts its instance before that stop.
@@ -294,23 +302,85 @@ impl SinkManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
-        info!("Restarting sink connector: {key}");
-        self.stop_connector(key, metrics).await?;
-
         let config = config_provider
             .get_sink_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        if config.enabled {
+            sink::check_sink_settings(&config.streams, &config.delivery)?;
+            // Without a plugin there is nothing to stop, and the status keeps the reason.
+            if details.lock().await.container.is_none() {
+                return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+            }
+        }
+
+        info!("Restarting sink connector: {key}");
+        self.stop_connector(key, metrics).await?;
         if !config.enabled {
             self.keep_disabled(key, config).await;
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         }
 
-        self.start_connector(key, &config, metrics, context).await?;
+        if let Err(error) = self.start_connector(key, &config, metrics, context).await {
+            error!("Failed to restart sink connector: {key}. {error}");
+            details
+                .lock()
+                .await
+                .record_error(&error.to_string(), Some(metrics));
+            return Err(error);
+        }
         info!("Sink connector: {key} restarted successfully.");
         Ok(())
+    }
+}
+
+/// Waits until every consume task of a sink has ended and returns the errors that they
+/// returned. A task ends only after the plugin call that it is in returns, which the runtime
+/// cannot interrupt, so the wait has no limit: a plugin closed before would get the batch that
+/// the task still holds refused, and an exit before would end the task before its consumer
+/// moves the offsets back. Each `budget` that passes is logged.
+async fn drain_consume_tasks(
+    key: &str,
+    task_handles: Vec<ConsumeTask>,
+    budget: Duration,
+) -> Vec<RuntimeError> {
+    let mut drained = pin!(join_all(task_handles));
+    let mut waited = Duration::ZERO;
+    let ended = loop {
+        if let Ok(ended) = tokio::time::timeout(budget, &mut drained).await {
+            break ended;
+        }
+        waited = waited.saturating_add(budget);
+        warn!(
+            "Sink connector: {key} still waits for its consume tasks after {waited:?}. A plugin call or a consumer shutdown has not returned yet, and the plugin closes once they end."
+        );
+    };
+    ended
+        .into_iter()
+        .filter_map(|ended| match ended {
+            Ok(result) => result.err(),
+            Err(error) => Some(RuntimeError::TaskFailed(format!(
+                "a consume task of sink connector: {key} ended with {error}"
+            ))),
+        })
+        .collect()
+}
+
+/// Closes the plugin instance `plugin_id` on the blocking pool, because the SDK runs the
+/// plugin's `close` to its end under `block_on`. The closure carries the container, which keeps
+/// the library mapped until the call returns.
+async fn close_instance(container: Arc<Container<SinkApi>>, plugin_id: u32, key: &str) {
+    info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
+    match spawn_blocking(move || (container.iggy_sink_close)(plugin_id)).await {
+        Ok(0) => info!("Closed sink connector with ID: {plugin_id} for plugin: {key}"),
+        Ok(close_result) => warn!(
+            "Sink connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_sink_close returned {close_result}"
+        ),
+        Err(error) => warn!(
+            "The close of sink connector with ID: {plugin_id} for plugin: {key} did not run to completion: {error}"
+        ),
     }
 }
 
@@ -331,12 +401,28 @@ pub struct SinkDetails {
     pub info: SinkInfo,
     pub config: SinkConfig,
     pub shutdown_tx: Option<watch::Sender<()>>,
-    pub task_handles: Vec<JoinHandle<()>>,
+    pub task_handles: Vec<ConsumeTask>,
     pub container: Option<Arc<Container<SinkApi>>>,
+    /// The plugin instance that is open, which a stop takes and closes. `None` once it is
+    /// closed, and for a sink whose plugin never opened or whose setup closed it again.
+    pub instance: Option<u32>,
     pub restart_guard: Arc<Mutex<()>>,
 }
 
 impl SinkDetails {
+    /// The details of a sink without consume tasks or a plugin library yet.
+    pub fn new(info: SinkInfo, config: SinkConfig, instance: Option<u32>) -> Self {
+        Self {
+            info,
+            config,
+            shutdown_tx: None,
+            task_handles: Vec::new(),
+            container: None,
+            instance,
+            restart_guard: Arc::new(Mutex::new(())),
+        }
+    }
+
     /// Records the consume tasks of the instance `plugin_id` and marks the sink as Running.
     ///
     /// Call it under the lock that was taken before the tasks started. A task that fails at
@@ -345,7 +431,7 @@ impl SinkDetails {
         &mut self,
         plugin_id: u32,
         shutdown_tx: watch::Sender<()>,
-        task_handles: Vec<JoinHandle<()>>,
+        task_handles: Vec<ConsumeTask>,
         metrics: &Metrics,
     ) {
         if self.info.status != ConnectorStatus::Running {
@@ -354,8 +440,24 @@ impl SinkDetails {
         self.info.id = plugin_id;
         self.info.status = ConnectorStatus::Running;
         self.info.last_error = None;
+        self.instance = Some(plugin_id);
         self.shutdown_tx = Some(shutdown_tx);
         self.task_handles = task_handles;
+    }
+
+    fn record_stopped(&mut self) {
+        self.info.status = ConnectorStatus::Stopped;
+        self.info.last_error = None;
+    }
+
+    fn record_error(&mut self, message: &str, metrics: Option<&Metrics>) {
+        if self.info.status == ConnectorStatus::Running
+            && let Some(metrics) = metrics
+        {
+            metrics.decrement_sinks_running();
+        }
+        self.info.status = ConnectorStatus::Error;
+        self.info.last_error = Some(ConnectorError::new(message));
     }
 }
 
@@ -365,14 +467,15 @@ impl fmt::Debug for SinkDetails {
             .field("info", &self.info)
             .field("config", &self.config)
             .field("container", &self.container.as_ref().map(|_| "..."))
+            .field("instance", &self.instance)
             .finish_non_exhaustive()
     }
 }
 
-/// The longest that the consumers of `config` take to close: a committing read, which the close
-/// cancels but a server that stopped answering ends only at its deadline, then the rewind of the
-/// offsets and the leave of the group, each within one operation timeout. A stream without
-/// `max_wait` waits one second.
+/// The time after which a stop logs that it still waits for the consumers of `config`: a
+/// committing read, which the close cancels but a server that stopped answering ends only at
+/// its deadline, then the rewind of the offsets and the leave of the group, each within one
+/// operation timeout. A stream without `max_wait` waits one second.
 fn close_budget(config: &SinkConfig) -> Duration {
     let read = config
         .streams
@@ -400,8 +503,13 @@ fn close_budget(config: &SinkConfig) -> Duration {
 )]
 mod tests {
     use super::*;
-    use crate::configs::connectors::{SinkConfig, StreamConsumerConfig};
+    use crate::configs::connectors::{
+        ConnectorKey, CreateSinkConfig, SinkConfig, StreamConsumerConfig,
+    };
+    use crate::context::test_support::test_context;
+    use iggy::prelude::IggyError;
     use std::sync::atomic::AtomicBool;
+    use tempfile::TempDir;
 
     fn create_test_sink_info(key: &str, id: u32) -> SinkInfo {
         SinkInfo {
@@ -418,9 +526,9 @@ mod tests {
     }
 
     fn create_test_sink_details(key: &str, id: u32) -> SinkDetails {
-        SinkDetails {
-            info: create_test_sink_info(key, id),
-            config: SinkConfig {
+        SinkDetails::new(
+            create_test_sink_info(key, id),
+            SinkConfig {
                 key: key.to_string(),
                 enabled: true,
                 version: 1,
@@ -428,10 +536,54 @@ mod tests {
                 path: format!("/path/to/{key}"),
                 ..Default::default()
             },
-            shutdown_tx: None,
-            task_handles: vec![],
-            container: None,
-            restart_guard: Arc::new(Mutex::new(())),
+            Some(id),
+        )
+    }
+
+    /// A consume task that ends once the stop signals it, after `close` more.
+    fn consume_task(mut shutdown_rx: watch::Receiver<()>, close: Duration) -> ConsumeTask {
+        tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            tokio::time::sleep(close).await;
+            Ok(())
+        })
+    }
+
+    /// A running sink with one consume task that ends `close` after the stop signals it.
+    fn running_sink(key: &str, id: u32, close: Duration) -> SinkDetails {
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let mut details = create_test_sink_details(key, id);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![consume_task(shutdown_rx, close)];
+        details
+    }
+
+    /// Writes `config` for the sink `key` as its next version to the configuration directory of
+    /// `context`.
+    async fn publish_config(context: &RuntimeContext, key: &str, config: CreateSinkConfig) {
+        let key = ConnectorKey::from_str(key).expect("a valid connector key");
+        let _: SinkConfig = context
+            .config_provider
+            .create_sink_config(&key, config)
+            .await
+            .expect("the configuration should be written");
+    }
+
+    fn sink_config(enabled: bool, stream: StreamConsumerConfig) -> CreateSinkConfig {
+        CreateSinkConfig {
+            enabled,
+            name: "test sink".to_owned(),
+            path: "/path/to/test".to_owned(),
+            streams: vec![stream],
+            ..Default::default()
+        }
+    }
+
+    fn stream(topics: &[&str]) -> StreamConsumerConfig {
+        StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..Default::default()
         }
     }
 
@@ -512,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn should_clear_error_when_status_becomes_running() {
         let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
-        manager.set_error("es", "some error", None).await;
+        manager.set_error("es", 1, "some error", None).await;
 
         let sink = manager.get("es").unwrap();
         let mut details = sink.lock().await;
@@ -525,7 +677,7 @@ mod tests {
     async fn should_set_error_status_and_message() {
         let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
 
-        manager.set_error("es", "connection failed", None).await;
+        manager.set_error("es", 1, "connection failed", None).await;
 
         let sink = manager.get("es").unwrap();
         let details = sink.lock().await;
@@ -548,14 +700,7 @@ mod tests {
     async fn stop_should_send_shutdown_signal_and_update_status() {
         let metrics = Arc::new(Metrics::init());
         metrics.increment_sinks_running();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
-        let handle = tokio::spawn(async move {
-            let _ = shutdown_rx.changed().await;
-        });
-        let mut details = create_test_sink_details("es", 1);
-        details.shutdown_tx = Some(shutdown_tx);
-        details.task_handles = vec![handle];
-        let manager = SinkManager::new(vec![details]);
+        let manager = SinkManager::new(vec![running_sink("es", 1, Duration::ZERO)]);
 
         let result = manager.stop_connector("es", &metrics).await;
         assert!(result.is_ok());
@@ -581,6 +726,7 @@ mod tests {
                 let _ = shutdown_rx.changed().await;
                 tokio::time::sleep(CLOSE).await;
                 closed.store(true, Ordering::SeqCst);
+                Ok(())
             }
         });
         let mut details = create_test_sink_details("es", 1);
@@ -654,7 +800,9 @@ mod tests {
     async fn set_error_should_be_noop_for_unknown_key() {
         let manager = SinkManager::new(vec![]);
 
-        manager.set_error("nonexistent", "some error", None).await;
+        manager
+            .set_error("nonexistent", 1, "some error", None)
+            .await;
     }
 
     #[tokio::test]
@@ -675,10 +823,12 @@ mod tests {
                 failing_manager
                     .set_error(
                         "failing",
+                        2,
                         "cannot decode the first message",
                         Some(&failing_metrics),
                     )
                     .await;
+                Ok(())
             });
             tokio::task::yield_now().await;
             details.record_running(2, shutdown_tx, vec![task], &metrics);
@@ -689,7 +839,9 @@ mod tests {
             .task_handles
             .pop()
             .expect("the task should be recorded");
-        task.await.expect("the task should end");
+        task.await
+            .expect("the task should end")
+            .expect("the task should succeed");
 
         let info = manager.get_all().await.remove(0);
         assert_eq!(info.status, ConnectorStatus::Error);
@@ -709,7 +861,7 @@ mod tests {
         metrics.increment_sinks_running();
 
         manager
-            .set_error(FAILED_KEY, "first error", Some(&metrics))
+            .set_error(FAILED_KEY, 1, "first error", Some(&metrics))
             .await;
         assert_eq!(
             metrics.get_sinks_running(),
@@ -718,7 +870,7 @@ mod tests {
         );
 
         manager
-            .set_error(FAILED_KEY, "repeated error", Some(&metrics))
+            .set_error(FAILED_KEY, 1, "repeated error", Some(&metrics))
             .await;
         assert_eq!(
             metrics.get_sinks_running(),
@@ -734,6 +886,228 @@ mod tests {
             metrics.get_sinks_running(),
             1,
             "stopping an errored connector must not decrement again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_consume_task_that_outlasts_the_close_budget_when_stopping_should_wait_for_it()
+    {
+        let metrics = Arc::new(Metrics::init());
+        let mut details = create_test_sink_details("es", 1);
+        let budget = close_budget(&details.config);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let ended = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let ended = Arc::clone(&ended);
+            async move {
+                let _ = shutdown_rx.changed().await;
+                // A plugin call to a slow destination that runs past the budget.
+                tokio::time::sleep(budget.saturating_mul(2)).await;
+                ended.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![task];
+        let manager = SinkManager::new(vec![details]);
+
+        manager.stop_connector("es", &metrics).await.unwrap();
+
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the stop should return only after the consume task ended, so that the plugin closes after its last call"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_consumer_that_fails_to_shut_down_when_stopping_should_keep_and_return_the_error()
+     {
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sinks_running();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let task = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            Err(RuntimeError::SinkConsumerShutdownFailed {
+                stream: "test_stream".to_owned(),
+                topic: "test_topic".to_owned(),
+                error: Box::new(IggyError::Disconnected),
+            })
+        });
+        let mut details = create_test_sink_details("es", 1);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![task];
+        let manager = SinkManager::new(vec![details]);
+
+        let result = manager.stop_connector("es", &metrics).await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
+            "the stop should report the failed shutdown, got: {result:?}"
+        );
+        let info = manager.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Error);
+        let last_error = info.last_error.expect("the error should stay visible");
+        assert!(
+            last_error.message.contains("test_topic") && last_error.message.contains("skipped"),
+            "the error should say which messages can be skipped, got: {}",
+            last_error.message
+        );
+        assert_eq!(metrics.get_sinks_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_restarted_sink_when_its_old_instance_reports_an_error_should_keep_it_running()
+    {
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sinks_running();
+        let manager = SinkManager::new(vec![create_test_sink_details("es", 2)]);
+
+        manager
+            .set_error("es", 1, "the old instance failed", Some(&metrics))
+            .await;
+
+        let info = manager.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Running);
+        assert!(info.last_error.is_none(), "got: {:?}", info.last_error);
+        assert_eq!(metrics.get_sinks_running(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_a_stopping_sink_when_its_task_reports_an_error_should_keep_its_status() {
+        let metrics = Arc::new(Metrics::init());
+        let mut details = create_test_sink_details("es", 1);
+        details.info.status = ConnectorStatus::Stopping;
+        let manager = SinkManager::new(vec![details]);
+
+        manager
+            .set_error("es", 1, "a batch failed during the stop", Some(&metrics))
+            .await;
+
+        let info = manager.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Stopping);
+        assert!(info.last_error.is_none(), "got: {:?}", info.last_error);
+    }
+
+    #[tokio::test]
+    async fn given_a_running_sink_when_restarted_with_a_config_that_cannot_start_should_keep_it_running()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![running_sink("es", 1, Duration::ZERO)],
+            vec![],
+            directory.path(),
+        )
+        .await;
+        context.metrics.increment_sinks_running();
+        let unsupported = StreamConsumerConfig {
+            poll_interval: Some("5ms".to_owned()),
+            ..stream(&["test_topic"])
+        };
+        let without_topics = stream(&[]);
+        let twice = stream(&["test_topic", "test_topic"]);
+
+        for refused in [unsupported, without_topics, twice] {
+            publish_config(&context, "es", sink_config(true, refused)).await;
+            let result = context
+                .sinks
+                .restart_connector(
+                    "es",
+                    context.config_provider.as_ref(),
+                    &context.metrics,
+                    &context,
+                )
+                .await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(RuntimeError::UnsupportedPollInterval(_)
+                        | RuntimeError::InvalidConfiguration(_))
+                ),
+                "the restart should refuse the configuration, got: {result:?}"
+            );
+            let details = context.sinks.get("es").expect("the sink should exist");
+            let details = details.lock().await;
+            assert_eq!(details.info.status, ConnectorStatus::Running);
+            assert_eq!(
+                details.instance,
+                Some(1),
+                "the old instance should stay open"
+            );
+            assert!(
+                details.task_handles.iter().all(|task| !task.is_finished()),
+                "the consume task should keep running"
+            );
+        }
+        assert_eq!(context.metrics.get_sinks_running(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_a_sink_whose_plugin_did_not_load_when_restarted_should_keep_its_error() {
+        const LOAD_ERROR: &str = "Failed to resolve plugin path";
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_sink_details("es", 1);
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new(LOAD_ERROR));
+        details.instance = None;
+        let context = test_context(vec![details], vec![], directory.path()).await;
+        publish_config(&context, "es", sink_config(true, stream(&["test_topic"]))).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "es",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::PluginNotLoaded(_))),
+            "got: {result:?}"
+        );
+        let info = context.sinks.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert_eq!(
+            info.last_error.map(|error| error.message).as_deref(),
+            Some(LOAD_ERROR),
+            "the restart should keep the reason that the plugin did not load"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_restart_in_progress_when_restarted_again_should_refuse_it() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![running_sink("es", 1, Duration::ZERO)],
+            vec![],
+            directory.path(),
+        )
+        .await;
+        let guard = context
+            .sinks
+            .get("es")
+            .expect("the sink should exist")
+            .lock()
+            .await
+            .restart_guard
+            .clone();
+        let _restarting = guard.lock().await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "es",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::RestartInProgress(_))),
+            "a restart that does not run should not report success, got: {result:?}"
         );
     }
 }

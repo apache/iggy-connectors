@@ -23,6 +23,8 @@ use super::{
 };
 use crate::api::models::SinkConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSinkConfig};
+use crate::manager::run_detached;
+use crate::sink::check_sink_settings;
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -166,6 +168,10 @@ async fn create_sink_config(
     KeyPath(key): KeyPath,
     Json(config): Json<CreateSinkConfig>,
 ) -> Result<Json<SinkConfigResponse>, ApiError> {
+    // A disabled configuration does not start, so it is checked once it enables the sink.
+    if config.enabled {
+        check_sink_settings(&config.streams, &config.delivery)?;
+    }
     let created_config = context
         .config_provider
         .create_sink_config(&key, config)
@@ -266,14 +272,144 @@ async fn restart_sink(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<StatusCode, ApiError> {
-    context
-        .sinks
-        .restart_connector(
-            &key,
-            context.config_provider.as_ref(),
-            &context.metrics,
-            &context,
-        )
-        .await?;
+    run_detached(async move {
+        context
+            .sinks
+            .restart_connector(
+                &key,
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configs::connectors::{ConnectorKey, SinkConfig, StreamConsumerConfig};
+    use crate::context::test_support::test_context;
+    use crate::manager::sink::{SinkDetails, SinkInfo};
+    use iggy_connector_sdk::api::ConnectorStatus;
+    use std::str::FromStr;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::{oneshot, watch};
+    use tokio::time::{sleep, timeout};
+
+    const KEY: &str = "es";
+
+    fn key() -> ConnectorKey {
+        ConnectorKey::from_str(KEY).expect("a valid connector key")
+    }
+
+    fn sink_config(enabled: bool, topics: &[&str]) -> CreateSinkConfig {
+        CreateSinkConfig {
+            enabled,
+            name: "test sink".to_owned(),
+            path: "/path/to/test".to_owned(),
+            streams: vec![StreamConsumerConfig {
+                stream: "test_stream".to_owned(),
+                topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A running sink whose consume task ends only once `release` fires after the stop.
+    fn running_sink(release: oneshot::Receiver<()>) -> SinkDetails {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let mut details = SinkDetails::new(
+            SinkInfo {
+                id: 1,
+                key: KEY.to_owned(),
+                name: "test sink".to_owned(),
+                path: "/path/to/test".to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                status: ConnectorStatus::Running,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            SinkConfig::default(),
+            Some(1),
+        );
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![tokio::spawn(async move {
+            shutdown_rx.changed().await.unwrap_or_default();
+            release.await.unwrap_or_default();
+            Ok(())
+        })];
+        details
+    }
+
+    #[tokio::test]
+    async fn given_a_restart_request_dropped_while_the_stop_waits_should_still_finish_the_restart()
+    {
+        let directory = TempDir::new().expect("a temporary directory");
+        let (release, released) = oneshot::channel();
+        let context = test_context(vec![running_sink(released)], vec![], directory.path()).await;
+        let _: SinkConfig = context
+            .config_provider
+            .create_sink_config(&key(), sink_config(false, &["test_topic"]))
+            .await
+            .expect("the configuration should be written");
+
+        let request = restart_sink(State(context.clone()), KeyPath(key()));
+        assert!(
+            timeout(Duration::from_millis(100), request).await.is_err(),
+            "the restart should wait for the consume task"
+        );
+        release.send(()).expect("the consume task should wait");
+
+        let mut status = ConnectorStatus::Running;
+        for _ in 0..100 {
+            status = context.sinks.get_all().await.remove(0).status;
+            if status == ConnectorStatus::Stopped {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            status,
+            ConnectorStatus::Stopped,
+            "a client that stops waiting should not leave the restart halfway"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_config_that_cannot_start_when_created_should_refuse_it() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(vec![], vec![], directory.path()).await;
+
+        for topics in [&[][..], &["test_topic", "test_topic"][..]] {
+            let result = create_sink_config(
+                State(context.clone()),
+                KeyPath(key()),
+                Json(sink_config(true, topics)),
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(ApiError::Error(RuntimeError::InvalidConfiguration(_)))
+                ),
+                "topics {topics:?} should be refused"
+            );
+        }
+        assert!(
+            context
+                .config_provider
+                .get_sink_configs(KEY)
+                .await
+                .expect("the configurations should be listed")
+                .is_empty(),
+            "a refused configuration should not be written"
+        );
+    }
 }

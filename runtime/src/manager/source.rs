@@ -34,7 +34,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReport {
@@ -349,6 +349,9 @@ impl SourceManager {
         }
     }
 
+    /// Restarts the source with its newest configuration. The configuration is read before the
+    /// running instance stops, so one that is missing leaves that instance running. A start
+    /// that fails after the stop leaves the source in Error with the reason.
     pub async fn restart_connector(
         &self,
         key: &str,
@@ -357,21 +360,15 @@ impl SourceManager {
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
-        let guard = {
-            let details = self
-                .sources
-                .get(key)
-                .map(|e| e.value().clone())
-                .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-            let details = details.lock().await;
-            details.restart_guard.clone()
-        };
+        let details = self
+            .get(key)
+            .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        let guard = details.lock().await.restart_guard.clone();
         let Ok(_lock) = guard.try_lock() else {
             if context.is_shutting_down() {
                 return Err(RuntimeError::ShuttingDown);
             }
-            info!("Restart already in progress for source connector: {key}, skipping.");
-            return Ok(());
+            return Err(RuntimeError::RestartInProgress(key.to_owned()));
         };
         // The shutdown takes this guard for each connector that it stops, so a restart that
         // holds the guard and finds no shutdown yet starts its instance before that stop.
@@ -379,22 +376,35 @@ impl SourceManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
-        info!("Restarting source connector: {key}");
-        self.stop_connector(key, metrics).await?;
-
         let config = config_provider
             .get_source_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        // Without a plugin there is nothing to stop, and the status keeps the reason.
+        if config.enabled && details.lock().await.container.is_none() {
+            return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+        }
+
+        info!("Restarting source connector: {key}");
+        self.stop_connector(key, metrics).await?;
         if !config.enabled {
             self.keep_disabled(key, config).await;
             info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         }
 
-        self.start_connector(key, &config, iggy_client, metrics, context)
-            .await?;
+        if let Err(error) = self
+            .start_connector(key, &config, iggy_client, metrics, context)
+            .await
+        {
+            error!("Failed to restart source connector: {key}. {error}");
+            details
+                .lock()
+                .await
+                .record_error(&error.to_string(), Some(metrics));
+            return Err(error);
+        }
         info!("Source connector: {key} restarted successfully.");
         Ok(())
     }
@@ -476,7 +486,10 @@ impl fmt::Debug for SourceDetails {
 )]
 mod tests {
     use super::*;
-    use crate::configs::connectors::SourceConfig;
+    use crate::configs::connectors::{ConnectorKey, CreateSourceConfig, SourceConfig};
+    use crate::context::test_support::test_context;
+    use std::str::FromStr;
+    use tempfile::TempDir;
 
     fn create_test_source_info(key: &str, id: u32) -> SourceInfo {
         SourceInfo {
@@ -978,6 +991,89 @@ mod tests {
             metrics.get_sources_running(),
             1,
             "stopping an errored connector must not decrement again"
+        );
+    }
+
+    /// Writes an enabled configuration for the source `key` as its next version.
+    async fn publish_enabled_config(context: &RuntimeContext, key: &str) {
+        let key = ConnectorKey::from_str(key).expect("a valid connector key");
+        let _: SourceConfig = context
+            .config_provider
+            .create_source_config(
+                &key,
+                CreateSourceConfig {
+                    enabled: true,
+                    name: "test source".to_owned(),
+                    path: "/path/to/test".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the configuration should be written");
+    }
+
+    async fn restart(context: &Arc<RuntimeContext>, key: &str) -> Result<(), RuntimeError> {
+        context
+            .sources
+            .restart_connector(
+                key,
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                context,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn given_a_source_whose_plugin_did_not_load_when_restarted_should_keep_its_error() {
+        const LOAD_ERROR: &str = "Failed to resolve plugin path";
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new(LOAD_ERROR));
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        publish_enabled_config(&context, "pg").await;
+
+        let result = restart(&context, "pg").await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::PluginNotLoaded(_))),
+            "got: {result:?}"
+        );
+        let info = context.sources.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert_eq!(
+            info.last_error.map(|error| error.message).as_deref(),
+            Some(LOAD_ERROR),
+            "the restart should keep the reason that the plugin did not load"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_restart_in_progress_when_restarted_again_should_refuse_it() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![],
+            vec![create_test_source_details("pg", 1)],
+            directory.path(),
+        )
+        .await;
+        let guard = context
+            .sources
+            .get("pg")
+            .expect("the source should exist")
+            .lock()
+            .await
+            .restart_guard
+            .clone();
+        let _restarting = guard.lock().await;
+
+        let result = restart(&context, "pg").await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::RestartInProgress(_))),
+            "a restart that does not run should not report success, got: {result:?}"
         );
     }
 }

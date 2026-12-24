@@ -17,18 +17,19 @@
 
 use crate::benchmark;
 use crate::configs::connectors::{
-    DeliveryGuarantee, InvalidMessages, SinkConfig, StreamConsumerConfig,
+    DeliveryGuarantee, InvalidMessages, SinkConfig, SinkDeliveryConfig, StreamConsumerConfig,
 };
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
+use crate::plugin_instance::PluginInstanceGuard;
 use crate::shutdown::ShutdownSignal;
 use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SinkApi, SinkConnector, SinkConnectorConsumer,
-    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, close_plugin_instance,
-    resolve_plugin_path, transform,
+    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, resolve_plugin_path,
+    transform,
 };
 use bytes::Bytes;
 use dlopen2::wrapper::Container;
@@ -46,7 +47,7 @@ use iggy_connector_sdk::{
     transforms::Transform,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     pin::Pin,
     str::FromStr,
@@ -143,7 +144,7 @@ pub async fn init(
                 info!("Sink container for plugin: {path} loaded successfully.");
 
                 entry.insert(SinkConnector {
-                    container,
+                    container: Arc::new(container),
                     plugins: Vec::new(),
                 })
             }
@@ -183,12 +184,13 @@ async fn initialize_plugin(
 ) -> SinkConnectorPlugin {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
-    let init_error = init_sink(
-        &connector.container,
-        &config.plugin_config.clone().unwrap_or_default(),
+    let init_error = open_sink(
+        connector.container.clone(),
+        config.plugin_config.clone().unwrap_or_default(),
         config.delivery.guarantee,
         plugin_id,
     )
+    .await
     .err()
     .map(|error| error.to_string());
 
@@ -212,7 +214,13 @@ async fn initialize_plugin(
         return plugin;
     }
 
-    let enabled = sink_delivery::enable(&connector.container, plugin_id, key, &config.delivery);
+    let enabled = enable_delivery(
+        connector.container.clone(),
+        plugin_id,
+        key,
+        &config.delivery,
+    )
+    .await;
     let setup = async {
         // A delivery refusal names its own cause, so it is not reported as a consumer failure.
         let delivery = enabled.map_err(|error| error.to_string())?;
@@ -248,9 +256,9 @@ async fn initialize_plugin(
         }
         Err(message) => {
             error!("Sink: {name} ({key}) - {message}");
-
-            let close = connector.container.iggy_sink_close;
-            close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, key);
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
             plugin.error = Some(message);
         }
     }
@@ -301,10 +309,13 @@ pub async fn consume(sinks: Vec<SinkConnectorWrapper>, context: &Arc<RuntimeCont
     }
 }
 
+/// A consume task of a sink. It returns the error that its stop has to report: at most once, a
+/// consumer that failed to shut down left the offsets of the messages it held stored.
+pub type ConsumeTask = JoinHandle<Result<(), RuntimeError>>;
+
 /// Every task holds a reference to the `client` of this start, and the task
-/// that ends last logs it out and shuts it down. A consumer shutdown can still
-/// store offsets after a stop stops waiting for its task, so the client must
-/// outlive it.
+/// that ends last logs it out and shuts it down, after its consumer shutdown
+/// has stored its offsets.
 #[expect(
     clippy::type_complexity,
     clippy::too_many_arguments,
@@ -326,7 +337,7 @@ pub fn spawn_consume_tasks(
     benchmark: bool,
     metrics: &Arc<Metrics>,
     context: &Arc<RuntimeContext>,
-) -> (watch::Sender<()>, Vec<JoinHandle<()>>) {
+) -> (watch::Sender<()>, Vec<ConsumeTask>) {
     if benchmark {
         info!(
             "Benchmark mode enabled for sink connector with ID: {plugin_id}, key: {plugin_key}. \
@@ -344,6 +355,7 @@ pub fn spawn_consume_tasks(
     let clients = vec![client; consumers.len()];
     let mut task_handles = Vec::new();
     let labels = Arc::new(SinkLabels::new(plugin_key));
+    let at_most_once = delivery.is_none();
     for ((mut consumer, decoder, batch_size, transforms), task_client) in
         consumers.into_iter().zip(clients)
     {
@@ -392,18 +404,33 @@ pub fn spawn_consume_tasks(
                 metrics.inc_errors_with_labels(&labels.counter);
                 context
                     .sinks
-                    .set_error(&plugin_key, &error.to_string(), Some(&metrics))
+                    .set_error(&plugin_key, plugin_id, &error.to_string(), Some(&metrics))
                     .await;
             }
             // At most once, the polls also committed the batches the consumer
             // still holds, and only a shutdown moves the offsets back over them.
             // At least once, the polls store no offset.
-            if let Err(error) = consumer.shutdown().await {
-                error!(
-                    "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
-                );
-            }
+            let shutdown = match consumer.shutdown().await {
+                Ok(()) => Ok(()),
+                Err(error) if at_most_once => {
+                    metrics.inc_errors_with_labels(&labels.counter);
+                    let error = RuntimeError::SinkConsumerShutdownFailed {
+                        stream: consumer.stream().to_string(),
+                        topic: consumer.topic().to_string(),
+                        error: Box::new(error),
+                    };
+                    error!("Sink connector with ID: {plugin_id}: {error}");
+                    Err(error)
+                }
+                Err(error) => {
+                    warn!(
+                        "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
+                    );
+                    Ok(())
+                }
+            };
             release_sink_client(task_client, plugin_id).await;
+            shutdown
         });
         task_handles.push(handle);
     }
@@ -852,6 +879,77 @@ fn get_plugin_version(container: &Container<SinkApi>) -> String {
     }
 }
 
+/// Opens the plugin instance `id` on the blocking pool, because the SDK runs the plugin's `open`
+/// to its end under `block_on`. The closure carries the container, which keeps the library
+/// mapped until the call returns.
+pub async fn open_sink(
+    container: Arc<Container<SinkApi>>,
+    plugin_config: serde_json::Value,
+    guarantee: DeliveryGuarantee,
+    id: u32,
+) -> Result<(), RuntimeError> {
+    spawn_blocking(move || init_sink(&container, &plugin_config, guarantee, id))
+        .await
+        .map_err(|error| {
+            RuntimeError::TaskFailed(format!("the open of sink connector with ID: {id}: {error}"))
+        })?
+}
+
+/// [`sink_delivery::enable`] on the blocking pool, for the reason of [`open_sink`].
+pub async fn enable_delivery(
+    container: Arc<Container<SinkApi>>,
+    plugin_id: u32,
+    key: &str,
+    config: &SinkDeliveryConfig,
+) -> Result<Option<Delivery>, RuntimeError> {
+    let key = key.to_owned();
+    let config = config.clone();
+    spawn_blocking(move || sink_delivery::enable(&container, plugin_id, &key, &config))
+        .await
+        .map_err(|error| {
+            RuntimeError::TaskFailed(format!(
+                "enabling the delivery of sink connector with ID: {plugin_id}: {error}"
+            ))
+        })?
+}
+
+/// Checks what of the streams and the delivery settings of a sink needs no connection, so that
+/// a restart can refuse a configuration that cannot start before it stops the running instance.
+pub fn check_sink_settings(
+    streams: &[StreamConsumerConfig],
+    delivery: &SinkDeliveryConfig,
+) -> Result<(), RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "The sink lists no stream, so it would consume nothing.".to_owned(),
+        ));
+    }
+    let mut topics = HashSet::new();
+    for stream in streams {
+        let _: PollOptions = poll_options(stream, delivery.guarantee)?;
+        if stream.topics.is_empty() {
+            return Err(RuntimeError::InvalidConfiguration(format!(
+                "Stream: {} of the sink lists no topic, so the sink would consume nothing of it.",
+                stream.stream
+            )));
+        }
+        for topic in &stream.topics {
+            // The plugin learns only the stream and the topic of a batch, so it cannot keep two
+            // consumers of one topic apart. The consumers name both by their names.
+            if !topics.insert((stream.stream.as_str(), topic.as_str())) {
+                return Err(duplicate_topic(&stream.stream, topic));
+            }
+        }
+    }
+    sink_delivery::check_options(delivery)
+}
+
+fn duplicate_topic(stream: &str, topic: &str) -> RuntimeError {
+    RuntimeError::InvalidConfiguration(format!(
+        "The sink lists stream: {stream}, topic: {topic} more than once. Its plugin gets the batches of both entries under the same stream and topic and cannot keep them apart."
+    ))
+}
+
 pub fn init_sink(
     container: &Container<SinkApi>,
     plugin_config: &serde_json::Value,
@@ -906,6 +1004,7 @@ pub async fn setup_sink_consumers(
         vec![]
     };
 
+    check_sink_settings(&config.streams, &config.delivery)?;
     let mut consumers = Vec::new();
     for stream in &config.streams {
         let poll_options = poll_options(stream, config.delivery.guarantee)?;

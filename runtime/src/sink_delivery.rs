@@ -79,6 +79,14 @@ pub fn enable(
     Ok(Some(Delivery { flush, options }))
 }
 
+/// Checks the at-least-once settings of `config` the way [`enable`] does, without a plugin.
+pub fn check_options(config: &SinkDeliveryConfig) -> Result<(), RuntimeError> {
+    if config.guarantee == DeliveryGuarantee::AtLeastOnce {
+        let _: DeliveryOptions = DeliveryOptions::try_from(config)?;
+    }
+    Ok(())
+}
+
 /// The validated `[delivery]` settings.
 #[derive(Debug, Clone, Copy)]
 struct DeliveryOptions {

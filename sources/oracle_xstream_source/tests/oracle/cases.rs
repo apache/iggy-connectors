@@ -464,7 +464,7 @@ const BYTE_LIMIT_ROWS: i64 = 100;
 const BATCH_BYTE_LIMIT: usize = 3_000;
 
 /// A batch ends with the message that reaches the byte limit, so the payload of every message but the last stays
-/// under it. Every row still arrives once and in order.
+/// under it, and every batch but the last holds at least the limit. Every row still arrives once and in order.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -479,22 +479,24 @@ async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at
 
     let mut source = OracleSource::new(1, config, None);
     source.open().await.expect("open");
-    let (mut ids, mut batches) = (Vec::new(), 0);
+    let (mut ids, mut batch_bytes) = (Vec::new(), Vec::new());
     let deadline = Instant::now() + DEFAULT_DEADLINE;
     while ids.len() < usize::try_from(BYTE_LIMIT_ROWS).expect("row count")
         && Instant::now() < deadline
     {
         let batch = poll_before(&source, deadline).await.expect("poll");
-        if let Some((_, before_last)) = batch.messages.split_last() {
-            let bytes: usize = before_last
-                .iter()
-                .map(|message| message.payload.len())
-                .sum();
+        let sizes: Vec<usize> = batch
+            .messages
+            .iter()
+            .map(|message| message.payload.len())
+            .collect();
+        if let Some((last, before_last)) = sizes.split_last() {
+            let bytes: usize = before_last.iter().sum();
             assert!(
                 bytes < BATCH_BYTE_LIMIT,
                 "{bytes} payload bytes before the last message of a batch, limit {BATCH_BYTE_LIMIT}"
             );
-            batches += 1;
+            batch_bytes.push(bytes + last);
         }
         ids.extend(
             batch
@@ -505,7 +507,15 @@ async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at
         acknowledge(&source).await;
     }
     assert_eq!(ids, (1..=BYTE_LIMIT_ROWS).collect::<Vec<_>>());
-    assert!(batches > 1, "the byte limit did not split the transaction");
+    let (_, full) = batch_bytes.split_last().expect("a batch with messages");
+    assert!(
+        !full.is_empty(),
+        "the byte limit did not split the transaction"
+    );
+    assert!(
+        full.iter().all(|bytes| *bytes >= BATCH_BYTE_LIMIT),
+        "a batch ended below the limit: {batch_bytes:?}"
+    );
     settle(&source, &mut None).await;
     source.close().await.expect("close");
 }
@@ -583,6 +593,8 @@ const CONNECT_BOUND: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * 3)
 const LONG_BACKOFF_SECONDS: u64 = 10;
 const NO_RETRY_BOUND: Duration = Duration::from_secs(LONG_BACKOFF_SECONDS / 2);
 const NO_SUCH_USER: &str = "IGGYT_NO_SUCH_USER";
+/// The two pauses of 1 s and 2 s with the jitter at its lower end of 20 percent. A fixed pause of 1 s totals 2 s.
+const MIN_BACKOFF_TOTAL: Duration = Duration::from_millis(2_400);
 
 fn config_for(
     env: &OracleEnv,
@@ -604,10 +616,14 @@ fn config_for(
     serde_json::from_value(value).expect("valid source configuration")
 }
 
-async fn failed_open(config: OracleSourceConfig) -> (String, Duration) {
+/// The open must fail within `within`. A hang fails the test with that bound and does not stall the suite.
+async fn failed_open(config: OracleSourceConfig, within: Duration) -> (String, Duration) {
     let mut source = OracleSource::new(1, config, None);
     let started = Instant::now();
-    let error = source.open().await.expect_err("the open must fail");
+    let error = tokio::time::timeout(within, source.open())
+        .await
+        .unwrap_or_else(|_| panic!("the open did not end within {within:?}"))
+        .expect_err("the open must fail");
     (error.to_string(), started.elapsed())
 }
 
@@ -633,12 +649,8 @@ async fn given_a_listener_that_never_answers_when_opening_should_fail_within_the
         &json!({"max_reattach_attempts": 1}),
     );
 
-    let (error, elapsed) = failed_open(config).await;
+    let (error, _) = failed_open(config, CONNECT_BOUND).await;
 
-    assert!(
-        elapsed < CONNECT_BOUND,
-        "open took {elapsed:?}, more than {CONNECT_BOUND:?}"
-    );
     assert!(
         error.contains("ORA-12170"),
         "expected the connect timeout, got: {error}"
@@ -660,21 +672,18 @@ async fn given_a_rejected_login_when_opening_should_stop_at_once_and_say_so() {
     });
     let config = config_for(&env, &env.connect_string, NO_SUCH_USER, &extra);
 
-    let (error, elapsed) = failed_open(config).await;
+    let (error, _) = failed_open(config, NO_RETRY_BOUND).await;
 
-    assert!(
-        elapsed < NO_RETRY_BOUND,
-        "open took {elapsed:?}, so the login was retried"
-    );
     assert!(error.contains("login rejected, not retried"), "{error}");
     assert!(error.contains("ORA-01017"), "{error}");
 }
 
-/// Without a listener every attach fails at once, so the last failure ends the open and says how many attempts it took.
+/// Without a listener every attach fails at once, so the pauses are the whole wait of the open: with a cap, each one
+/// is longer than the one before. The last failure ends the open and says how many attempts it took.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_no_listener_when_opening_should_stop_after_the_attempt_limit_and_say_so() {
+async fn given_no_listener_when_opening_should_back_off_longer_each_time_then_stop_and_say_so() {
     let Some(env) = OracleEnv::require() else {
         return;
     };
@@ -683,7 +692,11 @@ async fn given_no_listener_when_opening_should_stop_after_the_attempt_limit_and_
         .local_addr()
         .expect("listener address")
         .port();
-    let extra = json!({"max_reattach_attempts": 2, "reattach_backoff": "100ms"});
+    let extra = json!({
+        "max_reattach_attempts": 3,
+        "reattach_backoff": "1s",
+        "reattach_backoff_max": "4s",
+    });
     let config = config_for(
         &env,
         &format!("127.0.0.1:{port}/NOLISTENER"),
@@ -691,9 +704,13 @@ async fn given_no_listener_when_opening_should_stop_after_the_attempt_limit_and_
         &extra,
     );
 
-    let (error, _) = failed_open(config).await;
+    let (error, elapsed) = failed_open(config, DEFAULT_DEADLINE).await;
 
-    assert!(error.contains("gave up, attempt 2 of 2 failed"), "{error}");
+    assert!(
+        elapsed >= MIN_BACKOFF_TOTAL,
+        "open took {elapsed:?}, so the pauses did not grow"
+    );
+    assert!(error.contains("gave up, attempt 3 of 3 failed"), "{error}");
     assert!(
         error.contains("ORA-12541"),
         "expected no listener, got: {error}"

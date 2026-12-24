@@ -334,10 +334,18 @@ async fn given_stop_on_destructive_ddl_when_a_table_is_truncated_should_stop_the
         .expect("connectors runtime");
     wait_for_status(runtime.http_address(), "error").await;
     let logs = runtime_logs(runtime);
-    for expected in [STOP_REPORT, STOP_ERROR, DDL_STOP_MESSAGE, STEP_PAST_HINT] {
+    assert!(
+        logs.contains(STOP_REPORT),
+        "the runtime log lacks {STOP_REPORT:?}"
+    );
+    let stop_line = logs
+        .lines()
+        .find(|line| line.contains(STOP_ERROR))
+        .unwrap_or_else(|| panic!("the runtime log lacks {STOP_ERROR:?}"));
+    for expected in [DDL_STOP_MESSAGE, STEP_PAST_HINT] {
         assert!(
-            logs.contains(expected),
-            "the runtime log lacks {expected:?}"
+            stop_line.contains(expected),
+            "the stop line lacks {expected:?}: {stop_line}"
         );
     }
     assert!(

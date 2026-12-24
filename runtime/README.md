@@ -352,6 +352,8 @@ If not customized, the HTTP provider uses the following RESTful URL patterns:
 
 The HTTP provider expects the remote API to implement these endpoints and return connector configuration data in the same format as used by the local provider.
 
+Each create request carries an `Idempotency-Key` header with a new random value, and every retry of that request repeats the same value. A config server that saved the config but lost its reply can answer a repeated key with the config it saved, instead of saving it again as another version. A server that ignores the header saves one version for every attempt. The runtime sets this header itself, so an `Idempotency-Key` in `request_headers` does not apply to create requests.
+
 ## HTTP API
 
 The HTTP API is enabled by default at `127.0.0.1:8081`. Set `[http].enabled = false` to disable it.

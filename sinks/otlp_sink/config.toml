@@ -43,7 +43,8 @@ compression = "none"
 timeout = "10s"
 
 # Total attempts per request, including the first (default: 8, about 45 s of
-# backoff in total). 1 disables retries.
+# backoff in total, or up to about 70 s when every answer carries a long
+# Retry-After). 1 disables retries.
 max_retries = 8
 retry_delay = "1s"
 max_retry_delay = "10s"

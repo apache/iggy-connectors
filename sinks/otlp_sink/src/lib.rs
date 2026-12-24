@@ -24,7 +24,7 @@ mod logs;
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
 use exporter::{ExportError, ExporterSettings, HttpExporter};
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{RetryPolicy, retry_async_with_retry_after};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
@@ -394,10 +394,11 @@ impl OtlpSink {
 
         let mut attempts = 0u32;
         let started = Instant::now();
-        let result = retry_async(
+        let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
             ExportError::is_retryable,
+            ExportError::retry_after,
             || {
                 attempts += 1;
                 exporter.export(body.clone())
@@ -847,6 +848,77 @@ mod tests {
         );
         let bodies: Vec<_> = received.iter().map(|request| &request.body).collect();
         assert_eq!(bodies, [&refused, &accepted]);
+    }
+
+    /// Answers the first export with `status` and a `Retry-After` header, and the second with
+    /// a 200. Returns how long `consume` took, which is the one wait between them.
+    fn consume_through_one_throttled_export(
+        status: u16,
+        retry_after: &str,
+        max_retry_delay: &str,
+    ) -> Duration {
+        let request = request_with_body("throttled");
+
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(
+                        ResponseTemplate::new(status).insert_header("Retry-After", retry_after),
+                    )
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let mut config = test_config();
+                config.endpoint = server.uri();
+                config.max_retries = Some(2);
+                config.retry_delay = Some("1ms".to_owned());
+                config.max_retry_delay = Some(max_retry_delay.to_owned());
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let started = Instant::now();
+                sink.consume(&topic(), raw_metadata(), vec![raw_message(request.clone())])
+                    .await
+                    .expect("the retry should succeed");
+                started.elapsed()
+            })
+    }
+
+    #[test]
+    fn given_retry_after_within_max_retry_delay_should_wait_the_requested_delay() {
+        let elapsed = consume_through_one_throttled_export(503, "1", "5s");
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Retry-After: 1 must not wait the 5s max_retry_delay, waited {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn given_retry_after_past_max_retry_delay_should_wait_no_longer_than_max_retry_delay() {
+        for status in [429, 503] {
+            let elapsed = consume_through_one_throttled_export(status, "30", "100ms");
+
+            // Past the cap the wait is drawn from the jitter window just below it.
+            assert!(
+                elapsed >= Duration::from_millis(80),
+                "Retry-After on {status} must lengthen the 1ms backoff, waited {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "Retry-After: 30 on {status} must be capped at the 100ms max_retry_delay, waited {elapsed:?}"
+            );
+        }
     }
 
     #[test]

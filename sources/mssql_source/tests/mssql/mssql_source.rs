@@ -71,6 +71,9 @@ const INSTANCE_UNREADABLE_MARKER: &str =
 const EARLIER_INSTANCE_UNREADABLE_MARKER: &str =
     "capture instance dbo_gated of dbo.gated, which can hold changes that dbo_gated_v2 does not";
 const TABLE_REPLACED_MARKER: &str = "table dbo.orders is not the table its saved state belongs to. That table is now dbo.orders_old";
+const RESPELLED_TABLE_REPLACED_MARKER: &str = "table dbo.Orders is not the table its saved state belongs to. That table is now dbo.orders_old";
+const RESPELLED_STATE_MARKER: &str =
+    "the state saved under dbo.orders is looked up under dbo.Orders";
 const TABLE_NAME_HIDDEN_MARKER: &str = "CDC still lists that table (object_id";
 const RESET_AFTER_CAPTURE_MARKER: &str = "so then reset the connector's saved state";
 const SAVED_TABLE_GONE_MARKER: &str = "That table no longer has a capture instance";
@@ -1494,6 +1497,121 @@ async fn uncaptured_table_under_renamed_tables_name_fails_with_the_renamed_table
         .expect("start connectors runtime");
 
     assert_stops_with(harness, TABLE_REPLACED_MARKER).await;
+}
+
+// Under the default case-insensitive collation the configured `dbo.orders` resolves to the new
+// `dbo.Orders`. The state was saved under `dbo.orders`, and the two spellings are one name.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn respelled_table_under_renamed_tables_name_fails_source_initialization(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let received = receive_from(harness, "mssql_respelled_name_reuse", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'orders_old'; \
+             INSERT INTO dbo.orders_old (id, amount) VALUES (2, 2.00); \
+             CREATE TABLE dbo.Orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL); \
+             EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'Orders', \
+             @role_name = NULL, @capture_instance = N'dbo_orders_new'",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, RESPELLED_TABLE_REPLACED_MARKER).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn uncaptured_respelled_table_under_renamed_tables_name_fails_with_the_renamed_table(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let received = receive_from(harness, "mssql_uncaptured_respelled_name_reuse", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute(
+            "EXEC sp_rename 'dbo.orders', 'orders_old'; \
+             CREATE TABLE dbo.Orders (id INT PRIMARY KEY, amount DECIMAL(10, 2) NOT NULL)",
+        )
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, RESPELLED_TABLE_REPLACED_MARKER).await;
+}
+
+// The configured `dbo.orders` still resolves to the table, now spelled `dbo.Orders`, so the state
+// saved under the old spelling is its own and the source resumes at the checkpoint.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn table_renamed_only_in_case_resumes_from_checkpoint_under_its_new_spelling(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let received = receive_from(harness, "mssql_case_only_rename", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute("EXEC sp_rename 'dbo.orders', 'Orders'")
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    fixture
+        .execute("INSERT INTO dbo.Orders (id, amount) VALUES (2, 2.00)")
+        .await;
+    let resumed = receive_from(harness, "mssql_case_only_rename", 1).await;
+
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(resumed[0].table(), "Orders");
+    assert_eq!(resumed[0].event["after"]["id"], 2);
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(runtime, RESPELLED_STATE_MARKER);
 }
 
 // With the capture job stopped, the dropped table stays in cdc.change_tables, and the source

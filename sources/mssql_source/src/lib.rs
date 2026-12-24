@@ -330,6 +330,8 @@ impl MssqlSource {
         let resolved_tables = resolve_tables(&mut client, &validated.tables).await?;
         let configured: HashSet<String> =
             resolved_tables.iter().map(TableName::to_string).collect();
+        self.follow_respelled_names(&mut client, &mut state, &configured)
+            .await?;
         // A table that is no longer configured may have been renamed. Its state moves to the new
         // name below, when a configured table has its `object_id`. State that a name swap pushes
         // out of `state.tables` waits here for its table as well.
@@ -400,6 +402,31 @@ impl MssqlSource {
         self.instances = instances;
         *self.state.lock().await = state;
         *self.client.lock().await = Some(client);
+        Ok(())
+    }
+
+    /// Moves state saved under a name that SQL Server now resolves to a configured table spelled
+    /// another way, such as `dbo.orders` for `dbo.Orders`, to that table's name. The database
+    /// collation decides whether two spellings are one name, so SQL Server resolves them. Compared
+    /// as text, a new `dbo.Orders` under a renamed `dbo.orders` would pass for a table never read,
+    /// and the renamed table's unsent changes would be skipped.
+    async fn follow_respelled_names(
+        &self,
+        client: &mut CdcClient,
+        state: &mut State,
+        configured: &HashSet<String>,
+    ) -> Result<(), MssqlError> {
+        for (key, saved) in unconfigured_names(&state.tables, configured) {
+            let Some(resolved) = current_name(client.resolve_table(&saved).await)? else {
+                continue;
+            };
+            if move_state(&mut state.tables, &key, &resolved, configured) {
+                info!(
+                    "{CONNECTOR_NAME} connector with ID {}: the state saved under {key} is looked up under {resolved}, the spelling SQL Server resolves {key} to",
+                    self.id
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1639,6 +1666,52 @@ fn table_replaced(table: String, tracked: TrackedTable, source_object_id: i32) -
     }
 }
 
+/// The saved names that are not configured names, for SQL Server to resolve. A name that does not
+/// parse as `schema.table` cannot be asked about and stays where it is.
+fn unconfigured_names(
+    tables: &BTreeMap<String, TableState>,
+    configured: &HashSet<String>,
+) -> Vec<(String, TableName)> {
+    tables
+        .keys()
+        .filter(|key| !configured.contains(*key))
+        .filter_map(|key| Some((key.clone(), TableName::from_str(key).ok()?)))
+        .collect()
+}
+
+/// The name SQL Server now gives the table a saved name resolves to. `None` when it resolves to no
+/// table, the usual case: the table was renamed or dropped, or the login cannot see it.
+fn current_name(resolved: Result<TableName, MssqlError>) -> Result<Option<String>, MssqlError> {
+    match resolved {
+        Ok(resolved) => Ok(Some(resolved.to_string())),
+        Err(MssqlError::TableNotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Moves the state saved under `key` to `resolved`, the name SQL Server now resolves `key` to.
+/// Only to a configured name that has no state of its own.
+///
+/// An entry saved without an `object_id` moves too. Nothing can then tell it from the table's own
+/// state, so a new table under the name fails the start because the recorded capture instance is
+/// not one of its own, as it does when the new table has the same spelling. Left in place, the
+/// entry would let the new table start as a first read.
+fn move_state(
+    tables: &mut BTreeMap<String, TableState>,
+    key: &str,
+    resolved: &str,
+    configured: &HashSet<String>,
+) -> bool {
+    if !configured.contains(resolved) || tables.contains_key(resolved) {
+        return false;
+    }
+    let Some(entry) = tables.remove(key) else {
+        return false;
+    };
+    let _: Option<TableState> = tables.insert(resolved.to_string(), entry);
+    true
+}
+
 /// The saved `object_id` of each configured name that now names another table and whose state no
 /// configured table claimed. State of a table that is no longer configured is not among them.
 fn displaced<'a>(
@@ -1652,8 +1725,9 @@ fn displaced<'a>(
         .collect()
 }
 
-/// The state of a configured table that is this table under an old name, when two configured
-/// tables swapped names.
+/// The state of a configured table that is this table under an old name: two configured tables
+/// swapped names, or `follow_respelled_names` moved the state of a renamed table to the respelled
+/// name that a new table took.
 fn take_by_object_id(
     tables: &mut BTreeMap<String, TableState>,
     source_object_id: i32,
@@ -2757,6 +2831,155 @@ mod tests {
             Some(&table_state("dbo_orders", Some(8)))
         );
         assert_eq!(tables.get("dbo.users"), None);
+    }
+
+    #[test]
+    fn given_saved_name_resolving_to_respelled_configured_table_should_report_it_displaced() {
+        let mut state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+        let configured = configured(&["dbo.Orders"]);
+
+        assert!(move_state(
+            &mut state.tables,
+            "dbo.orders",
+            "dbo.Orders",
+            &configured
+        ));
+        let (_, unclaimed) =
+            reconciled_with_unclaimed(state, &[("dbo.Orders", 9, "dbo_orders_new")]);
+
+        assert_eq!(displaced(&unclaimed, &configured), [("dbo.Orders", 7)]);
+    }
+
+    #[test]
+    fn given_saved_names_should_list_only_unconfigured_ones_that_parse_for_resolving() {
+        let state = state_of(&[
+            ("dbo.orders", table_state("dbo_orders", Some(7))),
+            ("dbo.users", table_state("dbo_users", Some(8))),
+            ("not a table name", table_state("dbo_other", Some(9))),
+        ]);
+
+        assert_eq!(
+            unconfigured_names(&state.tables, &configured(&["dbo.users"])),
+            [("dbo.orders".to_string(), TableName::new("dbo", "orders"))]
+        );
+    }
+
+    #[test]
+    fn given_saved_name_that_resolves_should_give_the_current_name() {
+        let resolved = current_name(Ok(TableName::new("dbo", "Orders")));
+
+        assert!(matches!(resolved, Ok(Some(name)) if name == "dbo.Orders"));
+    }
+
+    #[test]
+    fn given_saved_name_of_no_table_should_give_no_current_name() {
+        let resolved = current_name(Err(MssqlError::TableNotFound {
+            table: "dbo.orders".to_string(),
+        }));
+
+        assert!(matches!(resolved, Ok(None)));
+    }
+
+    #[test]
+    fn given_failed_query_for_saved_name_should_fail() {
+        let resolved = current_name(Err(MssqlError::Timeout(Duration::from_secs(30))));
+
+        assert!(matches!(resolved, Err(MssqlError::Timeout(_))));
+    }
+
+    #[test]
+    fn given_renamed_table_configured_before_respelled_new_table_should_take_the_moved_state() {
+        let mut state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+        let configured = configured(&["dbo.Orders", "dbo.orders_old"]);
+        assert!(move_state(
+            &mut state.tables,
+            "dbo.orders",
+            "dbo.Orders",
+            &configured
+        ));
+
+        let (tables, unclaimed) = reconciled_with_unclaimed(
+            state,
+            &[
+                ("dbo.orders_old", 7, "dbo_orders"),
+                ("dbo.Orders", 9, "dbo_orders_new"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders_old"),
+            Some(&table_state("dbo_orders", Some(7)))
+        );
+        assert_eq!(tables.get("dbo.Orders"), None);
+        assert_eq!(
+            displaced(&unclaimed, &configured),
+            Vec::<(&str, i32)>::new()
+        );
+    }
+
+    #[test]
+    fn given_renamed_table_configured_after_respelled_new_table_should_take_the_moved_state() {
+        let mut state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+        let configured = configured(&["dbo.Orders", "dbo.orders_old"]);
+        assert!(move_state(
+            &mut state.tables,
+            "dbo.orders",
+            "dbo.Orders",
+            &configured
+        ));
+
+        let (tables, unclaimed) = reconciled_with_unclaimed(
+            state,
+            &[
+                ("dbo.Orders", 9, "dbo_orders_new"),
+                ("dbo.orders_old", 7, "dbo_orders"),
+            ],
+        );
+
+        assert_eq!(
+            tables.get("dbo.orders_old"),
+            Some(&table_state("dbo_orders", Some(7)))
+        );
+        assert_eq!(tables.get("dbo.Orders"), None);
+        assert_eq!(
+            displaced(&unclaimed, &configured),
+            Vec::<(&str, i32)>::new()
+        );
+    }
+
+    #[test]
+    fn given_saved_name_resolving_to_unconfigured_table_should_keep_its_state_in_place() {
+        let mut state = state_of(&[("dbo.orders", table_state("dbo_orders", Some(7)))]);
+
+        assert!(!move_state(
+            &mut state.tables,
+            "dbo.orders",
+            "dbo.Orders",
+            &configured(&["dbo.users"])
+        ));
+
+        assert!(state.tables.contains_key("dbo.orders"));
+    }
+
+    #[test]
+    fn given_saved_name_resolving_to_table_with_its_own_state_should_keep_both_entries() {
+        let mut state = state_of(&[
+            ("dbo.Orders", table_state("dbo_orders_new", Some(9))),
+            ("dbo.orders", table_state("dbo_orders", Some(7))),
+        ]);
+
+        assert!(!move_state(
+            &mut state.tables,
+            "dbo.orders",
+            "dbo.Orders",
+            &configured(&["dbo.Orders"])
+        ));
+
+        assert_eq!(
+            state.tables.get("dbo.Orders"),
+            Some(&table_state("dbo_orders_new", Some(9)))
+        );
+        assert!(state.tables.contains_key("dbo.orders"));
     }
 
     #[test]

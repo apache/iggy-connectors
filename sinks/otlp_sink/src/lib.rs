@@ -15,16 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Exports protobuf log batches to an OTLP/HTTP collector with bounded retries.
+//! Exports protobuf log batches to an OTLP receiver over gRPC or HTTP with bounded retries.
 
 mod batch;
 mod exporter;
+#[cfg(test)]
+mod grpc_receiver;
 mod log_record;
 mod logs;
 
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
-use exporter::{ExportError, ExporterSettings, HttpExporter};
+use exporter::{ExportError, Exporter, ExporterSettings, GrpcExporter, HttpExporter};
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
@@ -51,10 +53,28 @@ const DEFAULT_MAX_RETRY_DELAY: &str = "10s";
 /// Just under the 4 MiB gRPC receive limit that collectors and most OTLP backends default to.
 const DEFAULT_MAX_REQUEST_BYTES: usize = 4_000_000;
 /// The OTLP/HTTP path of the logs signal, appended to the endpoint.
-const LOGS_PATH: &str = "/v1/logs";
+const HTTP_LOGS_PATH: &str = "/v1/logs";
+/// The gRPC method of the logs signal.
+const GRPC_LOGS_METHOD: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 /// Set by the exporter for every request. A configured `content-encoding` would label an
 /// uncompressed body as compressed, and a configured `content-type` would be overwritten.
-const RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
+const HTTP_RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
+/// tonic sets `content-type` and `te` for every call and drops a configured value without an
+/// error. A call has no `content-length`, and a configured one fails every export. The rest
+/// belong to one HTTP/1 connection, and hyper drops them from an HTTP/2 request.
+const GRPC_RESERVED_HEADERS: [&str; 8] = [
+    "connection",
+    "content-length",
+    "content-type",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+];
+/// gRPC keeps every name with this prefix for itself. The exporter sets `grpc-timeout` and
+/// `grpc-encoding`, and tonic drops a configured `grpc-status` in the same way.
+const GRPC_RESERVED_PREFIX: &str = "grpc-";
 /// The resource attribute that most backends name and group logs by.
 const SERVICE_NAME: &str = "service.name";
 
@@ -64,6 +84,50 @@ enum Compression {
     #[default]
     None,
     Gzip,
+}
+
+/// OTLP transport, named as `OTEL_EXPORTER_OTLP_PROTOCOL` names them, with `http` as a
+/// second name for `http/protobuf`. The default is the one that the OpenTelemetry
+/// specification recommends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+enum Protocol {
+    #[serde(rename = "grpc")]
+    Grpc,
+    #[default]
+    #[serde(rename = "http/protobuf", alias = "http")]
+    HttpProtobuf,
+}
+
+impl Protocol {
+    /// The gRPC method of the logs signal, or its OTLP/HTTP path.
+    const fn logs_path(self) -> &'static str {
+        match self {
+            Self::Grpc => GRPC_LOGS_METHOD,
+            Self::HttpProtobuf => HTTP_LOGS_PATH,
+        }
+    }
+
+    /// Whether a configured value of this header would be overwritten or dropped, or would
+    /// fail the export.
+    fn reserves(self, header: &str) -> bool {
+        let header = header.to_ascii_lowercase();
+        match self {
+            Self::Grpc => {
+                GRPC_RESERVED_HEADERS.contains(&header.as_str())
+                    || header.starts_with(GRPC_RESERVED_PREFIX)
+            }
+            Self::HttpProtobuf => HTTP_RESERVED_HEADERS.contains(&header.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Grpc => "grpc",
+            Self::HttpProtobuf => "http/protobuf",
+        })
+    }
 }
 
 /// What a message on the consumed topics holds.
@@ -92,11 +156,13 @@ impl fmt::Display for Encoding {
 // Every key but `endpoint` is optional, so a misspelled one would take its default in silence.
 #[serde(deny_unknown_fields)]
 struct OtlpSinkConfig {
-    /// The base URL, `http(s)://host:4318`, to which `/v1/logs` is appended.
+    /// HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended.
+    /// gRPC: `http(s)://host:4317`.
     pub endpoint: String,
+    pub protocol: Option<Protocol>,
     pub encoding: Option<Encoding>,
     pub compression: Option<Compression>,
-    /// Sent with every export as HTTP headers. Values are secrets.
+    /// Sent with every export as gRPC metadata or HTTP headers. Values are secrets.
     pub headers: Option<HashMap<String, SecretString>>,
     /// Per-attempt timeout, e.g. "10s". Must be greater than zero.
     pub timeout: Option<String>,
@@ -119,6 +185,7 @@ struct OtlpSinkConfig {
 #[derive(Debug)]
 struct Settings {
     endpoint: Url,
+    protocol: Protocol,
     gzip: bool,
     timeout: Duration,
     retry: RetryPolicy,
@@ -136,24 +203,8 @@ enum Packing {
 
 impl Settings {
     fn resolve(id: u32, config: &OtlpSinkConfig) -> Result<Self, Error> {
-        let endpoint = Url::parse(&config.endpoint).map_err(|error| {
-            Error::InvalidConfigValue(format!("endpoint is not a URL: {error}"))
-        })?;
-        // `localhost:4318` parses as a URL with the scheme `localhost`.
-        if !matches!(endpoint.scheme(), "http" | "https") {
-            return Err(Error::InvalidConfigValue(format!(
-                "endpoint must start with http:// or https://, not \"{}:\"",
-                endpoint.scheme()
-            )));
-        }
-        // The per-signal endpoint variable of OTLP exporters, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
-        // holds the full URL. Copied here, it would get the path a second time and every
-        // export would fail with a 404.
-        if endpoint.path().trim_end_matches('/').ends_with(LOGS_PATH) {
-            return Err(Error::InvalidConfigValue(format!(
-                "endpoint must be the base URL without \"{LOGS_PATH}\", which the sink appends"
-            )));
-        }
+        let protocol = config.protocol.unwrap_or_default();
+        let endpoint = parse_endpoint(&config.endpoint, protocol)?;
 
         let timeout = parse_duration(config.timeout.as_deref(), DEFAULT_TIMEOUT, "timeout")?;
         if timeout.is_zero() {
@@ -190,12 +241,14 @@ impl Settings {
 
         let mut header_names = HashSet::new();
         for name in config.headers.iter().flatten().map(|(name, _)| name) {
-            if RESERVED_HEADERS
-                .iter()
-                .any(|reserved| name.eq_ignore_ascii_case(reserved))
-            {
+            if protocol.reserves(name) {
+                let advice = if name.to_ascii_lowercase().ends_with("encoding") {
+                    ": use compression to choose the encoding"
+                } else {
+                    ""
+                };
                 return Err(Error::InvalidConfigValue(format!(
-                    "header \"{name}\" is set by the sink and cannot be configured: use compression to choose the encoding"
+                    "header \"{name}\" is reserved for {protocol} and cannot be configured{advice}"
                 )));
             }
             if !header_names.insert(name.to_ascii_lowercase()) {
@@ -207,6 +260,7 @@ impl Settings {
 
         Ok(Self {
             endpoint,
+            protocol,
             gzip: config.compression.unwrap_or_default() == Compression::Gzip,
             timeout,
             retry: RetryPolicy {
@@ -274,7 +328,7 @@ impl Packing {
 #[derive(Debug)]
 struct Opened {
     settings: Settings,
-    exporter: HttpExporter,
+    exporter: Exporter,
 }
 
 impl Opened {
@@ -286,13 +340,18 @@ impl Opened {
             .flatten()
             .map(|(key, value)| (key.clone(), value.expose_secret().to_owned()))
             .collect();
-        let exporter = HttpExporter::new(&ExporterSettings {
+        let exporter_settings = ExporterSettings {
             endpoint: &settings.endpoint,
-            path: LOGS_PATH,
+            path: settings.protocol.logs_path(),
             gzip: settings.gzip,
             timeout: settings.timeout,
             headers,
-        })?;
+        };
+        let exporter = match settings.protocol {
+            Protocol::Grpc => GrpcExporter::new(&exporter_settings)
+                .map(|exporter| Exporter::Grpc(Box::new(exporter))),
+            Protocol::HttpProtobuf => HttpExporter::new(&exporter_settings).map(Exporter::Http),
+        }?;
         Ok(Self { settings, exporter })
     }
 }
@@ -482,6 +541,7 @@ impl OtlpSink {
             packed.first_offset,
             packed.last_offset
         );
+        let oversized = packed.oversized;
         let exporter = &opened.exporter;
         let body = exporter.prepare_body(packed.body)?;
 
@@ -490,7 +550,7 @@ impl OtlpSink {
         let result = retry_async(
             opened.settings.retry,
             &context,
-            ExportError::is_retryable,
+            |error: &ExportError| error.is_retryable(oversized),
             || {
                 attempts += 1;
                 exporter.export(body.clone())
@@ -525,9 +585,10 @@ impl Sink for OtlpSink {
     async fn open(&mut self) -> Result<(), Error> {
         let opened = Opened::new(self.id, &self.config)?;
         info!(
-            "Opened OTLP sink connector ID: {}, endpoint: {}, encoding: {}",
+            "Opened OTLP sink connector ID: {}, endpoint: {}, protocol: {}, encoding: {}",
             self.id,
             endpoint_for_log(&opened.settings.endpoint),
+            opened.settings.protocol,
             self.config.encoding.unwrap_or_default()
         );
         self.opened = Some(opened);
@@ -595,6 +656,48 @@ impl Sink for OtlpSink {
     }
 }
 
+fn parse_endpoint(endpoint: &str, protocol: Protocol) -> Result<Url, Error> {
+    let endpoint = Url::parse(endpoint)
+        .map_err(|error| Error::InvalidConfigValue(format!("endpoint is not a URL: {error}")))?;
+    // `localhost:4318` parses as a URL with the scheme `localhost`.
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        return Err(Error::InvalidConfigValue(format!(
+            "endpoint must start with http:// or https://, not \"{}:\"",
+            endpoint.scheme()
+        )));
+    }
+    match protocol {
+        // gRPC takes the scheme, the host and the port from the endpoint and sends the method
+        // as the path, so anything else in the URL would be left out without an error.
+        Protocol::Grpc => {
+            let has_credentials = !endpoint.username().is_empty() || endpoint.password().is_some();
+            let has_more = endpoint.path() != "/"
+                || endpoint.query().is_some()
+                || endpoint.fragment().is_some();
+            if has_more || has_credentials {
+                return Err(Error::InvalidConfigValue(
+                    "endpoint must be http(s)://host:port for grpc, which sends no path, query, fragment or credentials from it: set credentials in headers".to_owned(),
+                ));
+            }
+        }
+        // The per-signal endpoint variable of OTLP exporters, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+        // holds the full URL. Copied here, it would get the path a second time and every
+        // export would fail with a 404.
+        Protocol::HttpProtobuf => {
+            if endpoint
+                .path()
+                .trim_end_matches('/')
+                .ends_with(HTTP_LOGS_PATH)
+            {
+                return Err(Error::InvalidConfigValue(format!(
+                    "endpoint must be the base URL without \"{HTTP_LOGS_PATH}\", which the sink appends"
+                )));
+            }
+        }
+    }
+    Ok(endpoint)
+}
+
 fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Duration, Error> {
     let value = value.unwrap_or(default);
     humantime::parse_duration(value).map_err(|_| {
@@ -617,8 +720,11 @@ fn endpoint_for_log(endpoint: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc_receiver::{Reply, ScriptedReceiver};
     use iggy_connector_sdk::Schema;
-    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    };
     use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use prost::Message;
@@ -628,6 +734,7 @@ mod tests {
     fn test_config() -> OtlpSinkConfig {
         OtlpSinkConfig {
             endpoint: "http://localhost:4318".to_owned(),
+            protocol: None,
             encoding: None,
             compression: None,
             headers: None,
@@ -699,6 +806,7 @@ mod tests {
     fn given_minimal_config_should_apply_defaults() {
         let settings = Settings::resolve(1, &test_config()).expect("valid config");
 
+        assert_eq!(settings.protocol, Protocol::HttpProtobuf);
         assert!(!settings.gzip);
         assert_eq!(settings.timeout, Duration::from_secs(10));
         assert_eq!(settings.retry.max_attempts, DEFAULT_MAX_RETRIES);
@@ -721,7 +829,8 @@ mod tests {
     fn given_toml_config_should_parse_every_field() {
         let config: OtlpSinkConfig = toml::from_str(
             r#"
-            endpoint = "https://otlp.example.com:4318"
+            endpoint = "https://otlp.example.com:4317"
+            protocol = "grpc"
             encoding = "log_record"
             compression = "gzip"
             timeout = "5s"
@@ -741,6 +850,7 @@ mod tests {
         )
         .expect("valid config");
 
+        assert_eq!(config.protocol, Some(Protocol::Grpc));
         assert_eq!(config.encoding, Some(Encoding::LogRecord));
         assert_eq!(config.include_metadata, Some(false));
         assert_eq!(
@@ -777,22 +887,46 @@ mod tests {
     }
 
     #[test]
+    fn given_protocol_names_should_parse_as_the_otlp_exporter_variable_names_them() {
+        #[derive(Deserialize)]
+        struct Named {
+            protocol: Protocol,
+        }
+        let parse = |name: &str| {
+            toml::from_str::<Named>(&format!("protocol = \"{name}\"")).map(|named| named.protocol)
+        };
+
+        assert_eq!(parse("grpc"), Ok(Protocol::Grpc));
+        assert_eq!(parse("http/protobuf"), Ok(Protocol::HttpProtobuf));
+        assert_eq!(parse("http"), Ok(Protocol::HttpProtobuf));
+        // The sink has no OTLP/JSON transport.
+        assert!(parse("http/json").is_err());
+        assert!(parse("GRPC").is_err());
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            assert_eq!(parse(&protocol.to_string()), Ok(protocol));
+        }
+    }
+
+    #[test]
     fn given_header_secret_should_not_appear_in_debug_output() {
-        let mut config = test_config();
-        config.headers = Some(HashMap::from([(
-            "authorization".to_owned(),
-            SecretString::from("Bearer secret-token"),
-        )]));
-        let mut sink = OtlpSink::new(1, config);
-        assert!(!format!("{sink:?}").contains("secret-token"));
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.headers = Some(HashMap::from([(
+                "authorization".to_owned(),
+                SecretString::from("Bearer secret-token"),
+            )]));
+            let mut sink = OtlpSink::new(1, config);
+            assert!(!format!("{sink:?}").contains("secret-token"));
 
-        open(&mut sink).expect("valid config");
+            open(&mut sink).expect("valid config");
 
-        assert!(sink.opened.is_some());
-        assert!(
-            !format!("{sink:?}").contains("secret-token"),
-            "the exporter shows the header value"
-        );
+            assert!(sink.opened.is_some());
+            assert!(
+                !format!("{sink:?}").contains("secret-token"),
+                "the {protocol} exporter shows the header value"
+            );
+        }
     }
 
     #[test]
@@ -869,13 +1003,66 @@ mod tests {
 
     #[test]
     fn given_unreachable_endpoint_should_open_without_contacting_it() {
-        let mut config = test_config();
-        // Port 9 (discard) is closed on test hosts, so a connect would be refused.
-        config.endpoint = "http://127.0.0.1:9".to_owned();
-        let mut sink = OtlpSink::new(1, config);
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            // Port 9 (discard) is closed on test hosts, so a connect would be refused.
+            config.endpoint = "http://127.0.0.1:9".to_owned();
+            let mut sink = OtlpSink::new(1, config);
 
-        assert!(open(&mut sink).is_ok());
-        assert!(sink.opened.is_some());
+            assert!(open(&mut sink).is_ok(), "{protocol}");
+            let exporter = sink.opened.as_ref().map(|opened| &opened.exporter);
+            assert_eq!(
+                matches!(exporter, Some(Exporter::Grpc(_))),
+                protocol == Protocol::Grpc,
+                "{protocol} opened {exporter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_grpc_endpoint_with_more_than_host_and_port_should_fail_open() {
+        for endpoint in [
+            "http://localhost:4317/v1/logs",
+            "https://otlp.example.com/otlp",
+            "https://otlp.example.com:4317/?key=abc",
+            "https://user:secret@otlp.example.com:4317",
+            "https://token@otlp.example.com:4317",
+            "https://:secret@otlp.example.com:4317",
+            "http://localhost:4317/#logs",
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(Protocol::Grpc);
+            config.endpoint = endpoint.to_owned();
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            assert!(
+                matches!(result, Err(Error::InvalidConfigValue(_))),
+                "gRPC would send no path, query, fragment or credentials of {endpoint}"
+            );
+            assert!(
+                !format!("{result:?}").contains("secret"),
+                "the error shows the credentials"
+            );
+        }
+    }
+
+    #[test]
+    fn given_grpc_endpoint_of_host_and_port_should_open() {
+        for endpoint in [
+            "http://localhost:4317",
+            "http://localhost:4317/",
+            "https://otlp.example.com",
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(Protocol::Grpc);
+            config.endpoint = endpoint.to_owned();
+            let mut sink = OtlpSink::new(1, config);
+
+            assert!(open(&mut sink).is_ok(), "{endpoint}");
+        }
     }
 
     #[test]
@@ -918,29 +1105,288 @@ mod tests {
     }
 
     #[test]
-    fn given_header_that_the_sink_sets_itself_should_fail_open() {
-        for name in ["Content-Type", "content-encoding"] {
+    fn given_reserved_header_should_point_to_compression_only_for_an_encoding() {
+        let error_for = |protocol, name: &str| {
             let mut config = test_config();
+            config.protocol = Some(protocol);
             config.headers = Some(HashMap::from([(
                 name.to_owned(),
                 SecretString::from("gzip"),
             )]));
-            let mut sink = OtlpSink::new(1, config);
+            match open(&mut OtlpSink::new(1, config)) {
+                Err(Error::InvalidConfigValue(message)) => message,
+                other => panic!("{name} must fail open, got {other:?}"),
+            }
+        };
 
+        for (protocol, name, names_compression) in [
+            (Protocol::HttpProtobuf, "Content-Encoding", true),
+            (Protocol::HttpProtobuf, "content-type", false),
+            (Protocol::Grpc, "grpc-encoding", true),
+            (Protocol::Grpc, "grpc-accept-encoding", true),
+            (Protocol::Grpc, "content-length", false),
+            (Protocol::Grpc, "grpc-status", false),
+        ] {
+            let message = error_for(protocol, name);
+            assert!(message.contains(name), "{message}");
+            assert_eq!(
+                message.contains("compression"),
+                names_compression,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_header_that_the_sink_sets_itself_should_fail_open() {
+        let open_with_header = |protocol, name: &str| {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.headers = Some(HashMap::from([(
+                name.to_owned(),
+                SecretString::from("gzip"),
+            )]));
+            open(&mut OtlpSink::new(1, config))
+        };
+
+        for name in ["Content-Type", "content-encoding"] {
             assert!(
-                matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))),
+                matches!(
+                    open_with_header(Protocol::HttpProtobuf, name),
+                    Err(Error::InvalidConfigValue(_))
+                ),
                 "{name} would contradict what the sink sends"
+            );
+        }
+        for name in [
+            "Content-Type",
+            "content-length",
+            "Connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "TE",
+            "grpc-timeout",
+            "Grpc-Encoding",
+            "grpc-status",
+        ] {
+            assert!(
+                matches!(
+                    open_with_header(Protocol::Grpc, name),
+                    Err(Error::InvalidConfigValue(_))
+                ),
+                "gRPC sets or drops {name}, or fails the call for it"
+            );
+        }
+        // A name that only one transport sets is an ordinary header for the other.
+        for (protocol, name) in [
+            (Protocol::HttpProtobuf, "grpc-timeout"),
+            (Protocol::HttpProtobuf, "te"),
+            (Protocol::Grpc, "content-encoding"),
+            (Protocol::Grpc, "x-grpc-tenant"),
+        ] {
+            assert!(
+                open_with_header(protocol, name).is_ok(),
+                "{protocol} leaves {name} to the config"
             );
         }
     }
 
     #[test]
     fn given_endpoint_without_scheme_should_fail_open() {
-        let mut config = test_config();
-        config.endpoint = "localhost:4318".to_owned();
-        let mut sink = OtlpSink::new(1, config);
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.endpoint = "localhost:4318".to_owned();
+            let mut sink = OtlpSink::new(1, config);
 
-        assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+            assert!(
+                matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))),
+                "{protocol}"
+            );
+        }
+    }
+
+    /// Consume `messages` with a gRPC sink of `configure`'s config, against a receiver that
+    /// gives `replies`. Returns the result, the exports received and the sink.
+    fn consume_over_grpc(
+        replies: impl IntoIterator<Item = Reply>,
+        configure: impl FnOnce(&mut OtlpSinkConfig),
+        messages: Vec<ConsumedMessage>,
+    ) -> (Result<(), Error>, Vec<ExportLogsServiceRequest>, OtlpSink) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let receiver = ScriptedReceiver::new(replies);
+                let running = receiver.start().await;
+                let mut config = test_config();
+                config.protocol = Some(Protocol::Grpc);
+                config.endpoint = running.endpoint();
+                config.max_retries = Some(3);
+                config.retry_delay = Some("1ms".to_owned());
+                config.max_retry_delay = Some("2ms".to_owned());
+                configure(&mut config);
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let result = sink.consume(&topic(), raw_metadata(), messages).await;
+                let requests = receiver
+                    .take_received()
+                    .into_iter()
+                    .map(|received| received.request)
+                    .collect();
+                (result, requests, sink)
+            })
+    }
+
+    fn decoded(request: &[u8]) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest::decode(request).expect("valid request")
+    }
+
+    #[test]
+    fn given_grpc_protocol_should_export_the_messages_of_a_batch() {
+        let first = request_with_body("first");
+        let second = request_with_body("second");
+        let mut both = decoded(&first);
+        both.resource_logs.extend(decoded(&second).resource_logs);
+
+        let (result, received, sink) =
+            consume_over_grpc([], |_| {}, vec![raw_message(first), raw_message(second)]);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received, [both]);
+        assert_eq!(sink.counters.messages_sent.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+    }
+
+    // tonic compresses a gRPC message itself, so the sink must hand it the plain bytes.
+    #[test]
+    fn given_grpc_protocol_with_gzip_should_export_a_request_the_receiver_can_read() {
+        let request = request_with_body("compressed");
+
+        let (result, received, _) = consume_over_grpc(
+            [],
+            |config| config.compression = Some(Compression::Gzip),
+            vec![raw_message(request.clone())],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received, [decoded(&request)]);
+    }
+
+    #[test]
+    fn given_grpc_receiver_out_of_resources_should_retry_with_the_same_request() {
+        let request = request_with_body("retried");
+
+        let (result, received, sink) = consume_over_grpc(
+            [
+                Err(tonic::Code::ResourceExhausted),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |_| {},
+            vec![raw_message(request.clone())],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received, [decoded(&request), decoded(&request)]);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn given_grpc_limit_rejection_of_a_request_within_the_limit_should_use_every_attempt() {
+        let request = request_with_body("refused");
+
+        let (result, received, sink) = consume_over_grpc(
+            [Err(tonic::Code::ResourceExhausted)],
+            |_| {},
+            vec![raw_message(request)],
+        );
+
+        assert!(
+            matches!(result, Err(Error::CannotStoreData(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 3);
+        assert_eq!(sink.counters.messages_failed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn given_grpc_limit_rejection_of_a_message_above_max_request_bytes_should_not_retry() {
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
+            let request = request_with_body("larger than the limit");
+            let limit = request.len() - 1;
+
+            let (result, received, sink) = consume_over_grpc(
+                [Err(code)],
+                |config| config.max_request_bytes = Some(limit),
+                vec![raw_message(request)],
+            );
+
+            assert!(
+                matches!(result, Err(Error::CannotStoreData(_))),
+                "{code:?}: {result:?}"
+            );
+            assert_eq!(
+                received.len(),
+                1,
+                "{code:?} would refuse the same bytes again"
+            );
+            assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn given_grpc_outage_during_a_message_above_max_request_bytes_should_retry() {
+        let request = request_with_body("larger than the limit");
+        let limit = request.len() - 1;
+
+        let (result, received, _) = consume_over_grpc(
+            [
+                Err(tonic::Code::Unavailable),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_request_bytes = Some(limit),
+            vec![raw_message(request)],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 2);
+    }
+
+    #[test]
+    fn given_grpc_status_that_a_retry_cannot_fix_should_not_retry() {
+        let (result, received, _) = consume_over_grpc(
+            [Err(tonic::Code::InvalidArgument)],
+            |_| {},
+            vec![raw_message(request_with_body("refused"))],
+        );
+
+        assert!(
+            matches!(result, Err(Error::PermanentHttpError(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 1);
+    }
+
+    #[test]
+    fn given_grpc_partial_success_should_count_the_rejected_records() {
+        let partial = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2,
+                error_message: "dropped".to_owned(),
+            }),
+        };
+
+        let (result, received, sink) = consume_over_grpc(
+            [Ok(partial)],
+            |_| {},
+            vec![raw_message(request_with_body("partly rejected"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 1);
+        assert_eq!(sink.counters.items_rejected.load(Ordering::Relaxed), 2);
     }
 
     #[test]

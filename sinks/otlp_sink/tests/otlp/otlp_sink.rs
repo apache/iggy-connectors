@@ -16,9 +16,9 @@
 // under the License.
 
 use crate::fixtures::{
-    OtelCollectorContainer, OtlpHttpGzipFixture, OtlpHttpMockFixture,
-    OtlpHttpMockSmallRequestsFixture, OtlpHttpProtoLogsFixture, OtlpHttpSmallRequestsFixture,
-    SMALL_MAX_REQUEST_BYTES, log_record_count,
+    OtelCollectorContainer, OtlpGrpcGzipFixture, OtlpGrpcProtoLogsFixture, OtlpHttpGzipFixture,
+    OtlpHttpMockFixture, OtlpHttpMockSmallRequestsFixture, OtlpHttpProtoLogsFixture,
+    OtlpHttpSmallRequestsFixture, SMALL_MAX_REQUEST_BYTES, log_record_count,
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
@@ -64,6 +64,28 @@ async fn otlp_proto_logs_are_exported_over_http_with_gzip(
     fixture: OtlpHttpGzipFixture,
 ) {
     assert_logs_pass_through(harness, fixture.collector(), "http-proto-gzip").await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/otlp/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn otlp_proto_logs_are_exported_over_grpc(
+    harness: &TestHarness,
+    fixture: OtlpGrpcProtoLogsFixture,
+) {
+    assert_logs_pass_through(harness, fixture.collector(), "grpc-proto").await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/otlp/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn otlp_proto_logs_are_exported_over_grpc_with_gzip(
+    harness: &TestHarness,
+    fixture: OtlpGrpcGzipFixture,
+) {
+    assert_logs_pass_through(harness, fixture.collector(), "grpc-proto-gzip").await;
 }
 
 #[iggy_harness(

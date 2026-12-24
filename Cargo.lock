@@ -6476,10 +6476,12 @@ name = "iggy_connector_otlp_sink"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "ctor 1.0.14",
  "dtor 1.0.7",
  "flate2",
+ "futures",
  "http",
  "humantime",
  "iggy",
@@ -6498,6 +6500,8 @@ dependencies = [
  "testcontainers-modules",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "tonic",
+ "tonic-prost",
  "tracing",
  "wiremock",
 ]
@@ -12885,6 +12889,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",

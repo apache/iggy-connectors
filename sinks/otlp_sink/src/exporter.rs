@@ -15,20 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! OTLP/HTTP transport. A request is encoded once and the same bytes are reused on every retry.
+//! OTLP transports. A request is encoded once and the same bytes are reused on every retry.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use futures::FutureExt as _;
+use http::uri::PathAndQuery;
 use iggy_connector_sdk::Error;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
 use prost::Message;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
+use std::any::Any;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io::Write as _;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use tonic::codec::{BufferSettings, Codec, CompressionEncoding, EncodeBuf, Encoder};
+use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic_prost::ProstDecoder;
 
 const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 const MAX_ERROR_BODY_BYTES: usize = 512;
@@ -40,12 +49,66 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub enum ExportError {
     Transient(String),
     Permanent(String),
+    /// The receiver hit one of its limits: its memory, or the size it accepts for one
+    /// request. gRPC receivers report both with the same codes, and only the first clears up.
+    LimitExceeded(String),
 }
 
 impl ExportError {
-    /// Whether another attempt can succeed.
-    pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transient(_))
+    /// Whether another attempt can succeed. A request above `max_request_bytes` that hits
+    /// a limit has most likely hit the size limit, so it would fail the same way again.
+    pub const fn is_retryable(&self, oversized: bool) -> bool {
+        match self {
+            Self::Transient(_) => true,
+            Self::LimitExceeded(_) => !oversized,
+            Self::Permanent(_) => false,
+        }
+    }
+
+    /// Classify a gRPC status the way the OTLP/gRPC specification does. A refused connection
+    /// reaches us as `Unavailable`, so it is retried as well.
+    fn from_status(status: &tonic::Status) -> Self {
+        let head = match status.source() {
+            // tonic built this status on the client and took its message from the source.
+            Some(_) => format!("gRPC {:?}", status.code()),
+            None => format!("gRPC {:?}: {}", status.code(), status.message()),
+        };
+        let message = with_causes(head, status.source());
+        match status.code() {
+            tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted
+            | tonic::Code::Unavailable
+            | tonic::Code::DataLoss => Self::Transient(message),
+            // tonic reports a connection that breaks during a call with one of these, built on
+            // the client with the cause as its source. `ResourceExhausted` is its code for a
+            // peer that resets the stream with `ENHANCE_YOUR_CALM`, which is about the rate of
+            // the sender and not the size of the request. A status the server sent has no
+            // source, and neither has the one for a response that does not decode. The
+            // receiver has that request, so trying again would export it twice.
+            tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::ResourceExhausted
+                if status.source().is_some() =>
+            {
+                Self::Transient(message)
+            }
+            // grpc-go receivers, the Collector among them, answer a request above their size
+            // limit with `ResourceExhausted`, and tonic receivers with `OutOfRange`. The
+            // specification retries `ResourceExhausted` only when the server attaches
+            // `RetryInfo`, which this exporter does not read.
+            tonic::Code::ResourceExhausted | tonic::Code::OutOfRange => {
+                Self::LimitExceeded(message)
+            }
+            tonic::Code::Ok
+            | tonic::Code::Unknown
+            | tonic::Code::InvalidArgument
+            | tonic::Code::NotFound
+            | tonic::Code::AlreadyExists
+            | tonic::Code::PermissionDenied
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::Unimplemented
+            | tonic::Code::Internal
+            | tonic::Code::Unauthenticated => Self::Permanent(message),
+        }
     }
 
     /// Classify an HTTP status the way the OTLP/HTTP specification does: only 429, 502, 503
@@ -83,7 +146,8 @@ impl ExportError {
 
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Transient(message) | Self::Permanent(message)) = self;
+        let (Self::Transient(message) | Self::Permanent(message) | Self::LimitExceeded(message)) =
+            self;
         f.write_str(message)
     }
 }
@@ -92,19 +156,215 @@ impl From<ExportError> for Error {
     fn from(error: ExportError) -> Self {
         match error {
             ExportError::Permanent(message) => Self::PermanentHttpError(message),
-            ExportError::Transient(message) => Self::CannotStoreData(message),
+            ExportError::Transient(message) | ExportError::LimitExceeded(message) => {
+                Self::CannotStoreData(message)
+            }
         }
     }
 }
 
-/// Settings resolved once at `open()`. No `Debug`: the header values are exposed secrets.
+/// Settings shared by both transports, resolved once at `open()`. No `Debug`: the header
+/// values are exposed secrets.
 pub struct ExporterSettings<'a> {
     pub endpoint: &'a Url,
-    /// The OTLP/HTTP path of the signal, appended to the endpoint's own path.
+    /// The gRPC method of the signal, or its OTLP/HTTP path, which is appended to the
+    /// endpoint's own path.
     pub path: &'static str,
     pub gzip: bool,
     pub timeout: Duration,
     pub headers: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+pub enum Exporter {
+    /// Boxed because the endpoint that it keeps is several times the size of the HTTP client.
+    Grpc(Box<GrpcExporter>),
+    Http(HttpExporter),
+}
+
+impl Exporter {
+    /// Prepare the bytes sent on every attempt of one request. OTLP/HTTP compresses the body
+    /// here, once. gRPC compresses each message inside tonic, on every attempt.
+    pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<Bytes, Error> {
+        match self {
+            Self::Http(http) if http.gzip => gzip(&encoded).map(Bytes::from),
+            Self::Grpc(_) | Self::Http(_) => Ok(Bytes::from(encoded)),
+        }
+    }
+
+    pub async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
+        match self {
+            Self::Grpc(grpc) => grpc.export(body).await,
+            Self::Http(http) => http.export(body).await,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct GrpcExporter {
+    endpoint: Endpoint,
+    /// Locked only to read or replace the channel, never across an await.
+    current: Mutex<CurrentChannel>,
+    path: PathAndQuery,
+    metadata: MetadataMap,
+    gzip: bool,
+    timeout: Duration,
+}
+
+/// The channel that exports use, and how many times it was replaced.
+#[derive(Debug, Clone)]
+struct CurrentChannel {
+    channel: Channel,
+    generation: u64,
+}
+
+impl GrpcExporter {
+    /// Build the channel without connecting it. It connects on the first export and again
+    /// after a connection drops, so a collector that starts after the sink is still reached.
+    pub fn new(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
+        let mut metadata = MetadataMap::with_capacity(settings.headers.len());
+        for (key, value) in &settings.headers {
+            // A metadata key is lowercase, and `from_bytes` makes it so.
+            let name = AsciiMetadataKey::from_bytes(key.as_bytes()).map_err(|_| {
+                let reason = if key.to_ascii_lowercase().ends_with("-bin") {
+                    ": gRPC keeps names that end with -bin for binary values"
+                } else {
+                    ""
+                };
+                Error::InvalidConfigValue(format!("header name '{key}'{reason}"))
+            })?;
+            let mut value = AsciiMetadataValue::try_from(value.as_str())
+                .map_err(|_| Error::InvalidConfigValue(format!("value of header '{key}'")))?;
+            value.set_sensitive(true);
+            let _: Option<_> = metadata.insert(name, value);
+        }
+
+        let mut endpoint = Endpoint::from_shared(settings.endpoint.to_string())
+            .map_err(|error| Error::InvalidConfigValue(format!("endpoint: {error}")))?
+            .connect_timeout(settings.timeout)
+            // A ping that goes unanswered ends a connection whose peer died without a reset.
+            // The first export after a quiet period then fails half a `timeout` in, and a
+            // connection that `export` replaced does not wait for the TCP timeout of the
+            // system. Pings go out only while a request is open. grpc-go servers, the Collector
+            // among them, count a ping on an idle connection and a ping within 5 minutes of
+            // the last one, and close the connection after more than two of them.
+            .http2_keep_alive_interval(settings.timeout)
+            .keep_alive_timeout(settings.timeout / 2);
+        if endpoint.uri().scheme_str() == Some("https") {
+            // Not `with_enabled_roots`, which also trusts the roots compiled into the binary
+            // when another plugin of the same build turns that tonic feature on.
+            let tls = ClientTlsConfig::new()
+                .with_native_roots()
+                .timeout(settings.timeout);
+            endpoint = endpoint.tls_config(tls).map_err(|error| {
+                Error::InitError(with_causes(
+                    format!("OTLP gRPC TLS: {error}"),
+                    error.source(),
+                ))
+            })?;
+        }
+
+        Ok(Self {
+            current: Mutex::new(CurrentChannel {
+                channel: endpoint.connect_lazy(),
+                generation: 0,
+            }),
+            endpoint,
+            path: PathAndQuery::from_static(settings.path),
+            metadata,
+            gzip: settings.gzip,
+            timeout: settings.timeout,
+        })
+    }
+
+    async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
+        let CurrentChannel {
+            channel,
+            generation,
+        } = self.current();
+        // tonic reads the status details of a response with an `expect`. A panic that leaves
+        // `consume` ends the runtime with every connector in it, so it stops here. The
+        // receiver answered, so another attempt could export the request twice.
+        let attempt = AssertUnwindSafe(self.call(channel, body)).catch_unwind();
+        // tonic's own timeout ends when the response headers arrive, so a receiver that stalls
+        // the body or the trailers would hold the attempt open without this one.
+        match tokio::time::timeout(self.timeout, attempt).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(panic)) => Err(ExportError::Permanent(format!(
+                "gRPC client panicked on the response: {}",
+                panic_message(panic.as_ref())
+            ))),
+            Err(_) => {
+                self.replace_channel(generation);
+                Err(ExportError::Transient(format!(
+                    "gRPC export timed out after {:?}",
+                    self.timeout
+                )))
+            }
+        }
+    }
+
+    fn current(&self) -> CurrentChannel {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the channel that an attempt timed out on. tonic keeps a connect that the
+    /// attempt left behind, and nothing polls it until the next export, which would get its
+    /// failure at once without a connect of its own. A new channel starts from nothing.
+    ///
+    /// Exports of several topics share the exporter, so an attempt that timed out on a
+    /// channel that another one already replaced leaves the new channel alone.
+    fn replace_channel(&self, timed_out: u64) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.generation == timed_out {
+            *current = CurrentChannel {
+                channel: self.endpoint.connect_lazy(),
+                generation: current.generation.wrapping_add(1),
+            };
+        }
+    }
+
+    async fn call(
+        &self,
+        channel: Channel,
+        body: Bytes,
+    ) -> Result<ExportLogsServiceResponse, ExportError> {
+        let mut grpc = tonic::client::Grpc::new(channel);
+        if self.gzip {
+            grpc = grpc
+                .send_compressed(CompressionEncoding::Gzip)
+                .accept_compressed(CompressionEncoding::Gzip);
+        }
+        grpc.ready().await.map_err(|error| {
+            ExportError::Transient(with_causes(
+                format!("gRPC channel not ready: {error}"),
+                error.source(),
+            ))
+        })?;
+
+        let mut request = tonic::Request::new(body);
+        *request.metadata_mut() = self.metadata.clone();
+        // Sent as `grpc-timeout`, so the receiver stops working on a call the sink gave up on.
+        // It goes into the metadata, so it must come after the assignment above.
+        request.set_timeout(self.timeout);
+        grpc.unary(request, self.path.clone(), EncodedCodec)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| ExportError::from_status(&status))
+    }
+}
+
+/// The text of a panic, which is a `&str` or a `String` unless the code panicked with
+/// another value.
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 #[derive(Debug)]
@@ -150,16 +410,7 @@ impl HttpExporter {
         })
     }
 
-    /// Prepare the bytes sent on every attempt of one request, compressing them here once.
-    pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<Bytes, Error> {
-        if self.gzip {
-            gzip(&encoded).map(Bytes::from)
-        } else {
-            Ok(Bytes::from(encoded))
-        }
-    }
-
-    pub async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
+    async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
         let response = self
             .client
             .post(self.url.clone())
@@ -286,25 +537,597 @@ fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(|error| Error::Serialization(format!("gzip: {error}")))
 }
 
+/// Sends a request that is already encoded, so that a retry reuses its bytes instead of
+/// encoding or cloning the message again, and decodes the response.
+struct EncodedCodec;
+
+impl Codec for EncodedCodec {
+    type Encode = Bytes;
+    type Decode = ExportLogsServiceResponse;
+    type Encoder = BytesEncoder;
+    type Decoder = ProstDecoder<ExportLogsServiceResponse>;
+
+    fn encoder(&mut self) -> BytesEncoder {
+        BytesEncoder
+    }
+
+    fn decoder(&mut self) -> ProstDecoder<ExportLogsServiceResponse> {
+        ProstDecoder::new(BufferSettings::default())
+    }
+}
+
+struct BytesEncoder;
+
+impl Encoder for BytesEncoder {
+    type Item = Bytes;
+    type Error = tonic::Status;
+
+    fn encode(&mut self, item: Bytes, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        dst.put(item);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GRPC_LOGS_METHOD;
+    use crate::grpc_receiver::ScriptedReceiver;
     use crate::logs::rejected_log_records;
-    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest,
+    };
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use std::convert::Infallible;
+    use std::future::Future;
     use std::io::Read as _;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+
+    fn run<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(future)
+    }
 
     fn read_body(body: Vec<u8>) -> Result<Vec<u8>, ExportError> {
         let response = reqwest::Response::from(http::Response::new(body));
-        tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(success_body(response))
+        run(success_body(response))
+    }
+
+    /// An export request of one empty log record.
+    fn one_record() -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord::default()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn encoded(request: &ExportLogsServiceRequest) -> Bytes {
+        Bytes::from(request.encode_to_vec())
+    }
+
+    /// A gRPC exporter for `address`. It must be built and used on one runtime, which runs
+    /// the task of its channel.
+    fn grpc_exporter(address: SocketAddr, gzip: bool, headers: &[(&str, &str)]) -> GrpcExporter {
+        let endpoint = Url::parse(&format!("http://{address}")).expect("valid endpoint");
+        GrpcExporter::new(&ExporterSettings {
+            endpoint: &endpoint,
+            path: GRPC_LOGS_METHOD,
+            gzip,
+            timeout: Duration::from_millis(500),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        })
+        .expect("valid settings")
+    }
+
+    /// The address of a receiver that answers every call with response headers and then
+    /// sends nothing.
+    async fn stalled_receiver() -> SocketAddr {
+        serve(axum::Router::new().fallback(|| async {
+            let never = futures::stream::pending::<Result<Bytes, Infallible>>();
+            (
+                [(CONTENT_TYPE, "application/grpc")],
+                axum::body::Body::from_stream(never),
+            )
+        }))
+        .await
+    }
+
+    /// The address of a server that answers every request with `router`.
+    async fn serve(router: axum::Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        }));
+        address
+    }
+
+    /// A response that is not an `ExportLogsServiceResponse`: its field 1 is a number, where
+    /// the response of an export has a message.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OtherResponse {
+        #[prost(fixed64, tag = "1")]
+        number: u64,
+    }
+
+    struct AnswerWithOtherResponse;
+
+    impl tonic::server::UnaryService<ExportLogsServiceRequest> for AnswerWithOtherResponse {
+        type Response = OtherResponse;
+        type Future = std::future::Ready<Result<tonic::Response<OtherResponse>, tonic::Status>>;
+
+        fn call(&mut self, _: tonic::Request<ExportLogsServiceRequest>) -> Self::Future {
+            std::future::ready(Ok(tonic::Response::new(OtherResponse { number: 1 })))
+        }
+    }
+
+    /// The address of a receiver that accepts every export and answers with an
+    /// `OtherResponse`.
+    async fn receiver_with_other_response() -> SocketAddr {
+        serve(
+            axum::Router::new().fallback(|request: axum::extract::Request| async {
+                let codec =
+                    tonic_prost::ProstCodec::<OtherResponse, ExportLogsServiceRequest>::default();
+                tonic::server::Grpc::new(codec)
+                    .unary(AnswerWithOtherResponse, request)
+                    .await
+                    .map(axum::body::Body::new)
+            }),
+        )
+        .await
+    }
+
+    /// The address of a receiver that answers every export with a status whose details are not
+    /// base64, which tonic reads with an `expect`.
+    async fn receiver_with_unreadable_status_details() -> SocketAddr {
+        serve(axum::Router::new().fallback(|| async {
+            [
+                (CONTENT_TYPE.as_str(), "application/grpc"),
+                ("grpc-status", "3"),
+                ("grpc-status-details-bin", "not base64!"),
+            ]
+        }))
+        .await
+    }
+
+    /// The address of a receiver that accepts connections and never answers on them, and the
+    /// number of connections it has accepted.
+    async fn silent_receiver() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        drop(tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _: usize = counter.fetch_add(1, Ordering::SeqCst);
+                drop(tokio::spawn(async move {
+                    let _open = stream;
+                    std::future::pending::<()>().await;
+                }));
+            }
+        }));
+        (address, accepted)
+    }
+
+    /// The address of a receiver that closes every connection as soon as it has read from it.
+    async fn closing_receiver() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _: Option<usize> = stream.read(&mut [0u8; 64]).await.ok();
+            }
+        }));
+        address
+    }
+
+    #[test]
+    fn given_retryable_grpc_codes_should_be_transient() {
+        for code in [
+            tonic::Code::Cancelled,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+            tonic::Code::Unavailable,
+            tonic::Code::DataLoss,
+        ] {
+            let error = ExportError::from_status(&tonic::Status::new(code, "x"));
+            assert!(error.is_retryable(false), "{code:?} should be retried");
+            assert!(error.is_retryable(true), "{code:?} is not about the size");
+            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+        }
+    }
+
+    #[test]
+    fn given_grpc_limit_codes_should_be_retried_unless_the_request_is_oversized() {
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
+            let error = ExportError::from_status(&tonic::Status::new(code, "x"));
+            assert!(error.is_retryable(false), "{code:?} can be a memory limit");
+            assert!(!error.is_retryable(true), "{code:?} is the size limit");
+            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+        }
+    }
+
+    #[test]
+    fn given_other_grpc_codes_should_be_permanent() {
+        for code in [
+            tonic::Code::Unknown,
+            tonic::Code::InvalidArgument,
+            tonic::Code::NotFound,
+            tonic::Code::AlreadyExists,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Unimplemented,
+            tonic::Code::Internal,
+            tonic::Code::Unauthenticated,
+        ] {
+            let error = ExportError::from_status(&tonic::Status::new(code, "x"));
+            assert!(!error.is_retryable(false), "{code:?} should not be retried");
+            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
+        }
+    }
+
+    // tonic gives `ResourceExhausted` to a stream that the peer resets with
+    // `ENHANCE_YOUR_CALM`. That is about the rate of the sender, not the size of the request.
+    #[test]
+    fn given_limit_status_from_a_broken_connection_should_retry_an_oversized_request() {
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "stream reset");
+        let mut status = tonic::Status::new(tonic::Code::ResourceExhausted, "stream reset");
+        let _: &mut tonic::Status = status.set_source(Arc::new(reset));
+
+        let error = ExportError::from_status(&status);
+
+        assert!(error.is_retryable(true), "{error:?}");
+    }
+
+    #[test]
+    fn given_status_from_a_broken_connection_should_be_transient_and_name_the_cause() {
+        let reset = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection reset");
+        let status = tonic::Status::from_error(Box::new(reset));
+        assert_eq!(status.code(), tonic::Code::Unknown);
+
+        let error = ExportError::from_status(&status);
+
+        assert!(error.is_retryable(false));
+        assert_eq!(error.to_string().matches("connection reset").count(), 1);
+    }
+
+    #[test]
+    fn given_oversized_request_should_still_retry_an_http_failure() {
+        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, b"");
+
+        assert!(error.is_retryable(true));
+    }
+
+    #[test]
+    fn given_grpc_export_should_send_the_request_the_headers_and_the_timeout() {
+        let request = one_record();
+
+        let (response, received) = run(async {
+            let receiver = ScriptedReceiver::default();
+            let running = receiver.start().await;
+            let exporter = grpc_exporter(
+                running.address(),
+                false,
+                &[("Authorization", "Bearer token"), ("x-scope", "a")],
+            );
+
+            let response = exporter.export(encoded(&request)).await;
+            (response, receiver.take_received())
+        });
+
+        let response = response.expect("the receiver accepts the export");
+        assert!(rejected_log_records(&response).is_none());
+        let [received] = received.as_slice() else {
+            panic!("expected one export, got {}", received.len());
+        };
+        assert_eq!(received.request, request);
+        let metadata = |name| {
+            received
+                .metadata
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        assert_eq!(metadata("authorization"), Some("Bearer token"));
+        assert_eq!(metadata("x-scope"), Some("a"));
+        // tonic writes the timeout in the smallest unit that fits in the 8 digits of the header.
+        assert_eq!(metadata("grpc-timeout"), Some("500000u"));
+        assert_eq!(metadata("grpc-encoding"), None);
+    }
+
+    #[test]
+    fn given_grpc_export_with_gzip_should_compress_the_request() {
+        let request = one_record();
+
+        let (response, received) = run(async {
+            let receiver = ScriptedReceiver::default();
+            let running = receiver.start().await;
+            let exporter = grpc_exporter(running.address(), true, &[]);
+
+            let response = exporter.export(encoded(&request)).await;
+            (response, receiver.take_received())
+        });
+
+        assert!(response.is_ok(), "{response:?}");
+        let [received] = received.as_slice() else {
+            panic!("expected one export, got {}", received.len());
+        };
+        assert_eq!(received.request, request);
+        let encoding = received.metadata.get("grpc-encoding");
+        assert_eq!(encoding.and_then(|value| value.to_str().ok()), Some("gzip"));
+    }
+
+    #[test]
+    fn given_grpc_partial_success_should_read_the_rejected_records() {
+        let partial = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2,
+                error_message: "dropped".to_owned(),
+            }),
+        };
+
+        let response = run(async {
+            let receiver = ScriptedReceiver::new([Ok(partial.clone())]);
+            let running = receiver.start().await;
+            let exporter = grpc_exporter(running.address(), false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        })
+        .expect("the receiver accepts the export");
+
+        assert_eq!(rejected_log_records(&response), Some((2, "dropped")));
+    }
+
+    #[test]
+    fn given_grpc_status_from_the_receiver_should_be_classified_by_its_code() {
+        let (unavailable, invalid) = run(async {
+            let receiver = ScriptedReceiver::new([
+                Err(tonic::Code::Unavailable),
+                Err(tonic::Code::InvalidArgument),
+            ]);
+            let running = receiver.start().await;
+            let exporter = grpc_exporter(running.address(), false, &[]);
+
+            let unavailable = exporter.export(encoded(&one_record())).await;
+            let invalid = exporter.export(encoded(&one_record())).await;
+            (unavailable, invalid)
+        });
+
+        assert!(matches!(unavailable, Err(ExportError::Transient(_))));
+        assert!(matches!(invalid, Err(ExportError::Permanent(_))));
+    }
+
+    // The sink opens before its receiver is up, and a receiver restarts.
+    #[test]
+    fn given_grpc_receiver_that_is_down_should_fail_the_attempt_and_be_reached_once_it_is_up() {
+        let (down_at_first, first, down_again, second) = run(async {
+            let receiver = ScriptedReceiver::default();
+            let address = {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                listener.local_addr().expect("address")
+            };
+            let exporter = grpc_exporter(address, false, &[]);
+
+            let down_at_first = exporter.export(encoded(&one_record())).await;
+            let running = receiver.start_on(address).await;
+            let first = exporter.export(encoded(&one_record())).await;
+            running.stop().await;
+            let down_again = exporter.export(encoded(&one_record())).await;
+            let _running = receiver.start_on(address).await;
+            let second = exporter.export(encoded(&one_record())).await;
+            (down_at_first, first, down_again, second)
+        });
+
+        for down in [down_at_first, down_again] {
+            let Err(ExportError::Transient(message)) = down else {
+                panic!("expected a transient failure, got {down:?}");
+            };
+            assert_eq!(message.matches("tcp connect error").count(), 1, "{message}");
+            assert!(message.contains("Connection refused"), "{message}");
+        }
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+    }
+
+    #[test]
+    fn given_grpc_receiver_that_closes_the_connection_should_fail_the_attempt_as_transient() {
+        let result = run(async {
+            let exporter = grpc_exporter(closing_receiver().await, false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        });
+
+        assert!(
+            matches!(result, Err(ExportError::Transient(_))),
+            "{result:?}"
+        );
+    }
+
+    // The receiver has the request, so another attempt would export it twice.
+    #[test]
+    fn given_grpc_response_that_does_not_decode_should_fail_the_attempt_as_permanent() {
+        let result = run(async {
+            let exporter = grpc_exporter(receiver_with_other_response().await, false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        });
+
+        assert!(
+            matches!(result, Err(ExportError::Permanent(_))),
+            "{result:?}"
+        );
+    }
+
+    // A panic that leaves `consume` ends the whole runtime, with every connector in it. The
+    // receiver answered, so another attempt could export the request twice.
+    #[test]
+    fn given_grpc_response_that_panics_the_client_should_fail_the_attempt_as_permanent() {
+        let result = run(async {
+            let address = receiver_with_unreadable_status_details().await;
+            let exporter = grpc_exporter(address, false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        });
+
+        let Err(ExportError::Permanent(message)) = result else {
+            panic!("expected a permanent failure, got {result:?}");
+        };
+        assert!(message.contains("expected base64"), "{message}");
+    }
+
+    #[test]
+    fn given_grpc_receiver_that_stalls_after_headers_should_time_out_the_attempt() {
+        let result = run(async {
+            let exporter = grpc_exporter(stalled_receiver().await, false, &[]);
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                exporter.export(encoded(&one_record())),
+            )
+            .await
+            .expect("the attempt ends at its own timeout")
+        });
+
+        assert!(
+            matches!(result, Err(ExportError::Transient(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn given_grpc_header_that_metadata_cannot_hold_should_fail_construction() {
+        for (name, value) in [
+            ("bad header", "v"),
+            ("trace-bin", "v"),
+            ("x-key", "line\nbreak"),
+        ] {
+            let endpoint = Url::parse("http://localhost:4317").expect("valid endpoint");
+            let settings = ExporterSettings {
+                endpoint: &endpoint,
+                path: GRPC_LOGS_METHOD,
+                gzip: false,
+                timeout: Duration::from_secs(1),
+                headers: vec![(name.to_owned(), value.to_owned())],
+            };
+
+            let result = run(async { GrpcExporter::new(&settings) });
+
+            let Err(Error::InvalidConfigValue(message)) = result else {
+                panic!("{name}: {value:?} must fail construction");
+            };
+            assert_eq!(
+                message.contains("binary values"),
+                name == "trace-bin",
+                "{message}"
+            );
+        }
+    }
+
+    // tonic keeps a connection attempt that the timed-out export left behind. Its handshake
+    // timer runs out with nobody waiting, and the next export would get that failure at once,
+    // without a connection of its own.
+    #[test]
+    fn given_grpc_attempt_that_timed_out_in_the_tls_handshake_should_connect_again_on_the_next() {
+        let (first, second, second_took, accepted) = run(async {
+            let (address, accepted) = silent_receiver().await;
+            let endpoint = Url::parse(&format!("https://{address}")).expect("valid endpoint");
+            let exporter = GrpcExporter::new(&ExporterSettings {
+                endpoint: &endpoint,
+                path: GRPC_LOGS_METHOD,
+                gzip: false,
+                timeout: Duration::from_millis(300),
+                headers: vec![],
+            })
+            .expect("valid settings");
+
+            let first = exporter.export(encoded(&one_record())).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            let second = exporter.export(encoded(&one_record())).await;
+            (
+                first,
+                second,
+                started.elapsed(),
+                accepted.load(Ordering::SeqCst),
+            )
+        });
+
+        assert!(matches!(first, Err(ExportError::Transient(_))), "{first:?}");
+        assert!(
+            matches!(second, Err(ExportError::Transient(_))),
+            "{second:?}"
+        );
+        assert_eq!(accepted, 2, "second: {second:?} after {second_took:?}");
+        assert!(second_took >= Duration::from_millis(250), "{second_took:?}");
+    }
+
+    #[test]
+    fn given_grpc_attempts_that_time_out_on_one_channel_should_replace_it_once() {
+        let generation = run(async {
+            let exporter = grpc_exporter(stalled_receiver().await, false, &[]);
+            let export = || exporter.export(encoded(&one_record()));
+
+            let (first, second) = tokio::join!(export(), export());
+
+            assert!(matches!(first, Err(ExportError::Transient(_))), "{first:?}");
+            assert!(
+                matches!(second, Err(ExportError::Transient(_))),
+                "{second:?}"
+            );
+            exporter.current().generation
+        });
+
+        assert_eq!(generation, 1);
+    }
+
+    // A TLS record starts with its type, and 22 is a handshake.
+    #[test]
+    fn given_https_grpc_endpoint_should_start_a_tls_handshake() {
+        let (first_byte, result) = run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let first_byte = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                stream.read_u8().await.expect("read")
+            });
+            let endpoint = Url::parse(&format!("https://{address}")).expect("valid endpoint");
+            let exporter = GrpcExporter::new(&ExporterSettings {
+                endpoint: &endpoint,
+                path: GRPC_LOGS_METHOD,
+                gzip: false,
+                timeout: Duration::from_millis(500),
+                headers: vec![],
+            })
+            .expect("valid settings");
+
+            let result = exporter.export(encoded(&one_record())).await;
+            (first_byte.await.expect("receiver task"), result)
+        });
+
+        assert_eq!(first_byte, 22);
+        assert!(
+            matches!(result, Err(ExportError::Transient(_))),
+            "{result:?}"
+        );
     }
 
     #[test]
     fn given_retryable_http_statuses_should_be_transient() {
         for status in [429, 502, 503, 504] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            assert!(ExportError::from_http_status(status, b"").is_retryable());
+            assert!(ExportError::from_http_status(status, b"").is_retryable(false));
         }
     }
 
@@ -313,7 +1136,7 @@ mod tests {
         for status in [400, 401, 403, 404, 413, 500, 501] {
             let status = StatusCode::from_u16(status).expect("valid status");
             let error = ExportError::from_http_status(status, b"bad request");
-            assert!(!error.is_retryable(), "{status} should not be retried");
+            assert!(!error.is_retryable(false), "{status} should not be retried");
             assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
     }
@@ -359,7 +1182,7 @@ mod tests {
             .expect_err("the partial-success report is lost");
 
         assert!(
-            !error.is_retryable(),
+            !error.is_retryable(false),
             "a retry would export the request twice"
         );
     }
@@ -401,9 +1224,36 @@ mod tests {
         let error = read_body(vec![1u8; MAX_RESPONSE_BYTES + 1]).expect_err("above the limit");
 
         assert!(
-            !error.is_retryable(),
+            !error.is_retryable(false),
             "a retry would export the request twice"
         );
+    }
+
+    #[test]
+    fn given_gzip_should_compress_the_body_for_http_and_leave_it_to_tonic_for_grpc() {
+        let endpoint = Url::parse("http://localhost:4318").expect("valid endpoint");
+        let settings = |gzip| ExporterSettings {
+            endpoint: &endpoint,
+            path: "/v1/logs",
+            gzip,
+            timeout: Duration::from_secs(1),
+            headers: vec![],
+        };
+        let body = b"otlp payload".to_vec();
+        let prepared = |exporter: Exporter| exporter.prepare_body(body.clone()).expect("body");
+        let http = |gzip| Exporter::Http(HttpExporter::new(&settings(gzip)).expect("settings"));
+        let grpc = |gzip| {
+            Exporter::Grpc(Box::new(
+                GrpcExporter::new(&settings(gzip)).expect("settings"),
+            ))
+        };
+
+        assert_eq!(prepared(http(false)), body);
+        assert_eq!(prepared(http(true)), gzip(&body).expect("gzip succeeds"));
+        run(async {
+            assert_eq!(prepared(grpc(false)), body);
+            assert_eq!(prepared(grpc(true)), body);
+        });
     }
 
     #[test]

@@ -30,7 +30,7 @@ schema = "json"
 batch_length = 100
 consumer_group = "otlp_sink_cg"
 
-# Fixtures override endpoint, compression and max_request_bytes through
+# Fixtures override endpoint, protocol, compression and max_request_bytes through
 # IGGY_CONNECTORS_SINK_OTLP_* variables.
 [plugin_config]
 endpoint = "http://localhost:4318"

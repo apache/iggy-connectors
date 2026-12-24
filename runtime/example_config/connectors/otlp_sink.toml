@@ -32,6 +32,8 @@ consumer_group = "otlp_sink_connector"
 
 [plugin_config]
 endpoint = "http://localhost:4318"
+# "http/protobuf" (default) or "grpc". A gRPC endpoint is http(s)://host:4317.
+protocol = "http/protobuf"
 compression = "gzip"
 # Total attempts including the first. 1 disables retries.
 max_retries = 8

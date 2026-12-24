@@ -575,6 +575,33 @@ async fn given_a_table_with_support_mode_none_when_opening_should_refuse_and_nam
     );
 }
 
+/// A schema wildcard that also matches a table with support mode NONE must still open: the entry does not name the
+/// table, and it also covers tables created later, which no check can see. The warning is checked by a unit test.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_schema_wildcard_matching_a_table_with_support_mode_none_when_opening_should_still_open()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+        ],
+    );
+    let schema_wildcard = format!(
+        "{}.*",
+        fixture.table("PLAIN").split('.').next().unwrap_or_default()
+    );
+
+    let mut source = OracleSource::new(1, fixture.config(None, Some(&[&schema_wildcard])), None);
+    source.open().await.expect("open");
+    source.close().await.expect("close");
+}
+
 /// A configured table with a column that the connector cannot decode does not stop `open`, because the outbound server
 /// may not capture that table. A row that carries the column stops the poll with the column named, which
 /// `given_unsupported_type_when_polling...` and the test of the unsupported CLOB cover. The log warning itself is

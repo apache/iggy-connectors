@@ -273,10 +273,10 @@ These limits apply:
 - All batches go to one partition. Balanced and messages-key partitioning are not available.
 - Each batch of the plugin goes to Iggy in one request. `batch_length` and `linger_time` do not apply.
 - The plugin must produce the same messages from the same state. The partition keeps the first copy.
-- If the plugin produces another message count, the partition refuses the batch as out of order, and the runtime moves to a new epoch and logs a warning. The unsaved batch can then land twice.
+- If the plugin produces another message count, the partition refuses the batch as out of order, and the runtime moves to a new epoch and logs a warning. The unsaved batch can then land twice. The batches acknowledged without state since the last save are unsaved too: if the runtime dies before the next save, a restart sends them again at the new epoch, and they land twice as well.
 - A partition drops a producer that sent no batch for 24 hours. Above 4096 producers, it drops the one idle the longest.
 - If the partition dropped the producer, the runtime moves to a new epoch. The unsaved batch can then land twice.
-- The partition keeps the last five batches of a producer. If the plugin returns no state for more than five batches in a row, a restart can write those batches twice.
+- The partition keeps the last five batches of a producer, so a restart writes the unsaved batches once only while there are at most five. A batch whose save did not complete counts as unsaved. If the plugin returns no state for more than four batches in a row, a crash before the save of the next batch completes can write all of them twice.
 - If you change `partition_id`, the unsaved batch can land twice.
 - Give the topic `persisted` durability. With `replicated`, a quorum of nodes that crash at the same time can lose acknowledged batches.
 - The record starts with the bytes `\0IGGYEO\x01`. Plugin state that starts with these bytes is not supported.

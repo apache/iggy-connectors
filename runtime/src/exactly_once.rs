@@ -263,7 +263,8 @@ impl ExactlyOnce {
                 }
                 // The partition forgot the producer, or holds other batches than the state
                 // names. The next epoch starts at sequence 0, and a batch that the last run wrote
-                // can then land twice.
+                // can then land twice. Until the next save, a restart also sends the batches
+                // acknowledged without state at the new epoch, where they are new.
                 Err(
                     error @ (IggyError::ProducerUnknown | IggyError::ProducerSequenceOutOfOrder),
                 ) if attempts <= RESENDS => {

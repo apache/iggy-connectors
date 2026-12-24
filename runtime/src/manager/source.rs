@@ -190,8 +190,14 @@ impl SourceManager {
         // treats callback failures during Stopping as expected shutdown.
         if let Some(container) = &container {
             info!("Closing source connector with ID: {plugin_id} for plugin: {key}");
-            let _: i32 = (container.iggy_source_close)(plugin_id);
-            info!("Closed source connector with ID: {plugin_id} for plugin: {key}");
+            let close_result = (container.iggy_source_close)(plugin_id);
+            if close_result == 0 {
+                info!("Closed source connector with ID: {plugin_id} for plugin: {key}");
+            } else {
+                warn!(
+                    "Source connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_source_close returned {close_result}"
+                );
+            }
         }
 
         source::cleanup_sender(plugin_id);

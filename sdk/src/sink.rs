@@ -299,6 +299,9 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         }
     }
 
+    /// Returns 0 after a clean close, 1 when the sink's own `close` failed and -1 for an instance
+    /// that was never opened.
+    ///
     /// # Safety
     /// This is safe to invoke
     pub unsafe fn close(&mut self) -> i32 {
@@ -316,14 +319,16 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
             let _: Option<()> = tx.send(()).ok();
         }
 
-        let runtime = get_runtime();
-        runtime.block_on(async {
-            if let Err(err) = sink.close().await {
-                error!("Failed to close sink connector with ID: {}. {err}", self.id);
+        match get_runtime().block_on(sink.close()) {
+            Ok(()) => {
+                info!("Closed sink connector with ID: {}", self.id);
+                0
             }
-        });
-        info!("Closed sink connector with ID: {}", self.id);
-        0
+            Err(err) => {
+                error!("Failed to close sink connector with ID: {}. {err}", self.id);
+                1
+            }
+        }
     }
 
     /// # Safety
@@ -744,6 +749,7 @@ mod tests {
         supports_at_least_once: bool,
         consume_error: Option<Error>,
         flush_error: Option<Error>,
+        close_error: Option<Error>,
         flushed: Arc<Mutex<Vec<FlushPartition>>>,
     }
 
@@ -786,7 +792,7 @@ mod tests {
         }
 
         async fn close(&mut self) -> Result<(), Error> {
-            Ok(())
+            self.close_error.clone().map_or(Ok(()), Err)
         }
     }
 
@@ -1059,5 +1065,17 @@ mod tests {
         ] {
             assert_eq!(SinkCallStatus::from(status.code()), status);
         }
+    }
+
+    #[test]
+    fn given_a_sink_whose_close_fails_when_closed_should_not_report_success() {
+        let mut container = delivering_container(DeliveringSink {
+            close_error: Some(Error::Storage("last flush failed".to_owned())),
+            ..DeliveringSink::default()
+        });
+
+        let status = unsafe { container.close() };
+
+        assert_ne!(status, 0, "a failed close must not read as a clean one");
     }
 }

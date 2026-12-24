@@ -325,6 +325,9 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
+    /// Returns 0 after a clean close, 1 when the source's own `close` failed and -1 for an
+    /// instance that was never opened or that something else still holds.
+    ///
     /// # Safety
     /// This is safe to invoke
     pub unsafe fn close(&mut self) -> i32 {
@@ -354,16 +357,19 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             return -1;
         };
 
-        runtime.block_on(async {
-            if let Err(err) = source.close().await {
+        match runtime.block_on(source.close()) {
+            Ok(()) => {
+                info!("Closed source connector with ID: {}", self.id);
+                0
+            }
+            Err(err) => {
                 error!(
                     "Failed to close source connector with ID: {}. {err}",
                     self.id
                 );
+                1
             }
-        });
-        info!("Closed source connector with ID: {}", self.id);
-        0
+        }
     }
 
     /// # Safety
@@ -1073,6 +1079,22 @@ mod tests {
     }
 
     #[test]
+    fn given_a_source_whose_close_fails_when_closed_should_not_report_success() {
+        let mut container = SourceContainer::<TestSource>::new(42);
+        open_test_source(
+            &mut container,
+            TestSource {
+                close_error: Some(crate::Error::Storage("checkpoint failed".to_owned())),
+                ..TestSource::default()
+            },
+        );
+
+        let status = unsafe { container.close() };
+
+        assert_ne!(status, 0, "a failed close must not read as a clean one");
+    }
+
+    #[test]
     fn given_unopened_source_when_registering_stop_callback_should_reject() {
         let mut container = SourceContainer::<TestSource>::new(39);
         assert_eq!(container.register_stop_callback(record_panic_stop), -1);
@@ -1320,6 +1342,7 @@ mod tests {
         fail_batch_result: AtomicBool,
         panic_on_poll: AtomicBool,
         panic_on_batch_result: AtomicBool,
+        close_error: Option<crate::Error>,
         batch_result_delay: Duration,
         batch_policy: BatchPolicy,
         nack_pause: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -1369,7 +1392,7 @@ mod tests {
         }
 
         async fn close(&mut self) -> Result<(), crate::Error> {
-            Ok(())
+            self.close_error.clone().map_or(Ok(()), Err)
         }
     }
 

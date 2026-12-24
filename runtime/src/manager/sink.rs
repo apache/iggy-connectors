@@ -37,7 +37,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug)]
 pub struct SinkManager {
@@ -174,8 +174,14 @@ impl SinkManager {
 
         if let Some(container) = &container {
             info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
-            let _: i32 = (container.iggy_sink_close)(plugin_id);
-            info!("Closed sink connector with ID: {plugin_id} for plugin: {key}");
+            let close_result = (container.iggy_sink_close)(plugin_id);
+            if close_result == 0 {
+                info!("Closed sink connector with ID: {plugin_id} for plugin: {key}");
+            } else {
+                warn!(
+                    "Sink connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_sink_close returned {close_result}"
+                );
+            }
         }
 
         {

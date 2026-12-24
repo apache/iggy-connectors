@@ -811,11 +811,9 @@ impl LcrStream for Session {
 
     fn detach(&mut self) -> Result<(), StreamError> {
         let deadline = Instant::now() + DETACH_DRAIN_TIMEOUT;
+        let ddl = DdlPolicy::default();
         loop {
-            if matches!(
-                self.receive(&|_| false, &DdlPolicy::default()),
-                Ok(Received::Idle) | Err(_)
-            ) {
+            if matches!(self.receive(&|_| false, &ddl), Ok(Received::Idle) | Err(_)) {
                 break;
             }
             if Instant::now() >= deadline {

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::event::{StagedMessage, build_message};
+use crate::event::{StagedMessage, build_ddl_message, build_row_message};
 
 /// Invalid credentials, a locked or expired account, and a missing CREATE SESSION privilege. Retrying these cannot
 /// succeed and can lock the account.
@@ -93,12 +93,6 @@ pub struct DdlChange {
     pub transaction_id: String,
     pub position: Vec<u8>,
     pub source_time: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Change {
-    Row(RowChange),
-    Ddl(DdlChange),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -387,7 +381,7 @@ pub fn drain_batch(
                     drained.blocked = Some(unsupported);
                     break;
                 }
-                let message = build_message(Change::Row(row))?;
+                let message = build_row_message(row)?;
                 bytes = bytes.saturating_add(message.payload.len());
                 drained.changes.push(message);
             }
@@ -418,7 +412,7 @@ pub fn drain_batch(
                     });
                     break;
                 }
-                let message = build_message(Change::Ddl(change))?;
+                let message = build_ddl_message(change)?;
                 bytes = bytes.saturating_add(message.payload.len());
                 drained.changes.push(message);
             }
@@ -1103,10 +1097,7 @@ mod tests {
         let Received::Row(row) = received else {
             unreachable!("insert builds a row");
         };
-        build_message(Change::Row(row))
-            .expect("message")
-            .payload
-            .len()
+        build_row_message(row).expect("message").payload.len()
     }
 
     fn drain_with_bytes(stream: &mut ScriptedStream, max_bytes: usize) -> Drained {

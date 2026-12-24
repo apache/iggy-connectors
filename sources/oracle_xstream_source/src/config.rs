@@ -38,7 +38,8 @@ const MAX_SERVER_NAME_BYTES: usize = 30;
 /// Connection, filtering and retry settings supplied by the runtime.
 #[derive(Debug, Deserialize)]
 pub struct OracleSourceConfig {
-    /// Easy Connect string, for example `dbhost:1521/ORCLCDB`. The outbound server lives in the root of a CDB.
+    /// Easy Connect string, for example `dbhost:1521/ORCLCDB?connect_timeout=10`. The outbound server lives in the root of a CDB.
+    /// Without a connect timeout, a connect to a listener that never answers waits without end.
     pub connect_string: String,
     /// Oracle account allowed to attach to the outbound server.
     pub username: String,
@@ -161,12 +162,12 @@ impl OracleSourceConfig {
         let reattach_backoff_max = self
             .reattach_backoff_max
             .as_deref()
-            .map(|text| duration(Some(text), "reattach_backoff_max", reattach_backoff))
+            .map(|text| parse_duration(text, "reattach_backoff_max"))
             .transpose()?;
-        if reattach_backoff_max.is_some_and(|cap| cap < reattach_backoff) {
-            return Err(invalid(
-                "reattach_backoff_max must not be below reattach_backoff",
-            ));
+        if let Some(cap) = reattach_backoff_max.filter(|cap| *cap < reattach_backoff) {
+            return Err(invalid(&format!(
+                "reattach_backoff_max {cap:?} must not be below reattach_backoff {reattach_backoff:?}"
+            )));
         }
         Ok(Settings {
             poll_interval: duration(
@@ -185,9 +186,7 @@ impl OracleSourceConfig {
             verbose: self.verbose_logging.unwrap_or(false),
         })
     }
-}
 
-impl OracleSourceConfig {
     fn ddl_policy(&self) -> Result<DdlPolicy, Error> {
         let stop = self.stop_on_destructive_ddl.unwrap_or(false);
         let step_past = self
@@ -224,11 +223,13 @@ impl OracleSourceConfig {
 }
 
 fn duration(raw: Option<&str>, name: &str, default: Duration) -> Result<Duration, Error> {
-    raw.map_or(Ok(default), |text| {
-        humantime::Duration::from_str(text)
-            .map(Duration::from)
-            .map_err(|error| invalid(&format!("{name} {text:?}: {error}")))
-    })
+    raw.map_or(Ok(default), |text| parse_duration(text, name))
+}
+
+fn parse_duration(text: &str, name: &str) -> Result<Duration, Error> {
+    humantime::Duration::from_str(text)
+        .map(Duration::from)
+        .map_err(|error| invalid(&format!("{name} {text:?}: {error}")))
 }
 
 /// An entry that matches no `OWNER.TABLE` would skip its rows silently while the checkpoint moves past them.
@@ -342,7 +343,10 @@ mod tests {
         config.reattach_backoff_max = Some("1s".to_owned());
         let error = config.settings().expect_err("cap below base").to_string();
         assert!(
-            error.contains("reattach_backoff_max") && error.contains("reattach_backoff"),
+            error.contains("reattach_backoff_max")
+                && error.contains("reattach_backoff")
+                && error.contains("1s")
+                && error.contains("2s"),
             "{error}"
         );
         config.reattach_backoff_max = Some("soon".to_owned());

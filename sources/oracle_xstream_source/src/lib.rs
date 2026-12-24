@@ -383,6 +383,12 @@ impl OracleSource {
         self.bind_database(bound);
         let drained = match outcome {
             Ok(drained) => drained,
+            Err(error @ StreamError::Message(_)) => {
+                return self.stop_after_empty_batch(
+                    "could not build a message",
+                    Error::Serialization(error.to_string()),
+                );
+            }
             Err(error) => return Accepted::ReceiveFailed(Error::Connection(error.to_string())),
         };
         self.receive_failures.store(0, Ordering::Relaxed);
@@ -404,29 +410,30 @@ impl OracleSource {
         }
         match self.stage(drained) {
             Ok(batch) => Accepted::Batch(batch),
-            Err(error) => {
-                // The rows are drained and cannot be sent. Dropping the session makes the next attach replay them
-                // from the saved position, and the stop keeps a later Ack from moving past them.
-                warn!(
-                    "{CONNECTOR_NAME} ID: {} could not stage a batch and will stop after this empty batch is acknowledged: {error}",
-                    self.id
-                );
-                let _: &mut Error = locked(&self.fatal).get_or_insert(error);
-                Accepted::Unstageable
-            }
+            Err(error) => self.stop_after_empty_batch("could not stage a batch", error),
         }
+    }
+
+    /// The rows are drained and cannot be sent. Dropping the session makes the next attach replay them from the saved
+    /// position, and the stop keeps a later Ack from moving past them.
+    fn stop_after_empty_batch(&self, reason: &str, error: Error) -> Accepted {
+        warn!(
+            "{CONNECTOR_NAME} ID: {} {reason} and will stop after this empty batch is acknowledged: {error}",
+            self.id
+        );
+        let _: &mut Error = locked(&self.fatal).get_or_insert(error);
+        Accepted::Unstageable
     }
 
     fn stage(&self, drained: Drained) -> Result<ProducedMessages, Error> {
         let Drained {
-            changes,
+            changes: messages,
             last_commit,
             ..
         } = drained;
-        if changes.is_empty() && last_commit.is_none() {
+        if messages.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
-        let messages = changes;
         let mut candidate = locked(&self.state).clone();
         candidate.messages_produced += messages.len() as u64;
         if let Some(position) = &last_commit {
@@ -1198,6 +1205,8 @@ mod tests {
         assert_eq!(*processed.lock().expect("lock"), vec![vec![1u8]]);
     }
 
+    /// The scripted stream replays the same records whatever the saved state is, so this test proves the stop and the
+    /// step-past logic. A restart from the saved position is proved by the live test of the same behavior.
     #[tokio::test]
     async fn given_stopped_at_ddl_when_restarting_should_stop_again_unless_stepping_past_it() {
         let saved = || state_with(STATE_VERSION, "IGGY_XOUT", Some(vec![1]), 1);
@@ -1695,6 +1704,23 @@ mod tests {
         assert!(
             source.session.lock().await.is_none(),
             "the next poll must re-attach"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_message_build_failure_when_polling_should_stop_on_ack_without_retrying() {
+        let failure = serde_json::from_str::<serde_json::Value>("{").expect_err("invalid JSON");
+        let (source, _) = source_with(vec![Err(StreamError::Message(failure))]).await;
+        let batch = source.poll().await.expect("an empty batch");
+        assert!(batch.messages.is_empty());
+        assert_eq!(source.receive_failures.load(Ordering::Relaxed), 0);
+        let stop = source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect_err("the ack stops the source");
+        assert!(
+            matches!(stop, Error::Serialization(ref reason) if reason.contains("failed to build a message")),
+            "{stop:?}"
         );
     }
 

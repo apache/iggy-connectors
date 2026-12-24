@@ -164,7 +164,6 @@ pub async fn deliver_messages<M: SinkMessages>(
         next: None,
         partitions: BTreeMap::new(),
         retries: BTreeMap::new(),
-        flush_failures: 0,
         flush_due: None,
         flush_timer: Box::pin(sleep_until(Instant::now())),
         storing: None,
@@ -188,11 +187,12 @@ struct PartitionProgress {
     unstored: Option<Checkpoint>,
 }
 
-/// Transient failures in a row of the consume calls of one partition.
+/// Transient failures in a row of the calls that deliver one partition, its consume calls and
+/// its flushes alike.
 #[derive(Debug, Clone, Copy)]
-struct ConsumeRetry {
-    /// The first message that the last failed call left undelivered. A call that delivers it
-    /// ends the retries.
+struct Retry {
+    /// The highest message that a failed call left undelivered or unproven. A flush that proves
+    /// it ends the retries.
     offset: u64,
     attempts: u32,
 }
@@ -227,10 +227,8 @@ struct Deliverer<'a, M: SinkMessages> {
     /// A message of another partition than the batch, read before the batch was sent.
     next: Option<ReceivedMessage>,
     partitions: BTreeMap<u32, PartitionProgress>,
-    /// Per partition, the consume calls in a row that failed transiently.
-    retries: BTreeMap<u32, ConsumeRetry>,
-    /// Flushes in a row that failed transiently.
-    flush_failures: u32,
+    /// Per partition, the calls in a row that failed transiently.
+    retries: BTreeMap<u32, Retry>,
     /// When `flush_timer` runs out, or `None` while no flush waits.
     flush_due: Option<Instant>,
     flush_timer: Pin<Box<Sleep>>,
@@ -358,13 +356,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 .get(&partition_id)
                 .and_then(|progress| progress.first_unflushed)
                 .unwrap_or(first);
-            let retry = self.retries.entry(partition_id).or_insert(ConsumeRetry {
-                offset: failure.offset,
-                attempts: 0,
-            });
-            retry.offset = failure.offset;
-            retry.attempts += 1;
-            let attempts = retry.attempts;
+            let attempts = self.count_failure(partition_id, failure.offset);
             let reason = format!("{} at offset: {}", failure.reason, failure.offset);
             return self
                 .recover(
@@ -375,17 +367,10 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 )
                 .await;
         }
-        if self
-            .retries
-            .get(&partition_id)
-            .is_some_and(|retry| last.offset() >= retry.offset)
-        {
-            let _: Option<_> = self.retries.remove(&partition_id);
-        }
         let progress = self.partitions.entry(partition_id).or_default();
         let _: &mut _ = progress.first_unflushed.get_or_insert(first);
         progress.last_unflushed = Some(last);
-        progress.unflushed_messages += messages_count;
+        progress.unflushed_messages = progress.unflushed_messages.saturating_add(messages_count);
         let full = progress.unflushed_messages >= self.delivery.options.flush_max_messages;
         match self.delivery.options.flush_interval {
             Some(interval) if !full => {
@@ -396,44 +381,116 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         }
     }
 
+    /// Counts a transient failure of a call that left `offset` of `partition_id` undelivered or
+    /// unproven, and returns the failures in a row of the partition. A replay of earlier
+    /// messages that fails as well keeps the later offset, so that delivering the replay does
+    /// not end the retries of the failed message.
+    fn count_failure(&mut self, partition_id: u32, offset: u64) -> u32 {
+        let retry = self.retries.entry(partition_id).or_insert(Retry {
+            offset,
+            attempts: 0,
+        });
+        retry.offset = retry.offset.max(offset);
+        retry.attempts = retry.attempts.saturating_add(1);
+        retry.attempts
+    }
+
     /// Flushes every partition with accepted messages, then stores what the flush proved.
     async fn flush(&mut self) -> Result<(), RuntimeError> {
         self.flush_due = None;
-        let partitions = self.unflushed();
-        if !partitions.is_empty() {
+        let mut resume = Vec::new();
+        let mut attempts = 0;
+        let mut failure = None;
+        for partitions in self.flush_calls() {
             let status = self.call_flush(&partitions).await;
-            if !status.is_success() {
-                self.task
-                    .metrics
-                    .inc_errors_with_labels(&self.task.labels.counter);
-                self.flush_failures += 1;
-                let resume = self.unflushed_starts();
-                let starts: Vec<(u32, u64)> = resume
-                    .iter()
-                    .map(|&(partition_id, first)| (partition_id, first.offset()))
-                    .collect();
-                let reason = format!(
-                    "The sink failed to flush the messages from offsets: {starts:?} (partition, offset) with status: {}",
-                    status.code()
-                );
-                return self
-                    .recover(status, reason, resume, self.flush_failures)
-                    .await;
+            if status.is_success() {
+                self.flushed(&partitions);
+                continue;
             }
-            self.flushed();
+            self.task
+                .metrics
+                .inc_errors_with_labels(&self.task.labels.counter);
+            for &FlushPartition {
+                partition_id,
+                offset,
+            } in &partitions
+            {
+                attempts = attempts.max(self.count_failure(partition_id, offset));
+                if let Some(first) = self
+                    .partitions
+                    .get(&partition_id)
+                    .and_then(|progress| progress.first_unflushed)
+                {
+                    resume.push((partition_id, first));
+                }
+            }
+            if failure != Some(SinkCallStatus::PermanentFailure) {
+                failure = Some(status);
+            }
+        }
+        if let Some(status) = failure {
+            let starts: Vec<(u32, u64)> = resume
+                .iter()
+                .map(|&(partition_id, first)| (partition_id, first.offset()))
+                .collect();
+            let reason = format!(
+                "The sink failed to flush the messages from offsets: {starts:?} (partition, offset) with status: {}",
+                status.code()
+            );
+            return self.recover(status, reason, resume, attempts).await;
         }
         self.store();
         Ok(())
     }
 
-    /// Moves what a successful flush proved to the offsets waiting to be stored.
-    fn flushed(&mut self) {
-        self.flush_failures = 0;
-        for progress in self.partitions.values_mut() {
-            if let Some(last) = progress.last_unflushed.take() {
+    /// The partitions with accepted messages, as the flush calls that cover them. A failed call
+    /// fails every partition it lists, so a partition whose delivery failed since its last
+    /// flush goes in a call of its own until a flush proves it, and a destination that keeps
+    /// refusing it does not hold the other partitions back.
+    fn flush_calls(&self) -> Vec<Vec<FlushPartition>> {
+        let mut joint = Vec::new();
+        let mut alone = Vec::new();
+        for (&partition_id, progress) in &self.partitions {
+            let Some(last) = progress.last_unflushed else {
+                continue;
+            };
+            let partition = FlushPartition {
+                partition_id,
+                offset: last.offset(),
+            };
+            if self.retries.contains_key(&partition_id) {
+                alone.push(vec![partition]);
+            } else {
+                joint.push(partition);
+            }
+        }
+        if !joint.is_empty() {
+            alone.insert(0, joint);
+        }
+        alone
+    }
+
+    /// Moves what a successful flush of `partitions` proved to the offsets waiting to be
+    /// stored, and ends the retries of the messages it proved.
+    fn flushed(&mut self, partitions: &[FlushPartition]) {
+        for &FlushPartition {
+            partition_id,
+            offset,
+        } in partitions
+        {
+            if let Some(progress) = self.partitions.get_mut(&partition_id)
+                && let Some(last) = progress.last_unflushed.take()
+            {
                 progress.first_unflushed = None;
                 progress.unflushed_messages = 0;
                 progress.unstored = Some(last);
+            }
+            if self
+                .retries
+                .get(&partition_id)
+                .is_some_and(|retry| retry.offset <= offset)
+            {
+                let _: Option<_> = self.retries.remove(&partition_id);
             }
         }
     }
@@ -573,7 +630,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         warn!(
             "Delivering again from offsets: {starts:?} (partition, offset) for sink connector with ID: {} in {backoff:?}, attempt: {}. {reason}",
             self.task.plugin_id,
-            attempts + 1
+            attempts.saturating_add(1)
         );
         // Stored before the seeks, which would make these checkpoints stale.
         self.store_now().await;
@@ -714,11 +771,10 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// the flush does not prove stays above the stored offsets, so the next start delivers it
     /// again.
     async fn finish(&mut self) {
-        let partitions = self.unflushed();
-        if !partitions.is_empty() {
+        for partitions in self.flush_calls() {
             let status = self.call_flush(&partitions).await;
             if status.is_success() {
-                self.flushed();
+                self.flushed(&partitions);
             } else {
                 error!(
                     "Failed to flush sink connector with ID: {} before stopping, status: {}. The next start delivers again from the stored offsets.",
@@ -728,27 +784,6 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             }
         }
         self.store_now().await;
-    }
-
-    fn unflushed(&self) -> Vec<FlushPartition> {
-        self.partitions
-            .iter()
-            .filter_map(|(&partition_id, progress)| {
-                progress.last_unflushed.map(|last| FlushPartition {
-                    partition_id,
-                    offset: last.offset(),
-                })
-            })
-            .collect()
-    }
-
-    fn unflushed_starts(&self) -> Vec<(u32, Checkpoint)> {
-        self.partitions
-            .iter()
-            .filter_map(|(&partition_id, progress)| {
-                progress.first_unflushed.map(|first| (partition_id, first))
-            })
-            .collect()
     }
 
     /// Calls the plugin's flush on a blocking thread, since a sink that buffers writes its
@@ -830,6 +865,9 @@ mod tests {
 
     static CONSUMED: LazyLock<DashMap<u32, Vec<ConsumeCall>>> = LazyLock::new(DashMap::new);
     static FLUSHED: LazyLock<DashMap<u32, Vec<Vec<FlushPartition>>>> = LazyLock::new(DashMap::new);
+    /// Partitions whose flushes the stub plugin fails transiently, with every partition that a
+    /// failed call lists, keyed by plugin id.
+    static FLUSH_REFUSED: LazyLock<DashMap<u32, Vec<u32>>> = LazyLock::new(DashMap::new);
 
     fn next_status(statuses: &DashMap<u32, VecDeque<i32>>, plugin_id: u32) -> i32 {
         statuses
@@ -875,7 +913,15 @@ mod tests {
         let partitions = unsafe { std::slice::from_raw_parts(partitions_ptr, partitions_len) };
         let partitions = postcard::from_bytes::<Vec<FlushPartition>>(partitions)
             .expect("failed to deserialize the flushed partitions");
+        let refused = FLUSH_REFUSED.get(&plugin_id).is_some_and(|refused| {
+            partitions
+                .iter()
+                .any(|partition| refused.contains(&partition.partition_id))
+        });
         FLUSHED.entry(plugin_id).or_default().push(partitions);
+        if refused {
+            return 1;
+        }
         next_status(&FLUSH_STATUSES, plugin_id)
     }
 
@@ -885,6 +931,10 @@ mod tests {
         partitions: BTreeMap<u32, Vec<Vec<u8>>>,
         positions: BTreeMap<u32, usize>,
         errors: VecDeque<ReadError>,
+        /// Reads take one message of each partition in turn instead of one partition after
+        /// another.
+        alternate: bool,
+        last_read: Option<u32>,
         /// Reads wait instead of ending once every partition was read.
         endless: bool,
         /// Partitions that a rebalance moves to another member when they are sought.
@@ -943,6 +993,8 @@ mod tests {
                     .collect(),
                 positions: BTreeMap::new(),
                 errors: VecDeque::new(),
+                alternate: false,
+                last_read: None,
                 endless: false,
                 moved_on_seek: Vec::new(),
                 failing_seeks: Vec::new(),
@@ -978,6 +1030,18 @@ mod tests {
                 .extend(failures);
         }
 
+        /// The partitions in the order the next read tries them.
+        fn read_order(&self) -> Vec<u32> {
+            let mut order: Vec<u32> = self.partitions.keys().copied().collect();
+            if self.alternate
+                && let Some(last) = self.last_read
+            {
+                let after = order.iter().position(|&partition| partition > last);
+                order.rotate_left(after.unwrap_or(0));
+            }
+            order
+        }
+
         fn stored(&self, partition_id: u32) -> Option<u64> {
             self.commits()
                 .into_iter()
@@ -995,14 +1059,16 @@ mod tests {
                 return Poll::Ready(Some(Err(error)));
             }
             let log = &mut *self;
-            for (&partition_id, payloads) in &log.partitions {
+            for partition_id in log.read_order() {
                 let position = log.positions.entry(partition_id).or_default();
+                let payloads = &log.partitions[&partition_id];
                 let Some(payload) = payloads.get(*position) else {
                     continue;
                 };
                 let offset = *position as u64;
                 *position += 1;
                 let head = payloads.len() as u64 - 1;
+                log.last_read = Some(partition_id);
                 return Poll::Ready(Some(Ok(ReceivedMessage::new(
                     message(offset, payload),
                     head,
@@ -1735,15 +1801,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_a_partition_that_fails_again_after_delivering_the_failed_message_should_count_anew()
+    async fn given_a_partition_that_fails_again_after_a_flush_proved_the_failed_message_should_count_anew()
      {
-        // The batch of offsets 0 and 1 fails and goes again. The batch of offsets 2 and 3 then
-        // fails, and its retry hands over offsets 0 and 1 again before offsets 2 and 3.
-        let plugin_id = plugin(&[1, 0, 1, 0, 0], &[]);
+        // The batch of offsets 0 and 1 fails, goes again and is flushed. The batch of offsets
+        // 2 and 3 then fails once.
+        let plugin_id = plugin(&[1, 0, 1, 0], &[]);
         let mut log = FakeLog::json(&[(0, 4)]);
         let delivery = delivery(DeliveryOptions {
             retry_max_attempts: NonZeroU32::new(2),
-            flush_interval: Some(Duration::from_secs(3600)),
             ..test_options()
         });
         let (_shutdown, shutdown_rx) = watch::channel(());
@@ -1752,7 +1817,53 @@ mod tests {
             .await
             .expect("each failed call recovered within its attempts");
 
-        assert_eq!(log.commits(), vec![(0, 3)]);
+        assert_eq!(log.commits(), vec![(0, 1), (0, 3)]);
+    }
+
+    #[tokio::test]
+    async fn given_a_consume_failure_and_then_a_flush_failure_when_delivered_should_count_both_against_the_limit()
+     {
+        // The batch fails in `consume`, goes again, and its flush fails.
+        let plugin_id = plugin(&[1, 0], &[1]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            ..test_options()
+        });
+
+        let result = deliver_all(plugin_id, &mut log, delivery).await;
+
+        let (partitions, reason) = stopped(result);
+        assert_eq!(partitions, [0]);
+        assert!(reason.contains("after 2 attempts"), "{reason}");
+        assert_eq!(consumed(plugin_id).len(), 2);
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
+    }
+
+    #[tokio::test]
+    async fn given_a_replay_that_fails_before_a_failed_batch_when_it_recovers_should_keep_counting_the_failed_batch()
+     {
+        // Offsets 0 and 1 are accepted and offsets 2 and 3 fail. The replay of offsets 0 and 1
+        // fails once and then succeeds, and offsets 2 and 3 fail again.
+        let plugin_id = plugin(&[0, 1, 1, 0, 1], &[]);
+        let mut log = FakeLog::json(&[(0, 4)]);
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(3),
+            flush_interval: Some(Duration::from_secs(3600)),
+            ..test_options()
+        });
+        let (_shutdown, shutdown_rx) = watch::channel(());
+
+        let result = deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx).await;
+
+        let (partitions, reason) = stopped(result);
+        assert_eq!(partitions, [0]);
+        assert!(reason.contains("after 3 attempts"), "{reason}");
+        assert_eq!(
+            consumed(plugin_id).len(),
+            5,
+            "the third failed call stops the topic"
+        );
     }
 
     #[tokio::test]
@@ -1844,6 +1955,81 @@ mod tests {
         assert_eq!(partitions, [0, 1]);
         assert!(reason.contains("[(0, 0), (1, 0)]"), "{reason}");
         assert_eq!(log.commits(), [] as [(u32, u64); 0]);
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_whose_flushes_keep_failing_when_another_flushes_should_stop_at_the_attempt_limit()
+     {
+        let plugin_id = plugin(&[], &[]);
+        FLUSH_REFUSED.insert(plugin_id, vec![1]);
+        let mut log = FakeLog::json(&[(0, 10), (1, 10)]);
+        log.alternate = true;
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(3),
+            ..test_options()
+        });
+
+        let result = deliver_all(plugin_id, &mut log, delivery).await;
+
+        assert_eq!(stopped_partitions(result), [1]);
+        let refused = flushed(plugin_id)
+            .into_iter()
+            .filter(|partitions| {
+                partitions
+                    .iter()
+                    .any(|partition| partition.partition_id == 1)
+            })
+            .count();
+        assert_eq!(
+            refused, 3,
+            "the flushes of partition 0 do not reset the attempts of partition 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_that_failed_a_flush_and_moved_away_when_another_fails_once_should_retry_it()
+     {
+        // Partition 0 flushes, partition 1 fails its flush and moves away, then partition 0
+        // fails its flush once.
+        let plugin_id = plugin(&[], &[0, 1, 1]);
+        let mut log = FakeLog::json(&[(0, 2), (1, 1)]);
+        log.alternate = true;
+        log.moved_on_seek = vec![1];
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            ..test_options()
+        });
+
+        deliver_all(plugin_id, &mut log, delivery)
+            .await
+            .expect("the first failure of partition 0 is its first attempt");
+
+        assert_eq!(log.stored(0), Some(1));
+    }
+
+    #[tokio::test]
+    async fn given_a_joint_flush_that_fails_for_one_partition_when_flushed_again_should_store_the_other()
+     {
+        let plugin_id = plugin(&[], &[]);
+        FLUSH_REFUSED.insert(plugin_id, vec![1]);
+        // Partition 1 reaches the cap and flushes both partitions, and every flush that lists
+        // partition 1 fails.
+        let mut log = FakeLog::json(&[(0, 2), (1, 3)]);
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(3),
+            flush_interval: Some(Duration::from_secs(3600)),
+            flush_max_messages: 3,
+            ..test_options()
+        });
+
+        let result = deliver_all(plugin_id, &mut log, delivery).await;
+
+        assert_eq!(stopped_partitions(result), [1]);
+        assert_eq!(
+            log.commits(),
+            vec![(0, 1)],
+            "partition 0 flushes apart from partition 1 after their joint flush failed"
+        );
     }
 
     #[test]

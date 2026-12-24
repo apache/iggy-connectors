@@ -135,7 +135,9 @@ At least once, the runtime behaves as follows:
   it as delivered.
 - A message that the runtime cannot decode, transform or serialize also stops
   the sink, unless `invalid_messages = "skip"`, which skips it with an error
-  count and its offset in the log. A message whose user headers do not decode,
+  count and its offset in the log. Before it skips a message that the Iggy
+  client cannot decode, the topic delivers, flushes and stores the messages
+  before it. A message whose user headers do not decode,
   for example a header kind that this runtime does not know, also stops the
   sink. With `invalid_messages = "skip"`, the runtime delivers it without its
   user headers and counts an error. A message that a transform filters counts

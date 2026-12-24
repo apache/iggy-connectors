@@ -896,7 +896,7 @@ macro_rules! source_connector {
         use $crate::source::SourceStoppedCallback;
         use $crate::source::SourceContainer;
 
-        static INSTANCES: LazyLock<DashMap<u32, SourceContainer<$type>>> =
+        static INSTANCES: LazyLock<$crate::connector_macro_support::Instances<SourceContainer<$type>>> =
             LazyLock::new(DashMap::new);
 
         #[cfg(not(test))]
@@ -909,30 +909,42 @@ macro_rules! source_connector {
             state_len: usize,
             log_callback: LogCallback,
         ) -> i32 {
-            $crate::connector_macro_support::open_instance(&INSTANCES, id, SourceContainer::new, |container| unsafe {
-                container.open(
-                    id,
-                    config_ptr,
-                    config_len,
-                    state_ptr,
-                    state_len,
-                    log_callback,
-                    <$type>::new,
-                )
-            })
+            $crate::connector_macro_support::open_instance(
+                &INSTANCES,
+                id,
+                $crate::connector_macro_support::new_instance(SourceContainer::new),
+                |container| unsafe {
+                    container
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .open(
+                            id,
+                            config_ptr,
+                            config_len,
+                            state_ptr,
+                            state_len,
+                            log_callback,
+                            <$type>::new,
+                        )
+                },
+            )
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_handle_v2(id: u32, callback: SendCallback) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_handle_v2", id, || {
-                let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                    tracing::error!(
-                        "Source connector with ID: {id} was not found and cannot be handled."
-                    );
-                    return -1;
-                };
-                unsafe { instance.handle(callback) }
+                $crate::connector_macro_support::with_instance_mut(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Source connector with ID: {id} was not found and cannot be handled."
+                        );
+                        -1
+                    },
+                    |instance| unsafe { instance.handle(callback) },
+                )
             })
         }
 
@@ -943,10 +955,12 @@ macro_rules! source_connector {
             callback: SourceStoppedCallback,
         ) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_register_stop_callback", id, || {
-                let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                    return -1;
-                };
-                instance.register_stop_callback(callback)
+                $crate::connector_macro_support::with_instance_mut(
+                    &INSTANCES,
+                    id,
+                    || -1,
+                    |instance| instance.register_stop_callback(callback),
+                )
             })
         }
 
@@ -954,13 +968,17 @@ macro_rules! source_connector {
         #[unsafe(no_mangle)]
         extern "C" fn iggy_source_batch_result(id: u32, batch_id: u64, result: u8) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_batch_result", id, || {
-                let Some(instance) = INSTANCES.get(&id) else {
-                    tracing::error!(
-                        "Source connector with ID: {id} was not found and cannot complete batch {batch_id}."
-                    );
-                    return -1;
-                };
-                instance.complete_batch(batch_id, result)
+                $crate::connector_macro_support::with_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Source connector with ID: {id} was not found and cannot complete batch {batch_id}."
+                        );
+                        -1
+                    },
+                    |instance| instance.complete_batch(batch_id, result),
+                )
             })
         }
 
@@ -970,13 +988,17 @@ macro_rules! source_connector {
             $crate::connector_macro_support::catch_panic("iggy_source_close", id, || {
                 // Removed before the close, so a close that panics leaves no
                 // dead instance registered under the id.
-                let Some((_, mut instance)) = INSTANCES.remove(&id) else {
-                    tracing::error!(
-                        "Source connector with ID: {id} was not found and cannot be closed."
-                    );
-                    return -1;
-                };
-                unsafe { instance.close() }
+                $crate::connector_macro_support::close_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Source connector with ID: {id} was not found and cannot be closed."
+                        );
+                        -1
+                    },
+                    |instance| unsafe { instance.close() },
+                )
             })
         }
 

@@ -276,18 +276,6 @@ impl Session {
                 );
                 self.check(rc, "OCIAttrSet credentials")?;
             }
-            self.check(
-                (client.session_begin)(
-                    self.service,
-                    self.error,
-                    self.user,
-                    CRED_RDBMS,
-                    OCI_DEFAULT,
-                ),
-                "OCISessionBegin",
-            )?;
-            self.authenticated = true;
-            self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")?;
             let mut call_timeout = CALL_TIMEOUT_MS;
             self.check(
                 (client.attr_set)(
@@ -300,6 +288,18 @@ impl Session {
                 ),
                 "OCIAttrSet call timeout",
             )?;
+            self.check(
+                (client.session_begin)(
+                    self.service,
+                    self.error,
+                    self.user,
+                    CRED_RDBMS,
+                    OCI_DEFAULT,
+                ),
+                "OCISessionBegin",
+            )?;
+            self.authenticated = true;
+            self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")?;
         }
         self.attach(&config.outbound_server, position)
     }

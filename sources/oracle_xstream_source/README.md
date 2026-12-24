@@ -32,7 +32,7 @@ Before you use the connector for an application, test it against your own licens
 
 ## Configuration
 
-- `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
+- `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB?connect_timeout=10`. Without a connect timeout, a connect can wait without end, see [Limits](#limits).
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
@@ -144,7 +144,9 @@ A change from another database ends the stream with an error, also after a recon
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. A poll waits `poll_budget` plus 30 seconds for its receive, see [Performance](#performance).
-  Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host.
+  Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout also covers the login but not the connect: a listener that accepts the connection and never answers keeps the attach waiting without end (measured on 19c: no end after 250 seconds), and a host that drops packets fails only after the 60 seconds of the network stack.
+  Bound the connect in the connect string: add `?connect_timeout=10` to an Easy Connect string, or set `CONNECT_TIMEOUT` in the descriptor or `SQLNET.OUTBOUND_CONNECT_TIMEOUT` in `sqlnet.ora`.
+  The connect then fails with `ORA-12170` and counts toward `max_reattach_attempts`.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
 - Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet.
 - On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.

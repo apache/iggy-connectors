@@ -18,12 +18,13 @@
 //! Behavior of the source against a real outbound server: order of changes, DDL, and the acknowledgement protocol.
 
 use std::collections::HashSet;
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
-use serde_json::Value;
+use serde_json::{Value, json};
 use serial_test::serial;
 
 use crate::env::OracleEnv;
@@ -507,4 +508,49 @@ async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at
     assert!(batches > 1, "the byte limit did not split the transaction");
     settle(&source, &mut None).await;
     source.close().await.expect("close");
+}
+
+const CONNECT_TIMEOUT_SECONDS: u64 = 2;
+const CONNECT_BOUND: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * 3);
+
+/// A listener that accepts the connection and never answers keeps the attach of the OCI client waiting without end,
+/// unless the connect string sets `CONNECT_TIMEOUT` (measured on 19c: no end after 250 seconds).
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_listener_that_never_answers_when_opening_should_fail_within_the_connect_timeout() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a silent listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let config: OracleSourceConfig = serde_json::from_value(json!({
+        "connect_string": format!(
+            "(DESCRIPTION=(CONNECT_TIMEOUT={CONNECT_TIMEOUT_SECONDS})(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={port}))\
+             (CONNECT_DATA=(SERVICE_NAME=SILENT)))"
+        ),
+        "username": env.user,
+        "password": env.password,
+        "outbound_server": "SILENT",
+        "oci_library_path": env.library,
+        "max_reattach_attempts": 1,
+    }))
+    .expect("valid source configuration");
+
+    let mut source = OracleSource::new(1, config, None);
+    let started = Instant::now();
+    let error = source
+        .open()
+        .await
+        .expect_err("a listener that never answers must fail the open");
+
+    assert!(
+        started.elapsed() < CONNECT_BOUND,
+        "open took {:?}, more than {CONNECT_BOUND:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("ORA-12170"),
+        "expected the connect timeout, got: {error}"
+    );
 }

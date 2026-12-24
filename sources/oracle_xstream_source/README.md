@@ -251,7 +251,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In the latest full run the suite took 2881 seconds (about 48 minutes), and the runtime test alone took about 3 minutes.
+In the latest full run the suite took 3790 seconds (about 63 minutes), and the runtime test alone took about 3 minutes.
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 

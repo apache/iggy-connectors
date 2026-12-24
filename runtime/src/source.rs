@@ -49,7 +49,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::benchmark;
 use crate::configs::connectors::SourceConfig;
 use crate::context::RuntimeContext;
-use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
+use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, SendError, StoredState};
 use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
 use crate::metrics::{ConnectorType, SourceLabels};
@@ -572,6 +572,8 @@ struct SourceForwarder {
     batch_result_callback: BatchResultCallback,
     context: Arc<RuntimeContext>,
     labels: Arc<SourceLabels>,
+    /// What caused the last error that forwarding recorded for the source.
+    error_cause: Option<ErrorCause>,
 }
 
 impl SourceForwarder {
@@ -717,7 +719,8 @@ impl SourceForwarder {
                 count,
             )
             .await;
-        self.report_result(batch_id, batch_result, sent_count).await;
+        self.report_result(batch_id, batch_result, sent_count, state_save_us.is_some())
+            .await;
         let total_elapsed = total_start.elapsed();
         self.context
             .metrics
@@ -807,7 +810,7 @@ impl SourceForwarder {
 
         let iggy_send_start = Instant::now();
         let send_result = if state_unavailable {
-            Err(IggyError::Error)
+            Err(SendError::Iggy(IggyError::Error))
         } else if processing_errors == 0 {
             match self.producer.exactly_once.as_mut() {
                 Some(exactly_once) => {
@@ -816,24 +819,23 @@ impl SourceForwarder {
                         .send(&context.iggy_clients.producer, state_storage, &mut messages)
                         .await
                 }
-                None => {
-                    send_with_failed_tail_retries(
-                        outgoing,
-                        plugin_id,
-                        &context.iggy_clients.producer,
-                        |messages| self.producer.producer.send(messages),
-                        |op| {
-                            context
-                                .iggy_clients
-                                .producer
-                                .resolve_operation(op, Instant::now() + BINARY_OPERATION_TIMEOUT)
-                        },
-                    )
-                    .await
-                }
+                None => send_with_failed_tail_retries(
+                    outgoing,
+                    plugin_id,
+                    &context.iggy_clients.producer,
+                    |messages| self.producer.producer.send(messages),
+                    |op| {
+                        context
+                            .iggy_clients
+                            .producer
+                            .resolve_operation(op, Instant::now() + BINARY_OPERATION_TIMEOUT)
+                    },
+                )
+                .await
+                .map_err(SendError::Iggy),
             }
         } else {
-            Err(IggyError::Error)
+            Err(SendError::Iggy(IggyError::Error))
         };
         let sent_count = if send_result.is_ok() {
             prepared_count
@@ -848,30 +850,14 @@ impl SourceForwarder {
         // Total histogram + emit (below) run regardless of send outcome.
 
         if let Err(error) = send_result {
-            let error_msg = match pending_state_error.as_ref() {
-                Some(state_error) => {
-                    format!(
-                        "Rejected source batch {batch_id} while resolving a pending checkpoint for source connector with ID: {plugin_id}. {state_error}"
-                    )
-                }
-                None if state_latched => {
-                    format!(
-                        "Rejected source batch {batch_id} because state storage is latched for source connector with ID: {plugin_id}"
-                    )
-                }
-                None if processing_errors > 0 => {
-                    format!(
-                        "Rejected source batch {batch_id} after {processing_errors} decode or processing errors for source connector with ID: {plugin_id}"
-                    )
-                }
-                None => {
-                    format!(
-                        "Failed to send {prepared_count} messages to stream: {}, topic: {} by source connector with ID: {plugin_id}. {error}",
-                        self.producer.producer.stream(),
-                        self.producer.producer.topic(),
-                    )
-                }
-            };
+            let (error_msg, cause) = self.describe_rejection(
+                batch_id,
+                prepared_count,
+                processing_errors,
+                pending_state_error.as_ref(),
+                state_latched,
+                &error,
+            );
             error!("{error_msg}");
             context.metrics.inc_errors_with_labels(&labels.counter);
             let preserve_original_error =
@@ -882,12 +868,60 @@ impl SourceForwarder {
                     .sources
                     .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.error_cause = Some(cause);
             }
 
             (SourceBatchResult::Nack, 0, iggy_send_elapsed, None)
         } else {
             let (result, state_save_us) = self.save_state(state, count, sent_count).await;
             (result, sent_count, iggy_send_elapsed, state_save_us)
+        }
+    }
+
+    /// The error of a batch that did not go out, and what caused it.
+    fn describe_rejection(
+        &self,
+        batch_id: u64,
+        prepared_count: usize,
+        processing_errors: u64,
+        pending_state_error: Option<&SdkError>,
+        state_latched: bool,
+        error: &SendError,
+    ) -> (String, ErrorCause) {
+        let plugin_id = self.plugin_id;
+        match (pending_state_error, error) {
+            (Some(state_error), _) => (
+                format!(
+                    "Rejected source batch {batch_id} while resolving a pending checkpoint for source connector with ID: {plugin_id}. {state_error}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, _) if state_latched => (
+                format!(
+                    "Rejected source batch {batch_id} because state storage is latched for source connector with ID: {plugin_id}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, SendError::State(state_error)) => (
+                format!(
+                    "Rejected source batch {batch_id} because its producer could not be saved to the state storage for source connector with ID: {plugin_id}. {state_error}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, SendError::Iggy(_)) if processing_errors > 0 => (
+                format!(
+                    "Rejected source batch {batch_id} after {processing_errors} decode or processing errors for source connector with ID: {plugin_id}"
+                ),
+                ErrorCause::Batch,
+            ),
+            (None, SendError::Iggy(send_error)) => (
+                format!(
+                    "Failed to send {prepared_count} messages to stream: {}, topic: {} by source connector with ID: {plugin_id}. {send_error}",
+                    self.producer.producer.stream(),
+                    self.producer.producer.topic(),
+                ),
+                ErrorCause::Batch,
+            ),
         }
     }
 
@@ -953,6 +987,7 @@ impl SourceForwarder {
                     .sources
                     .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.error_cause = Some(ErrorCause::State);
                 (SourceBatchResult::Nack, None)
             }
             None => {
@@ -963,10 +998,11 @@ impl SourceForwarder {
     }
 
     async fn report_result(
-        &self,
+        &mut self,
         batch_id: u64,
         batch_result: SourceBatchResult,
         sent_count: usize,
+        state_saved: bool,
     ) {
         let batch_result_callback = self.batch_result_callback;
         let plugin_id = self.plugin_id;
@@ -997,16 +1033,18 @@ impl SourceForwarder {
                     .sources
                     .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.error_cause = Some(ErrorCause::Batch);
             } else {
                 trace!(
                     "Source connector with ID: {plugin_id} stopped before {batch_result:?} could be delivered for batch ID: {batch_id}"
                 );
             }
-        } else if should_recover_source(batch_result, sent_count) {
+        } else if should_recover_source(batch_result, sent_count, state_saved, self.error_cause) {
             context
                 .sources
                 .recover_from_error(plugin_key, plugin_id, Some(&context.metrics))
                 .await;
+            self.error_cause = None;
         }
     }
 }
@@ -1030,8 +1068,25 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or("the panic carries no message")
 }
 
-fn should_recover_source(batch_result: SourceBatchResult, sent_count: usize) -> bool {
-    batch_result == SourceBatchResult::Ack && sent_count > 0
+/// What caused an error that forwarding recorded, which decides what clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorCause {
+    /// A state save failed or could not run, so a later save that succeeds shows that the state
+    /// storage works again.
+    State,
+    /// A send, a batch or its result failed. A batch without messages never reaches Iggy, so only
+    /// a batch whose messages went out clears it.
+    Batch,
+}
+
+fn should_recover_source(
+    batch_result: SourceBatchResult,
+    sent_count: usize,
+    state_saved: bool,
+    cause: Option<ErrorCause>,
+) -> bool {
+    batch_result == SourceBatchResult::Ack
+        && (sent_count > 0 || (state_saved && cause == Some(ErrorCause::State)))
 }
 
 #[expect(
@@ -1079,6 +1134,7 @@ pub fn spawn_source_handler(
             batch_result_callback,
             context,
             labels,
+            error_cause: None,
         }
         .run(receiver, stop_receiver)
         .await;
@@ -1811,6 +1867,7 @@ mod tests {
                 batch_result_callback: ignore_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
+                error_cause: None,
             }
             .run(receiver, stop_receiver),
         );
@@ -1870,6 +1927,87 @@ mod tests {
         assert!(!SOURCE_SENDERS.contains_key(&plugin_id));
     }
 
+    fn empty_batch_with_state(id: u64, state: u8) -> ProducedBatch {
+        ProducedBatch {
+            id,
+            messages: ProducedMessages {
+                schema: Schema::Raw,
+                messages: vec![],
+                state: Some(ConnectorState(vec![state])),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_failed_save_of_an_empty_batch_when_the_next_save_succeeds_should_recover_the_source()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let blocked_tmp = directory
+            .path()
+            .join(format!("source_{plugin_key}.state.tmp"));
+        std::fs::create_dir(&blocked_tmp).expect("a directory blocks the temp file");
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+            }
+            .run(receiver, stop_receiver),
+        );
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        sender
+            .send(empty_batch_with_state(1, 1))
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while source.lock().await.info.status != ConnectorStatus::Error {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed save should set the error");
+
+        std::fs::remove_dir(&blocked_tmp).expect("the temp file path should clear");
+        sender
+            .send(empty_batch_with_state(2, 2))
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+
+        let state_file = directory.path().join(format!("source_{plugin_key}.state"));
+        assert_eq!(
+            std::fs::read(state_file).expect("the state is saved"),
+            vec![2]
+        );
+        let source = source.lock().await;
+        assert!(
+            source.info.last_error.is_none(),
+            "the save that worked should clear the error of the failed one: {:?}",
+            source.info.last_error
+        );
+        assert_ne!(source.info.status, ConnectorStatus::Error);
+    }
+
     #[tokio::test]
     async fn given_queued_batch_when_stop_channel_closes_should_deliver_result_before_stopping() {
         DRAINED_BATCH_ID.store(0, Ordering::SeqCst);
@@ -1907,6 +2045,7 @@ mod tests {
                 batch_result_callback: record_drained_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
             }
             .run(receiver, stop_receiver),
         )
@@ -1962,6 +2101,7 @@ mod tests {
                 batch_result_callback: stop_after_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
+                error_cause: None,
             }
             .run(receiver, stop_receiver),
         )
@@ -2007,6 +2147,7 @@ mod tests {
                 batch_result_callback: ignore_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
             }
             .run(receiver, stop_receiver),
         );
@@ -2068,6 +2209,7 @@ mod tests {
                 batch_result_callback: ignore_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
             }
             .run(receiver, stop_receiver),
         );
@@ -2163,17 +2305,38 @@ mod tests {
 
     #[test]
     fn given_acknowledged_nonempty_batch_when_recovering_should_restore_source_status() {
-        assert!(should_recover_source(SourceBatchResult::Ack, 1));
+        assert!(should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
+            None
+        ));
     }
 
     #[test]
     fn given_acknowledged_empty_batch_when_recovering_should_preserve_source_error() {
-        assert!(!should_recover_source(SourceBatchResult::Ack, 0));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            0,
+            false,
+            None
+        ));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            0,
+            true,
+            Some(ErrorCause::Batch)
+        ));
     }
 
     #[test]
     fn given_rejected_nonempty_batch_when_recovering_should_preserve_source_error() {
-        assert!(!should_recover_source(SourceBatchResult::Nack, 1));
+        assert!(!should_recover_source(
+            SourceBatchResult::Nack,
+            1,
+            false,
+            Some(ErrorCause::Batch)
+        ));
     }
 
     #[test]

@@ -211,6 +211,12 @@ The configured base URL may contain a query string, which is preserved when `sou
 
 `storage = "http"` with a missing or invalid `url` is a fatal startup error. With the HTTP backend, any state-load failure other than a clean `404` while starting an enabled source also fails startup: the store is unhealthy, and treating the failure as "no state" would silently rewind the source.
 
+A source whose checkpoint save failed is listed as `error` until a later save
+succeeds, also the save of a batch without messages. An error from a failed send
+clears only with a batch whose messages went out, since a batch without messages
+never reaches Iggy. An exactly-once source that cannot save its producer before
+a send names the state storage in `last_error`, as nothing was sent.
+
 ### HTTP backend semantics
 
 - Every read uses the configured `load_method` and remembers the returned `ETag`. Every write uses the configured `save_method` and is conditional: `If-Match: <etag>` when a version is tracked, `If-None-Match: *` for the first-ever write. There is no unconditional overwrite path.

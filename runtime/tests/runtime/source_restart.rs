@@ -40,6 +40,9 @@ const WAIT_DEADLINE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CLOSED_COUNT: &str = "closed. Total messages produced: ";
 const RESTORED_COUNT: &str = ". Messages produced: ";
+/// Longer than the 2 s timeout of a save, so the runtime gives up on the save before the state
+/// server stores it.
+const LATE_COMMIT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct SlowState {
@@ -98,6 +101,10 @@ impl SlowStateStore {
 
     fn answer_writes_after(&self, delay: Duration) {
         self.lock().answer_delay = delay;
+    }
+
+    fn defer_next_commit(&self, delay: Duration) {
+        self.lock().defer_next_commit = Some(delay);
     }
 
     /// Whether a write waits for its answer, with time to spare for a restart request.
@@ -281,6 +288,33 @@ async fn given_a_restart_request_dropped_during_a_slow_save_should_leave_the_sou
     assert_eq!(source.status, ConnectorStatus::Running, "{source:?}");
     assert!(source.last_error.is_none(), "{source:?}");
     assert_eq!(api.stats().await.sources_running, 1);
+    assert_eq!(fixture.store.refused_writes.load(Ordering::SeqCst), 0);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/http_state.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_a_save_that_commits_after_the_restart_should_keep_the_source_running(
+    harness: &TestHarness,
+    fixture: SlowStateFixture,
+) {
+    let api = Api::new(harness);
+    wait_until("the first checkpoint", || fixture.store.version() > 0).await;
+    fixture.store.defer_next_commit(LATE_COMMIT);
+    wait_until("a save in flight", || fixture.store.write_runs()).await;
+    let late_version = fixture.store.version() + 1;
+
+    let status = api.restart().await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    wait_until("a checkpoint after the late one", || {
+        fixture.store.version() > late_version
+    })
+    .await;
+    let source = api.source().await;
+    assert_eq!(source.status, ConnectorStatus::Running, "{source:?}");
+    assert!(source.last_error.is_none(), "{source:?}");
     assert_eq!(fixture.store.refused_writes.load(Ordering::SeqCst), 0);
 }
 

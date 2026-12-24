@@ -19,6 +19,7 @@ use crate::configs::runtime::{HttpStateConfig, HttpStateMethod, RetryConfig};
 use crate::error::RuntimeError;
 use crate::state::{StateProvider, StateStorage, StateStorageFactory};
 use bytes::Bytes;
+use dashmap::DashMap;
 use iggy_connector_sdk::{ConnectorState, Error};
 use reqwest::header::{
     CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER,
@@ -29,6 +30,7 @@ use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
 use secrecy::ExposeSecret;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -50,7 +52,13 @@ pub struct HttpStateFactory {
     load_method: Method,
     save_method: Method,
     retry: RetryPolicy,
+    unsettled_saves: UnsettledSaves,
 }
+
+/// The saves that a stopped provider left without an outcome, by connector key. The server may
+/// still store such a save after the next instance of the source loaded its state, so that
+/// instance settles the save before it writes.
+type UnsettledSaves = Arc<DashMap<String, PendingSave>>;
 
 impl HttpStateFactory {
     pub fn new(config: &HttpStateConfig) -> Result<Self, RuntimeError> {
@@ -129,6 +137,7 @@ impl HttpStateFactory {
             load_method,
             save_method,
             retry: RetryPolicy::from(&config.retry),
+            unsettled_saves: UnsettledSaves::default(),
         })
     }
 }
@@ -149,14 +158,16 @@ impl StateStorageFactory for HttpStateFactory {
             let _: &mut _ = segments.pop_if_empty();
             let _: &mut _ = segments.push(&format!("source_{connector_key}"));
         }
-        Ok(StateStorage::Http(Box::new(HttpStateProvider::new(
+        let mut provider = HttpStateProvider::new(
             self.client.clone(),
             url_label(&resource_url),
             resource_url,
             self.load_method.clone(),
             self.save_method.clone(),
             self.retry.clone(),
-        ))))
+        );
+        provider.inherit_unsettled_save(connector_key, Arc::clone(&self.unsettled_saves));
+        Ok(StateStorage::Http(Box::new(provider)))
     }
 }
 
@@ -194,6 +205,7 @@ pub struct HttpStateProvider {
     tracker: Mutex<StateTracker>,
     has_pending: AtomicBool,
     latched: AtomicBool,
+    handover: Option<(String, UnsettledSaves)>,
 }
 
 impl HttpStateProvider {
@@ -215,6 +227,43 @@ impl HttpStateProvider {
             tracker: Mutex::new(StateTracker::default()),
             has_pending: AtomicBool::new(false),
             latched: AtomicBool::new(false),
+            handover: None,
+        }
+    }
+
+    /// Takes over the save that the previous provider of `connector_key` left without an
+    /// outcome, and leaves its own to the next one when it is dropped.
+    fn inherit_unsettled_save(&mut self, connector_key: &str, unsettled_saves: UnsettledSaves) {
+        if let Some((_, pending)) = unsettled_saves.remove(connector_key) {
+            self.tracker.get_mut().pending = Some(pending);
+            *self.has_pending.get_mut() = true;
+        }
+        self.handover = Some((connector_key.to_owned(), unsettled_saves));
+    }
+
+    /// Settles the save that a previous provider left without an outcome before the load
+    /// reads the state. A save that may still run stays pending, so the source starts and
+    /// writes nothing before the save settles. A refused save is the previous instance's
+    /// conflict, and this instance starts from the stored state.
+    async fn settle_inherited_save(&self, tracker: &mut StateTracker) {
+        match self.commit_pending(tracker).await {
+            Ok(()) => info!(
+                "Settled the save to {} that the previous instance of the source left without an answer",
+                self.resource_label
+            ),
+            Err(Error::TransientState(reason)) => warn!(
+                "The save to {} that the previous instance of the source left without an answer is not settled yet and stays pending: {reason}",
+                self.resource_label
+            ),
+            Err(refusal) => {
+                warn!(
+                    "The save to {} that the previous instance of the source left without an answer was refused, so this instance starts from the stored state: {refusal}",
+                    self.resource_label
+                );
+                tracker.pending = None;
+                self.has_pending.store(false, Ordering::Release);
+                self.latched.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -398,13 +447,16 @@ impl HttpStateProvider {
         {
             Ok(answer) => answer,
             Err(error) => {
-                if let Some(pending) = tracker.pending.as_mut() {
-                    pending.unsettled = true;
+                if let Some(tracked) = tracker.pending.as_mut() {
+                    tracked.unsettled = true;
                 }
                 return Err(error);
             }
         };
         let unsettled = pending.unsettled || answer.after_unsettled_try;
+        if unsettled && let Some(tracked) = tracker.pending.as_mut() {
+            tracked.unsettled = true;
+        }
         let response = answer.response;
 
         match response.status() {
@@ -506,17 +558,14 @@ impl HttpStateProvider {
 }
 
 impl StateProvider for HttpStateProvider {
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "Keep the guard through the complete state transition and its reporting"
-    )]
     async fn load(&self) -> Result<Option<ConnectorState>, Error> {
         let mut tracker = self.tracker.lock().await;
+        if tracker.pending.is_some() {
+            self.settle_inherited_save(&mut tracker).await;
+        }
         let result = self.load_with_version(&mut tracker.version).await;
         if result.is_ok() {
-            tracker.pending = None;
             tracker.resolved = None;
-            self.has_pending.store(false, Ordering::Release);
         }
         result
     }
@@ -571,6 +620,19 @@ impl StateProvider for HttpStateProvider {
         )?);
         self.has_pending.store(true, Ordering::Release);
         self.commit_pending(&mut tracker).await
+    }
+}
+
+impl Drop for HttpStateProvider {
+    fn drop(&mut self) {
+        if *self.latched.get_mut() {
+            return;
+        }
+        if let (Some(pending), Some((connector_key, unsettled_saves))) =
+            (self.tracker.get_mut().pending.take(), self.handover.take())
+        {
+            let _: Option<PendingSave> = unsettled_saves.insert(connector_key, pending);
+        }
     }
 }
 
@@ -1538,6 +1600,95 @@ mod tests {
             .save(ConnectorState(vec![2]))
             .await
             .expect("the store must accept the next save");
+        assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn given_a_save_that_still_runs_when_repeated_again_should_not_latch() {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        store.commit_next_write_after(Duration::from_millis(600));
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(150));
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+        let unanswered = storage.save(ConnectorState(vec![1])).await;
+        assert!(unanswered.is_err(), "the first save gets no answer in time");
+
+        let repeated = storage.resolve_pending().await;
+
+        assert!(
+            matches!(repeated, Err(Error::TransientState(_))),
+            "the save may still run, got {repeated:?}"
+        );
+        assert!(!storage.is_latched());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        storage
+            .resolve_pending()
+            .await
+            .expect("the repeat after the first try ended should replay its outcome");
+    }
+
+    #[tokio::test]
+    async fn given_a_save_that_commits_after_a_restart_when_the_next_instance_saves_should_not_latch()
+     {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        store.commit_next_write_after(Duration::from_millis(600));
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(150));
+        let factory = HttpStateFactory::new(&config).expect("test factory should build");
+        let stopped = factory.storage_for("test").expect("storage should build");
+        stopped.load().await.unwrap();
+        let unanswered = stopped.save(ConnectorState(vec![1])).await;
+        assert!(unanswered.is_err(), "the first save gets no answer in time");
+        drop(stopped);
+
+        let restarted = factory.storage_for("test").expect("storage should build");
+        restarted
+            .load()
+            .await
+            .expect("the load must not wait for the earlier save");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let saved = restarted.save(ConnectorState(vec![2])).await;
+
+        assert!(
+            saved.is_ok(),
+            "the earlier instance wrote the state, not another writer, got {saved:?}"
+        );
+        assert!(!restarted.is_latched());
+        assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn given_a_save_that_committed_before_a_restart_when_loaded_should_return_its_state() {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        store.commit_next_write_after(Duration::from_millis(300));
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(100));
+        let factory = HttpStateFactory::new(&config).expect("test factory should build");
+        let stopped = factory.storage_for("test").expect("storage should build");
+        stopped.load().await.unwrap();
+        let unanswered = stopped.save(ConnectorState(vec![1])).await;
+        assert!(unanswered.is_err(), "the first save gets no answer in time");
+        drop(stopped);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let restarted = factory.storage_for("test").expect("storage should build");
+        let loaded = restarted.load().await.expect("the state should load");
+
+        assert_eq!(loaded.map(|state| state.0), Some(vec![1]));
+        restarted
+            .save(ConnectorState(vec![2]))
+            .await
+            .expect("the next save should follow the stored one");
         assert_eq!(store.body(), vec![2]);
     }
 

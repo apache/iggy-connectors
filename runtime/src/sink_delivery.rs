@@ -28,8 +28,8 @@ use crate::sink::{
 use dlopen2::wrapper::Container;
 use futures::StreamExt;
 use iggy::prelude::{
-    Checkpoint, IggyError, IggyMessage, NonZeroIggyDuration, PollingKind, PollingStrategy,
-    ReadError, ReceivedMessage,
+    Checkpoint, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollingKind,
+    PollingStrategy, ReadError, ReceivedMessage,
 };
 use iggy_connector_sdk::retry::retry_backoff;
 use iggy_connector_sdk::sink::{DELIVERY_CONTRACT_VERSION, FlushCallback, SinkCallStatus};
@@ -92,24 +92,28 @@ struct DeliveryOptions {
     invalid_messages: InvalidMessages,
 }
 
+/// The longest wait that a `[delivery]` setting accepts. No delivery needs a longer one, and a
+/// wait close to the range of a timer would overflow it.
+const MAX_WAIT: Duration = Duration::from_hours(24);
+
 impl TryFrom<&SinkDeliveryConfig> for DeliveryOptions {
     type Error = RuntimeError;
 
     fn try_from(config: &SinkDeliveryConfig) -> Result<Self, Self::Error> {
         Ok(Self {
             retry_max_attempts: config.retry_max_attempts,
-            retry_initial_backoff: non_zero_duration(
+            retry_initial_backoff: wait_setting(
                 "delivery.retry_initial_backoff",
                 &config.retry_initial_backoff,
             )?,
-            retry_max_backoff: non_zero_duration(
+            retry_max_backoff: wait_setting(
                 "delivery.retry_max_backoff",
                 &config.retry_max_backoff,
             )?,
             flush_interval: config
                 .flush_interval
                 .as_deref()
-                .map(|interval| non_zero_duration("delivery.flush_interval", interval))
+                .map(|interval| wait_setting("delivery.flush_interval", interval))
                 .transpose()?,
             flush_max_messages: config.flush_max_messages.get() as usize,
             invalid_messages: config.invalid_messages,
@@ -118,10 +122,24 @@ impl TryFrom<&SinkDeliveryConfig> for DeliveryOptions {
 }
 
 /// A zero wait would turn a retry or a flush timer into a busy loop.
-fn non_zero_duration(name: &str, value: &str) -> Result<Duration, RuntimeError> {
-    NonZeroIggyDuration::from_str(value)
+fn wait_setting(name: &str, value: &str) -> Result<Duration, RuntimeError> {
+    let wait = NonZeroIggyDuration::from_str(value)
         .map(|duration| duration.get_duration())
-        .map_err(|error| RuntimeError::InvalidConfiguration(format!("Invalid {name}: {error}")))
+        .map_err(|error| RuntimeError::InvalidConfiguration(format!("Invalid {name}: {error}")))?;
+    if wait > MAX_WAIT {
+        return Err(RuntimeError::InvalidConfiguration(format!(
+            "Invalid {name}: {value} is longer than the maximum of {}",
+            IggyDuration::from(MAX_WAIT)
+        )));
+    }
+    Ok(wait)
+}
+
+/// The time `wait` from now. The settings keep every wait below [`MAX_WAIT`], so the fallback
+/// only guards the timers against an overflow.
+fn deadline_after(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait).unwrap_or(now + MAX_WAIT)
 }
 
 /// Delivers the messages of one consume task at least once, until shutdown or the end of the
@@ -371,7 +389,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let full = progress.unflushed_messages >= self.delivery.options.flush_max_messages;
         match self.delivery.options.flush_interval {
             Some(interval) if !full => {
-                self.flush_by(Instant::now() + interval);
+                self.flush_by(deadline_after(interval));
                 Ok(())
             }
             _ => self.flush().await,
@@ -486,7 +504,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 
     fn retry_store(&mut self) {
-        self.flush_by(Instant::now() + self.delivery.options.retry_initial_backoff);
+        self.flush_by(deadline_after(self.delivery.options.retry_initial_backoff));
     }
 
     /// Waits for the store in flight, then stores what it left, so that a seek or a stop does
@@ -1829,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn given_delivery_settings_when_validated_should_refuse_zero_waits() {
+    fn given_delivery_settings_when_validated_should_refuse_zero_and_overlong_waits() {
         let valid = SinkDeliveryConfig {
             guarantee: DeliveryGuarantee::AtLeastOnce,
             ..SinkDeliveryConfig::default()
@@ -1843,6 +1861,18 @@ mod tests {
             },
             SinkDeliveryConfig {
                 flush_interval: Some("0s".to_owned()),
+                ..valid.clone()
+            },
+            SinkDeliveryConfig {
+                flush_interval: Some("100000y".to_owned()),
+                ..valid.clone()
+            },
+            SinkDeliveryConfig {
+                retry_initial_backoff: "25h".to_owned(),
+                ..valid.clone()
+            },
+            SinkDeliveryConfig {
+                retry_max_backoff: "100000y".to_owned(),
                 ..valid
             },
         ] {

@@ -97,7 +97,9 @@ invalid_messages = "stop"    # or "skip"
 ```
 
 Every field is also an environment override, for example
-`IGGY_CONNECTORS_SINK_<KEY>_DELIVERY_GUARANTEE=at_least_once`.
+`IGGY_CONNECTORS_SINK_<KEY>_DELIVERY_GUARANTEE=at_least_once`. The waits
+`retry_initial_backoff`, `retry_max_backoff` and `flush_interval` accept at
+most 24 hours.
 
 At least once, the runtime behaves as follows:
 

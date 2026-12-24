@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::any::type_name;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use base64::{Engine as Base64Engine, engine::general_purpose};
 use iggy_common::IggyTimestamp;
@@ -390,10 +392,7 @@ impl ProtoStreamEncoder {
                     Ok(encoded_bytes)
                 }
                 Err(e) => {
-                    error!(
-                        "Schema-based encoding failed: {}, falling back to Any wrapper",
-                        e
-                    );
+                    error!("Schema-based encoding failed: {e}");
 
                     Err(e)
                 }
@@ -489,53 +488,54 @@ impl ProtoStreamEncoder {
                 Ok(bytes)
             }
             Type::Int32 => {
-                let value = i64::from(Self::extract_i32_from_json(json_value)?).cast_unsigned();
+                let value =
+                    i64::from(Self::extract_integer_from_json::<i32>(json_value)?).cast_unsigned();
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, value);
                 Ok(bytes)
             }
             Type::Int64 => {
-                let value = Self::extract_i64_from_json(json_value)?.cast_unsigned();
+                let value = Self::extract_integer_from_json::<i64>(json_value)?.cast_unsigned();
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, value);
                 Ok(bytes)
             }
             Type::Uint32 => {
-                let value = u64::from(Self::extract_u32_from_json(json_value)?);
+                let value = u64::from(Self::extract_integer_from_json::<u32>(json_value)?);
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, value);
                 Ok(bytes)
             }
             Type::Uint64 => {
-                let value = Self::extract_u64_from_json(json_value)?;
+                let value = Self::extract_integer_from_json::<u64>(json_value)?;
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, value);
                 Ok(bytes)
             }
             Type::Sint32 => {
-                let value = Self::extract_i32_from_json(json_value)?;
+                let value = Self::extract_integer_from_json::<i32>(json_value)?;
                 let zigzag = ((value << 1) ^ (value >> 31)).cast_unsigned();
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, u64::from(zigzag));
                 Ok(bytes)
             }
             Type::Sint64 => {
-                let value = Self::extract_i64_from_json(json_value)?;
+                let value = Self::extract_integer_from_json::<i64>(json_value)?;
                 let zigzag = ((value << 1) ^ (value >> 63)).cast_unsigned();
                 let mut bytes = Vec::new();
                 Self::encode_varint(&mut bytes, zigzag);
                 Ok(bytes)
             }
-            Type::Fixed32 => Ok(Self::extract_u32_from_json(json_value)?
+            Type::Fixed32 => Ok(Self::extract_integer_from_json::<u32>(json_value)?
                 .to_le_bytes()
                 .to_vec()),
-            Type::Fixed64 => Ok(Self::extract_u64_from_json(json_value)?
+            Type::Fixed64 => Ok(Self::extract_integer_from_json::<u64>(json_value)?
                 .to_le_bytes()
                 .to_vec()),
-            Type::Sfixed32 => Ok(Self::extract_i32_from_json(json_value)?
+            Type::Sfixed32 => Ok(Self::extract_integer_from_json::<i32>(json_value)?
                 .to_le_bytes()
                 .to_vec()),
-            Type::Sfixed64 => Ok(Self::extract_i64_from_json(json_value)?
+            Type::Sfixed64 => Ok(Self::extract_integer_from_json::<i64>(json_value)?
                 .to_le_bytes()
                 .to_vec()),
             Type::String => {
@@ -593,40 +593,70 @@ impl ProtoStreamEncoder {
         buffer.push(value.to_le_bytes()[0]);
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Keep the existing numeric coercion for int32 fields, including fractional JSON numbers"
-    )]
-    fn extract_i32_from_json(json_value: &simd_json::OwnedValue) -> Result<i32, Error> {
-        match json_value {
-            simd_json::OwnedValue::String(s) => {
-                s.parse::<i32>().map_err(|_| Error::InvalidJsonPayload)
-            }
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as i32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(*i as i32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(*u as i32),
-            simd_json::OwnedValue::Static(_)
-            | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
+    /// Reads an integer field from a JSON number, or from text that holds one.
+    pub(crate) fn extract_integer_from_json<T>(
+        json_value: &simd_json::OwnedValue,
+    ) -> Result<T, Error>
+    where
+        T: TryFrom<i128> + FromStr,
+    {
+        let simd_json::OwnedValue::String(text) = json_value else {
+            return Self::integer_from_json_number(json_value);
+        };
+        // The text is not in the message: it can be anything that a producer sent.
+        text.parse().map_err(|_| {
+            Error::Serialization(format!(
+                "JSON text does not hold a number in the range of a protobuf integer ({})",
+                type_name::<T>()
+            ))
+        })
     }
 
+    /// Reads an integer field from a JSON number.
+    ///
+    /// A cast would wrap a number that `T` cannot hold and drop a fraction, and the message
+    /// would be delivered with another number. Both are errors here. A float that holds an
+    /// integer, such as `1.0` or `1e3`, is read as that integer.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Keep the existing numeric coercion for int64 fields, including fractional JSON numbers"
+        reason = "the float has no fraction, so the cast keeps its value"
     )]
-    fn extract_i64_from_json(json_value: &simd_json::OwnedValue) -> Result<i64, Error> {
-        match json_value {
-            simd_json::OwnedValue::String(s) => {
-                s.parse::<i64>().map_err(|_| Error::InvalidJsonPayload)
+    pub(crate) fn integer_from_json_number<T>(
+        json_value: &simd_json::OwnedValue,
+    ) -> Result<T, Error>
+    where
+        T: TryFrom<i128>,
+    {
+        let integer = match json_value {
+            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(signed)) => {
+                i128::from(*signed)
             }
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as i64),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(*i),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(u.cast_signed()),
+            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(unsigned)) => {
+                i128::from(*unsigned)
+            }
+            // The cast stops at the ends of `i128`, which no protobuf integer reaches.
+            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(float))
+                if float.fract() == 0.0 =>
+            {
+                *float as i128
+            }
+            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(float)) => {
+                return Err(Error::Serialization(format!(
+                    "JSON number {float} has a fraction, which a protobuf integer ({}) cannot hold",
+                    type_name::<T>()
+                )));
+            }
             simd_json::OwnedValue::Static(_)
+            | simd_json::OwnedValue::String(_)
             | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
+            | simd_json::OwnedValue::Object(_) => return Err(Error::InvalidJsonPayload),
+        };
+        T::try_from(integer).map_err(|_| {
+            Error::Serialization(format!(
+                "JSON number {json_value} is out of range for a protobuf integer ({})",
+                type_name::<T>()
+            ))
+        })
     }
 
     pub(crate) fn extract_bytes_from_json(
@@ -638,44 +668,6 @@ impl ProtoStreamEncoder {
         general_purpose::STANDARD
             .decode(value)
             .map_err(|_| Error::InvalidJsonPayload)
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Preserve protobuf uint32 coercion of signed integers and floating-point values"
-    )]
-    pub(crate) fn extract_u32_from_json(json_value: &simd_json::OwnedValue) -> Result<u32, Error> {
-        match json_value {
-            simd_json::OwnedValue::String(s) => {
-                s.parse::<u32>().map_err(|_| Error::InvalidJsonPayload)
-            }
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as u32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(*i as u32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(*u as u32),
-            simd_json::OwnedValue::Static(_)
-            | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Preserve protobuf uint64 coercion of signed integers and floating-point values"
-    )]
-    pub(crate) fn extract_u64_from_json(json_value: &simd_json::OwnedValue) -> Result<u64, Error> {
-        match json_value {
-            simd_json::OwnedValue::String(s) => {
-                s.parse::<u64>().map_err(|_| Error::InvalidJsonPayload)
-            }
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as u64),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(i.cast_unsigned()),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(*u),
-            simd_json::OwnedValue::Static(_)
-            | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
     }
 
     fn encode_with_any_wrapper(&self, payload: Payload) -> Result<Vec<u8>, Error> {
@@ -788,8 +780,208 @@ impl Default for ProtoStreamEncoder {
     }
 }
 
+/// A message with one field of every protobuf integer kind and an enum field, and the JSON
+/// numbers that the encoder and `proto_convert` have to agree on.
+#[cfg(test)]
+pub(crate) mod integer_cases {
+    use prost::Message;
+    use prost_types::field_descriptor_proto::Type;
+
+    pub const MESSAGE_TYPE: &str = "Integers";
+
+    const SIGNED_32: &[&str] = &["int32", "sint32", "sfixed32"];
+    const SIGNED_64: &[&str] = &["int64", "sint64", "sfixed64"];
+    const UNSIGNED_32: &[&str] = &["uint32", "fixed32"];
+    const UNSIGNED_64: &[&str] = &["uint64", "fixed64"];
+
+    /// The fields of one width and sign, a JSON number for them, and the integer it encodes
+    /// to. `None` marks a number that those fields cannot hold.
+    pub const NUMBERS: &[(&[&str], &str, Option<i128>)] = &[
+        (SIGNED_32, "-2147483648", Some(-2_147_483_648)),
+        (SIGNED_32, "2147483647", Some(2_147_483_647)),
+        (SIGNED_32, "-0", Some(0)),
+        (SIGNED_32, "1.0", Some(1)),
+        (SIGNED_32, "1e3", Some(1_000)),
+        (SIGNED_32, "-2147483648.0", Some(-2_147_483_648)),
+        (SIGNED_32, "2147483648", None),
+        (SIGNED_32, "-2147483649", None),
+        (SIGNED_32, "4294967296", None),
+        (SIGNED_32, "18446744073709551615", None),
+        (SIGNED_32, "2147483648.0", None),
+        (SIGNED_32, "1e10", None),
+        // The parser rounds a number with a decimal point to a double before the check.
+        (SIGNED_32, "0.99999999999999999999", Some(1)),
+        (SIGNED_32, "1.5", None),
+        (SIGNED_32, "-0.5", None),
+        (
+            SIGNED_64,
+            "-9223372036854775808",
+            Some(-9_223_372_036_854_775_808),
+        ),
+        (
+            SIGNED_64,
+            "9223372036854775807",
+            Some(9_223_372_036_854_775_807),
+        ),
+        (SIGNED_64, "-0.0", Some(0)),
+        (SIGNED_64, "1e18", Some(1_000_000_000_000_000_000)),
+        (
+            SIGNED_64,
+            "-9223372036854775808.0",
+            Some(-9_223_372_036_854_775_808),
+        ),
+        (SIGNED_64, "9223372036854775808", None),
+        (SIGNED_64, "18446744073709551615", None),
+        (SIGNED_64, "9223372036854775808.0", None),
+        (
+            SIGNED_64,
+            "-9223372036854775809.0",
+            Some(-9_223_372_036_854_775_808),
+        ),
+        (SIGNED_64, "1e19", None),
+        (SIGNED_64, "1.5", None),
+        (UNSIGNED_32, "0", Some(0)),
+        (UNSIGNED_32, "4294967295", Some(4_294_967_295)),
+        (UNSIGNED_32, "4294967295.0", Some(4_294_967_295)),
+        (UNSIGNED_32, "-0", Some(0)),
+        (UNSIGNED_32, "-1", None),
+        (UNSIGNED_32, "4294967296", None),
+        (UNSIGNED_32, "-1.0", None),
+        (UNSIGNED_32, "1e10", None),
+        (UNSIGNED_32, "1.5", None),
+        (
+            UNSIGNED_64,
+            "18446744073709551615",
+            Some(18_446_744_073_709_551_615),
+        ),
+        (UNSIGNED_64, "1e19", Some(10_000_000_000_000_000_000)),
+        (UNSIGNED_64, "-0.0", Some(0)),
+        (UNSIGNED_64, "-1", None),
+        (UNSIGNED_64, "-9223372036854775808", None),
+        (UNSIGNED_64, "18446744073709551616.0", None),
+        (UNSIGNED_64, "1e20", None),
+        (UNSIGNED_64, "1.5", None),
+    ];
+
+    /// A field, a number for it as JSON text, and the integer it encodes to. `None` marks text
+    /// that the field cannot hold.
+    pub const TEXT: &[(&str, &str, Option<i128>)] = &[
+        ("int32", r#""-2147483648""#, Some(-2_147_483_648)),
+        ("int32", r#""2147483648""#, None),
+        ("sint32", r#""-1""#, Some(-1)),
+        ("sfixed32", r#""2147483647""#, Some(2_147_483_647)),
+        (
+            "int64",
+            r#""9223372036854775807""#,
+            Some(9_223_372_036_854_775_807),
+        ),
+        ("int64", r#""9223372036854775808""#, None),
+        (
+            "sint64",
+            r#""-9223372036854775808""#,
+            Some(-9_223_372_036_854_775_808),
+        ),
+        ("sfixed64", r#""-5""#, Some(-5)),
+        ("sfixed64", r#""1.5""#, None),
+        ("uint32", r#""4294967295""#, Some(4_294_967_295)),
+        ("uint32", r#""-1""#, None),
+        ("fixed32", r#""7""#, Some(7)),
+        (
+            "uint64",
+            r#""18446744073709551615""#,
+            Some(18_446_744_073_709_551_615),
+        ),
+        ("uint64", r#""18446744073709551616""#, None),
+        ("fixed64", r#""five""#, None),
+    ];
+
+    #[derive(Clone, PartialEq, Eq, Message)]
+    pub struct Integers {
+        #[prost(int32, tag = "1")]
+        int32: i32,
+        #[prost(sint32, tag = "2")]
+        sint32: i32,
+        #[prost(sfixed32, tag = "3")]
+        sfixed32: i32,
+        #[prost(int64, tag = "4")]
+        int64: i64,
+        #[prost(sint64, tag = "5")]
+        sint64: i64,
+        #[prost(sfixed64, tag = "6")]
+        sfixed64: i64,
+        #[prost(uint32, tag = "7")]
+        uint32: u32,
+        #[prost(fixed32, tag = "8")]
+        fixed32: u32,
+        #[prost(uint64, tag = "9")]
+        uint64: u64,
+        #[prost(fixed64, tag = "10")]
+        fixed64: u64,
+        /// The number of the enum field, which is an int32 on the wire.
+        #[prost(int32, tag = "11")]
+        kind: i32,
+    }
+
+    impl Integers {
+        pub fn value_of(&self, field: &str) -> i128 {
+            match field {
+                "int32" => self.int32.into(),
+                "sint32" => self.sint32.into(),
+                "sfixed32" => self.sfixed32.into(),
+                "int64" => self.int64.into(),
+                "sint64" => self.sint64.into(),
+                "sfixed64" => self.sfixed64.into(),
+                "uint32" => self.uint32.into(),
+                "fixed32" => self.fixed32.into(),
+                "uint64" => self.uint64.into(),
+                "fixed64" => self.fixed64.into(),
+                "kind" => self.kind.into(),
+                _ => panic!("{field} is not a field of Integers"),
+            }
+        }
+    }
+
+    pub fn descriptor_set() -> Vec<u8> {
+        let mut file = protox_parse::parse(
+            "integers.proto",
+            r#"syntax = "proto3";
+            enum Kind {
+                KIND_UNSPECIFIED = 0;
+            }
+            message Integers {
+                int32 int32 = 1;
+                sint32 sint32 = 2;
+                sfixed32 sfixed32 = 3;
+                int64 int64 = 4;
+                sint64 sint64 = 5;
+                sfixed64 sfixed64 = 6;
+                uint32 uint32 = 7;
+                fixed32 fixed32 = 8;
+                uint64 uint64 = 9;
+                fixed64 fixed64 = 10;
+                Kind kind = 11;
+            }"#,
+        )
+        .expect("test schema must parse");
+        // The parser does not resolve a named type, which a compiled schema marks as an enum.
+        for field in &mut file.message_type[0].field {
+            if field.name() == "kind" {
+                field.set_type(Type::Enum);
+            }
+        }
+        prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec()
+    }
+
+    /// An object with `number` in `field`, parsed as a message on the wire is.
+    pub fn document(field: &str, number: &str) -> simd_json::OwnedValue {
+        let mut json = format!(r#"{{"{field}":{number}}}"#).into_bytes();
+        crate::json::to_owned_value(&mut json).expect("test JSON must parse")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::integer_cases::{self, Integers, NUMBERS, TEXT};
     use super::*;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -1344,5 +1536,114 @@ mod tests {
             result.is_ok(),
             "Should fallback gracefully when schema loading fails"
         );
+    }
+
+    fn encode_integer(
+        encoder: &ProtoStreamEncoder,
+        field: &str,
+        number: &str,
+    ) -> Result<i128, Error> {
+        let bytes = encoder.encode(Payload::Json(integer_cases::document(field, number)))?;
+        let message = Integers::decode(bytes.as_slice()).expect("the encoder must write protobuf");
+        Ok(message.value_of(field))
+    }
+
+    fn integers_encoder() -> ProtoStreamEncoder {
+        ProtoStreamEncoder::try_new(ProtoEncoderConfig {
+            descriptor_set: Some(integer_cases::descriptor_set()),
+            message_type: Some(integer_cases::MESSAGE_TYPE.to_string()),
+            ..ProtoEncoderConfig::default()
+        })
+        .expect("the descriptor set must load")
+    }
+
+    #[test]
+    fn given_number_that_an_integer_field_holds_should_encode_it() {
+        let encoder = integers_encoder();
+        for (fields, number, expected) in NUMBERS {
+            let Some(expected) = expected else { continue };
+            for field in *fields {
+                assert_eq!(
+                    encode_integer(&encoder, field, number),
+                    Ok(*expected),
+                    "{field}: {number}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_number_that_an_integer_field_cannot_hold_should_return_error() {
+        let encoder = integers_encoder();
+        for (fields, number, _) in NUMBERS.iter().filter(|(_, _, held)| held.is_none()) {
+            for field in *fields {
+                let result = encode_integer(&encoder, field, number);
+                assert!(
+                    matches!(result, Err(Error::Serialization(_))),
+                    "{field}: {number}: {result:?}"
+                );
+            }
+        }
+    }
+
+    // Text is parsed as the field's own type, which checks the range.
+    #[test]
+    fn given_number_as_text_for_an_integer_field_should_encode_it_only_in_range() {
+        let encoder = integers_encoder();
+        for (field, text, expected) in TEXT {
+            let result = encode_integer(&encoder, field, text);
+            match expected {
+                Some(expected) => assert_eq!(result, Ok(*expected), "{field}: {text}"),
+                None => assert!(
+                    matches!(result, Err(Error::Serialization(_))),
+                    "{field}: {text}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn given_number_that_an_integer_field_cannot_hold_should_name_the_number_and_the_type() {
+        let encoder = integers_encoder();
+        for (field, value, message) in [
+            (
+                "int32",
+                "4294967296",
+                "JSON number 4294967296 is out of range for a protobuf integer (i32)",
+            ),
+            (
+                "uint64",
+                "-1",
+                "JSON number -1 is out of range for a protobuf integer (u64)",
+            ),
+            (
+                "sint64",
+                "1.5",
+                "JSON number 1.5 has a fraction, which a protobuf integer (i64) cannot hold",
+            ),
+            (
+                "fixed32",
+                r#""4294967296""#,
+                "JSON text does not hold a number in the range of a protobuf integer (u32)",
+            ),
+        ] {
+            assert_eq!(
+                encode_integer(&encoder, field, value),
+                Err(Error::Serialization(message.to_owned())),
+                "{field}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_value_that_is_not_a_number_for_an_integer_field_should_return_error() {
+        let encoder = integers_encoder();
+        for value in ["true", "null", "[1]", r#"{"value":1}"#] {
+            assert_eq!(
+                encode_integer(&encoder, "int32", value),
+                Err(Error::InvalidJsonPayload),
+                "{value}"
+            );
+        }
     }
 }

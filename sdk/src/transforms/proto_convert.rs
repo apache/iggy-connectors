@@ -206,19 +206,19 @@ impl ProtoConvert {
             }
             Type::Fixed32 => write_bytes(
                 WIRE_FIXED32,
-                &ProtoStreamEncoder::extract_u32_from_json(value)?.to_le_bytes(),
+                &ProtoStreamEncoder::extract_integer_from_json::<u32>(value)?.to_le_bytes(),
             ),
             Type::Fixed64 => write_bytes(
                 WIRE_FIXED64,
-                &ProtoStreamEncoder::extract_u64_from_json(value)?.to_le_bytes(),
+                &ProtoStreamEncoder::extract_integer_from_json::<u64>(value)?.to_le_bytes(),
             ),
             Type::Sfixed32 => write_bytes(
                 WIRE_FIXED32,
-                &Self::extract_i32_from_json_for_conversion(value)?.to_le_bytes(),
+                &ProtoStreamEncoder::extract_integer_from_json::<i32>(value)?.to_le_bytes(),
             ),
             Type::Sfixed64 => write_bytes(
                 WIRE_FIXED64,
-                &Self::extract_i64_from_json_for_conversion(value)?.to_le_bytes(),
+                &ProtoStreamEncoder::extract_integer_from_json::<i64>(value)?.to_le_bytes(),
             ),
             #[expect(
                 clippy::cast_possible_truncation,
@@ -232,30 +232,36 @@ impl ProtoConvert {
                 let double = value.cast_f64().ok_or(Error::InvalidJsonPayload)?;
                 write_bytes(WIRE_FIXED64, &double.to_le_bytes());
             }
-            Type::Int32 | Type::Enum => {
-                let signed = Self::extract_i32_from_json_for_conversion(value)?;
+            Type::Int32 => {
+                let signed = ProtoStreamEncoder::extract_integer_from_json::<i32>(value)?;
                 Self::encode_varint_field(buffer, tag, i64::from(signed).cast_unsigned());
             }
+            // Text in an enum field is the name of a value, which is not resolved here, so
+            // only a number is read.
+            Type::Enum => {
+                let number = ProtoStreamEncoder::integer_from_json_number::<i32>(value)?;
+                Self::encode_varint_field(buffer, tag, i64::from(number).cast_unsigned());
+            }
             Type::Int64 => {
-                let signed = Self::extract_i64_from_json_for_conversion(value)?;
+                let signed = ProtoStreamEncoder::extract_integer_from_json::<i64>(value)?;
                 Self::encode_varint_field(buffer, tag, signed.cast_unsigned());
             }
             Type::Sint32 => {
-                let signed = Self::extract_i32_from_json_for_conversion(value)?;
+                let signed = ProtoStreamEncoder::extract_integer_from_json::<i32>(value)?;
                 let zigzag = ((signed << 1) ^ (signed >> 31)).cast_unsigned();
                 Self::encode_varint_field(buffer, tag, u64::from(zigzag));
             }
             Type::Sint64 => {
-                let signed = Self::extract_i64_from_json_for_conversion(value)?;
+                let signed = ProtoStreamEncoder::extract_integer_from_json::<i64>(value)?;
                 let zigzag = ((signed << 1) ^ (signed >> 63)).cast_unsigned();
                 Self::encode_varint_field(buffer, tag, zigzag);
             }
             Type::Uint32 => {
-                let unsigned = ProtoStreamEncoder::extract_u32_from_json(value)?;
+                let unsigned = ProtoStreamEncoder::extract_integer_from_json::<u32>(value)?;
                 Self::encode_varint_field(buffer, tag, u64::from(unsigned));
             }
             Type::Uint64 => {
-                let unsigned = ProtoStreamEncoder::extract_u64_from_json(value)?;
+                let unsigned = ProtoStreamEncoder::extract_integer_from_json::<u64>(value)?;
                 Self::encode_varint_field(buffer, tag, unsigned);
             }
             Type::Bool => {
@@ -269,42 +275,6 @@ impl ProtoConvert {
     fn encode_varint_field(buffer: &mut Vec<u8>, tag: u64, value: u64) {
         ProtoStreamEncoder::encode_varint(buffer, tag);
         ProtoStreamEncoder::encode_varint(buffer, value);
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Keep the existing numeric coercion for int32 fields, including fractional JSON numbers"
-    )]
-    const fn extract_i32_from_json_for_conversion(
-        json_value: &simd_json::OwnedValue,
-    ) -> Result<i32, Error> {
-        match json_value {
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(*i as i32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(*u as i32),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as i32),
-            simd_json::OwnedValue::Static(_)
-            | simd_json::OwnedValue::String(_)
-            | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Keep the existing numeric coercion for int64 fields, including fractional JSON numbers"
-    )]
-    const fn extract_i64_from_json_for_conversion(
-        json_value: &simd_json::OwnedValue,
-    ) -> Result<i64, Error> {
-        match json_value {
-            simd_json::OwnedValue::Static(simd_json::StaticNode::I64(i)) => Ok(*i),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::U64(u)) => Ok(u.cast_signed()),
-            simd_json::OwnedValue::Static(simd_json::StaticNode::F64(f)) => Ok(*f as i64),
-            simd_json::OwnedValue::Static(_)
-            | simd_json::OwnedValue::String(_)
-            | simd_json::OwnedValue::Array(_)
-            | simd_json::OwnedValue::Object(_) => Err(Error::InvalidJsonPayload),
-        }
     }
 
     fn apply_field_transformations(&self, payload: Payload) -> Payload {
@@ -593,6 +563,7 @@ impl Default for ProtoConvert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoders::proto::integer_cases::{self, Integers, NUMBERS, TEXT};
     use crate::{DecodedMessage, TopicMetadata};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -647,6 +618,12 @@ mod tests {
                 "kept",
                 300,
                 false,
+            ),
+            (
+                simd_json::json!({"name": "kept", "count": 4_294_967_296_i64, "active": true}),
+                "kept",
+                0,
+                true,
             ),
         ] {
             let output = converter
@@ -716,6 +693,96 @@ mod tests {
                 output.payload.schema()
             );
         }
+    }
+
+    #[test]
+    fn given_number_that_an_integer_field_holds_when_converting_should_encode_it() {
+        let converter = integers_converter();
+        for (fields, number, expected) in NUMBERS {
+            let Some(expected) = expected else { continue };
+            for field in *fields {
+                let bytes = convert_integer(&converter, field, number);
+                let message = Integers::decode(bytes.as_slice())
+                    .expect("a loaded schema must produce binary protobuf");
+                assert_eq!(message.value_of(field), *expected, "{field}: {number}");
+            }
+        }
+    }
+
+    // A field that cannot be encoded is logged and left out. It is the only field here, so
+    // nothing is written, where a zero would be written as a tag and a value.
+    #[test]
+    fn given_number_that_an_integer_field_cannot_hold_when_converting_should_omit_the_field() {
+        let converter = integers_converter();
+        for (fields, number, _) in NUMBERS.iter().filter(|(_, _, held)| held.is_none()) {
+            for field in *fields {
+                assert_eq!(
+                    convert_integer(&converter, field, number),
+                    Vec::<u8>::new(),
+                    "{field}: {number}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_number_as_text_for_an_integer_field_when_converting_should_encode_it_only_in_range() {
+        let converter = integers_converter();
+        for (field, text, expected) in TEXT {
+            let bytes = convert_integer(&converter, field, text);
+            let encoded = (!bytes.is_empty()).then(|| {
+                Integers::decode(bytes.as_slice())
+                    .expect("a loaded schema must produce binary protobuf")
+                    .value_of(field)
+            });
+            assert_eq!(encoded, *expected, "{field}: {text}");
+        }
+    }
+
+    // An enum number is an int32 on the wire, and the encoder does not write enum fields.
+    #[test]
+    fn given_enum_number_when_converting_should_encode_it_only_within_int32() {
+        let converter = integers_converter();
+        for (number, expected) in [
+            ("2147483647", Some(2_147_483_647)),
+            ("-2147483648", Some(-2_147_483_648)),
+            ("2147483648", None),
+            ("4294967296", None),
+            ("1.5", None),
+            // A name is not resolved to its number, and text is not read as a number.
+            (r#""KIND_UNSPECIFIED""#, None),
+            (r#""1""#, None),
+        ] {
+            let bytes = convert_integer(&converter, "kind", number);
+            let encoded = (!bytes.is_empty()).then(|| {
+                Integers::decode(bytes.as_slice())
+                    .expect("a loaded schema must produce binary protobuf")
+                    .value_of("kind")
+            });
+            assert_eq!(encoded, expected, "{number}");
+        }
+    }
+
+    fn integers_converter() -> ProtoConvert {
+        ProtoConvert::new(ProtoConvertConfig {
+            source_format: Schema::Json,
+            target_format: Schema::Proto,
+            message_type: Some(integer_cases::MESSAGE_TYPE.to_string()),
+            descriptor_set: Some(integer_cases::descriptor_set()),
+            ..ProtoConvertConfig::default()
+        })
+    }
+
+    fn convert_integer(converter: &ProtoConvert, field: &str, number: &str) -> Vec<u8> {
+        let payload = Payload::Json(integer_cases::document(field, number));
+        let output = converter
+            .transform(&create_test_metadata(), create_test_message(payload))
+            .expect("a field that cannot be encoded is skipped")
+            .expect("the message is kept");
+        let Payload::Raw(bytes) = output.payload else {
+            panic!("a loaded schema must produce binary protobuf");
+        };
+        bytes
     }
 
     fn create_test_message(payload: Payload) -> DecodedMessage {

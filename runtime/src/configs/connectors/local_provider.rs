@@ -29,7 +29,10 @@ use figment::{Metadata, Profile, Provider};
 use iggy_common::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 const PLUGIN_CONFIG_FORMAT_ENV_SUFFIX: &str = "FORMAT";
@@ -134,6 +137,9 @@ impl ProviderState for Created {}
 #[derive(Default)]
 pub struct Initialized {
     connectors_config: ImportedConfigurations,
+    /// Held by every change of a stored config, so that two API requests
+    /// cannot pick the same version or overwrite each other's file.
+    changes: Mutex<()>,
 }
 
 impl ProviderState for Initialized {}
@@ -205,6 +211,7 @@ impl LocalConnectorsConfigProvider<Created> {
             config_dir: self.config_dir.clone(),
             state: Initialized {
                 connectors_config: ImportedConfigurations { sinks, sources },
+                changes: Mutex::new(()),
             },
         })
     }
@@ -467,6 +474,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         key: &ConnectorKey,
         cmd: CreateSinkConfig,
     ) -> Result<SinkConfig, RuntimeError> {
+        let _change = self.state.changes.lock().await;
         let sinks = self.state.connectors_config.sinks();
         let next_version = sinks
             .iter()
@@ -483,9 +491,9 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             self.config_dir,
             connector_id.to_filename_key()
         );
-        std::fs::write(
+        write_new_config_file(
             &path,
-            toml::to_string(&connector_config)
+            &toml::to_string(&connector_config)
                 .map_err(|_| RuntimeError::CannotConvertConfiguration)?,
         )?;
         let _: Option<_> = sinks.insert(
@@ -505,6 +513,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         key: &ConnectorKey,
         cmd: CreateSourceConfig,
     ) -> Result<SourceConfig, RuntimeError> {
+        let _change = self.state.changes.lock().await;
         let sources = &self.state.connectors_config.sources;
         let next_version = sources
             .iter()
@@ -521,9 +530,9 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
             self.config_dir,
             connector_id.to_filename_key()
         );
-        std::fs::write(
+        write_new_config_file(
             &path,
-            toml::to_string(&connector_config)
+            &toml::to_string(&connector_config)
                 .map_err(|_| RuntimeError::CannotConvertConfiguration)?,
         )?;
         let _: Option<_> = sources.insert(
@@ -865,6 +874,14 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
     }
 }
 
+/// Refuses a file that already exists: the provider never knew it, so it
+/// is not one of its versions to replace.
+fn write_new_config_file(path: &str, contents: &str) -> Result<(), RuntimeError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub enum ConnectorEnvProvider {
     Sink {
@@ -926,6 +943,7 @@ impl Provider for ConnectorEnvProvider {
 )]
 mod tests {
     use std::process::Command;
+    use std::sync::Barrier;
 
     use tempfile::TempDir;
 
@@ -990,6 +1008,135 @@ mod tests {
         );
         assert!(key_error.contains("remove"), "{key_error}");
         assert!(check(&[("IGGY_CONNECTORS_SOURCE_STDOUT_VERSION", "3")]).is_err());
+    }
+
+    const CONCURRENT_WRITERS: usize = 8;
+    const CONCURRENT_ROUNDS: usize = 30;
+
+    #[test]
+    fn given_concurrent_creates_for_one_key_when_saved_should_give_each_its_own_version() {
+        let runtime = tokio::runtime::Runtime::new().expect("Test runtime should be created");
+        let key: ConnectorKey = "contended".parse().expect("Key should be valid");
+        for round in 0..CONCURRENT_ROUNDS {
+            let dir = TempDir::new().expect("Config directory should be created");
+            let provider = runtime.block_on(provider_in(dir.path()));
+            let barrier = Barrier::new(CONCURRENT_WRITERS * 2);
+            let (sinks, sources) = std::thread::scope(|scope| {
+                let sinks: Vec<_> = (0..CONCURRENT_WRITERS)
+                    .map(|writer| {
+                        let (barrier, provider, key, handle) =
+                            (&barrier, &provider, &key, runtime.handle());
+                        scope.spawn(move || {
+                            let cmd = CreateSinkConfig {
+                                name: format!("writer {writer}"),
+                                ..CreateSinkConfig::default()
+                            };
+                            barrier.wait();
+                            handle
+                                .block_on(provider.create_sink_config(key, cmd))
+                                .expect("Sink config should be created")
+                        })
+                    })
+                    .collect();
+                let sources: Vec<_> = (0..CONCURRENT_WRITERS)
+                    .map(|writer| {
+                        let (barrier, provider, key, handle) =
+                            (&barrier, &provider, &key, runtime.handle());
+                        scope.spawn(move || {
+                            let cmd = CreateSourceConfig {
+                                name: format!("writer {writer}"),
+                                ..CreateSourceConfig::default()
+                            };
+                            barrier.wait();
+                            handle
+                                .block_on(provider.create_source_config(key, cmd))
+                                .expect("Source config should be created")
+                        })
+                    })
+                    .collect();
+                (
+                    sinks
+                        .into_iter()
+                        .map(|writer| writer.join().expect("Sink writer should finish"))
+                        .map(|config| (config.version, config.name))
+                        .collect::<Vec<_>>(),
+                    sources
+                        .into_iter()
+                        .map(|writer| writer.join().expect("Source writer should finish"))
+                        .map(|config| (config.version, config.name))
+                        .collect::<Vec<_>>(),
+                )
+            });
+
+            for (connector_type, created) in [("sink", sinks), ("source", sources)] {
+                let mut versions: Vec<u64> = created.iter().map(|(version, _)| *version).collect();
+                versions.sort_unstable();
+                let expected: Vec<u64> = (0..CONCURRENT_WRITERS as u64).collect();
+                assert_eq!(
+                    versions, expected,
+                    "round {round}: {connector_type} versions"
+                );
+                for (version, name) in &created {
+                    let stored = match connector_type {
+                        "sink" => runtime
+                            .block_on(provider.get_sink_config(key.as_str(), Some(*version)))
+                            .expect("Sink config lookup should succeed")
+                            .map(|config| config.name),
+                        _ => runtime
+                            .block_on(provider.get_source_config(key.as_str(), Some(*version)))
+                            .expect("Source config lookup should succeed")
+                            .map(|config| config.name),
+                    };
+                    assert_eq!(
+                        stored.as_ref(),
+                        Some(name),
+                        "round {round}: {connector_type}"
+                    );
+                    let file = std::fs::read_to_string(
+                        dir.path()
+                            .join(format!("{connector_type}_{}_{version}.toml", key.as_str())),
+                    )
+                    .expect("Config file should be readable");
+                    assert!(
+                        file.contains(&format!("name = \"{name}\"")),
+                        "round {round}: {connector_type} file of version {version} holds another body:\n{file}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn given_unknown_file_at_next_version_when_creating_config_should_not_replace_it() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        let provider = provider_in(dir.path()).await;
+        let key: ConnectorKey = "unknown".parse().expect("Key should be valid");
+        let foreign = dir.path().join("sink_unknown_0.toml");
+        std::fs::write(&foreign, "written by hand").expect("Foreign file should be written");
+
+        let result = provider
+            .create_sink_config(&key, CreateSinkConfig::default())
+            .await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&foreign).expect("Foreign file should be readable"),
+            "written by hand"
+        );
+        assert!(
+            provider
+                .get_sink_configs(key.as_str())
+                .await
+                .expect("Sink configs should be listed")
+                .is_empty()
+        );
+    }
+
+    async fn provider_in(dir: &Path) -> LocalConnectorsConfigProvider<Initialized> {
+        LocalConnectorsConfigProvider::new(dir.to_str().expect("Config directory should be UTF-8"))
+            .init()
+            .await
+            .expect("Connector configs should load")
     }
 
     const CHILD_PROCESS_ENV: &str = "IGGY_CONNECTORS_FORMAT_OVERRIDE_TEST";

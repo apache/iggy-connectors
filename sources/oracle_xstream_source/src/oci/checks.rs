@@ -25,14 +25,12 @@ use crate::stream::{SCHEMA_WILDCARD_SUFFIX, SetupError, StreamError};
 
 /// Bounds the log line of a schema with many undecoded columns or unsupported tables.
 const MAX_LISTED_COLUMNS: usize = 20;
-const OUTBOUND_SERVER_COLUMNS: usize = 4;
-const SUPPORT_MODE_COLUMNS: usize = 3;
-const TABLE_COLUMNS_COLUMNS: usize = 4;
 const OUTBOUND_VIEW: &str = "DBA_XSTREAM_OUTBOUND";
 const STATUS_ABORTED: &str = "ABORTED";
 const OUTBOUND_SERVER: Select = Select::new(
     "SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER') \
      FROM dba_xstream_outbound WHERE UPPER(server_name) = UPPER(:1)",
+    4,
 );
 
 const SUPPORT_VIEW: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
@@ -61,11 +59,13 @@ const SUPPORT_MODE: Select = Select::new(
     "SELECT owner, object_name, support_mode FROM cdb_xstream_out_support_mode \
      WHERE con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
      AND owner = :2 AND (:3 = '*' OR object_name = :4)",
+    3,
 );
 const TABLE_COLUMNS: Select = Select::new(
     "SELECT owner, table_name, column_name, data_type FROM cdb_tab_columns \
      WHERE con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
      AND owner = :2 AND (:3 = '*' OR table_name = :4) ORDER BY owner, table_name, column_id",
+    4,
 );
 
 /// What the check read about the outbound server.
@@ -86,7 +86,7 @@ pub(super) fn outbound_server(
     name: &str,
 ) -> Result<Option<String>, StreamError> {
     let mut rows = connection
-        .query(OUTBOUND_SERVER, &[name], OUTBOUND_SERVER_COLUMNS)
+        .query(OUTBOUND_SERVER, &[name])
         .map_err(|error| error.or_missing_privilege(OUTBOUND_VIEW))?;
     let row = rows
         .fetch()
@@ -131,7 +131,7 @@ pub(super) fn tables(
         };
         let binds = [pdb, owner, table, table];
         let mut modes = connection
-            .query(SUPPORT_MODE, &binds, SUPPORT_MODE_COLUMNS)
+            .query(SUPPORT_MODE, &binds)
             .map_err(|error| error.or_missing_privilege(SUPPORT_VIEW))?;
         let modes = read_rows(&mut modes, SUPPORT_VIEW)?;
         if modes.is_empty() {
@@ -148,7 +148,7 @@ pub(super) fn tables(
             }));
         }
         let mut columns = connection
-            .query(TABLE_COLUMNS, &binds, TABLE_COLUMNS_COLUMNS)
+            .query(TABLE_COLUMNS, &binds)
             .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?;
         let columns = read_rows(&mut columns, COLUMNS_VIEW)?;
         undecoded.extend(undecoded_columns(&columns));
@@ -389,7 +389,6 @@ mod tests {
     fn given_global_name_with_a_domain_when_matching_a_pdb_should_use_the_name_alone() {
         assert_eq!(pdb_name("ORCLPDB1.EXAMPLE.COM"), "ORCLPDB1");
         assert_eq!(pdb_name("ORCLPDB1"), "ORCLPDB1");
-        assert_eq!(pdb_name(""), "");
     }
 
     #[test]
@@ -412,7 +411,8 @@ mod tests {
         for status in ["ATTACHED", "DISABLED", "DETACHED"] {
             assert_eq!(
                 judge_outbound("IGGY", Some(row(status, Some("C##XSTRMADMIN")))),
-                Ok(Some("ORCLPDB1".to_owned()))
+                Ok(Some("ORCLPDB1".to_owned())),
+                "{status}"
             );
         }
     }

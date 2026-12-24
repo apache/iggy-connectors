@@ -918,16 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn given_another_oracle_error_when_reading_a_view_should_stay_retryable() {
-        let timeout = StreamError::Oci {
-            operation: "OCIStmtExecute",
-            code: 3156,
-            message: String::new(),
-        };
-        assert!(!timeout.or_missing_privilege("V").is_setup_refusal());
-    }
-
-    #[test]
     fn given_ddl_when_deciding_should_forward_only_wanted_tables_and_meaningful_commands() {
         let wanted = |table: &str| table == "APP.ORDERS";
         assert!(forwards_ddl(&wanted, "APP.ORDERS", "ALTER TABLE"));
@@ -969,7 +959,7 @@ mod tests {
             })
             .is_permanent()
         );
-        assert!(!oci(3156).is_permanent());
+        assert!(!oci(3156).or_missing_privilege("V").is_permanent());
         assert!(!StreamError::Library("x".to_owned()).is_permanent());
     }
 }

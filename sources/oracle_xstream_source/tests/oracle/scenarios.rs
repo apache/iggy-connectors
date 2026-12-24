@@ -575,20 +575,22 @@ async fn given_a_table_with_support_mode_none_when_opening_should_refuse_and_nam
     );
 }
 
-/// A schema wildcard that also matches a table with support mode NONE must still open: the entry does not name the
-/// table, and it also covers tables created later, which no check can see. The warning is checked by a unit test.
+/// Entries that only warn must still open: a table with a column that the connector cannot decode (the outbound server
+/// may not capture it, and a row that carries the column stops the poll with the column named), a schema wildcard that
+/// also matches a table with support mode NONE (the entry does not name it, and it also covers tables created later),
+/// and tables of decodable types by name. The warnings are checked by unit tests of their text.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_a_schema_wildcard_matching_a_table_with_support_mode_none_when_opening_should_still_open()
- {
+async fn given_entries_that_only_warn_when_opening_should_still_open() {
     let Some(env) = OracleEnv::require() else {
         return;
     };
     let fixture = OracleFixture::start(
         env,
         &[
-            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
             ("ONLY_LOB", "(BODY CLOB)"),
         ],
     );
@@ -596,56 +598,14 @@ async fn given_a_schema_wildcard_matching_a_table_with_support_mode_none_when_op
         "{}.*",
         fixture.table("PLAIN").split('.').next().unwrap_or_default()
     );
+    let entry_lists = [
+        vec![fixture.table("PLAIN")],
+        vec![fixture.table("PLAIN"), fixture.table("WITH_CLOB")],
+        vec![schema_wildcard],
+    ];
 
-    let mut source = OracleSource::new(1, fixture.config(None, Some(&[&schema_wildcard])), None);
-    source.open().await.expect("open");
-    source.close().await.expect("close");
-}
-
-/// A configured table with a column that the connector cannot decode does not stop `open`, because the outbound server
-/// may not capture that table. A row that carries the column stops the poll with the column named, which
-/// `given_unsupported_type_when_polling...` and the test of the unsupported CLOB cover. The log warning itself is
-/// checked by a unit test of its text.
-#[tokio::test]
-#[serial]
-#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_configured_table_with_unsupported_column_when_opening_should_still_open() {
-    let Some(env) = OracleEnv::require() else {
-        return;
-    };
-    let fixture = OracleFixture::start(
-        env,
-        &[
-            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
-            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
-        ],
-    );
-    let config = fixture.config(
-        None,
-        Some(&[&fixture.table("PLAIN"), &fixture.table("WITH_CLOB")]),
-    );
-
-    let mut source = OracleSource::new(1, config, None);
-    source.open().await.expect("open");
-    source.close().await.expect("close");
-}
-
-/// Configured tables of decodable types, listed by name and by schema wildcard, must open.
-#[tokio::test]
-#[serial]
-#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_configured_tables_of_supported_types_when_opening_should_succeed() {
-    let Some(env) = OracleEnv::require() else {
-        return;
-    };
-    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)")]);
-    let schema_wildcard = format!(
-        "{}.*",
-        fixture.table("PLAIN").split('.').next().unwrap_or_default()
-    );
-
-    for tables in [vec![fixture.table("PLAIN")], vec![schema_wildcard]] {
-        let entries: Vec<&str> = tables.iter().map(String::as_str).collect();
+    for entries in &entry_lists {
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
         source.open().await.expect("open");
         source.close().await.expect("close");

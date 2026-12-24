@@ -29,6 +29,8 @@
 
 use std::ptr::{null, null_mut};
 
+use tracing::warn;
+
 use super::connection::{Connection, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS};
 use super::loader::Handle;
 use crate::stream::StreamError;
@@ -52,13 +54,17 @@ const INDICATOR_NULL: i16 = -1;
 const INDICATOR_OK: i16 = 0;
 const RETURN_CODE_OK: u16 = 0;
 
-/// The text of one `SELECT`. It cannot be built from a runtime string.
+/// The text of one `SELECT` and its column count. It cannot be built from a runtime string.
 #[derive(Clone, Copy)]
-pub(super) struct Select(&'static str);
+pub(super) struct Select {
+    text: &'static str,
+    columns: usize,
+}
 
 impl Select {
-    pub(super) const fn new(text: &'static str) -> Self {
-        Self(text)
+    /// `columns` is the number of text columns that the statement selects.
+    pub(super) const fn new(text: &'static str, columns: usize) -> Self {
+        Self { text, columns }
     }
 }
 
@@ -92,9 +98,9 @@ impl Define {
             )));
         }
         let length = usize::from(*self.length).min(self.value.len());
-        Ok(Some(
-            String::from_utf8_lossy(&self.value[..length]).into_owned(),
-        ))
+        String::from_utf8(self.value[..length].to_vec())
+            .map(Some)
+            .map_err(|_| StreamError::Protocol("a database value is not valid UTF-8".to_owned()))
     }
 }
 
@@ -108,18 +114,17 @@ pub(super) struct Statement<'connection> {
 }
 
 impl Connection {
-    /// Runs `select` with `binds` as text values for `:1`, `:2` and so on, and prepares `columns` text columns.
+    /// Runs `select` with `binds` as text values for `:1`, `:2` and so on.
     pub(super) fn query(
         &self,
         select: Select,
         binds: &[&str],
-        columns: usize,
     ) -> Result<Statement<'_>, StreamError> {
         let mut statement = Statement {
             connection: self,
             handle: null_mut(),
             binds: Vec::with_capacity(binds.len()),
-            columns: (0..columns).map(|_| Define::new()).collect(),
+            columns: (0..select.columns).map(|_| Define::new()).collect(),
         };
         statement.prepare(select)?;
         statement.prefetch()?;
@@ -158,7 +163,7 @@ impl Statement<'_> {
 
     fn prepare(&mut self, select: Select) -> Result<(), StreamError> {
         let connection = self.connection;
-        let text = select.0.as_bytes();
+        let text = select.text.as_bytes();
         // SAFETY: the service and error handles are live, `text` outlives the call and OCI copies it.
         let prepare_rc = unsafe {
             (connection.client.stmt_prepare)(
@@ -294,7 +299,9 @@ impl Drop for Statement<'_> {
         let rc = unsafe {
             (connection.client.stmt_release)(self.handle, connection.error, null(), 0, OCI_DEFAULT)
         };
-        debug_assert_eq!(rc, OCI_SUCCESS);
+        if rc != OCI_SUCCESS {
+            warn!("OCIStmtRelease failed with return code {rc}");
+        }
     }
 }
 
@@ -372,9 +379,8 @@ mod tests {
         };
         let mut rows = connection
             .query(
-                Select::new("SELECT :1, :2, NULL FROM dual"),
+                Select::new("SELECT :1, :2, NULL FROM dual", 3),
                 &["ORCLPDB1", "own\u{e9}"],
-                3,
             )
             .unwrap();
         assert_eq!(
@@ -395,7 +401,7 @@ mod tests {
             return;
         };
         let error = connection
-            .query(Select::new("SELECT 1 FROM no_such_table_131"), &[], 1)
+            .query(Select::new("SELECT 1 FROM no_such_table_131", 1), &[])
             .err()
             .unwrap();
         assert_eq!(error.ora_code(), Some(942));
@@ -410,9 +416,8 @@ mod tests {
         let total = PREFETCH_ROWS * 3 + 7;
         let mut rows = connection
             .query(
-                Select::new("SELECT TO_CHAR(level) FROM dual CONNECT BY level <= :1"),
+                Select::new("SELECT TO_CHAR(level) FROM dual CONNECT BY level <= :1", 1),
                 &[&total.to_string()],
-                1,
             )
             .unwrap();
         let mut seen = 0u32;
@@ -431,22 +436,20 @@ mod tests {
         };
         let mut rows = connection
             .query(
-                Select::new("SELECT CASE WHEN :1 IS NULL THEN 'null' ELSE 'text' END FROM dual"),
+                Select::new(
+                    "SELECT CASE WHEN :1 IS NULL THEN 'null' ELSE 'text' END FROM dual",
+                    1,
+                ),
                 &[""],
-                1,
             )
             .unwrap();
         assert_eq!(rows.fetch().unwrap(), Some(vec![Some("null".to_owned())]));
     }
 
     #[test]
-    fn given_a_select_when_checking_the_statement_type_should_accept() {
-        assert!(require_select(STMT_SELECT).is_ok());
-    }
-
-    #[test]
-    fn given_a_statement_type_other_than_select_when_checking_should_refuse() {
+    fn given_a_statement_type_when_checking_should_accept_only_a_select() {
         let insert = 3;
+        assert!(require_select(STMT_SELECT).is_ok());
         assert!(matches!(
             require_select(insert),
             Err(StreamError::Protocol(_))
@@ -466,6 +469,14 @@ mod tests {
     #[test]
     fn given_a_null_indicator_when_reading_a_column_should_return_none() {
         assert_eq!(filled("", INDICATOR_NULL, 1405).read().unwrap(), None);
+    }
+
+    #[test]
+    fn given_bytes_that_are_not_utf8_when_reading_a_column_should_return_an_error() {
+        let mut define = Define::new();
+        define.value[0] = 0xff;
+        *define.length = 1;
+        assert!(matches!(define.read(), Err(StreamError::Protocol(_))));
     }
 
     #[test]

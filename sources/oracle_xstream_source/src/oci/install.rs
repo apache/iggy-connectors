@@ -137,14 +137,9 @@ mod tests {
     }
 
     fn complete_home(layout: &Layout) {
-        for entry in ORACLE_HOME_ENTRIES.iter().filter(|entry| {
-            Path::new(entry)
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("nlb"))
-        }) {
-            let _: PathBuf = layout.file(entry);
+        for entry in ORACLE_HOME_ENTRIES {
+            layout.directory(entry);
         }
-        layout.directory("oracore/zoneinfo");
     }
 
     #[test]
@@ -227,12 +222,7 @@ mod tests {
             let layout = Layout::new(&format!("home-without-{}", missing.replace('/', "-")));
             let library = layout.file("lib/libclntsh.so");
             complete_home(&layout);
-            let path = layout.0.join(missing);
-            if path.is_dir() {
-                fs::remove_dir_all(&path).expect("remove the directory");
-            } else {
-                fs::remove_file(&path).expect("remove the file");
-            }
+            fs::remove_dir(layout.0.join(missing)).expect("remove the entry");
             let error = check_client_install(&library, Some(&layout.0), NOT_LOADABLE).unwrap_err();
             assert_eq!(
                 error,
@@ -247,19 +237,14 @@ mod tests {
     }
 
     #[test]
-    fn given_a_library_that_does_not_exist_when_checking_should_leave_it_to_the_loader() {
+    fn given_a_missing_library_or_a_bare_name_when_checking_should_leave_it_to_the_loader() {
         let layout = Layout::new("missing-library");
-        assert_eq!(
-            check_client_install(&layout.0.join("libclntsh.so"), None, NOT_LOADABLE),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn given_a_bare_library_name_when_checking_should_skip() {
-        assert_eq!(
-            check_client_install(Path::new("libclntsh.so"), None, NOT_LOADABLE),
-            Ok(())
-        );
+        for library in [layout.0.join("libclntsh.so"), PathBuf::from("libclntsh.so")] {
+            assert_eq!(
+                check_client_install(&library, None, NOT_LOADABLE),
+                Ok(()),
+                "{library:?}"
+            );
+        }
     }
 }

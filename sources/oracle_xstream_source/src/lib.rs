@@ -485,9 +485,7 @@ impl OracleSource {
             .await
             .as_ref()
             .and_then(|session| session.source_database().map(str::to_owned));
-        if let Some(database) = database {
-            let _: &mut String = locked(&self.state).source_database.get_or_insert(database);
-        }
+        self.bind_database(database);
     }
 
     /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session

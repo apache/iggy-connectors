@@ -73,8 +73,7 @@ pub struct Session {
     connection: Connection,
     buffers: ColumnBuffers,
     /// Database that this attachment accepts: the saved one, else the one of the outbound server, else the one named by
-    /// the first LCR. An empty name means
-    /// that none is known yet.
+    /// the first LCR. An empty name means that none is known yet.
     source_database: String,
 }
 
@@ -326,8 +325,8 @@ impl Session {
         }
     }
 
-    /// Takes the database of the first LCR when none is known yet, and returns the name of any other one. Comparing bytes keeps the
-    /// common case free of allocations.
+    /// Takes the database of the first LCR when none is known yet, and returns the name of any other one. Comparing
+    /// bytes keeps the common case free of allocations.
     fn note_database(&mut self, name: &[u8]) -> Option<String> {
         if self.source_database.is_empty() {
             self.source_database = String::from_utf8_lossy(name).into_owned();

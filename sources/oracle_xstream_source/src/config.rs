@@ -283,7 +283,7 @@ mod tests {
         config.external_auth = Some(true);
         config.username = None;
         config.password = None;
-        assert!(config.settings().is_ok());
+        let _: Settings = config.settings().expect("valid external_auth settings");
     }
 
     #[test]

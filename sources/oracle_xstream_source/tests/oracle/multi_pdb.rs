@@ -125,6 +125,10 @@ async fn given_one_server_over_two_pdbs_when_polling_should_stop_at_the_change_o
         .map(|message| event(&message.payload))
         .collect();
     assert!(
+        events.len() <= 1,
+        "more than the one insert of the first PDB arrived: {events:?}"
+    );
+    assert!(
         events.iter().all(|event| event["op"] == "insert"
             && event["after"]["ID"].as_i64() == Some(1)
             && event["source_database"] == first_database.as_str()),

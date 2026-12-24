@@ -538,6 +538,43 @@ async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_
     );
 }
 
+/// A table with only a LOB column has support mode NONE (measured on 19.3). The refusal also proves that the table check
+/// found the table in the PDB of the outbound server, which a check that matches no row would not.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_table_with_support_mode_none_when_opening_should_refuse_and_name_the_table() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+        ],
+    );
+    let only_lob = fixture.table("ONLY_LOB");
+    let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &only_lob]));
+
+    let started = Instant::now();
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains(&only_lob) && message.contains("support mode NONE")),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < SETUP_REFUSAL_LIMIT,
+        "the refusal was retried: {:?}",
+        started.elapsed()
+    );
+}
+
 /// A configured table with a column that the connector cannot decode does not stop `open`, because the outbound server
 /// may not capture that table. A row that carries the column stops the poll with the column named, which
 /// `given_unsupported_type_when_polling...` and the test of the unsupported CLOB cover. The log warning itself is

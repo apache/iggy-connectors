@@ -171,8 +171,9 @@ pub enum SetupError {
     )]
     MissingPrivilege { view: &'static str, code: i32 },
     #[error(
-        "table {table} is not supported by XStream Out (support mode NONE). Remove it from `tables` or see \
-         CDB_XSTREAM_OUT_SUPPORT_MODE for the reason"
+        "table {table} is not supported by XStream Out (support mode NONE). Remove it from `tables`. \
+         CDB_XSTREAM_OUT_SUPPORT_MODE shows the mode only, not the reason. On 19.3 a table with no scalar column, for \
+         example one with only a LOB column, has mode NONE"
     )]
     UnsupportedTable { table: String },
     #[error(
@@ -462,6 +463,11 @@ pub mod testing {
         /// The teardown of the stream takes this long, so a reply before it ends shows as a flag that is still unset.
         pub fn with_drop_delay(mut self, delay: Duration) -> Self {
             self.drop_delay = delay;
+            self
+        }
+
+        pub fn with_source_database(mut self, database: &str) -> Self {
+            self.source_database = Some(database.to_owned());
             self
         }
 

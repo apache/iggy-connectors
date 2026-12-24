@@ -1591,6 +1591,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_session_that_knows_its_database_when_opened_should_save_it_before_any_change()
+    {
+        let source = OracleSource::new(1, test_config(), None);
+        let (stream, _) = ScriptedStream::new(Vec::new());
+        *source.session.lock().await = Some(Box::new(stream.with_source_database("PDB1")));
+        assert_eq!(locked(&source.state).source_database, None);
+        source.remember_source_database().await;
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB1"),
+            "a reconnect before the first acknowledgement must expect the database of the outbound server"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_saved_database_when_opened_should_keep_it_and_not_take_the_one_of_the_session()
+    {
+        let source = OracleSource::new(1, test_config(), None);
+        locked(&source.state).source_database = Some("PDB2".to_owned());
+        let (stream, _) = ScriptedStream::new(Vec::new());
+        *source.session.lock().await = Some(Box::new(stream.with_source_database("PDB1")));
+        source.remember_source_database().await;
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB2")
+        );
+    }
+
+    #[tokio::test]
     async fn given_only_skipped_rows_and_a_commit_when_polling_should_bind_the_database() {
         let mut config = test_config();
         config.tables = Some(vec!["APP.T".to_owned()]);

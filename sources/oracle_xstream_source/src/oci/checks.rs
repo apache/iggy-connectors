@@ -111,19 +111,20 @@ pub(super) fn tables(
     entries: &[String],
     source_database: &str,
 ) -> Result<(), StreamError> {
+    let pdb = pdb_name(source_database);
     let mut undecoded = Vec::new();
     for entry in entries.iter().map(|entry| entry.to_uppercase()) {
         let Some((owner, table)) = split_entry(&entry) else {
             continue;
         };
-        let binds = [source_database, owner, table, table];
+        let binds = [pdb, owner, table, table];
         let mut modes = connection
             .query(SUPPORT_MODE, &binds, SUPPORT_MODE_COLUMNS)
             .map_err(|error| error.or_missing_privilege(SUPPORT_VIEW))?;
         let modes = read_rows(&mut modes, SUPPORT_VIEW)?;
         if modes.is_empty() {
             warn!(
-                "tables entry {entry} matches no table of database {source_database} at open, so its columns are not checked"
+                "tables entry {entry} matches no table of PDB {pdb} at open, or {pdb} is no PDB of this CDB, so its columns are not checked"
             );
         }
         judge_support(&modes).map_err(StreamError::Setup)?;
@@ -137,6 +138,14 @@ pub(super) fn tables(
         warn!("{}", undecoded_warning(&undecoded));
     }
     Ok(())
+}
+
+/// The outbound server can report a global name such as `ORCLPDB1.EXAMPLE.COM`, while `CDB_PDBS.PDB_NAME` holds the name
+/// alone.
+fn pdb_name(source_database: &str) -> &str {
+    source_database
+        .split_once('.')
+        .map_or(source_database, |(name, _)| name)
 }
 
 fn split_entry(entry: &str) -> Option<(&str, &str)> {
@@ -332,6 +341,13 @@ mod tests {
         assert_eq!(split_entry("APP.ORDERS"), Some(("APP", "ORDERS")));
         assert_eq!(split_entry("APP.*"), Some(("APP", TABLE_WILDCARD)));
         assert_eq!(split_entry("ORDERS"), None);
+    }
+
+    #[test]
+    fn given_global_name_with_a_domain_when_matching_a_pdb_should_use_the_name_alone() {
+        assert_eq!(pdb_name("ORCLPDB1.EXAMPLE.COM"), "ORCLPDB1");
+        assert_eq!(pdb_name("ORCLPDB1"), "ORCLPDB1");
+        assert_eq!(pdb_name(""), "");
     }
 
     #[test]

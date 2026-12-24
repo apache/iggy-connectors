@@ -118,6 +118,14 @@ fn symbol<T: Copy>(library: &Library, path: &str, name: &str) -> Result<T, Strea
         })
 }
 
+/// Whether the platform loader finds `name`. The Oracle client looks up its own data library the same way, so this
+/// answers whether it will find it.
+pub(super) fn is_loadable(name: &str) -> bool {
+    // SAFETY: loading runs the initializers of the library. The Oracle client loads this library on its first call
+    // anyway, and the handle is dropped at once. The initializers were not inspected.
+    unsafe { Library::new(name) }.is_ok()
+}
+
 const fn default_library_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "libclntsh.dylib"

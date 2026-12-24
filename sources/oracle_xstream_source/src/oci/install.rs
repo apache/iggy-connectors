@@ -15,11 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![expect(
-    unsafe_code,
-    reason = "OCI handles and Instant Client symbols are raw pointers and foreign functions"
-)]
-
 //! Refuses an Oracle client installation that makes `OCIEnvNlsCreate` fail, which ends in a crash of the whole process
 //! and not in an error. It runs before the library is loaded, so no OCI call has happened yet.
 //!
@@ -30,8 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
-use libloading::Library;
-
+use super::loader::is_loadable;
 use crate::stream::SetupError;
 
 const ORACLE_HOME_VARIABLE: &str = "ORACLE_HOME";
@@ -57,20 +51,14 @@ pub fn check_configured_client(oci_library_path: Option<&str>) -> Result<(), Set
     let oracle_home = std::env::var_os(ORACLE_HOME_VARIABLE)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    check_client_install(Path::new(library), oracle_home.as_deref(), loadable_by_name)
-}
-
-/// The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the loader cache), and the
-/// client library has no `RUNPATH` that would point it to its own directory, so loading by name is the same lookup.
-fn loadable_by_name(name: &str) -> bool {
-    // SAFETY: this is the library that the client itself loads on its first call, so loading it earlier adds no
-    // code that would not run anyway. Its initializers were not inspected.
-    unsafe { Library::new(name) }.is_ok()
+    check_client_install(Path::new(library), oracle_home.as_deref(), is_loadable)
 }
 
 /// `library` is the configured path of the client library and `oracle_home` the value of `ORACLE_HOME`. The data
 /// library counts as present when it sits next to the library, next to the library that a link resolves to, or when
-/// `loadable_by_name` finds it. A library that does not exist, or a path without a directory, is left to the loader,
+/// `loadable_by_name` finds it. The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the
+/// loader cache), and the client library has no `RUNPATH` that would point it to its own directory, so loading by
+/// name is the same lookup. A library that does not exist, or a path without a directory, is left to the loader,
 /// which names the problem better.
 fn check_client_install(
     library: &Path,

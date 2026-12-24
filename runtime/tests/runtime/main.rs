@@ -28,6 +28,7 @@
 )]
 
 mod benchmark;
+mod connector_enabled;
 mod error_isolation;
 mod http_state;
 mod runtime_process;

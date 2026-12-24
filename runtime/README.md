@@ -492,6 +492,14 @@ Currently, it does expose the following endpoints:
 If the connector exists but the requested configuration version does not, the API returns
 `404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
 
+A restart applies the `enabled` field of the configuration it starts from. With
+`enabled = false` the connector stops and stays stopped, and `GET /sinks/{key}` or
+`GET /sources/{key}` shows it as disabled. A connector that was disabled when the
+runtime started is listed as stopped and disabled, but the runtime loads plugins
+only when it starts, so a restart that enables it answers `409 Conflict` with
+`plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
+restart keeps its plugin loaded, so a later restart can enable it again.
+
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that
 rule, such as `..%2F..%2Fpwned`, is answered with `400 Bad Request` and the

@@ -182,7 +182,8 @@ impl SourceManager {
             (
                 std::mem::take(&mut details.handler_tasks),
                 details.info.id,
-                details.container.clone(),
+                // A disabled source has no plugin instance open.
+                details.container.clone().filter(|_| details.info.enabled),
             )
         };
 
@@ -240,9 +241,10 @@ impl SourceManager {
 
         let container = {
             let details = details.lock().await;
-            details.container.clone().ok_or_else(|| {
-                RuntimeError::InvalidConfiguration(format!("No container loaded for source: {key}"))
-            })?
+            details
+                .container
+                .clone()
+                .ok_or_else(|| RuntimeError::PluginNotLoaded(key.to_owned()))?
         };
 
         let plugin_id = PLUGIN_ID.fetch_add(1, Ordering::SeqCst);
@@ -325,6 +327,7 @@ impl SourceManager {
             );
             details.info.id = plugin_id;
             details.config = config.clone();
+            details.info.enabled = true;
             // In the same hold as the id record, not after it. Released first,
             // this transition raced the forwarding loop's own report and could
             // overwrite an `Error` the loop had already set.
@@ -334,6 +337,16 @@ impl SourceManager {
         instance_guard.disarm();
 
         Ok(())
+    }
+
+    /// Records the configuration of a connector that a restart leaves stopped, because the
+    /// configuration disables it.
+    async fn keep_disabled(&self, key: &str, config: SourceConfig) {
+        if let Some(details) = self.sources.get(key).map(|entry| entry.value().clone()) {
+            let mut details = details.lock().await;
+            details.config = config;
+            details.info.enabled = false;
+        }
     }
 
     pub async fn restart_connector(
@@ -374,6 +387,11 @@ impl SourceManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        if !config.enabled {
+            self.keep_disabled(key, config).await;
+            info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
+            return Ok(());
+        }
 
         self.start_connector(key, &config, iggy_client, metrics, context)
             .await?;

@@ -80,8 +80,10 @@ pub fn init(
     let metrics = Arc::new(Metrics::init());
     let mut sink_details = map_sinks(sinks_config, sink_wrappers);
     sink_details.extend(map_failed_sinks(sinks_config, failed_sinks));
+    sink_details.extend(map_disabled_sinks(sinks_config));
     let mut source_details = map_sources(sources_config, source_wrappers);
     source_details.extend(map_failed_sources(sources_config, failed_sources));
+    source_details.extend(map_disabled_sources(sources_config));
 
     let sinks = SinkManager::new(sink_details);
     let sources = SourceManager::new(source_details);
@@ -194,6 +196,60 @@ fn map_sources(
 }
 
 const UNKNOWN_PLUGIN_VERSION: &str = "unknown";
+/// The plugin ID of a connector that has no plugin instance, since IDs start at 1.
+const NO_PLUGIN_ID: u32 = 0;
+
+/// The sinks that the startup skips because they are disabled, stopped and without a plugin, so
+/// that the API shows them and their configurations.
+fn map_disabled_sinks(sinks_config: &HashMap<String, SinkConfig>) -> Vec<SinkDetails> {
+    sinks_config
+        .values()
+        .filter(|config| !config.enabled)
+        .map(|config| SinkDetails {
+            info: SinkInfo {
+                id: NO_PLUGIN_ID,
+                key: config.key.clone(),
+                name: config.name.clone(),
+                path: config.path.clone(),
+                version: UNKNOWN_PLUGIN_VERSION.to_owned(),
+                enabled: false,
+                status: ConnectorStatus::Stopped,
+                last_error: None,
+                plugin_config_format: config.plugin_config_format,
+            },
+            config: config.clone(),
+            shutdown_tx: None,
+            task_handles: vec![],
+            container: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        })
+        .collect()
+}
+
+/// The sources that the startup skips because they are disabled, like [`map_disabled_sinks`].
+fn map_disabled_sources(sources_config: &HashMap<String, SourceConfig>) -> Vec<SourceDetails> {
+    sources_config
+        .values()
+        .filter(|config| !config.enabled)
+        .map(|config| SourceDetails {
+            info: SourceInfo {
+                id: NO_PLUGIN_ID,
+                key: config.key.clone(),
+                name: config.name.clone(),
+                path: config.path.clone(),
+                version: UNKNOWN_PLUGIN_VERSION.to_owned(),
+                enabled: false,
+                status: ConnectorStatus::Stopped,
+                last_error: None,
+                plugin_config_format: config.plugin_config_format,
+            },
+            config: config.clone(),
+            handler_tasks: vec![],
+            container: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        })
+        .collect()
+}
 
 fn map_failed_sinks(
     sinks_config: &HashMap<String, SinkConfig>,

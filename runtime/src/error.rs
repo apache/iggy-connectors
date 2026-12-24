@@ -87,6 +87,12 @@ pub enum RuntimeError {
     MissingTlsCertificateFile,
     #[error("The runtime is shutting down and does not restart connectors any more")]
     ShuttingDown,
+    /// The runtime loads plugins only when it starts, so a connector without one cannot start
+    /// before the next start of the runtime.
+    #[error(
+        "No plugin is loaded for connector: {0}, because it was disabled or its plugin did not load when the runtime started. It can start only after a restart of the runtime."
+    )]
+    PluginNotLoaded(String),
     #[error("Sink not found with key: {0}")]
     SinkNotFound(String),
     #[error("Sink config not found with key: {0}, version: {1}")]
@@ -141,6 +147,7 @@ impl RuntimeError {
             Self::InvalidConnectorKey(_) => "invalid_connector_key",
             Self::HttpRequestFailed(_) => "http_request_failed",
             Self::ShuttingDown => "shutting_down",
+            Self::PluginNotLoaded(_) => "plugin_not_loaded",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
             | Self::PluginInterfaceMismatch { .. }

@@ -131,7 +131,8 @@ impl SinkManager {
                 details.shutdown_tx.take(),
                 std::mem::take(&mut details.task_handles),
                 details.info.id,
-                details.container.clone(),
+                // A disabled sink has no plugin instance open.
+                details.container.clone().filter(|_| details.info.enabled),
                 close_budget(&details.config),
             )
         };
@@ -183,9 +184,10 @@ impl SinkManager {
 
         let container = {
             let details = details.lock().await;
-            details.container.clone().ok_or_else(|| {
-                RuntimeError::InvalidConfiguration(format!("No container loaded for sink: {key}"))
-            })?
+            details
+                .container
+                .clone()
+                .ok_or_else(|| RuntimeError::PluginNotLoaded(key.to_owned()))?
         };
 
         let plugin_id = PLUGIN_ID.fetch_add(1, Ordering::SeqCst);
@@ -244,12 +246,23 @@ impl SinkManager {
                 context,
             );
             details.config = config.clone();
+            details.info.enabled = true;
             details.record_running(plugin_id, shutdown_tx, task_handles, metrics);
         }
         // `details.info.id` now names this instance, so a later stop reaches it.
         instance_guard.disarm();
 
         Ok(())
+    }
+
+    /// Records the configuration of a connector that a restart leaves stopped, because the
+    /// configuration disables it.
+    async fn keep_disabled(&self, key: &str, config: SinkConfig) {
+        if let Some(details) = self.sinks.get(key).map(|entry| entry.value().clone()) {
+            let mut details = details.lock().await;
+            details.config = config;
+            details.info.enabled = false;
+        }
     }
 
     pub async fn restart_connector(
@@ -289,6 +302,11 @@ impl SinkManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        if !config.enabled {
+            self.keep_disabled(key, config).await;
+            info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
+            return Ok(());
+        }
 
         self.start_connector(key, &config, metrics, context).await?;
         info!("Sink connector: {key} restarted successfully.");

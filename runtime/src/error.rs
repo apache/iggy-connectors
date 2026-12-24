@@ -32,6 +32,16 @@ pub enum RuntimeError {
     UnsupportedPollInterval(String),
     #[error("Sink plugin: {0} cannot deliver at least once: {1}")]
     AtLeastOnceUnsupported(String, String),
+    /// A plugin library reports a plugin interface version that this runtime does not implement,
+    /// so it could misread what the runtime sends it.
+    #[error(
+        "Plugin {path} implements plugin interface version {plugin_version}, but this runtime implements version {runtime_version}. Rebuild the plugin with an SDK of the same plugin interface version."
+    )]
+    PluginInterfaceMismatch {
+        path: String,
+        plugin_version: u32,
+        runtime_version: u32,
+    },
     /// The delivery of one topic of an at-least-once sink stopped at a message it cannot deliver,
     /// so that its offset is not stored past it. The other topics of the sink keep delivering,
     /// and a restart resumes this one at the stored offsets.
@@ -75,6 +85,14 @@ pub enum RuntimeError {
     MissingIggyCredentials,
     #[error("Missing TLS certificate file")]
     MissingTlsCertificateFile,
+    #[error("The runtime is shutting down and does not restart connectors any more")]
+    ShuttingDown,
+    /// The runtime loads plugins only when it starts, so a connector without one cannot start
+    /// before the next start of the runtime.
+    #[error(
+        "No plugin is loaded for connector: {0}, because it was disabled or its plugin did not load when the runtime started. It can start only after a restart of the runtime."
+    )]
+    PluginNotLoaded(String),
     #[error("Sink not found with key: {0}")]
     SinkNotFound(String),
     #[error("Sink config not found with key: {0}, version: {1}")]
@@ -128,8 +146,11 @@ impl RuntimeError {
             | Self::TokenFileEmpty(_) => "invalid_configuration",
             Self::InvalidConnectorKey(_) => "invalid_connector_key",
             Self::HttpRequestFailed(_) => "http_request_failed",
+            Self::ShuttingDown => "shutting_down",
+            Self::PluginNotLoaded(_) => "plugin_not_loaded",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
+            | Self::PluginInterfaceMismatch { .. }
             | Self::FailedToSerializeTopicMetadata
             | Self::FailedToSerializeMessagesMetadata
             | Self::FailedToSerializeRawMessages

@@ -49,11 +49,12 @@ use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
 use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
-use crate::metrics::SourceLabels;
+use crate::metrics::{ConnectorType, SourceLabels};
 use crate::plugin_instance::PluginInstanceGuard;
+use crate::shutdown::ShutdownSignal;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SourceApi, SourceConnector, SourceConnectorPlugin,
-    SourceConnectorProducer, SourceConnectorWrapper, resolve_plugin_path,
+    SourceConnectorProducer, SourceConnectorWrapper, check_plugin_interface, resolve_plugin_path,
     state::{StateStorage, StateStorageFactory},
     transform,
 };
@@ -116,12 +117,17 @@ pub async fn init(
     source_configs: HashMap<String, SourceConfig>,
     iggy_client: &IggyClient,
     state_factory: &Arc<dyn StateStorageFactory>,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SourceConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut source_connectors: HashMap<String, SourceConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in source_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so source: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Source: {name} is disabled ({key})");
             continue;
@@ -170,15 +176,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SourceApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message =
-                            format!("Failed to load source container from {path}: {error}");
+                    Err(message) => {
                         error!("Source: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -214,6 +214,23 @@ pub async fn init(
     }
 
     Ok((source_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SourceApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SourceApi>::load(path) }
+        .map_err(|error| format!("Failed to load source container from {path}: {error}"))?;
+    let reported = container
+        .iggy_source_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Source, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn load_plugin_state(
@@ -1369,7 +1386,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
@@ -1458,6 +1475,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
+            shutting_down: AtomicBool::new(false),
         });
         (context, state_storage, producer)
     }

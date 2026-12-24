@@ -52,6 +52,7 @@ members = [
     "sources/rabbitmq_source",
     "sources/random_source",
     "testing",
+    "testing/test_plugin",
 ]
 resolver = "3"
 

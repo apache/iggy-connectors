@@ -22,12 +22,13 @@ use crate::configs::connectors::{
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
+use crate::shutdown::ShutdownSignal;
 use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SinkApi, SinkConnector, SinkConnectorConsumer,
-    SinkConnectorPlugin, SinkConnectorWrapper, close_plugin_instance, resolve_plugin_path,
-    transform,
+    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, close_plugin_instance,
+    resolve_plugin_path, transform,
 };
 use bytes::Bytes;
 use dlopen2::wrapper::Container;
@@ -76,12 +77,17 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SinkConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut sink_connectors: HashMap<String, SinkConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in sink_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so sink: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Sink: {name} is disabled ({key})");
             continue;
@@ -118,14 +124,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SinkApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message = format!("Failed to load sink container from {path}: {error}");
+                    Err(message) => {
                         error!("Sink: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -153,6 +154,23 @@ pub async fn init(
     }
 
     Ok((sink_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SinkApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SinkApi>::load(path) }
+        .map_err(|error| format!("Failed to load sink container from {path}: {error}"))?;
+    let reported = container
+        .iggy_sink_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Sink, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn initialize_plugin(
@@ -239,11 +257,8 @@ async fn initialize_plugin(
     plugin
 }
 
-pub fn consume(
-    sinks: Vec<SinkConnectorWrapper>,
-    context: &Arc<RuntimeContext>,
-) -> Vec<(String, watch::Sender<()>, Vec<JoinHandle<()>>)> {
-    let mut handles = Vec::new();
+/// Starts the consume tasks of every sink that started and marks it as Running.
+pub async fn consume(sinks: Vec<SinkConnectorWrapper>, context: &Arc<RuntimeContext>) {
     for sink in sinks {
         for plugin in sink.plugins {
             // Only a sink whose setup failed has no client, and its error says why.
@@ -255,12 +270,20 @@ pub fn consume(
                 );
                 continue;
             };
+            let Some(details) = context.sinks.get(&plugin.key) else {
+                error!(
+                    "Sink connector with ID: {} has no entry for its key: {}. Skipping...",
+                    plugin.id, plugin.key
+                );
+                continue;
+            };
             info!("Starting consume for sink with ID: {}...", plugin.id);
             let consumers = plugin
                 .consumers
                 .into_iter()
                 .map(|c| (c.consumer, c.decoder, c.batch_size, c.transforms))
                 .collect();
+            let mut details = details.lock().await;
             let (shutdown_tx, task_handles) = spawn_consume_tasks(
                 plugin.id,
                 &plugin.key,
@@ -273,10 +296,9 @@ pub fn consume(
                 &context.metrics,
                 context,
             );
-            handles.push((plugin.key, shutdown_tx, task_handles));
+            details.record_running(plugin.id, shutdown_tx, task_handles, &context.metrics);
         }
     }
-    handles
 }
 
 /// Every task holds a reference to the `client` of this start, and the task

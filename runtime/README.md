@@ -267,6 +267,14 @@ format = "json"
 
 `RUST_LOG` controls verbosity and per-target filtering (e.g. `RUST_LOG=info,iggy_connectors::benchmark=info`).
 
+## Shutdown
+
+SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime exits with status 0. The runtime listens for both from before it opens the first plugin. A signal during the startup lets the plugins that are opening finish, skips the connectors not opened yet, and then stops the rest like any other shutdown.
+
+During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
+
+A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+
 ## Configuration Providers
 
 The runtime supports two types of configuration providers for managing connector configurations:
@@ -343,6 +351,8 @@ If not customized, the HTTP provider uses the following RESTful URL patterns:
 - Delete source config: `DELETE {base_url}/sources/{key}/configs`
 
 The HTTP provider expects the remote API to implement these endpoints and return connector configuration data in the same format as used by the local provider.
+
+Each create request carries an `Idempotency-Key` header with a new random value, and every retry of that request repeats the same value. A config server that saved the config but lost its reply can answer a repeated key with the config it saved, instead of saving it again as another version. A server that ignores the header saves one version for every attempt. The runtime sets this header itself, so an `Idempotency-Key` in `request_headers` does not apply to create requests.
 
 ## HTTP API
 
@@ -483,6 +493,14 @@ Currently, it does expose the following endpoints:
 
 If the connector exists but the requested configuration version does not, the API returns
 `404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
+
+A restart applies the `enabled` field of the configuration it starts from. With
+`enabled = false` the connector stops and stays stopped, and `GET /sinks/{key}` or
+`GET /sources/{key}` shows it as disabled. A connector that was disabled when the
+runtime started is listed as stopped and disabled, but the runtime loads plugins
+only when it starts, so a restart that enables it answers `409 Conflict` with
+`plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
+restart keeps its plugin loaded, so a later restart can enable it again.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

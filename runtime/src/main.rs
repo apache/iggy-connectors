@@ -22,6 +22,7 @@
     reason = "WrapperApi generates the fixed seven-argument consume symbol with a receiver"
 )]
 
+use crate::api::config::HttpConfig;
 use crate::configs::connectors::{
     ConnectorKey, ConnectorsConfig, ConnectorsConfigProvider, SinkConfig, SourceConfig,
     create_connectors_config_provider,
@@ -40,13 +41,13 @@ use dotenvy::dotenv;
 use error::RuntimeError;
 use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
-    StreamDecoder, StreamEncoder,
-    api::ConnectorStatus,
+    PLUGIN_INTERFACE_VERSION, StreamDecoder, StreamEncoder,
     sink::ConsumeCallback,
     source::{BatchResultCallback, HandleCallback, SendCallback, SourceStoppedCallback},
     transforms::Transform,
 };
 use mimalloc::MiMalloc;
+use shutdown::ShutdownSignal;
 use source::RegisterStopCallback;
 use state::StateStorage;
 use std::{
@@ -56,8 +57,6 @@ use std::{
 };
 use system_stats::capture_allowed_cpus;
 use tokio::runtime::Builder;
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
 mod api;
@@ -70,6 +69,7 @@ mod log;
 mod manager;
 pub(crate) mod metrics;
 mod plugin_instance;
+mod shutdown;
 mod sink;
 mod sink_delivery;
 mod source;
@@ -138,6 +138,8 @@ pub(crate) struct SourceApi {
     iggy_source_batch_result: extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32,
     iggy_source_close: extern "C" fn(id: u32) -> i32,
     iggy_source_version: extern "C" fn() -> *const std::ffi::c_char,
+    // Optional, so that plugins built before the plugin interface version still load.
+    iggy_source_interface_version: Option<extern "C" fn() -> u32>,
 }
 
 #[expect(
@@ -171,6 +173,8 @@ pub(crate) struct SinkApi {
     ) -> i32,
     iggy_sink_close: extern "C" fn(id: u32) -> i32,
     iggy_sink_version: extern "C" fn() -> *const std::ffi::c_char,
+    // Optional, so that plugins built before the plugin interface version still load.
+    iggy_sink_interface_version: Option<extern "C" fn() -> u32>,
     // Optional, so that plugins built before the delivery contract still load.
     iggy_sink_enable_at_least_once: Option<extern "C" fn(id: u32, version: u32) -> i32>,
     iggy_sink_flush: Option<
@@ -264,16 +268,19 @@ async fn run() -> Result<(), RuntimeError> {
         connectors_config.sinks().len()
     );
     warn_on_unaddressable_keys(&connectors_config);
+    let mut shutdown_signal = ShutdownSignal::listen()?;
     let sources_config = connectors_config.sources();
     let (sources, failed_sources) = source::init(
         sources_config.clone(),
         &iggy_clients.producer,
         &state_factory,
+        &shutdown_signal,
     )
     .await?;
 
     let sinks_config = connectors_config.sinks();
-    let (sinks, failed_sinks) = sink::init(sinks_config.clone(), &iggy_clients).await?;
+    let (sinks, failed_sinks) =
+        sink::init(sinks_config.clone(), &iggy_clients, &shutdown_signal).await?;
 
     let mut sink_wrappers = vec![];
     let mut sink_containers_by_key: HashMap<String, Arc<Container<SinkApi>>> = HashMap::new();
@@ -335,16 +342,11 @@ async fn run() -> Result<(), RuntimeError> {
 
     let context = Arc::new(context);
 
+    // Started even after a signal, so that the stop below releases what the startup opened
+    // the same way as on any other shutdown.
     start_connectors(source_wrappers, sink_wrappers, &context).await;
 
-    // At-most-once polls can already have committed offsets when API setup fails.
-    let result = match api::init(&config.http, context.clone()).await {
-        Ok(()) => wait_for_signal().await,
-        Err(error) => {
-            error!("{error}");
-            Err(error)
-        }
-    };
+    let result = serve_until_shutdown(&config.http, &context, &mut shutdown_signal).await;
     stop_connectors(&context).await;
     let shutdown = iggy_clients.producer.shutdown().await;
     result?;
@@ -394,47 +396,31 @@ async fn start_connectors(
         }
     }
 
-    let sink_handles = sink::consume(sink_wrappers, context);
-    for (key, shutdown_tx, task_handles) in sink_handles {
-        if let Some(details) = context.sinks.get(&key) {
-            let mut details = details.lock().await;
-            details.shutdown_tx = Some(shutdown_tx);
-            details.task_handles = task_handles;
-        }
-        context
-            .sinks
-            .update_status(&key, ConnectorStatus::Running, Some(&context.metrics))
-            .await;
-    }
+    sink::consume(sink_wrappers, context).await;
 
     info!("All sources and sinks spawned.");
 }
 
-async fn wait_for_signal() -> Result<(), RuntimeError> {
-    #[cfg(unix)]
-    let (mut ctrl_c, mut sigterm) = {
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-        )
+/// Serves the HTTP API until a signal asks the runtime to shut down. A signal while the API
+/// starts ends the wait without it.
+async fn serve_until_shutdown(
+    config: &HttpConfig,
+    context: &Arc<context::RuntimeContext>,
+    shutdown_signal: &mut ShutdownSignal,
+) -> Result<(), RuntimeError> {
+    let started = tokio::select! {
+        biased;
+        () = shutdown_signal.requested() => return Ok(()),
+        started = api::init(config, context.clone()) => started,
     };
-
-    #[cfg(unix)]
-    tokio::select! {
-        _ = ctrl_c.recv() => {
-            info!("Received SIGINT. Shutting down connectors runtime...");
-        },
-        _ = sigterm.recv() => {
-            info!("Received SIGTERM. Shutting down connectors runtime...");
-        }
-    }
-
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
+    // At-most-once polls can already have committed offsets when API setup fails.
+    started.inspect_err(|error| error!("{error}"))?;
+    shutdown_signal.requested().await;
     Ok(())
 }
 
 async fn stop_connectors(context: &context::RuntimeContext) {
+    context.begin_shutdown();
     let source_keys: Vec<String> = context
         .sources
         .get_all()
@@ -641,6 +627,31 @@ pub(crate) fn close_plugin_instance(
     }
 }
 
+/// Checks the plugin interface version that a plugin library at `path` reports. `reported` is
+/// `None` for a library built before plugins reported it. Such a library still loads, with a
+/// warning, so that an update of the runtime does not stop every plugin that was not rebuilt.
+pub(crate) fn check_plugin_interface(
+    kind: ConnectorType,
+    path: &str,
+    reported: Option<u32>,
+) -> Result<(), RuntimeError> {
+    match reported {
+        Some(version) if version == PLUGIN_INTERFACE_VERSION => Ok(()),
+        Some(version) => Err(RuntimeError::PluginInterfaceMismatch {
+            path: path.to_owned(),
+            plugin_version: version,
+            runtime_version: PLUGIN_INTERFACE_VERSION,
+        }),
+        None => {
+            warn!(
+                "The {} plugin {path} does not report its plugin interface version, so an SDK from before plugin interface version {PLUGIN_INTERFACE_VERSION} built it. It still loads, but it can misread what this runtime sends it. Rebuild it with the current SDK.",
+                kind.as_label()
+            );
+            Ok(())
+        }
+    }
+}
+
 struct SourceConnector {
     container: Arc<Container<SourceApi>>,
     plugins: Vec<SourceConnectorPlugin>,
@@ -768,6 +779,36 @@ mod tests {
         let result = resolve_plugin_path(plugin_path.to_str().unwrap())
             .expect("should resolve existing file");
         assert_eq!(result, plugin_path.to_str().unwrap());
+    }
+
+    #[test]
+    fn given_plugin_without_interface_version_when_checked_should_load_it() {
+        let checked = check_plugin_interface(ConnectorType::Sink, "libold_sink.so", None);
+
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    #[test]
+    fn given_plugin_of_another_interface_version_when_checked_should_refuse_it() {
+        let reported = PLUGIN_INTERFACE_VERSION + 1;
+
+        let checked = check_plugin_interface(ConnectorType::Sink, "libnew_sink.so", Some(reported));
+
+        let error = checked.expect_err("another interface version must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("plugin interface version {reported}"))
+                && message.contains(&format!("implements version {PLUGIN_INTERFACE_VERSION}")),
+            "the error should name both versions, got: {message}"
+        );
+        assert!(
+            check_plugin_interface(
+                ConnectorType::Sink,
+                "libsink.so",
+                Some(PLUGIN_INTERFACE_VERSION)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

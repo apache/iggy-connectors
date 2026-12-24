@@ -1,0 +1,130 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A runtime process that a test starts itself, for what the harness cannot do with its own:
+//! send it signals, or give it a configuration directory that the test may change.
+
+use std::ffi::OsStr;
+use std::net::TcpListener;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use integration::harness::TestHarness;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::time::{Instant, sleep, timeout};
+
+pub const API_STARTED: &str = "Started iggy-connectors HTTP API on: ";
+const LOG_BUDGET: Duration = Duration::from_secs(60);
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// A runtime process with its output collected as it arrives.
+pub struct RuntimeProcess {
+    child: Child,
+    pub http_url: String,
+    logs: Arc<Mutex<String>>,
+    _state_dir: TempDir,
+}
+
+impl RuntimeProcess {
+    /// Starts the runtime with the runtime configuration at `config_path`, the state in a
+    /// directory of its own and `envs` on top.
+    pub fn start(harness: &TestHarness, config_path: &str, envs: &[(&str, &OsStr)]) -> Self {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("reserve the HTTP address")
+            .to_string();
+        let server = harness.server().tcp_addr().expect("server TCP address");
+        let state_dir = TempDir::new().expect("create the state directory");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_iggy-connectors"))
+            .env("IGGY_CONNECTORS_CONFIG_PATH", config_path)
+            .env("IGGY_CONNECTORS_STATE_PATH", state_dir.path())
+            .env("IGGY_CONNECTORS_IGGY_ADDRESS", server.to_string())
+            .env("IGGY_CONNECTORS_HTTP_ADDRESS", &address)
+            .envs(envs.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn iggy-connectors");
+        let logs = Arc::new(Mutex::new(String::new()));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        for output in [
+            Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            Box::new(stderr),
+        ] {
+            let logs = logs.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(output).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut logs = logs.lock().unwrap();
+                    logs.push_str(&line);
+                    logs.push('\n');
+                }
+            });
+        }
+        Self {
+            child,
+            http_url: format!("http://{address}"),
+            logs,
+            _state_dir: state_dir,
+        }
+    }
+
+    pub fn logs(&self) -> String {
+        self.logs.lock().unwrap().clone()
+    }
+
+    pub async fn wait_for_log(&self, expected: &str) {
+        let deadline = Instant::now() + LOG_BUDGET;
+        while !self.logs().contains(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "the runtime should log {expected:?}: {}",
+                self.logs()
+            );
+            sleep(LOG_POLL_INTERVAL).await;
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("the runtime should still run");
+        let status = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(pid.to_string())
+            .status()
+            .await
+            .expect("run kill");
+        assert!(status.success(), "kill -{name} {pid} failed");
+    }
+
+    pub async fn wait_for_exit(&mut self, budget: Duration) -> ExitStatus {
+        let status = timeout(budget, self.child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the runtime should exit within {budget:?}: {}", self.logs())
+            })
+            .expect("wait for the runtime");
+        // The readers may still hold the last lines.
+        sleep(LOG_POLL_INTERVAL).await;
+        status
+    }
+}

@@ -43,6 +43,11 @@ const SQLT_CHR: u16 = 1;
 const TEXT_CAPACITY: usize = 4000;
 /// Size in bytes of an Oracle `ub2` attribute value.
 const UB2_SIZE: u32 = 2;
+const UB4_SIZE: u32 = 4;
+const ATTR_PREFETCH_ROWS: u32 = 11;
+/// Rows that OCI fetches per round trip. The default is one row, so a schema wildcard over many columns would cost one
+/// round trip per column.
+const PREFETCH_ROWS: u32 = 200;
 const INDICATOR_NULL: i16 = -1;
 const INDICATOR_OK: i16 = 0;
 const RETURN_CODE_OK: u16 = 0;
@@ -117,6 +122,7 @@ impl Connection {
             columns: (0..columns).map(|_| Define::new()).collect(),
         };
         statement.prepare(select)?;
+        statement.prefetch()?;
         statement.bind(binds)?;
         statement.define()?;
         statement.execute()?;
@@ -183,6 +189,23 @@ impl Statement<'_> {
         };
         connection.check(attr_rc, "OCIAttrGet statement type")?;
         require_select(statement_type)
+    }
+
+    fn prefetch(&mut self) -> Result<(), StreamError> {
+        let connection = self.connection;
+        let mut rows = PREFETCH_ROWS;
+        // SAFETY: the statement handle is live and OCI copies the `ub4` value during the call.
+        let rc = unsafe {
+            (connection.client.attr_set)(
+                self.handle,
+                HTYPE_STMT,
+                (&raw mut rows).cast(),
+                UB4_SIZE,
+                ATTR_PREFETCH_ROWS,
+                connection.error,
+            )
+        };
+        connection.check(rc, "OCIAttrSet prefetch rows")
     }
 
     fn bind(&mut self, values: &[&str]) -> Result<(), StreamError> {
@@ -310,25 +333,43 @@ mod tests {
         define
     }
 
-    fn live_connection() -> Connection {
-        let variable =
-            |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-        let client = Client::load(Some(&variable("ORACLE_XSTREAM_LIBRARY"))).unwrap();
-        Connection::login(
-            Arc::new(client),
-            &variable("ORACLE_XSTREAM_CONNECT"),
-            &Credentials::Password {
-                username: &variable("ORACLE_XSTREAM_USER"),
-                password: &variable("ORACLE_XSTREAM_PASSWORD"),
-            },
+    /// Skips like the live tests of `tests/oracle`: `None` when a setting is missing, a failure when
+    /// `ORACLE_XSTREAM_REQUIRE_ALL` is `1`.
+    fn live_connection() -> Option<Connection> {
+        let settings = [
+            "ORACLE_XSTREAM_LIBRARY",
+            "ORACLE_XSTREAM_CONNECT",
+            "ORACLE_XSTREAM_USER",
+            "ORACLE_XSTREAM_PASSWORD",
+        ]
+        .map(|name| std::env::var(name).ok());
+        let [Some(library), Some(connect), Some(user), Some(password)] = settings else {
+            assert!(
+                std::env::var("ORACLE_XSTREAM_REQUIRE_ALL").as_deref() != Ok("1"),
+                "an ORACLE_XSTREAM_* setting is missing and ORACLE_XSTREAM_REQUIRE_ALL is 1"
+            );
+            return None;
+        };
+        let client = Client::load(Some(&library)).unwrap();
+        Some(
+            Connection::login(
+                Arc::new(client),
+                &connect,
+                &Credentials::Password {
+                    username: &user,
+                    password: &password,
+                },
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     #[test]
     #[ignore = "needs an Oracle database, see the README"]
     fn given_select_from_dual_with_binds_when_fetching_should_return_the_bound_values() {
-        let connection = live_connection();
+        let Some(connection) = live_connection() else {
+            return;
+        };
         let mut rows = connection
             .query(
                 Select::new("SELECT :1, :2, NULL FROM dual"),
@@ -350,12 +391,52 @@ mod tests {
     #[test]
     #[ignore = "needs an Oracle database, see the README"]
     fn given_a_failing_statement_when_querying_should_return_the_oracle_error() {
-        let connection = live_connection();
+        let Some(connection) = live_connection() else {
+            return;
+        };
         let error = connection
             .query(Select::new("SELECT 1 FROM no_such_table_131"), &[], 1)
             .err()
             .unwrap();
         assert_eq!(error.ora_code(), Some(942));
+    }
+
+    #[test]
+    #[ignore = "needs an Oracle database, see the README"]
+    fn given_more_rows_than_the_prefetch_when_fetching_should_return_every_row_in_order() {
+        let Some(connection) = live_connection() else {
+            return;
+        };
+        let total = PREFETCH_ROWS * 3 + 7;
+        let mut rows = connection
+            .query(
+                Select::new("SELECT TO_CHAR(level) FROM dual CONNECT BY level <= :1"),
+                &[&total.to_string()],
+                1,
+            )
+            .unwrap();
+        let mut seen = 0u32;
+        while let Some(row) = rows.fetch().unwrap() {
+            seen += 1;
+            assert_eq!(row, vec![Some(seen.to_string())]);
+        }
+        assert_eq!(seen, total);
+    }
+
+    #[test]
+    #[ignore = "needs an Oracle database, see the README"]
+    fn given_an_empty_string_bind_when_fetching_should_read_as_null() {
+        let Some(connection) = live_connection() else {
+            return;
+        };
+        let mut rows = connection
+            .query(
+                Select::new("SELECT CASE WHEN :1 IS NULL THEN 'null' ELSE 'text' END FROM dual"),
+                &[""],
+                1,
+            )
+            .unwrap();
+        assert_eq!(rows.fetch().unwrap(), Some(vec![Some("null".to_owned())]));
     }
 
     #[test]

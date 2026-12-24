@@ -16,11 +16,15 @@
 // under the License.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::retry_backoff;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+
+use crate::stream::{DESTRUCTIVE_DDL, DdlPolicy};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_POLL_BUDGET: Duration = Duration::from_millis(500);
@@ -32,9 +36,14 @@ const SCHEMA_WILDCARD: &str = "*";
 const MAX_SERVER_NAME_BYTES: usize = 30;
 
 /// Connection, filtering and retry settings supplied by the runtime.
+///
+/// An unknown key fails `open`, because a misspelled `stop_on_destructive_ddl` would otherwise read as `false` and
+/// forward a `TRUNCATE TABLE` without a word.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleSourceConfig {
-    /// Easy Connect string, for example `dbhost:1521/ORCLCDB`. The outbound server lives in the root of a CDB.
+    /// Easy Connect string, for example `dbhost:1521/ORCLCDB?connect_timeout=10`. The outbound server lives in the root of a CDB.
+    /// Without a connect timeout, a connect to a listener that never answers waits without end.
     pub connect_string: String,
     /// Oracle account allowed to attach to the outbound server.
     pub username: String,
@@ -52,13 +61,26 @@ pub struct OracleSourceConfig {
     pub poll_budget: Option<String>,
     /// Upper bound on change events drained per poll.
     pub max_batch_events: Option<usize>,
+    /// Payload bytes at which a poll stops draining. The message that reaches it ends the batch, so a batch can exceed
+    /// the value by that message. Absent means no byte limit.
+    pub max_batch_bytes: Option<usize>,
     /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
+    /// Upper bound of the exponential backoff that starts at `reattach_backoff`. Absent keeps the fixed pause.
+    pub max_reattach_backoff: Option<String>,
     /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Resume from the server's own position when the saved position is below its processed low position. That
     /// skips every change in between, so it is off by default and the connector stops instead.
     pub allow_position_reset: Option<bool>,
+    /// DDL commands that are not forwarded, for example `COMMENT`. Replaces the default list of `COMMENT`,
+    /// `CREATE INDEX` and `GRANT OBJECT`. An empty list forwards every statement.
+    pub ddl_skip: Option<Vec<String>>,
+    /// Stop before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` of a captured table. Off by default, which forwards them.
+    pub stop_on_destructive_ddl: Option<bool>,
+    /// Hex position of the one destructive statement that the connector forwards instead of stopping. The stop error
+    /// names it. Remove the setting after the start, because the connector warns at every start while it is set.
+    pub ddl_step_past: Option<String>,
     /// Enable per-batch diagnostics.
     pub verbose_logging: Option<bool>,
 }
@@ -68,10 +90,25 @@ pub struct Settings {
     pub poll_interval: Duration,
     pub poll_budget: Duration,
     pub max_batch_events: usize,
+    pub max_batch_bytes: Option<usize>,
     pub reattach_backoff: Duration,
+    pub max_reattach_backoff: Option<Duration>,
     pub max_reattach_attempts: u32,
     pub allow_position_reset: bool,
+    pub ddl: Arc<DdlPolicy>,
     pub verbose: bool,
+}
+
+impl Settings {
+    /// Pause before retry number `retry`, counted from 1. Without a cap it is the fixed `reattach_backoff`. With a cap
+    /// it doubles from `reattach_backoff` with jitter and never exceeds the cap.
+    #[must_use]
+    pub fn reattach_delay(&self, retry: u32) -> Duration {
+        self.max_reattach_backoff
+            .map_or(self.reattach_backoff, |cap| {
+                retry_backoff(self.reattach_backoff, retry, cap)
+            })
+    }
 }
 
 impl OracleSourceConfig {
@@ -99,6 +136,9 @@ impl OracleSourceConfig {
         if max_batch_events == 0 {
             return Err(invalid("max_batch_events must be greater than zero"));
         }
+        if self.max_batch_bytes == Some(0) {
+            return Err(invalid("max_batch_bytes must be greater than zero"));
+        }
         if let Some(tables) = &self.tables {
             tables
                 .iter()
@@ -118,6 +158,21 @@ impl OracleSourceConfig {
         if poll_budget.is_zero() {
             return Err(invalid("poll_budget must be greater than zero"));
         }
+        let reattach_backoff = duration(
+            self.reattach_backoff.as_deref(),
+            "reattach_backoff",
+            DEFAULT_REATTACH_BACKOFF,
+        )?;
+        let max_reattach_backoff = self
+            .max_reattach_backoff
+            .as_deref()
+            .map(|text| parse_duration(text, "max_reattach_backoff"))
+            .transpose()?;
+        if let Some(cap) = max_reattach_backoff.filter(|cap| *cap < reattach_backoff) {
+            return Err(invalid(&format!(
+                "max_reattach_backoff {cap:?} must not be below reattach_backoff {reattach_backoff:?}"
+            )));
+        }
         Ok(Settings {
             poll_interval: duration(
                 self.poll_interval.as_deref(),
@@ -126,24 +181,69 @@ impl OracleSourceConfig {
             )?,
             poll_budget,
             max_batch_events,
-            reattach_backoff: duration(
-                self.reattach_backoff.as_deref(),
-                "reattach_backoff",
-                DEFAULT_REATTACH_BACKOFF,
-            )?,
+            max_batch_bytes: self.max_batch_bytes,
+            reattach_backoff,
+            max_reattach_backoff,
             max_reattach_attempts,
             allow_position_reset: self.allow_position_reset.unwrap_or(false),
+            ddl: Arc::new(self.ddl_policy()?),
             verbose: self.verbose_logging.unwrap_or(false),
         })
+    }
+
+    fn ddl_policy(&self) -> Result<DdlPolicy, Error> {
+        let stop = self.stop_on_destructive_ddl.unwrap_or(false);
+        let step_past = self
+            .ddl_step_past
+            .as_deref()
+            .map(|text| {
+                hex::decode(text)
+                    .ok()
+                    .filter(|position| !position.is_empty())
+                    .ok_or_else(|| {
+                        invalid(&format!(
+                            "ddl_step_past {text:?} must be the hex position that the stop error names"
+                        ))
+                    })
+            })
+            .transpose()?;
+        if step_past.is_some() && !stop {
+            return Err(invalid(
+                "ddl_step_past has no effect without stop_on_destructive_ddl = true",
+            ));
+        }
+        if let Some(entry) = self
+            .ddl_skip
+            .iter()
+            .flatten()
+            .find(|entry| entry.is_empty() || entry.trim() != entry.as_str())
+        {
+            return Err(invalid(&format!(
+                "ddl_skip entry {entry:?} must not be empty and must not start or end with a space, it would match no statement"
+            )));
+        }
+        let skipped_destructive = self
+            .ddl_skip
+            .iter()
+            .flatten()
+            .find(|command| stop && DESTRUCTIVE_DDL.contains(&command.to_uppercase().as_str()));
+        if let Some(command) = skipped_destructive {
+            return Err(invalid(&format!(
+                "ddl_skip lists {command}, which stop_on_destructive_ddl stops at, so the statement would be skipped silently"
+            )));
+        }
+        Ok(DdlPolicy::new(self.ddl_skip.as_deref(), stop, step_past))
     }
 }
 
 fn duration(raw: Option<&str>, name: &str, default: Duration) -> Result<Duration, Error> {
-    raw.map_or(Ok(default), |text| {
-        humantime::Duration::from_str(text)
-            .map(Duration::from)
-            .map_err(|error| invalid(&format!("{name} {text:?}: {error}")))
-    })
+    raw.map_or(Ok(default), |text| parse_duration(text, name))
+}
+
+fn parse_duration(text: &str, name: &str) -> Result<Duration, Error> {
+    humantime::Duration::from_str(text)
+        .map(Duration::from)
+        .map_err(|error| invalid(&format!("{name} {text:?}: {error}")))
 }
 
 /// An entry that matches no `OWNER.TABLE` would skip its rows silently while the checkpoint moves past them.
@@ -172,6 +272,7 @@ fn invalid(reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::HARMLESS_DDL;
 
     type Mutation = fn(&mut OracleSourceConfig);
 
@@ -186,9 +287,14 @@ mod tests {
             poll_interval: None,
             poll_budget: None,
             max_batch_events: None,
+            max_batch_bytes: None,
             reattach_backoff: None,
+            max_reattach_backoff: None,
             max_reattach_attempts: None,
             allow_position_reset: None,
+            ddl_skip: None,
+            stop_on_destructive_ddl: None,
+            ddl_step_past: None,
             verbose_logging: None,
         }
     }
@@ -214,6 +320,138 @@ mod tests {
         let settings = config.settings().expect("settings");
         assert_eq!(settings.poll_interval, Duration::from_millis(250));
         assert_eq!(settings.reattach_backoff, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn given_no_backoff_cap_when_asking_for_delays_should_return_the_fixed_pause() {
+        let settings = config().settings().expect("settings");
+        assert_eq!(settings.max_reattach_backoff, None);
+        for retry in [1, 2, 10, u32::MAX] {
+            assert_eq!(settings.reattach_delay(retry), DEFAULT_REATTACH_BACKOFF);
+        }
+    }
+
+    #[test]
+    fn given_backoff_cap_when_asking_for_delays_should_double_with_jitter_and_stay_under_the_cap() {
+        let mut config = config();
+        config.reattach_backoff = Some("100ms".to_owned());
+        config.max_reattach_backoff = Some("1s".to_owned());
+        let settings = config.settings().expect("settings");
+        let window = |target_ms: u64| {
+            Duration::from_millis(target_ms * 4 / 5)..=Duration::from_millis(target_ms * 6 / 5)
+        };
+        for _ in 0..50 {
+            assert!(window(100).contains(&settings.reattach_delay(1)));
+            assert!(window(200).contains(&settings.reattach_delay(2)));
+            assert!(window(400).contains(&settings.reattach_delay(3)));
+            for retry in [5, 6, 100, u32::MAX] {
+                assert!(settings.reattach_delay(retry) <= Duration::from_secs(1));
+            }
+        }
+    }
+
+    #[test]
+    fn given_backoff_cap_below_the_base_when_building_settings_should_name_both_fields() {
+        let mut config = config();
+        config.reattach_backoff = Some("2s".to_owned());
+        config.max_reattach_backoff = Some("1s".to_owned());
+        let error = config.settings().expect_err("cap below base").to_string();
+        assert!(
+            error.contains("max_reattach_backoff")
+                && error.contains("reattach_backoff")
+                && error.contains("1s")
+                && error.contains("2s"),
+            "{error}"
+        );
+        config.max_reattach_backoff = Some("soon".to_owned());
+        let malformed = config.settings().expect_err("bad cap").to_string();
+        assert!(malformed.contains("max_reattach_backoff"), "{malformed}");
+    }
+
+    #[test]
+    fn given_byte_limit_when_building_settings_should_pass_it_on_and_reject_zero() {
+        let mut config = config();
+        assert_eq!(config.settings().expect("settings").max_batch_bytes, None);
+        config.max_batch_bytes = Some(65_536);
+        assert_eq!(
+            config.settings().expect("settings").max_batch_bytes,
+            Some(65_536)
+        );
+        config.max_batch_bytes = Some(0);
+        let error = config.settings().expect_err("zero").to_string();
+        assert!(error.contains("max_batch_bytes"), "{error}");
+    }
+
+    #[test]
+    fn given_no_ddl_settings_when_building_settings_should_keep_the_default_policy() {
+        let settings = config().settings().expect("settings");
+        for harmless in HARMLESS_DDL {
+            assert!(settings.ddl.skips(harmless));
+        }
+        assert!(!settings.ddl.skips("TRUNCATE TABLE"));
+        assert_eq!(settings.ddl.step_past(), None);
+    }
+
+    #[test]
+    fn given_ddl_settings_when_building_settings_should_apply_them() {
+        let mut config = config();
+        config.ddl_skip = Some(vec!["alter table".to_owned()]);
+        config.stop_on_destructive_ddl = Some(true);
+        config.ddl_step_past = Some("0aFF".to_owned());
+        let settings = config.settings().expect("settings");
+        assert!(settings.ddl.skips("ALTER TABLE"));
+        assert!(!settings.ddl.skips("COMMENT"));
+        assert_eq!(settings.ddl.step_past(), Some([0x0a, 0xff].as_slice()));
+    }
+
+    #[test]
+    fn given_inconsistent_ddl_settings_when_building_settings_should_name_the_setting() {
+        let rejected = |change: fn(&mut OracleSourceConfig), setting: &str| {
+            let mut config = config();
+            change(&mut config);
+            let error = config.settings().expect_err(setting).to_string();
+            assert!(error.contains(setting), "{error}");
+        };
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_step_past = Some("not hex".to_owned());
+            },
+            "ddl_step_past",
+        );
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_step_past = Some(String::new());
+            },
+            "ddl_step_past",
+        );
+        rejected(
+            |config| config.ddl_step_past = Some("08".to_owned()),
+            "stop_on_destructive_ddl",
+        );
+        rejected(
+            |config| {
+                config.stop_on_destructive_ddl = Some(true);
+                config.ddl_skip = Some(vec!["drop table".to_owned()]);
+            },
+            "ddl_skip",
+        );
+        for entry in ["", " ", "comment ", " comment"] {
+            let mut config = config();
+            config.ddl_skip = Some(vec!["CREATE INDEX".to_owned(), entry.to_owned()]);
+            let error = config.settings().expect_err("entry").to_string();
+            assert!(error.contains("ddl_skip"), "{entry:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_key_when_parsing_the_configuration_should_name_it() {
+        let text = r#"{"connect_string":"h:1521/S","username":"u","password":"p","outbound_server":"X","stop_on_destructive_dll":true}"#;
+        let error = serde_json::from_str::<OracleSourceConfig>(text)
+            .expect_err("a misspelled key must be rejected")
+            .to_string();
+        assert!(error.contains("stop_on_destructive_dll"), "{error}");
     }
 
     #[test]

@@ -18,18 +18,20 @@
 //! Behavior of the source against a real outbound server: order of changes, DDL, and the acknowledgement protocol.
 
 use std::collections::HashSet;
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
 use iggy_connector_sdk::source::SourceBatchResult;
-use iggy_connector_sdk::{ConnectorState, Source};
-use serde_json::Value;
+use iggy_connector_sdk::{ConnectorState, Error, Source};
+use serde_json::{Value, json};
 use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{
-    DEFAULT_DEADLINE, SavedState, acknowledge, collect, insert_rows, poll_before, row_id, settle,
+    DEFAULT_DEADLINE, SavedState, acknowledge, collect, event, insert_rows, poll_before, row_id,
+    settle,
 };
 
 fn ops(events: &[(u128, serde_json::Value)]) -> Vec<&str> {
@@ -355,4 +357,362 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
     assert_eq!(events[0].1["before"]["ID"], 1);
     settle(&source, &mut state).await;
     source.close().await.expect("close");
+}
+
+struct Stopped {
+    events: Vec<(u128, Value)>,
+    error: Error,
+    state: Option<ConnectorState>,
+}
+
+/// Runs a source until the acknowledgement of a batch returns the stop error, then closes it.
+async fn run_to_stop(config: OracleSourceConfig, state: Option<ConnectorState>) -> Stopped {
+    let mut source = OracleSource::new(1, config, state.as_ref().map(copy));
+    source.open().await.expect("open");
+    let (mut events, mut state) = (Vec::new(), state);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    let error = loop {
+        assert!(Instant::now() < deadline, "the source did not stop");
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        events.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| (message.id.expect("message id"), event(&message.payload))),
+        );
+        state = batch.state.or(state);
+        if let Err(error) = source.on_batch_result(SourceBatchResult::Ack).await {
+            break error;
+        }
+    };
+    source.close().await.expect("close");
+    Stopped {
+        events,
+        error,
+        state,
+    }
+}
+
+fn copy(state: &ConnectorState) -> ConnectorState {
+    ConnectorState(state.0.clone())
+}
+
+fn stop_position(stopped: &Stopped, command: &str) -> String {
+    let Error::SchemaMismatch(message) = &stopped.error else {
+        panic!("not a schema stop: {:?}", stopped.error);
+    };
+    assert!(message.contains(command), "{message}");
+    message
+        .split("ddl_step_past = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("the error does not name the position: {message}"))
+        .to_owned()
+}
+
+/// A destructive statement stops the source before it, a restart stops at the same statement again, and the position
+/// in the error steps past exactly that statement. `RENAME` is not run here, because Oracle accepts it only in a
+/// session of the table owner, which the fixture does not open.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_stop_on_destructive_ddl_when_a_table_is_truncated_and_dropped_should_stop_at_each_until_stepped_past()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\nCOMMIT;\nTRUNCATE TABLE {table};\nINSERT INTO {table} VALUES (2);\nCOMMIT;\nDROP TABLE {table};\n"
+    ));
+    let config = |step_past: Option<&String>| {
+        let mut config = fixture.config(None, None);
+        config.stop_on_destructive_ddl = Some(true);
+        config.ddl_step_past = step_past.cloned();
+        config
+    };
+
+    let truncate = run_to_stop(config(None), None).await;
+    assert_eq!(ops(&truncate.events), ["insert"]);
+    let truncate_position = stop_position(&truncate, "TRUNCATE TABLE");
+
+    let replayed = run_to_stop(config(None), truncate.state.as_ref().map(copy)).await;
+    assert!(replayed.events.is_empty(), "{:?}", replayed.events);
+    assert_eq!(
+        stop_position(&replayed, "TRUNCATE TABLE"),
+        truncate_position
+    );
+
+    let dropped = run_to_stop(config(Some(&truncate_position)), truncate.state).await;
+    assert_eq!(ops(&dropped.events), ["ddl", "insert"]);
+    assert_eq!(dropped.events[0].1["command"], "TRUNCATE TABLE");
+    assert_eq!(dropped.events[0].1["position"], truncate_position.as_str());
+    let drop_position = stop_position(&dropped, "DROP TABLE");
+
+    let mut source = OracleSource::new(1, config(Some(&drop_position)), dropped.state);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 1).await;
+    assert_eq!(events[0].1["command"], "DROP TABLE");
+    assert_eq!(events[0].1["position"], drop_position.as_str());
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
+const BYTE_LIMIT_ROWS: i64 = 100;
+const BATCH_BYTE_LIMIT: usize = 3_000;
+
+/// A batch ends with the message that reaches the byte limit, so the payload of every message but the last stays
+/// under it, and every batch but the last holds at least the limit. Every row still arrives once and in order.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_byte_limit_when_polling_one_transaction_should_end_every_batch_at_the_limit() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), BYTE_LIMIT_ROWS));
+    let mut config = fixture.config(None, None);
+    config.max_batch_bytes = Some(BATCH_BYTE_LIMIT);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let (mut ids, mut batch_bytes) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while ids.len() < usize::try_from(BYTE_LIMIT_ROWS).expect("row count")
+        && Instant::now() < deadline
+    {
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        let sizes: Vec<usize> = batch
+            .messages
+            .iter()
+            .map(|message| message.payload.len())
+            .collect();
+        if let Some((last, before_last)) = sizes.split_last() {
+            let bytes: usize = before_last.iter().sum();
+            assert!(
+                bytes < BATCH_BYTE_LIMIT,
+                "{bytes} payload bytes before the last message of a batch, limit {BATCH_BYTE_LIMIT}"
+            );
+            batch_bytes.push(bytes + last);
+        }
+        ids.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| row_id(&message.payload)),
+        );
+        acknowledge(&source).await;
+    }
+    assert_eq!(ids, (1..=BYTE_LIMIT_ROWS).collect::<Vec<_>>());
+    let (_, full) = batch_bytes.split_last().expect("a batch with messages");
+    assert!(
+        !full.is_empty(),
+        "the byte limit did not split the transaction"
+    );
+    assert!(
+        full.iter().all(|bytes| *bytes >= BATCH_BYTE_LIMIT),
+        "a batch ended below the limit: {batch_bytes:?}"
+    );
+    settle(&source, &mut None).await;
+    source.close().await.expect("close");
+}
+
+const OVERSIZED_ROWS: i64 = 5;
+
+/// A row above the limit is never held back or split, so with a limit below every row each row is a batch of its own.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_byte_limit_below_every_row_when_polling_should_deliver_each_row_in_a_batch_of_its_own()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&insert_rows(&fixture.table("T"), OVERSIZED_ROWS));
+    let mut config = fixture.config(None, None);
+    config.max_batch_bytes = Some(1);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let mut ids = Vec::new();
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while ids.len() < usize::try_from(OVERSIZED_ROWS).expect("row count")
+        && Instant::now() < deadline
+    {
+        let batch = poll_before(&source, deadline).await.expect("poll");
+        assert!(
+            batch.messages.len() <= 1,
+            "{} messages in one batch",
+            batch.messages.len()
+        );
+        ids.extend(
+            batch
+                .messages
+                .iter()
+                .map(|message| row_id(&message.payload)),
+        );
+        acknowledge(&source).await;
+    }
+    assert_eq!(ids, (1..=OVERSIZED_ROWS).collect::<Vec<_>>());
+    settle(&source, &mut None).await;
+    source.close().await.expect("close");
+}
+
+/// Without `stop_on_destructive_ddl` the source forwards `TRUNCATE TABLE` and `DROP TABLE` between the rows, as
+/// it did before the setting existed.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_destructive_ddl_without_the_stop_setting_when_polling_should_deliver_it_in_order() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\nCOMMIT;\nTRUNCATE TABLE {table};\nINSERT INTO {table} VALUES (2);\nCOMMIT;\nDROP TABLE {table};\n"
+    ));
+
+    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 4).await;
+    assert_eq!(ops(&events), ["insert", "ddl", "insert", "ddl"]);
+    assert_eq!(events[1].1["command"], "TRUNCATE TABLE");
+    assert_eq!(events[3].1["command"], "DROP TABLE");
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
+const CONNECT_TIMEOUT_SECONDS: u64 = 2;
+const CONNECT_BOUND: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * 3);
+const LONG_BACKOFF_SECONDS: u64 = 10;
+const NO_RETRY_BOUND: Duration = Duration::from_secs(LONG_BACKOFF_SECONDS / 2);
+const NO_SUCH_USER: &str = "IGGYT_NO_SUCH_USER";
+/// The two pauses of 1 s and 2 s with the jitter at its lower end of 20 percent. A fixed pause of 1 s totals 2 s.
+const MIN_BACKOFF_TOTAL: Duration = Duration::from_millis(2_400);
+
+fn config_for(
+    env: &OracleEnv,
+    connect_string: &str,
+    user: &str,
+    extra: &Value,
+) -> OracleSourceConfig {
+    let mut value = json!({
+        "connect_string": connect_string,
+        "username": user,
+        "password": env.password,
+        "outbound_server": "UNREACHABLE",
+        "oci_library_path": env.library,
+    });
+    value
+        .as_object_mut()
+        .expect("a JSON object")
+        .extend(extra.as_object().expect("a JSON object").clone());
+    serde_json::from_value(value).expect("valid source configuration")
+}
+
+/// The open must fail within `within`. A hang fails the test with that bound and does not stall the suite.
+async fn failed_open(config: OracleSourceConfig, within: Duration) -> (String, Duration) {
+    let mut source = OracleSource::new(1, config, None);
+    let started = Instant::now();
+    let error = tokio::time::timeout(within, source.open())
+        .await
+        .unwrap_or_else(|_| panic!("the open did not end within {within:?}"))
+        .expect_err("the open must fail");
+    (error.to_string(), started.elapsed())
+}
+
+/// A listener that accepts the connection and never answers keeps the attach of the OCI client waiting without end,
+/// unless the connect string sets `CONNECT_TIMEOUT` (measured on 19c: no end after 250 seconds).
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_listener_that_never_answers_when_opening_should_fail_within_the_connect_timeout() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a silent listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let connect_string = format!(
+        "(DESCRIPTION=(CONNECT_TIMEOUT={CONNECT_TIMEOUT_SECONDS})(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT={port}))\
+         (CONNECT_DATA=(SERVICE_NAME=SILENT)))"
+    );
+    let config = config_for(
+        &env,
+        &connect_string,
+        &env.user,
+        &json!({"max_reattach_attempts": 1}),
+    );
+
+    let (error, _) = failed_open(config, CONNECT_BOUND).await;
+
+    assert!(
+        error.contains("ORA-12170"),
+        "expected the connect timeout, got: {error}"
+    );
+}
+
+/// A login that the database rejects is not retried, because retries can lock the account. The user does not exist,
+/// so no real account counts a failed attempt.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_rejected_login_when_opening_should_stop_at_once_and_say_so() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let extra = json!({
+        "max_reattach_attempts": 3,
+        "reattach_backoff": format!("{LONG_BACKOFF_SECONDS}s"),
+    });
+    let config = config_for(&env, &env.connect_string, NO_SUCH_USER, &extra);
+
+    let (error, _) = failed_open(config, NO_RETRY_BOUND).await;
+
+    assert!(error.contains("login rejected, not retried"), "{error}");
+    assert!(error.contains("ORA-01017"), "{error}");
+}
+
+/// Without a listener every attach fails at once, so the pauses are the whole wait of the open: with a cap, each one
+/// is longer than the one before. The last failure ends the open and says how many attempts it took.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_no_listener_when_opening_should_back_off_longer_each_time_then_stop_and_say_so() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("find a free port")
+        .local_addr()
+        .expect("listener address")
+        .port();
+    let extra = json!({
+        "max_reattach_attempts": 3,
+        "reattach_backoff": "1s",
+        "max_reattach_backoff": "4s",
+    });
+    let config = config_for(
+        &env,
+        &format!("127.0.0.1:{port}/NOLISTENER"),
+        &env.user,
+        &extra,
+    );
+
+    let (error, elapsed) = failed_open(config, DEFAULT_DEADLINE).await;
+
+    assert!(
+        elapsed >= MIN_BACKOFF_TOTAL,
+        "open took {elapsed:?}, so the pauses did not grow"
+    );
+    assert!(error.contains("gave up, attempt 3 of 3 failed"), "{error}");
+    assert!(
+        error.contains("ORA-12541"),
+        "expected no listener, got: {error}"
+    );
 }

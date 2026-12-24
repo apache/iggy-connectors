@@ -11,7 +11,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
 - **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`.
-  All 20 tests passed, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The pull request that added the suite names the tested commit and has the run log.
+  All 29 tests passed, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The pull request that added the suite names the tested commit and has the run log.
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
@@ -32,7 +32,9 @@ Before you use the connector for an application, test it against your own licens
 
 ## Configuration
 
-- `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
+An unknown key in `plugin_config` fails `open` and the log names the key, so a misspelled setting cannot switch a safety stop off without a word.
+
+- `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB?connect_timeout=10`. Without a connect timeout, a connect can wait without end, see [Limits](#limits).
 - `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
@@ -41,14 +43,20 @@ Before you use the connector for an application, test it against your own licens
 - `poll_budget`: time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. Defaults to `"500ms"`.
   A poll waits for its receive for at most `poll_budget` plus 30 seconds, see [Performance](#performance).
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
+- `max_batch_bytes`: payload bytes at which a poll stops collecting. The message that reaches the value ends the batch, so a batch can exceed the value by its last message. A message above the value ends the batch it is in, and it is never held back or split. Absent means no byte limit, which is the default. The batch ends at the first of `max_batch_events` and `max_batch_bytes`.
+  The value counts one copy of the payload, and a batch takes about twice that memory until the runtime acknowledges it, because the connector keeps a copy for a resend.
+- `max_reattach_backoff`: optional cap for an exponential backoff. Absent keeps the fixed `reattach_backoff` pause. When set, the pause before retry number n is `reattach_backoff` doubled n-1 times, with a random change of up to 20 percent, and never longer than the cap. It must not be below `reattach_backoff`. The pause applies to attach retries and to failed receives.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
 - `verbose_logging`: log every batch.
 - `allow_position_reset`: defaults to `false`. When the saved position is below the outbound server's processed low position (`ORA-21560`), the connector stops with an error. Set it to `true` to attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it, so a restart before then resets again, from the same server position.
+- `ddl_skip`: DDL commands that are not forwarded, for example `["COMMENT"]`. The case does not matter, and an entry must not be empty or start or end with a space. The list replaces the default one of `COMMENT`, `CREATE INDEX` and `GRANT OBJECT`, and an empty list forwards every statement.
+- `stop_on_destructive_ddl`: defaults to `false`. When `true`, the connector stops before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` on a captured table, see the notes on DDL below. `ddl_skip` must not list those commands then.
+- `ddl_step_past`: hex position of the one statement that the connector forwards instead of stopping. The stop error names it. It needs `stop_on_destructive_ddl = true`. Remove it after the connector has passed the statement.
 
 ```toml
 [plugin_config]
-connect_string = "dbhost:1521/ORCLCDB"
+connect_string = "dbhost:1521/ORCLCDB?connect_timeout=10"
 username = "c##xstrmadmin"
 password = "change-me"
 outbound_server = "IGGY_XOUT"
@@ -110,15 +118,18 @@ One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `A
 - Headers `table` and `op` carry the table name and the operation (`insert`, `update`, `delete` or `ddl`). `source_database` names the database that wrote the change. The `table` header and the `tables` filter do not carry it, so capture one PDB per outbound server. If the server sends a change from a second database, the commits read before it are delivered and acknowledged, then the connector stops with an error that names both databases.
 - Column values: `NUMBER` is a JSON number when it is an integer that fits 64 bits, or when its decimal text survives a round trip through a double, and otherwise a string with the exact decimal text, so a 38 digit value is never rounded. A JSON number beyond 2^53 is exact in the payload, but `JSON.parse` in JavaScript rounds it, so a consumer must use a lossless JSON parser or read such values as text.
 - Other column values: character columns are strings. `DATE` is an ISO 8601 string without fractions. `TIMESTAMP` has nine fraction digits, and `TIMESTAMP WITH TIME ZONE` also carries its offset. `RAW` is base64. `BINARY_FLOAT` and `BINARY_DOUBLE` are numbers, except `NaN` and infinities, which are strings. A NULL is `null`.
-- A DDL statement on a captured table never stops the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped. Everything else is forwarded in stream order as one message with `op` `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE` (add, modify, rename or drop column), `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`.
-- Row messages carry exactly the columns of their LCR, so apply a schema change to the target when its message arrives. Stopping on DDL is not offered because Oracle replays the DDL record after a restart.
+- By default a DDL statement on a captured table does not stop the connector. `COMMENT`, `CREATE INDEX` and `GRANT OBJECT` are skipped, or the commands of `ddl_skip`. Everything else is forwarded in stream order as one message with `op` `ddl`, the Oracle `command` and the `statement` text, and without `before` or `after`. This covers `ALTER TABLE` (add, modify, rename or drop column), `CREATE TABLE`, `TRUNCATE TABLE`, `DROP TABLE` and `RENAME`.
+- Row messages carry exactly the columns of their LCR, so apply a schema change to the target when its message arrives.
+- `stop_on_destructive_ddl = true` stops the connector before a `TRUNCATE TABLE`, `DROP TABLE` or `RENAME` on a captured table. The connector delivers every transaction that committed before the statement, and the stop follows when the runtime acknowledges that batch. The error names the statement, its position and `ddl_step_past`.
+  The saved position stays before the statement, and Oracle replays the statement after a restart, so a restart stops again. To go on, set `ddl_step_past` to the position in the error and restart. The connector then forwards that statement as a `ddl` message. Remove the setting once the connector has passed that statement, because the connector warns at every start while it is set and a statement at any other position still stops it.
+  `ALTER TABLE` never stops the connector, also when it drops a column. That the same holds for `ALTER TABLE ... RENAME` is not tested: it holds only if Oracle reports that statement as `ALTER TABLE` and not as `RENAME`.
 - Delivery is at least once. A batch is staged until the runtime acknowledges it. On acknowledgement the connector commits its checkpoint and tells Oracle the processed low position, which lets the database purge redo it no longer needs. On a negative acknowledgement the same batch is sent again from memory without detaching from the outbound server.
 - The message id is derived from the position of the change, which Oracle makes unique per change and keeps identical on every replay. A replay carries the same ids, also when `tables` or the outbound rules have changed in between.
 - Each message carries the headers `table` (`OWNER.TABLE`) and `op`. A header value is limited to 255 bytes, so a table name that long loses only its header, and the payload still names the table.
 - A batch that fills in the middle of a transaction ends there. Acknowledging it does not move the low position into the open transaction, so a crash replays that whole transaction.
 - Unacknowledged transactions are replayed in full after a restart, a killed runtime or a lost session.
 - Order is guaranteed for the first delivery only. After a negative acknowledgement that follows publication, a restart or a lost session, the connector sends commits again that may already be in the topic, behind later commits. The replayed messages carry the same message ids, so a consumer must deduplicate by message id and must not rely on arrival order for replayed changes.
-- Do not set `exactly_once = true` on this source. The runtime then expects the plugin to reproduce the same messages from its saved state, and a replay of the connector can cut its batches differently, for example after a restart with another `max_batch_events`, `poll_budget` or `tables`. Use the message id for deduplication instead.
+- Do not set `exactly_once = true` on this source. The runtime then expects the plugin to reproduce the same messages from its saved state, and a replay of the connector can cut its batches differently, for example after a restart with another `max_batch_events`, `max_batch_bytes`, `poll_budget` or `tables`. Use the message id for deduplication instead.
 - If Oracle reports that the saved position is below its processed low position (`ORA-21560`), the changes in between are no longer available. The connector stops, unless `allow_position_reset` is `true`: it then attaches without a position, the outbound server picks its own start, and the changes in between are not replayed.
 - The runtime stops a source after 5 consecutive negative acknowledgements (the SDK default). Nothing is lost, because the position only moves on acknowledgement, so a restart replays the unacknowledged transactions.
 
@@ -137,8 +148,17 @@ A change from another database ends the stream with an error, also after a recon
 - A row LCR with a command other than `INSERT`, `UPDATE`, `DELETE` or `COMMIT` (for example `LOB WRITE`) is handled the same way. When a transaction spans several batches, the earlier batches have already been delivered.
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. A poll waits `poll_budget` plus 30 seconds for its receive, see [Performance](#performance).
-  Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host.
+  Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout also covers the login (measured on 19c: a login that stalls fails with `ORA-03156`).
+  It does not cover the connect: a listener that accepts the connection and never answers keeps the attach waiting without end (measured on 19c: no end after 250 seconds), and a host that drops packets fails after 60 seconds (measured in Docker on Linux, so the value depends on the operating system of the connector host).
+  Bound the connect in the connect string: add `?connect_timeout=10` to an Easy Connect string, or set `CONNECT_TIMEOUT` in the descriptor or `SQLNET.OUTBOUND_CONNECT_TIMEOUT` in `sqlnet.ora`.
+  The connect then fails with `ORA-12170` and counts toward `max_reattach_attempts`. A probe measured all three forms with Instant Client 19.33 against Oracle 19c, and only the descriptor form has a test.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
+- After a network drop that the database does not notice, the old session stays attached, so each attach fails with `ORA-26812` (seen on 19c in the network test) until the database closes it.
+  The connector retries up to `max_reattach_attempts` with `reattach_backoff` and then stops.
+  Set the attempts and `max_reattach_backoff` to cover the time that your database needs to detect a dead connection, for example with `SQLNET.EXPIRE_TIME` in the `sqlnet.ora` of the database host. That time was not measured. The live test closes the dropped connection towards the database to model the detection.
+- A stop names its cause. The text contains `login rejected, not retried` for a login that Oracle refuses, `gave up, attempt N of M failed` when the attach attempts run out, and `gave up, receive failure N of M in a row` when the receives fail too often. Each of them ends with the Oracle error.
+  A stop at an unsupported column, a second database, an unsupported command or a destructive DDL names the table, the column, the database or the statement.
+  The plugin warns with the cause before the stop, and the error line of the SDK repeats it. For a stop while the connector runs, the status that the runtime reports (`last_error`) holds only the generic reason `batch result could not be applied`, so read the cause in the log.
 - Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet.
 - On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - An excluded row can carry LOB data. Oracle requires all pending chunks of an LCR before the next LCR, so the connector reads them first, and a very large excluded LOB can keep the drain past `poll_budget` until the chunks end. Commits read before it are held back for that time.
@@ -152,7 +172,6 @@ These are planned for later PRs.
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
 - The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
-- SDK: when `open` fails, the SDK returns only a status code and drops the error, so the runtime logs a generic "Plugin initialization failed". The Oracle source logs the cause itself before it returns. A fix belongs in the connector SDK and affects every connector.
 - Runtime: the plugin `open` and `close` calls run directly on a Tokio worker, so the Oracle login and retries on open and the up to 30 second wait on close hold that worker. A fix belongs in the runtime (`spawn_blocking`) and affects every connector.
 - The runtime does not tell the plugin that `exactly_once` is on, so the Oracle source cannot refuse it. Do not set `exactly_once = true` on this source.
 - An excluded row with LOB data is read through before the next row, which can run a drain past `poll_budget`. Oracle requires all pending chunks of an LCR first, so the connector has no way around it.
@@ -161,9 +180,9 @@ These are planned for later PRs.
 
 This project publishes no performance figures. The notes below describe how the connector behaves. Measure with your own data.
 
-- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions, and the budget never cuts a transaction whose rows the connector forwards.
+- The time from a commit to the message depends on Oracle's capture process. A poll keeps reading after a commit until the batch holds `max_batch_events` changes, its payload reaches `max_batch_bytes`, the server has no record ready, `poll_budget` is spent or a record is not supported. The budget ends a batch between transactions, so a batch can hold several transactions, and the budget never cuts a transaction whose rows the connector forwards.
   One exception exists: a record that the table filter skips can end the batch inside a transaction when the budget is spent.
-  The limit `max_batch_events` can also end a batch inside a transaction.
+  The limits `max_batch_events` and `max_batch_bytes` can also end a batch inside a transaction.
   In both cases the saved position stays at the last commit, and the rest of that transaction arrives in the batches that follow, and one transaction can span several of them.
 - A poll with no changes lasts as long as the idle receive of Oracle, and each OCI call has a 10 second call timeout. `OCI_ATTR_XSTREAM_IDLE_TIMEOUT` defaults to 1 second and a larger value only lengthens the wait, so the connector does not set it. A poll waits for its receive for at most `poll_budget` plus 30 seconds.
   After that the poll fails and the failure counts toward `max_reattach_attempts`, but the receive keeps running. Each later poll waits up to 30 seconds for that receive and fails the same way until it ends, so a stalled receive stops the connector after `max_reattach_attempts` polls in a row.
@@ -207,6 +226,9 @@ Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints 
 - A restart in the middle of the 300,000-row transaction. The restart test uses 350 rows and passes the last checkpoint it saw, which is probably none, so it shows that Oracle replays the transaction with the same message ids. It does not show a restart from a saved checkpoint.
 - A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. The runtime test stops the source and starts it again through the runtime, which is an orderly stop and not a kill.
 - A saved state of another database with a real second PDB. The saved-state test uses a made-up database name. The multi-PDB tests use the real second PDB, without a saved state.
+- `RENAME` with `stop_on_destructive_ddl`. Oracle accepts `RENAME` only in a session of the table owner, which the suite does not open, so the stop is tested for `TRUNCATE TABLE` and `DROP TABLE` only. The match is by the command name that Oracle reports.
+- A restart of the database instance. The kill test ends one session and the network test drops one connection, but no test shuts the instance down. The time that the connector needs after a real restart, and the backoff against a database that is down for minutes, are not measured.
+- The connect timeout in the Easy Connect form and through `sqlnet.ora`, and a login that stalls. A probe measured them once, and no test in the suite runs them. Only the descriptor form has a test.
 - Which PDB the connector binds to when two PDBs change. The multi-PDB test shows that it stops at the change of the second one, but the order depends on the order of the changes.
 
 **Running the suite in GitHub Actions.** The workflow [`oracle-xstream-suite.yml`](../../.github/workflows/oracle-xstream-suite.yml) starts the 19c Enterprise image, creates the XStream administrator and the second PDB, installs the Instant Client, builds the runtime and the plugin, and runs the suite. It has no schedule and starts only by hand. To turn it on, an owner of a licensed Oracle setup does this:
@@ -229,7 +251,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In the latest full run the suite took 2881 seconds (about 48 minutes), and the runtime test alone took about 3 minutes.
+In the latest full run the suite took 3790 seconds (about 63 minutes), and the runtime test alone took about 3 minutes.
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 

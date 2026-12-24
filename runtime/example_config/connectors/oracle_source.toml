@@ -35,7 +35,8 @@ batch_length = 1000
 linger_time = "5ms"
 
 [plugin_config]
-connect_string = "dbhost:1521/ORCLCDB"
+# Without connect_timeout a connect to a listener that never answers waits without end.
+connect_string = "dbhost:1521/ORCLCDB?connect_timeout=10"
 username = "c##xstrmadmin"
 password = "change-me"
 outbound_server = "IGGY_XOUT"
@@ -44,7 +45,12 @@ outbound_server = "IGGY_XOUT"
 poll_interval = "100ms"
 poll_budget = "500ms"
 max_batch_events = 1000
+# max_batch_bytes = 1048576   # payload bytes per batch, the message that reaches it ends the batch
 reattach_backoff = "5s"
+# max_reattach_backoff = "1m"
 max_reattach_attempts = 5
 # allow_position_reset = false   # true resumes from the server's position when the saved one is gone, skipping changes
+# ddl_skip = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"]   # replaces this default list, [] forwards every statement
+# stop_on_destructive_ddl = false   # true stops before TRUNCATE TABLE, DROP TABLE and RENAME
+# ddl_step_past = "08"   # hex position from the stop error, remove after the connector passed it
 verbose_logging = false

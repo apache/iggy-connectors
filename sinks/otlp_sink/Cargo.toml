@@ -18,7 +18,7 @@
 [package]
 name = "iggy_connector_otlp_sink"
 version = "0.1.0"
-description = "Iggy OTLP sink connector for exporting logs from Iggy streams to any OpenTelemetry-compatible backend over OTLP/HTTP."
+description = "Iggy OTLP sink connector for exporting logs from Iggy streams to any OpenTelemetry-compatible backend over gRPC or HTTP."
 edition = "2024"
 license = "Apache-2.0"
 keywords = ["iggy", "messaging", "streaming", "opentelemetry", "otlp"]
@@ -36,6 +36,8 @@ crate-type = ["cdylib", "lib"]
 async-trait = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
 humantime = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
@@ -45,21 +47,29 @@ reqwest = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 simd-json = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true, features = ["channel", "gzip", "tls-aws-lc", "tls-native-roots"] }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http2"] }
 ctor = { workspace = true }
 dtor = { workspace = true }
-http = { workspace = true }
 iggy = { workspace = true }
 iggy_connector_testing = { workspace = true }
 integration = { workspace = true }
-# Reads back the OTLP/JSON that the collector exported.
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "with-serde"] }
+# `with-serde` reads back the OTLP/JSON that the collector exported, and `gen-tonic` is the
+# logs service of the gRPC receiver that the unit tests script.
+opentelemetry-proto = { workspace = true, features = [
+    "gen-tonic",
+    "gen-tonic-messages",
+    "logs",
+    "with-serde",
+] }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
 testcontainers-modules = { workspace = true }
-tokio = { workspace = true }
 toml = { workspace = true }
 wiremock = { workspace = true }
 

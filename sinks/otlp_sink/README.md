@@ -1,6 +1,6 @@
 # OTLP Sink
 
-The OTLP sink exports logs from Iggy topics to any backend that speaks the OpenTelemetry Protocol: an OpenTelemetry Collector, Grafana Cloud, Honeycomb, Datadog, Elastic, Splunk and others. It sends OTLP over HTTP with protobuf bodies.
+The OTLP sink exports logs from Iggy topics to any backend that speaks the OpenTelemetry Protocol: an OpenTelemetry Collector, Grafana Cloud, Honeycomb, Datadog, Elastic, Splunk and others. It sends OTLP over HTTP with protobuf bodies, which is the default, or over gRPC.
 
 ## What a message holds
 
@@ -51,11 +51,12 @@ Every record is exported under one resource, which holds the `resource_attribute
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `endpoint` | Required | The base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. |
+| `endpoint` | Required | Must start with `http://` or `https://`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string or credentials in it are rejected, because gRPC would not send them. |
+| `protocol` | `http/protobuf` | `http/protobuf` or `grpc`. `http` is another name for `http/protobuf`. |
 | `encoding` | `otlp_proto` | `otlp_proto` or `log_record`. See [What a message holds](#what-a-message-holds). |
-| `compression` | `none` | `none` or `gzip`. |
-| `headers` | none | Sent with every export as HTTP headers. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. `content-type` and `content-encoding` are rejected too, because the sink sets both. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
-| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. |
+| `compression` | `none` | `none` or `gzip`. Over HTTP the sink compresses a request once. Over gRPC it compresses the request again on each attempt. |
+| `headers` | none | Sent with every export as HTTP headers or gRPC metadata. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. Some names are rejected, as listed below the table. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
+| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
 | `max_retry_delay` | `10s` | Upper bound on one backoff. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
@@ -66,7 +67,16 @@ Every record is exported under one resource, which holds the `resource_attribute
 
 A key that is not in this table is rejected, so a misspelled key stops the connector at start instead of taking its default. `resource_attributes` and `include_metadata` do nothing with `otlp_proto`, and the sink logs a warning when one of them is set.
 
+These header names are rejected:
+
+- HTTP: `content-type` and `content-encoding`, because the sink sets both.
+- gRPC: `content-type`, `te` and every name that starts with `grpc-`, because the sink sets them or gRPC drops them.
+- gRPC: `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, which HTTP/2 does not send.
+- gRPC: `content-length`, which fails every call, and a name that ends with `-bin`, which gRPC keeps for binary values.
+
 TLS is used when the endpoint scheme is `https`, verified against the system's root certificates. Client certificates (mTLS) are not supported.
+
+Over HTTP, the sink uses a proxy that `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` names, unless `NO_PROXY` excludes the endpoint. Over gRPC, it connects to the endpoint directly and ignores these variables.
 
 ```toml
 [[streams]]
@@ -78,6 +88,18 @@ consumer_group = "otlp_sink"
 
 [plugin_config]
 endpoint = "https://otlp.example.com:4318"
+compression = "gzip"
+
+[plugin_config.headers]
+authorization = "Bearer <YOUR_TOKEN_HERE>"
+```
+
+The same export over gRPC:
+
+```toml
+[plugin_config]
+endpoint = "https://otlp.example.com:4317"
+protocol = "grpc"
 compression = "gzip"
 
 [plugin_config.headers]
@@ -104,24 +126,38 @@ encoding = "log_record"
 
 ## Delivery
 
-The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for the failures the OTLP/HTTP specification calls retryable: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
+The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for the failures the OTLP specification calls retryable:
 
-Every other status, such as `400`, `401` or `413`, is permanent and is not retried. Redirects are not followed, so a `3xx` answer is permanent too. A request is encoded once, so every retry sends the same bytes.
+- HTTP: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
+- gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS` and a connection that breaks during a call.
 
-When the receiver accepts a request but reports a `partial_success` with rejected log records, those records are logged and counted, and are not retried, as the specification requires. A success response that cannot be read, that is larger than 64 KiB, or that is not a protobuf `ExportLogsServiceResponse` counts as a failed request. It is not retried either, because the receiver already has the request.
+Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. A request is encoded once, so every retry sends the same bytes.
+
+The specification retries `RESOURCE_EXHAUSTED` only when the receiver sends a `RetryInfo` with it. The sink does not read `RetryInfo`, and retries this status with or without one.
+
+A gRPC receiver also answers a request above its size limit with `RESOURCE_EXHAUSTED` or `OUT_OF_RANGE`, and it would refuse the same request again. A request that holds one message larger than `max_request_bytes` is therefore not retried after one of these two. Other retryable failures of such a request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
+
+When the receiver accepts a request but reports a `partial_success` with rejected log records, those records are logged and counted, and are not retried, as the specification requires.
+
+A success response that the sink cannot use counts as a failed request. Whether it is retried depends on the transport:
+
+- HTTP: a response that cannot be read, that is larger than 64 KiB, or that is not a protobuf `ExportLogsServiceResponse` is not retried, because the receiver already has the request.
+- gRPC: a response that does not decode is not retried, for the same reason.
+- gRPC: a response that stalls until `timeout`, or whose connection breaks, is retried, although the receiver can have the request.
+- gRPC: a response larger than 4 MiB arrives as `OUT_OF_RANGE`, or as `RESOURCE_EXHAUSTED` when it is compressed, and is retried under the rule for those two statuses.
 
 The sink does not support the runtime's [at-least-once delivery](../../runtime/README.md#sink-delivery-guarantees) yet, so a connector with `[delivery] guarantee = "at_least_once"` does not start.
 
 Some limits of this approach:
 
-- The sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
+- The sink uses its own backoff. It does not read the delay that an HTTP `Retry-After` header or a gRPC `RetryInfo` asks for.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
 - While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. A connector stop waits for it.
-- A permanent failure has no such wait. A status such as `401` or `404` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
+- A permanent failure has no such wait. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.
 
-The sink does not contact the endpoint when it opens, so it starts even when the receiver is down.
+The sink does not contact the endpoint when it opens, so it starts even when the receiver is down. Over gRPC it connects on the first export, and connects again after a connection drops or an attempt runs into `timeout`.
 
 The warning for dropped messages names the stream, the topic, the partition and the offset of the first dropped message. The error for a failed request names the stream, the topic, the partition and the offsets of its first and last message, so the messages can be found in Iggy.
 

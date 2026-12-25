@@ -291,12 +291,15 @@ async fn initialize_plugin(
 ) -> SourceConnectorPlugin {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
-    let init_error = init_source(
-        &connector.container,
-        &config.plugin_config.clone().unwrap_or_default(),
-        plugin_id,
-        stored.plugin.as_ref(),
-    )
+
+    let init_error = init_if_single_stream(key, config.streams.len(), || {
+        init_source(
+            &connector.container,
+            &config.plugin_config.clone().unwrap_or_default(),
+            plugin_id,
+            stored.plugin.as_ref(),
+        )
+    })
     .err()
     .map(|error| error.to_string());
 
@@ -387,8 +390,7 @@ pub fn init_source(
         Ok(())
     }
 }
-
-fn ensure_single_stream(key: &str, stream_count: usize) -> Result<(), RuntimeError> {
+pub fn ensure_single_stream(key: &str, stream_count: usize) -> Result<(), RuntimeError> {
     if stream_count > 1 {
         return Err(RuntimeError::InvalidConfiguration(format!(
             "Source '{key}' has {stream_count} [[streams]] entries, but a source supports only one"
@@ -397,7 +399,18 @@ fn ensure_single_stream(key: &str, stream_count: usize) -> Result<(), RuntimeErr
     Ok(())
 }
 
-/// Returns the last stream's producer with its encoder, and the transforms.
+/// Runs `init`, which opens the plugin, only when the stream count is valid,
+/// so a rejected config never reaches the plugin's `open`.
+pub fn init_if_single_stream<F>(key: &str, stream_count: usize, init: F) -> Result<(), RuntimeError>
+where
+    F: FnOnce() -> Result<(), RuntimeError>,
+{
+    ensure_single_stream(key, stream_count)?;
+    init()
+}
+
+/// Returns the source's producer with its encoder, and the transforms.
+/// Rejects a config with more than one stream, because only one producer is wired up.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
     clippy::significant_drop_tightening,
@@ -1390,6 +1403,32 @@ mod tests {
             result,
             Err(RuntimeError::InvalidConfiguration(message)) if message.contains("my_source")
         ));
+    }
+
+    #[test]
+    fn given_more_than_one_stream_should_not_open_the_plugin() {
+        let open_calls = std::cell::Cell::new(0);
+
+        let result = init_if_single_stream("my_source", 2, || {
+            open_calls.set(open_calls.get() + 1);
+            Ok(())
+        });
+
+        assert!(matches!(result, Err(RuntimeError::InvalidConfiguration(_))));
+        assert_eq!(open_calls.get(), 0);
+    }
+
+    #[test]
+    fn given_a_single_stream_should_open_the_plugin_once() {
+        let open_calls = std::cell::Cell::new(0);
+
+        let result = init_if_single_stream("my_source", 1, || {
+            open_calls.set(open_calls.get() + 1);
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(open_calls.get(), 1);
     }
 
     #[test]

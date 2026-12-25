@@ -388,6 +388,15 @@ pub fn init_source(
     }
 }
 
+fn ensure_single_stream(key: &str, stream_count: usize) -> Result<(), RuntimeError> {
+    if stream_count > 1 {
+        return Err(RuntimeError::InvalidConfiguration(format!(
+            "Source '{key}' has {stream_count} [[streams]] entries, but a source supports only one"
+        )));
+    }
+    Ok(())
+}
+
 /// Returns the last stream's producer with its encoder, and the transforms.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
@@ -400,6 +409,7 @@ pub async fn setup_source_producer(
     iggy_client: &IggyClient,
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
+    ensure_single_stream(key, config.streams.len())?;
     let transforms = if let Some(transforms_config) = &config.transforms {
         let loaded = transform::load(transforms_config).map_err(|error| {
             RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
@@ -1355,6 +1365,7 @@ fn build_iggy_message(
     reason = "Tests reuse fixture names and verify state after each operation"
 )]
 mod tests {
+
     use super::*;
     use crate::configs::connectors::create_connectors_config_provider;
     use crate::configs::runtime::{ConnectorsConfig, IggyConfig, LocalConnectorsConfig};
@@ -1371,6 +1382,20 @@ mod tests {
     use std::future::{Ready, ready};
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn given_more_than_one_stream_should_reject_source_config() {
+        let result = ensure_single_stream("my_source", 2);
+        assert!(matches!(
+            result,
+            Err(RuntimeError::InvalidConfiguration(message)) if message.contains("my_source")
+        ));
+    }
+
+    #[test]
+    fn given_a_single_stream_should_accept_source_config() {
+        assert!(ensure_single_stream("my_source", 1).is_ok());
+    }
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);

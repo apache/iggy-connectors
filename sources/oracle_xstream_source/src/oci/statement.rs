@@ -457,35 +457,33 @@ mod tests {
     }
 
     #[test]
-    fn given_a_value_when_reading_a_column_should_return_its_text() {
+    fn given_a_value_or_a_null_indicator_when_reading_a_column_should_return_the_text_or_none() {
         assert_eq!(
             filled("ORCLPDB1", INDICATOR_OK, RETURN_CODE_OK)
                 .read()
                 .unwrap(),
             Some("ORCLPDB1".to_owned())
         );
-    }
-
-    #[test]
-    fn given_a_null_indicator_when_reading_a_column_should_return_none() {
         assert_eq!(filled("", INDICATOR_NULL, 1405).read().unwrap(), None);
     }
 
     #[test]
-    fn given_bytes_that_are_not_utf8_when_reading_a_column_should_return_an_error() {
-        let mut define = Define::new();
-        define.value[0] = 0xff;
-        *define.length = 1;
-        assert!(matches!(define.read(), Err(StreamError::Protocol(_))));
-    }
+    fn given_a_value_that_is_not_exact_text_when_reading_a_column_should_return_an_error() {
+        let mut not_utf8 = Define::new();
+        not_utf8.value[0] = 0xff;
+        *not_utf8.length = 1;
+        assert!(
+            matches!(not_utf8.read(), Err(StreamError::Protocol(_))),
+            "bytes that are not UTF-8"
+        );
 
-    #[test]
-    fn given_a_value_larger_than_the_buffer_when_reading_a_column_should_return_an_error_not_a_shortened_value()
-     {
         let truncated_indicator = 5000;
-        assert!(matches!(
-            filled("ORCL", truncated_indicator, 1406).read(),
-            Err(StreamError::Protocol(_))
-        ));
+        assert!(
+            matches!(
+                filled("ORCL", truncated_indicator, 1406).read(),
+                Err(StreamError::Protocol(_))
+            ),
+            "a value larger than the buffer, not a shortened value"
+        );
     }
 }

@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn given_instant_client_with_a_data_library_when_checking_should_pass_without_oracle_home() {
+    fn given_an_install_that_can_create_its_environment_when_checking_should_pass() {
         for data_library in DATA_LIBRARIES {
             let layout = Layout::new(&format!("flat-{data_library}"));
             let library = layout.file("libclntsh.so");
@@ -151,19 +151,30 @@ mod tests {
             assert_eq!(
                 check_client_install(&library, None, NOT_LOADABLE),
                 Ok(()),
-                "{data_library}"
+                "{data_library} next to the library"
+            );
+            assert_eq!(
+                check_client_install(&library, Some(Path::new("/nonexistent")), NOT_LOADABLE),
+                Ok(()),
+                "{data_library} with a broken ORACLE_HOME"
             );
         }
-    }
 
-    #[test]
-    fn given_a_data_library_when_oracle_home_is_broken_should_pass() {
-        let layout = Layout::new("flat-broken-home");
-        let library = layout.file("libclntsh.so");
-        let _: PathBuf = layout.file("libociei.so");
+        let bare = Layout::new("flat-loader");
+        let bare_library = bare.file("libclntsh.so");
         assert_eq!(
-            check_client_install(&library, Some(Path::new("/nonexistent")), NOT_LOADABLE),
-            Ok(())
+            check_client_install(&bare_library, None, |name| name == "libociei.so"),
+            Ok(()),
+            "a data library that the loader finds"
+        );
+
+        let home = Layout::new("home-complete");
+        let home_library = home.file("lib/libclntsh.so");
+        complete_home(&home);
+        assert_eq!(
+            check_client_install(&home_library, Some(&home.0), NOT_LOADABLE),
+            Ok(()),
+            "a complete ORACLE_HOME"
         );
     }
 
@@ -181,16 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn given_a_data_library_that_the_loader_finds_when_checking_should_pass() {
-        let layout = Layout::new("flat-loader");
-        let library = layout.file("libclntsh.so");
-        assert_eq!(
-            check_client_install(&library, None, |name| name == "libociei.so"),
-            Ok(())
-        );
-    }
-
-    #[test]
     fn given_no_data_library_and_no_oracle_home_when_checking_should_name_the_library() {
         let layout = Layout::new("flat-without-data");
         let library = layout.file("libclntsh.so");
@@ -203,17 +204,6 @@ mod tests {
         );
         assert!(error.to_string().contains("libociei.so"));
         assert!(error.to_string().contains("ORACLE_HOME"));
-    }
-
-    #[test]
-    fn given_a_complete_oracle_home_when_checking_should_pass() {
-        let layout = Layout::new("home-complete");
-        let library = layout.file("lib/libclntsh.so");
-        complete_home(&layout);
-        assert_eq!(
-            check_client_install(&library, Some(&layout.0), NOT_LOADABLE),
-            Ok(())
-        );
     }
 
     #[test]

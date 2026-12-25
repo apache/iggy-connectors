@@ -171,11 +171,16 @@ pub enum SetupError {
     )]
     MissingPrivilege { view: &'static str, code: i32 },
     #[error(
-        "table {table} is not supported by XStream Out (support mode NONE). Remove it from `tables`. \
+        "table {table} has support mode {mode}, and the connector accepts only support mode FULL. Remove it from `tables`. \
          CDB_XSTREAM_OUT_SUPPORT_MODE shows the mode only, not the reason. On 19.3 a table with no scalar column, for \
-         example one with only a LOB column, has mode NONE"
+         example one with only a LOB column, has mode NONE, and a table with a ROWID column has mode ID KEY"
     )]
-    UnsupportedTable { table: String },
+    UnsupportedTable { table: String, mode: String },
+    #[error(
+        "a table of `tables` has columns that the connector cannot decode: {columns}. The connector would stop at \
+         the first row that carries one of them. Remove the table from `tables` or drop the column"
+    )]
+    UnsupportedColumns { columns: String },
     #[error(
         "the Oracle client {library} has no data library (libociei.so) next to it and ORACLE_HOME is not set, so \
          the client cannot create its environment and would crash the process. Use an Instant Client Basic package, \

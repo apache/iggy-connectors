@@ -278,16 +278,13 @@ mod tests {
     }
 
     #[test]
-    fn given_external_auth_when_credentials_are_absent_should_build_settings() {
-        let mut config = config();
-        config.external_auth = Some(true);
-        config.username = None;
-        config.password = None;
-        let _: Settings = config.settings().expect("valid external_auth settings");
-    }
+    fn given_external_auth_when_building_settings_should_need_absent_credentials() {
+        let mut absent = config();
+        absent.external_auth = Some(true);
+        absent.username = None;
+        absent.password = None;
+        let _: Settings = absent.settings().expect("valid external_auth settings");
 
-    #[test]
-    fn given_external_auth_when_a_username_or_password_is_set_should_refuse() {
         let mutations: [Mutation; 2] = [|c| c.password = None, |c| c.username = None];
         for mutate in mutations {
             let mut config = config();

@@ -538,12 +538,14 @@ async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_
     );
 }
 
-/// A table with only a LOB column has support mode NONE (measured on 19.3). The refusal also proves that the table check
-/// found the table in the PDB of the outbound server, which a check that matches no row would not.
+/// A named table is refused when its support mode is not FULL or when it has a column that the connector cannot decode.
+/// A table with only a LOB column has support mode NONE, and one with a ROWID column has support mode ID KEY (both
+/// measured on 19.3). The NONE refusal also proves that the table check found the table in the PDB of the outbound
+/// server, which a check that matches no row would not.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_a_table_with_support_mode_none_when_opening_should_refuse_and_name_the_table() {
+async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_refuse_and_name_it() {
     let Some(env) = OracleEnv::require() else {
         return;
     };
@@ -552,33 +554,42 @@ async fn given_a_table_with_support_mode_none_when_opening_should_refuse_and_nam
         &[
             ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
             ("ONLY_LOB", "(BODY CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
         ],
     );
-    let only_lob = fixture.table("ONLY_LOB");
-    let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &only_lob]));
+    let refused = [
+        ("ONLY_LOB", "support mode NONE"),
+        ("WITH_ROWID", "support mode ID KEY"),
+        ("WITH_CLOB", ".C (CLOB)"),
+    ];
 
-    let started = Instant::now();
-    let error = OracleSource::new(1, config, None)
-        .open()
-        .await
-        .expect_err("open must fail");
+    for (name, expected) in refused {
+        let table = fixture.table(name);
+        let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &table]));
 
-    assert!(
-        matches!(&error, Error::InitError(message)
-            if message.contains(&only_lob) && message.contains("support mode NONE")),
-        "unexpected error: {error}"
-    );
-    assert!(
-        started.elapsed() < SETUP_REFUSAL_LIMIT,
-        "the refusal was retried: {:?}",
-        started.elapsed()
-    );
+        let started = Instant::now();
+        let error = OracleSource::new(1, config, None)
+            .open()
+            .await
+            .expect_err("open must fail");
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains(&table) && message.contains(expected)),
+            "{name}: unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < SETUP_REFUSAL_LIMIT,
+            "{name}: the refusal was retried: {:?}",
+            started.elapsed()
+        );
+    }
 }
 
-/// Entries that only warn must still open: a table with a column that the connector cannot decode (the outbound server
-/// may not capture it, and a row that carries the column stops the poll with the column named), a schema wildcard that
-/// also matches a table with support mode NONE (the entry does not name it, and it also covers tables created later),
-/// and tables of decodable types by name. The warnings are checked by unit tests of their text.
+/// Entries that only warn must still open: a schema wildcard that also matches a table with support mode NONE or ID KEY
+/// or a column that the connector cannot decode (the entry does not name them, and it also covers tables created
+/// later), and a table of decodable types by name. The warnings are checked by unit tests of their text.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -591,6 +602,7 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
         &[
             ("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)"),
             ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
             ("ONLY_LOB", "(BODY CLOB)"),
         ],
     );
@@ -598,11 +610,7 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
         "{}.*",
         fixture.table("PLAIN").split('.').next().unwrap_or_default()
     );
-    let entry_lists = [
-        vec![fixture.table("PLAIN")],
-        vec![fixture.table("PLAIN"), fixture.table("WITH_CLOB")],
-        vec![schema_wildcard],
-    ];
+    let entry_lists = [vec![fixture.table("PLAIN")], vec![schema_wildcard]];
 
     for entries in &entry_lists {
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();

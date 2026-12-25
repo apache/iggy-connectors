@@ -35,7 +35,7 @@ const OUTBOUND_SERVER: Select = Select::new(
 
 const SUPPORT_VIEW: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
 const COLUMNS_VIEW: &str = "CDB_TAB_COLUMNS and CDB_PDBS";
-const SUPPORT_MODE_NONE: &str = "NONE";
+const SUPPORT_MODE_FULL: &str = "FULL";
 const TABLE_WILDCARD: &str = "*";
 const TIMESTAMP_PREFIX: &str = "TIMESTAMP(";
 const LOCAL_TIME_ZONE_SUFFIX: &str = "WITH LOCAL TIME ZONE";
@@ -103,10 +103,10 @@ pub(super) fn outbound_server(
     judge_outbound(name, row).map_err(StreamError::Setup)
 }
 
-/// Refuses a table that a `tables` entry names and `XStream` Out cannot capture, so that the connector stops at `open`
-/// and not at the first row that carries such a column. A table that only a wildcard entry matches is named in a
-/// warning instead, because the entry also covers tables created later, which no check can see, and one unrelated
-/// table of a schema must not block the others. An entry that matches no table passes, because the table may be
+/// Refuses a table that a `tables` entry names when its support mode is not `FULL` or when it has a column that the
+/// connector cannot decode, so that the connector stops at `open` and not at the first row that carries such a column.
+/// A table that only a wildcard entry matches is named in a warning instead, because the entry also covers tables
+/// created later, which no check can see, and one unrelated table of a schema must not block the others. An entry that matches no table passes, because the table may be
 /// created later. An empty database name skips the check, because Oracle reads an empty bind as NULL and the filter would
 /// match nothing.
 pub(super) fn tables(
@@ -140,18 +140,31 @@ pub(super) fn tables(
             );
         }
         let refused = unsupported_tables(&modes);
-        if table == TABLE_WILDCARD {
-            unsupported.extend(refused);
-        } else if let Some(unsupported_table) = refused.into_iter().next() {
+        let wildcard = table == TABLE_WILDCARD;
+        if wildcard {
+            unsupported.extend(
+                refused
+                    .into_iter()
+                    .map(|(listed, mode)| format!("{listed} ({mode})")),
+            );
+        } else if let Some((unsupported_table, mode)) = refused.into_iter().next() {
             return Err(StreamError::Setup(SetupError::UnsupportedTable {
                 table: unsupported_table,
+                mode,
             }));
         }
         let mut columns = connection
             .query(TABLE_COLUMNS, &binds)
             .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?;
         let columns = read_rows(&mut columns, COLUMNS_VIEW)?;
-        undecoded.extend(undecoded_columns(&columns));
+        let entry_undecoded = undecoded_columns(&columns);
+        if wildcard {
+            undecoded.extend(entry_undecoded);
+        } else if !entry_undecoded.is_empty() {
+            return Err(StreamError::Setup(SetupError::UnsupportedColumns {
+                columns: bounded_list(&entry_undecoded),
+            }));
+        }
     }
     if !unsupported.is_empty() {
         warn!("{}", unsupported_warning(&unsupported));
@@ -191,11 +204,11 @@ fn read_rows(
     Ok(rows)
 }
 
-fn unsupported_tables(rows: &[Vec<Option<String>>]) -> Vec<String> {
+fn unsupported_tables(rows: &[Vec<Option<String>>]) -> Vec<(String, String)> {
     rows.iter()
         .filter_map(|row| match row.as_slice() {
-            [Some(owner), Some(name), Some(mode)] if mode == SUPPORT_MODE_NONE => {
-                Some(format!("{owner}.{name}"))
+            [Some(owner), Some(name), Some(mode)] if mode != SUPPORT_MODE_FULL => {
+                Some((format!("{owner}.{name}"), mode.clone()))
             }
             _ => None,
         })
@@ -204,9 +217,10 @@ fn unsupported_tables(rows: &[Vec<Option<String>>]) -> Vec<String> {
 
 fn unsupported_warning(tables: &[String]) -> String {
     format!(
-        "UNSUPPORTED TABLES: {} table(s) that a wildcard entry of `tables` matches have support mode NONE, which \
-         XStream Out does not support: {}. The connector starts anyway. Changes of these tables are not retrieved. To \
-         stop this warning, list the other tables by name.",
+        "UNSUPPORTED TABLES: {} table(s) that a wildcard entry of `tables` matches have a support mode other than \
+         FULL: {}. The connector starts anyway, because the entry also covers tables created later. Changes of a table \
+         with support mode NONE are not retrieved, and what XStream sends for an ID KEY table was not tested. To stop \
+         this warning, list the other tables by name.",
         tables.len(),
         bounded_list(tables)
     )
@@ -236,15 +250,16 @@ fn undecoded_columns(rows: &[Vec<Option<String>>]) -> Vec<String> {
         .collect()
 }
 
-/// A column that the connector cannot decode does not stop `open`: the column check reads every table of an entry,
-/// and the outbound server may capture only some of them. A captured row that carries such a column stops the
-/// connector at that row with an error that names the column, so no change is lost.
+/// A column that the connector cannot decode in a table that only a wildcard entry matches does not stop `open`: the
+/// entry reads every table of a schema, and the outbound server may capture only some of them. A captured row that
+/// carries such a column stops the connector at that row with an error that names the column, so no change is lost.
 fn undecoded_warning(columns: &[String]) -> String {
     format!(
-        "UNSUPPORTED COLUMN TYPES: {} column(s) of the configured tables cannot be decoded and are NOT RETRIEVED: \
-         {}. The connector starts anyway, because the outbound server may not capture these tables. If a \
-         captured row of one of them arrives, the connector delivers the commits before it and then stops with an \
-         error that names the column. To avoid that, remove the table from `tables` or drop the column.",
+        "UNSUPPORTED COLUMN TYPES: {} column(s) of tables that a wildcard entry of `tables` matches cannot be decoded \
+         and are NOT RETRIEVED: {}. The connector starts anyway, because the entry also covers tables that the \
+         outbound server may not capture. If a captured row of one of them arrives, the connector delivers the commits \
+         before it and then stops with an error that names the column. To avoid that, list the other tables by name \
+         or drop the column.",
         columns.len(),
         bounded_list(columns)
     )
@@ -296,33 +311,72 @@ mod tests {
     }
 
     #[test]
-    fn given_support_mode_none_when_listing_should_name_only_those_tables() {
+    fn given_support_modes_when_listing_should_name_every_table_that_is_not_full() {
         let rows = [
             texts(&["APP", "ORDERS", "FULL"]),
             texts(&["APP", "T", "NONE"]),
-            texts(&["APP", "U", "NONE"]),
+            texts(&["APP", "U", "ID KEY"]),
         ];
-        assert_eq!(unsupported_tables(&rows), vec!["APP.T", "APP.U"]);
-    }
-
-    #[test]
-    fn given_many_unsupported_tables_when_warning_should_list_a_bounded_number() {
-        let tables: Vec<String> = (0..MAX_LISTED_COLUMNS + 5)
-            .map(|index| format!("APP.T{index}"))
-            .collect();
-        let warning = unsupported_warning(&tables);
-        assert!(warning.contains("APP.T0,"), "{warning}");
-        assert!(warning.contains("and 5 more"), "{warning}");
-        assert!(
-            !warning.contains(&format!("APP.T{MAX_LISTED_COLUMNS},")),
-            "{warning}"
+        assert_eq!(
+            unsupported_tables(&rows),
+            vec![
+                ("APP.T".to_owned(), "NONE".to_owned()),
+                ("APP.U".to_owned(), "ID KEY".to_owned())
+            ]
         );
     }
 
     #[test]
-    fn given_full_and_id_key_when_judging_support_should_pass() {
-        let rows = [texts(&["APP", "A", "FULL"]), texts(&["APP", "B", "ID KEY"])];
-        assert_eq!(unsupported_tables(&rows), Vec::<String>::new());
+    fn given_a_refused_table_or_column_when_displaying_should_name_it_and_the_fix() {
+        let table = SetupError::UnsupportedTable {
+            table: "APP.U".to_owned(),
+            mode: "ID KEY".to_owned(),
+        }
+        .to_string();
+        assert!(
+            table.contains("APP.U") && table.contains("support mode ID KEY"),
+            "{table}"
+        );
+        let columns = SetupError::UnsupportedColumns {
+            columns: "APP.T.C (CLOB)".to_owned(),
+        }
+        .to_string();
+        assert!(
+            columns.contains("APP.T.C (CLOB)") && columns.contains("drop the column"),
+            "{columns}"
+        );
+    }
+
+    #[test]
+    fn given_many_entries_when_warning_should_list_a_bounded_number() {
+        let tables: Vec<String> = (0..MAX_LISTED_COLUMNS + 5)
+            .map(|index| format!("APP.T{index}"))
+            .collect();
+        let tables_warning = unsupported_warning(&tables);
+        assert!(tables_warning.contains("APP.T0,"), "{tables_warning}");
+        assert!(tables_warning.contains("and 5 more"), "{tables_warning}");
+        assert!(
+            !tables_warning.contains(&format!("APP.T{MAX_LISTED_COLUMNS},")),
+            "{tables_warning}"
+        );
+
+        let columns: Vec<String> = (0..MAX_LISTED_COLUMNS + 5)
+            .map(|index| format!("APP.T.C{index} (BLOB)"))
+            .collect();
+        let columns_warning = undecoded_warning(&columns);
+        assert!(
+            columns_warning.contains("NOT RETRIEVED"),
+            "{columns_warning}"
+        );
+        assert!(
+            columns_warning.contains("APP.T.C0 (BLOB)"),
+            "{columns_warning}"
+        );
+        assert!(
+            !columns_warning.contains(&format!("APP.T.C{MAX_LISTED_COLUMNS} ")),
+            "{columns_warning}"
+        );
+        assert!(columns_warning.contains("and 5 more"), "{columns_warning}");
     }
 
     #[test]
@@ -364,21 +418,6 @@ mod tests {
     }
 
     #[test]
-    fn given_many_undecoded_columns_when_warning_should_list_a_bounded_number() {
-        let columns: Vec<String> = (0..MAX_LISTED_COLUMNS + 5)
-            .map(|index| format!("APP.T.C{index} (BLOB)"))
-            .collect();
-        let warning = undecoded_warning(&columns);
-        assert!(warning.contains("NOT RETRIEVED"), "{warning}");
-        assert!(warning.contains("APP.T.C0 (BLOB)"), "{warning}");
-        assert!(
-            !warning.contains(&format!("APP.T.C{MAX_LISTED_COLUMNS} ")),
-            "{warning}"
-        );
-        assert!(warning.contains("and 5 more"), "{warning}");
-    }
-
-    #[test]
     fn given_table_or_schema_entry_when_splitting_should_use_the_wildcard_for_schemas() {
         assert_eq!(split_entry("APP.ORDERS"), Some(("APP", "ORDERS")));
         assert_eq!(split_entry("APP.*"), Some(("APP", TABLE_WILDCARD)));
@@ -392,22 +431,23 @@ mod tests {
     }
 
     #[test]
-    fn given_no_row_when_judging_should_refuse_with_the_create_hint() {
-        let error = judge_outbound("IGGY", None).unwrap_err();
-        assert!(matches!(error, SetupError::MissingServer { .. }));
-        assert!(error.to_string().contains("CREATE_OUTBOUND"));
-    }
+    fn given_an_outbound_row_that_cannot_work_when_judging_should_refuse_and_name_the_fix() {
+        let missing = judge_outbound("IGGY", None).unwrap_err();
+        assert!(matches!(missing, SetupError::MissingServer { .. }));
+        assert!(missing.to_string().contains("CREATE_OUTBOUND"));
 
-    #[test]
-    fn given_status_aborted_when_judging_should_refuse() {
         assert!(matches!(
             judge_outbound("IGGY", Some(row(STATUS_ABORTED, None))),
             Err(SetupError::AbortedServer { .. })
         ));
+
+        let other_user = judge_outbound("IGGY", Some(row("DETACHED", Some("OTHER")))).unwrap_err();
+        let message = other_user.to_string();
+        assert!(message.contains("C##XSTRMADMIN") && message.contains("OTHER"));
     }
 
     #[test]
-    fn given_status_attached_or_disabled_when_judging_should_return_the_database() {
+    fn given_an_outbound_row_that_can_work_when_judging_should_return_the_database() {
         for status in ["ATTACHED", "DISABLED", "DETACHED"] {
             assert_eq!(
                 judge_outbound("IGGY", Some(row(status, Some("C##XSTRMADMIN")))),
@@ -415,17 +455,9 @@ mod tests {
                 "{status}"
             );
         }
-    }
-
-    #[test]
-    fn given_another_connect_user_when_judging_should_name_both_users() {
-        let error = judge_outbound("IGGY", Some(row("DETACHED", Some("OTHER")))).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("C##XSTRMADMIN") && message.contains("OTHER"));
-    }
-
-    #[test]
-    fn given_no_connect_user_when_judging_should_not_restrict_the_login() {
-        assert!(judge_outbound("IGGY", Some(row("DETACHED", None))).is_ok());
+        assert!(
+            judge_outbound("IGGY", Some(row("DETACHED", None))).is_ok(),
+            "no connect user restricts nothing"
+        );
     }
 }

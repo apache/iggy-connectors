@@ -382,8 +382,8 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "the login cannot read the change data of capture instance {capture_instance} of {table}, which can \
                  hold changes that {chosen} does not. It needs {CHANGE_DATA_ACCESS}. Grant the login access, wait \
-                 until CDC cleanup reaches the start of {chosen}, which takes the CDC retention (three days by \
-                 default), or drop {capture_instance}. Waiting and dropping both give up the changes only \
+                 until CDC cleanup reaches the start of {chosen}, which takes three to four days with the \
+                 default retention, or drop {capture_instance}. Waiting and dropping both give up the changes only \
                  {capture_instance} holds. Then restart the connector"
             ),
             Self::LsnGap {
@@ -795,8 +795,8 @@ mod tests {
              changes that dbo_users_v2 does not."
         ));
         assert!(message.contains(
-            "wait until CDC cleanup reaches the start of dbo_users_v2, which takes the CDC retention (three days \
-             by default)"
+            "wait until CDC cleanup reaches the start of dbo_users_v2, which takes three to four days with the \
+             default retention, or drop dbo_users."
         ));
         assert!(
             message.contains("Waiting and dropping both give up the changes only dbo_users holds")

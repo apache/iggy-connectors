@@ -18,6 +18,9 @@
 //! Reads an Apache Fluss log table bucket by bucket and produces each row as a JSON message.
 
 mod mapping;
+#[cfg(test)]
+#[path = "../tests/fluss/fixtures/nested_values.rs"]
+mod nested_values;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat};
@@ -2096,21 +2099,26 @@ mod tests {
         ScanRecords::new(records)
     }
 
+    /// Writes the rows into an Arrow batch and reads it back, so a test gets them as the scanner
+    /// hands rows over.
+    pub fn arrow_reader(row_type: &RowType, rows: &[GenericRow<'_>]) -> ArrowReader {
+        let mut builder =
+            RowAppendRecordBatchBuilder::new(row_type).expect("Failed to create batch builder");
+        for row in rows {
+            assert!(builder.append(row).expect("Failed to append row"));
+        }
+        let batch = builder
+            .build_arrow_record_batch()
+            .expect("Failed to build record batch");
+        ArrowReader::new(batch, Arc::new(row_type.clone())).expect("Failed to read batch")
+    }
+
     fn bucket_records(
         row_type: &RowType,
         first_offset: i64,
         rows: &[GenericRow<'_>],
     ) -> Vec<ScanRecord> {
-        let mut builder =
-            RowAppendRecordBatchBuilder::new(row_type).expect("Failed to create batch builder");
-        for row in rows {
-            builder.append(row).expect("Failed to append row");
-        }
-        let batch = builder
-            .build_arrow_record_batch()
-            .expect("Failed to build record batch");
-        let reader =
-            ArrowReader::new(batch, Arc::new(row_type.clone())).expect("Failed to read batch");
+        let reader = arrow_reader(row_type, rows);
         (0..rows.len())
             .map(|row_id| {
                 ScanRecord::new(
@@ -2619,13 +2627,13 @@ mod tests {
         )
     }
 
-    /// The mapping cannot write a nested type, but only the columns that `columns` picks are
-    /// read, so such a column is a problem only once it is picked.
+    /// The client drops the digits of a `TIME` below a millisecond, but only the columns that
+    /// `columns` picks are written, so such a column is a problem only once it is picked.
     #[test]
     fn given_unsupported_column_should_be_rejected_only_when_selected() {
         let table = log_table(&[
             ("id", DataTypes::int()),
-            ("tags", DataTypes::array(DataTypes::string())),
+            ("tags", DataTypes::array(DataTypes::time_with_precision(6))),
         ]);
         for (case, columns, accepted) in [
             ("left out", Some(vec!["id".to_owned()]), true),

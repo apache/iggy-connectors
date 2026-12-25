@@ -81,11 +81,15 @@ Bring up a local cluster with the [official Docker compose recipe](https://fluss
 | `CHAR`, `STRING` | string |
 | `DECIMAL` | string without an exponent, to keep the full precision, `0.00000012` |
 | `DATE` | string, `2024-02-29` |
-| `TIME` | string, `12:34:56.789`. A column of more than 3 fractional digits that `columns` selects is rejected at startup, since `fluss-rs` 1.0 reads `TIME` in milliseconds |
+| `TIME` | string, `12:34:56.789`. A column of more than 3 fractional digits that `columns` selects is rejected at startup, also when the `TIME` is inside an `ARRAY`, `MAP` or `ROW`, since `fluss-rs` 1.0 reads `TIME` in milliseconds |
 | `TIMESTAMP` | string without a timezone, `2023-11-14 22:13:20.123456` |
 | `TIMESTAMP_LTZ` | string in UTC, RFC 3339, `2023-11-14T22:13:20.123456+00:00` |
 | `BINARY`, `BYTES` | base64 string |
-| `ARRAY`, `MAP`, `ROW` | not supported. A column of these types that `columns` selects is rejected at startup, and one left out of `columns` is not checked |
+| `ARRAY` | array |
+| `MAP` | object, `{"a": 1}`. A key that is not text is written as the text of its value, `{"7": 1}` or `{"2024-02-29": 1}`, and a number that is not finite as `NaN`, `Infinity` or `-Infinity`. A key that repeats is written once, with its last value. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by an `ARRAY`, `MAP` or `ROW`, or by `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)`, see [Limitations](#limitations) |
+| `ROW` | object with the field names of the row |
+
+Array elements, map values and row fields are written the same way as columns of their type, at every depth that `fluss-rs` 1.0 can load, see [Limitations](#limitations). A null `ARRAY`, `MAP` or `ROW` is written as `null`, and an empty array or map as `[]` or `{}`.
 
 Timestamps keep every fractional digit the column holds, so the default `TIMESTAMP(6)` keeps its microseconds. They are formatted the same way the PostgreSQL source formats them: `TIMESTAMP` carries no timezone and is written without one, while `TIMESTAMP_LTZ` is an instant and is written in UTC.
 
@@ -103,13 +107,17 @@ The connector also hands the runtime the Fluss record timestamp as `origin_times
 
 ## Limitations
 
-These are limits of this connector, not of the `fluss-rs` client.
+These are the limits of this connector. Some of them come from the `fluss-rs` 1.0 client.
 
 - **Primary-key tables are not supported yet.** `fluss-rs` 1.0 reads their changelog, but mapping its insert, update and delete records onto messages is left for a follow-up, so `table_type = "primary_key"` is rejected at startup.
 - **`payload_format = "arrow_ipc"` is not implemented yet.** The client does expose an Arrow `RecordBatch` scanner, but it uses a different offset-tracking path, so it is left for a follow-up.
 - **Partitioned tables are not supported.** They are detected and rejected at startup.
 - **Do not set `exactly_once` for this source.** The runtime's [exactly-once mode](../../runtime/README.md#exactly-once-sources) needs the same messages from the same state, but after a restart the first poll from the saved offsets can return other rows than the batch in flight. A batch with another row count can land twice. On a table with several buckets, one with the same count passes as a duplicate, so its rows are dropped while the offsets move past them.
 - **Rows that cannot be converted are skipped.** A value the JSON mapping cannot hold, such as a date beyond what `chrono` represents, fails the same way on every read. Such a row is dropped and logged at error level with its bucket and offset, the offsets move past it, and the number of skipped rows is logged when the connector closes.
+- **A column nested too deep fails the start.** `fluss-rs` 1.0 reads the table metadata with a JSON parser that stops at 128 levels. It loads a column of up to 122 `ARRAY` or `MAP` levels, or 40 `ROW` levels, where one `ROW` level counts as three of the others. With a deeper column the connector fails at startup, even when `columns` leaves that column out.
+  Such a column added after startup makes every reconnect fail, and the check that runs once per `request_timeout` warns that it could not read the table id and the end offsets. After a bucket leader moves or a fetch request fails, every poll fails too, while the status stays `running`.
+- **A value in whole seconds far outside its range can read as another time.** `fluss-rs` 1.0 turns the seconds of a `TIME(0)`, `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)` value into milliseconds without an overflow check. A value far outside the range of its type then fails its row, or it is written as another time without an error.
+  As a `MAP` key, such a value can read as another key, also one in range, and one entry replaces the other. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)`. A `MAP` keyed by `TIME(0)`, the default `TIME`, is read, since a time of day never reaches the overflow.
 - **A stop right after starting from `latest` can miss rows.** The resolved start offsets stay in memory until the batch that carries them alone is acknowledged. That batch is the first poll, sent before anything is read. If the connector crashes or is stopped in that window, the next start resolves `latest` again and misses the rows written in between.
 - **A state file that cannot be written keeps that window open.** That batch carries no rows, so rejected rows cannot hold it back. A failed state save does: the runtime rejects the batch, and after five rejections in a row it stops the source with the start offsets still unsaved.
 - **An unreadable saved state stops the connector at startup.** Starting over from `starting_offset` could skip rows that were never delivered, `latest` above all, so the connector refuses to open until the saved state is removed (the `source_<key>.state` file under the runtime's state path with the default file storage). A saved state that names no table, holds no offsets or holds a negative offset is refused the same way.
@@ -130,7 +138,8 @@ These are limits of this connector, not of the `fluss-rs` client.
   Unless it waits to connect again, the connector asks the cluster what every bucket holds, names the ones outside in the error and sets them aside: it stops fetching them, reads the others on and logs an error for them once per `request_timeout`. The status stays `running`.
 - **A bucket set aside is read again when it holds its offset.** That happens when a table grows up to a `starting_offset` past its end. The connector looks once per `request_timeout`, and not while it waits to connect again. The connector sets a bucket aside because `fluss-rs` 1.0 ends a poll at the first fetch that fails and drops the rows it had collected from other buckets, so a bucket that fails every fetch could keep the rows of the others from ever arriving.
 - **A reconnect fetches a bucket set aside once more.** The new client starts with every bucket, so a poll fails again for each bucket out of range before it is set aside again.
-- **Any other fetch error that repeats on one bucket can hold every bucket back.** Only an offset out of range sets a bucket aside. A bucket whose fetch keeps failing for another reason, such as a corrupt batch or a denied read, fails poll after poll, and with `fluss-rs` 1.0 the rows collected from other buckets in such a poll are dropped and read again.
+- **Any other fetch error that repeats on one bucket can hold every bucket back.** Only an offset out of range sets a bucket aside. A bucket whose fetch keeps failing for another reason, such as a corrupt batch, a denied read or a `MAP` with a null key, fails poll after poll, and with `fluss-rs` 1.0 the rows collected from other buckets in such a poll are dropped and read again.
+  The Fluss Java client writes a null key without an error, and `fluss-rs` 1.0 cannot decode the batch that holds it, even when `columns` leaves that column out. The only way past it is a new start after that batch, as the next point describes.
 - **No setting changes a saved offset.** The connector does not move to the earliest or latest offset on its own. To get past an offset out of range, stop the connector, remove the saved state if one was written, and start again with a `starting_offset` that the table holds. Every bucket then starts from it: `earliest` sends again what was already delivered, and `latest` skips what was not read yet.
 
 ## Build and test

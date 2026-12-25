@@ -16,6 +16,7 @@
 // under the License.
 
 mod container;
+mod nested_values;
 mod source;
 
 pub use source::{

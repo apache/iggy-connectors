@@ -69,18 +69,22 @@ The saved state names the table it was read from, with its id and creation time.
 | `CHAR`, `STRING` | string |
 | `DECIMAL` | string in plain notation |
 | `DATE`, `TIMESTAMP`, `TIMESTAMP_LTZ` | string with every fractional digit the column holds |
-| `TIME` | string with up to 3 fractional digits. A column of more than 3 fractional digits that `columns` selects is rejected at startup |
+| `TIME` | string with up to 3 fractional digits. A column of more than 3 fractional digits that `columns` selects is rejected at startup, also inside an `ARRAY`, `MAP` or `ROW` |
 | `BINARY`, `BYTES` | base64 string |
-| `ARRAY`, `MAP`, `ROW` | not supported |
+| `ARRAY` | array |
+| `MAP` | object with every key as the text of its value, such as `7` or `2024-02-29`, where a repeated key keeps its last value. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by an `ARRAY`, `MAP` or `ROW`, or by `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)` |
+| `ROW` | object with the field names of the row |
 
-A `NaN` or infinite `FLOAT` or `DOUBLE` is written as `null`. A row that the mapping cannot convert, such as a date outside the supported range, is skipped and logged at error level with its bucket and offset.
+Array elements, map values and row fields follow the same mapping at every depth that `fluss-rs` 1.0 can load. A null `ARRAY`, `MAP` or `ROW` is written as `null`, and an empty array or map as `[]` or `{}`. A `FLOAT` or `DOUBLE` value that is `NaN` or infinite is written as `null`. As a `MAP` key it is written as `NaN`, `Infinity` or `-Infinity`. A row that the mapping cannot convert, such as a date outside the supported range, is skipped and logged at error level with its bucket and offset.
 
 ## Limitations
 
 - Only log tables are read. A primary-key table or a partitioned table is rejected at startup.
 - Only JSON payloads are produced.
-- A column of type `ARRAY`, `MAP` or `ROW` that `columns` selects is rejected at startup.
 - A column added after startup stays out of the output until the connector restarts.
+- `fluss-rs` 1.0 loads a column of up to 122 `ARRAY` or `MAP` levels, or 40 `ROW` levels, where one `ROW` level counts as three of the others. With a deeper column the connector fails at startup, even when `columns` leaves that column out. Such a column added after startup makes every reconnect fail, and the check that runs once per `request_timeout` warns that it could not read the table id and the end offsets. After a bucket leader moves or a fetch request fails, every poll fails too, while the status stays `running`.
+- `fluss-rs` 1.0 turns the seconds of a `TIME(0)`, `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)` value into milliseconds without an overflow check. A value far outside the range of its type then fails its row, or it is written as another time without an error. As a `MAP` key, such a value can read as another key, also one in range, and one entry replaces the other. A column that `columns` selects is rejected at startup when it holds a `MAP` keyed by `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)`. A `MAP` keyed by `TIME(0)`, the default `TIME`, is read, since a time of day never reaches the overflow.
+- A `MAP` with a null key, which the Fluss Java client can write, fails every poll that reaches it, even when `columns` leaves the column out. `fluss-rs` 1.0 cannot decode the batch that holds it. Such a poll can hold back the rows of the other buckets too. The only way past it is to remove the saved state and start again from a `starting_offset` after that batch, which restarts every bucket. From `latest`, every bucket skips the rows it did not read yet. From an offset, every bucket starts at that same offset, so a bucket can skip rows or send them again.
 - An offset outside the range that a bucket still holds is not reset. A poll fails on the bucket and names it. The source then stops fetching it, reads the other buckets on and logs an error for it once per `request_timeout`. No setting changes a saved offset: remove the saved state and start again from a `starting_offset` that the table holds, which restarts every bucket.
 - A client replaced after a server went silent stays in memory with its connections until the server closes them. `fluss-rs` 1.0 does not cancel its pending requests. While three of them are left, the source does not connect again and checks the client it has instead. Each such check holds every bucket for up to `request_timeout`, or three times that while buckets are set aside, and leaves one or two small requests waiting on each server that does not answer. A check that gets only errors back holds them for up to half of `request_timeout` more. The buckets of a server that stays silent are not read until one of the replaced clients lets go.
 - A cluster outage does not show in the connector status. While the servers refuse connections, the client retries inside each poll and returns no rows.

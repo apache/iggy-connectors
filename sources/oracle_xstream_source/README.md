@@ -179,7 +179,8 @@ Not tested: RAC, Data Guard, Standard Edition 2 and managed cloud databases. Tes
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a table named in `tables` with such a column is refused at `open`, and a wildcard entry only draws a warning, see [Checks at open](#checks-at-open)).
+- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT`, `BINARY_DOUBLE` and `FLOAT` are forwarded. Oracle stores `FLOAT` as `NUMBER`, so it is decoded like `NUMBER`, and no live test uses it.
+  A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a table named in `tables` with such a column is refused at `open`, and a wildcard entry only draws a warning, see [Checks at open](#checks-at-open)).
   The commits read before it are delivered and acknowledged, then the connector stops.
 - The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
@@ -197,7 +198,7 @@ Not tested: RAC, Data Guard, Standard Edition 2 and managed cloud databases. Tes
 
 These are planned for later PRs.
 
-- One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
+- One connector reads one PDB. One outbound server over two PDBs delivers the PDB that the server reports as its source database, and stops the connector at the first change of the other PDB, with an error that names both. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
 - The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
@@ -279,7 +280,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In the latest full run the suite took 3020 seconds (about 50 minutes).
+In the latest full run the suite took 2938 seconds (about 49 minutes).
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 

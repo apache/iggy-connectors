@@ -18,6 +18,7 @@
 //! Keyed source partitioning: a stream with a `partition_key_header` places each message by the
 //! value of that header, see `StreamProducerConfig::partition_key_header`.
 
+use futures::StreamExt;
 use iggy::prelude::{
     Client, HeaderKey, HeaderValue, Identifier, IggyClient, IggyError, IggyMessage, IggyProducer,
     Partitioning, TopicClient,
@@ -27,7 +28,10 @@ use std::{
     collections::BTreeMap,
     future::Future,
     num::NonZeroU32,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -345,14 +349,23 @@ fn group_by_partition(batch: KeyedBatch, count: NonZeroU32) -> Vec<PartitionGrou
         .collect()
 }
 
-/// Sends the partition groups of a batch one after another, each in one send with failed-tail
-/// retries: a keyed group to its `partition_id`, the unkeyed group with the producer's own
-/// partitioning.
+/// Partition groups of one batch that are sent at the same time.
 ///
-/// A group goes in one send, so the messages of a key and of a partition keep their order. The
-/// first failure fails the batch: the caller NACKs it, and the replay sends the groups that
-/// already committed again (at-least-once, as for a batch without keys). A missing partition,
-/// topic or stream returns as such, so the caller can tell that the partition count is wrong.
+/// A batch has at most one group per partition plus the unkeyed group. A direct send waits out
+/// the linger time before it goes, so one group after another would drain a source on a topic
+/// with many partitions slower than it produces.
+const PARTITION_GROUP_SEND_CONCURRENCY: usize = 16;
+
+/// Sends the partition groups of a batch, at most [`PARTITION_GROUP_SEND_CONCURRENCY`] at a time,
+/// each in one send with failed-tail retries: a keyed group to its `partition_id`, the unkeyed
+/// group with the producer's own partitioning.
+///
+/// After the first failure no new group starts and no group in flight retries, because the caller
+/// NACKs the batch and the replay sends every group again. The groups in flight still finish. A
+/// missing partition, topic or stream is returned over any other error, so that the caller drops
+/// the partition count.
+///
+/// Groups can call `client.connect()` at the same time. The SDK shares one attempt between them.
 async fn send_partition_groups<S, SendFut, R, ResolveFut>(
     groups: Vec<PartitionGroup>,
     plugin_id: u32,
@@ -366,21 +379,47 @@ where
     R: Fn(u64) -> ResolveFut + Sync,
     ResolveFut: Future<Output = Result<(), IggyError>> + Send,
 {
-    for group in groups {
-        let partitioning = group
-            .partition
-            .map(|partition| Arc::new(Partitioning::partition_id(partition)));
-        send_with_failed_tail_retries(
-            group.messages,
-            plugin_id,
-            client,
-            |cause| group.partition.is_some() && is_missing_target(cause),
-            |messages| send(messages, partitioning.clone()),
-            &resolve,
-        )
-        .await?;
+    let failed = AtomicBool::new(false);
+    let (send, resolve, failed) = (&send, &resolve, &failed);
+    let mut sends = futures::stream::iter(groups)
+        .map(|group| async move {
+            if failed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let partitioning = group
+                .partition
+                .map(|partition| Arc::new(Partitioning::partition_id(partition)));
+            let result = send_with_failed_tail_retries(
+                group.messages,
+                plugin_id,
+                client,
+                |cause| {
+                    failed.load(Ordering::Acquire)
+                        || (group.partition.is_some() && is_missing_target(cause))
+                },
+                |messages| send(messages, partitioning.clone()),
+                resolve,
+            )
+            .await;
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            result
+        })
+        .buffer_unordered(PARTITION_GROUP_SEND_CONCURRENCY);
+    let mut first_error: Option<IggyError> = None;
+    // Drained even after a failure: dropping the stream would cancel sends that the server may
+    // already have.
+    while let Some(result) = sends.next().await {
+        if let Err(error) = result
+            && first_error
+                .as_ref()
+                .is_none_or(|kept| !is_missing_target(kept) && is_missing_target(&error))
+        {
+            first_error = Some(error);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -394,7 +433,7 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::future::ready;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     fn producer_stream(header: Option<&str>, partition_id: Option<u32>) -> StreamProducerConfig {
         StreamProducerConfig {
@@ -1011,8 +1050,8 @@ mod tests {
 
     #[tokio::test]
     async fn given_missing_partition_when_sending_should_fail_the_batch_without_retrying_it() {
-        // Partition 2 is gone. It is tried once, and the batch reports it, so the forwarder
-        // reads the count fresh.
+        // Partition 2 is gone, partition 0 fails for another reason first. The missing partition
+        // is tried once, and the batch reports it, so the forwarder reads the count fresh.
         let sends = std::sync::Mutex::new(Vec::<RecordedSend>::new());
         let batch = keyed_batch([(1, Some(0)), (2, Some(1)), (3, Some(2))]);
 
@@ -1027,11 +1066,19 @@ mod tests {
                     .lock()
                     .expect("recorder lock")
                     .push((partitioning, markers(&messages)));
-                ready(if id == 2 {
-                    Err(missing_partition(messages, id))
-                } else {
-                    Ok(())
-                })
+                let (result, yields) = match id {
+                    0 => (Err(IggyError::Error), 1),
+                    2 => (Err(missing_partition(messages, id)), 3),
+                    _ => (Ok(()), 1),
+                };
+                // Every group starts before the first failure is seen, and the missing
+                // partition fails after the other error.
+                async move {
+                    for _ in 0..yields {
+                        tokio::task::yield_now().await;
+                    }
+                    result
+                }
             },
             no_resolve,
         )
@@ -1046,5 +1093,103 @@ mod tests {
                 .count()
         };
         assert_eq!((attempts(0), attempts(1), attempts(2)), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn given_many_partition_groups_when_sending_should_keep_at_most_the_limit_in_flight() {
+        let in_flight = AtomicUsize::new(0);
+        let most_in_flight = AtomicUsize::new(0);
+        let sent = AtomicUsize::new(0);
+
+        let result = send_partition_groups(
+            group_by_partition(
+                keyed_batch((0..40).map(|marker| (marker, Some(u32::from(marker))))),
+                count(40),
+            ),
+            65,
+            &IggyClient::default(),
+            |_, _| async {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                most_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                sent.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), IggyError>(())
+            },
+            no_resolve,
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(sent.load(Ordering::SeqCst), 40);
+        assert_eq!(
+            most_in_flight.load(Ordering::SeqCst),
+            PARTITION_GROUP_SEND_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn given_failed_partition_group_when_sending_should_start_no_further_group() {
+        let started = std::sync::Mutex::new(Vec::<u8>::new());
+
+        let result = send_partition_groups(
+            group_by_partition(
+                keyed_batch((0..40).map(|marker| (marker, Some(u32::from(marker))))),
+                count(40),
+            ),
+            66,
+            &IggyClient::default(),
+            |messages, _| {
+                let marker = markers(&messages)[0];
+                started.lock().expect("recorder lock").push(marker);
+                async move {
+                    if marker == 0 {
+                        return Err(IggyError::Error);
+                    }
+                    tokio::task::yield_now().await;
+                    Ok(())
+                }
+            },
+            no_resolve,
+        )
+        .await;
+
+        assert_eq!(result, Err(IggyError::Error));
+        let started = started.into_inner().expect("recorder lock");
+        // Only groups of the first window can have started before the failure was seen.
+        let limit = u8::try_from(PARTITION_GROUP_SEND_CONCURRENCY).expect("limit fits");
+        assert!(started.iter().all(|marker| *marker < limit), "{started:?}");
+    }
+
+    #[tokio::test]
+    async fn given_failed_partition_group_when_sending_should_not_retry_the_groups_in_flight() {
+        let attempts = AtomicUsize::new(0);
+
+        let result = send_partition_groups(
+            group_by_partition(keyed_batch([(0, Some(0)), (1, Some(1))]), count(2)),
+            69,
+            &IggyClient::default(),
+            |messages, _| {
+                let fails_first = markers(&messages) == [0];
+                if !fails_first {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                }
+                // Both groups are in flight before the first one fails.
+                async move {
+                    tokio::task::yield_now().await;
+                    if fails_first {
+                        return Err(IggyError::Error);
+                    }
+                    tokio::task::yield_now().await;
+                    Err(failed_send(messages))
+                }
+            },
+            no_resolve,
+        )
+        .await;
+
+        assert_eq!(result, Err(IggyError::Error));
+        // A retry could only add duplicates to a batch that is replayed anyway.
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

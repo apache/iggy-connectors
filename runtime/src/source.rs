@@ -1273,7 +1273,8 @@ fn process_messages(
 /// limit the uncertain chunk is not resolved first, because its outcome would not change the
 /// NACK. The producer resolves it before its next send to that partition.
 ///
-/// `give_up` gets the cause of a partial failure and stops the retries when it returns true.
+/// `give_up` gets the cause of a partial failure and stops the retries when it returns true. It
+/// is asked again right before each resend. A tail that is proved stored is still a success.
 async fn send_with_failed_tail_retries<G, S, SendFut, T, R, ResolveFut>(
     mut messages: Vec<IggyMessage>,
     plugin_id: u32,
@@ -1357,6 +1358,17 @@ where
                     if matches!(resolve(op).await, Err(IggyError::OperationUncertain(_))) {
                         return Err(IggyError::LaneBlocked(op));
                     }
+                }
+                // Another partition group can fail during the connect or the resolve above.
+                if give_up(&cause) {
+                    return Err(IggyError::ProducerSendFailed {
+                        cause,
+                        failed: Arc::new(messages),
+                        uncertain: 0,
+                        committed,
+                        stream_name,
+                        topic_name,
+                    });
                 }
                 retry += 1;
             }
@@ -2358,6 +2370,51 @@ mod tests {
 
             assert_eq!(result, Ok(()));
             assert_eq!(attempts, [vec![1, 2, 3]]);
+        });
+    }
+
+    #[test]
+    fn given_batch_doomed_while_resolving_when_retrying_should_not_send_the_rest() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        runtime.block_on(async {
+            let batch = || vec![test_message(1), test_message(2)];
+            // The messages that stay unsent: after a proved chunk of 1, after a proved chunk
+            // of both, and behind the chunk of an earlier batch.
+            for (failure, unsent) in [
+                (uncertain_send(7, 1, batch()), vec![2]),
+                (uncertain_send(7, 2, batch()), vec![]),
+                (blocked_send(7, batch()), vec![1, 2]),
+            ] {
+                let doomed = Cell::new(false);
+                let mut responses = VecDeque::from([Err(failure), Ok(())]);
+                let mut attempts = 0;
+
+                let result = send_with_failed_tail_retries(
+                    batch(),
+                    71,
+                    &IggyClient::default(),
+                    |_| doomed.get(),
+                    |_| {
+                        attempts += 1;
+                        ready(responses.pop_front().expect("send response should exist"))
+                    },
+                    |_| {
+                        doomed.set(true);
+                        ready(Ok(()))
+                    },
+                )
+                .await;
+
+                match result {
+                    // Every message is proved to be stored.
+                    Ok(()) => assert!(unsent.is_empty(), "{unsent:?}"),
+                    Err(IggyError::ProducerSendFailed { failed, .. }) => {
+                        assert_eq!(markers(&failed), unsent);
+                    }
+                    Err(error) => panic!("expected a producer failure, got {error:?}"),
+                }
+                assert_eq!(attempts, 1, "{unsent:?}");
+            }
         });
     }
 

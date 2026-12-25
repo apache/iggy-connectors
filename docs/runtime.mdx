@@ -304,7 +304,7 @@ schema = "json"
 partition_key_header = "host"
 ```
 
-Order holds per key, and among the keyed messages of one partition; unkeyed messages have no order relative to keyed ones. Delivery stays at-least-once: a failed partition send NACKs the batch and the replay sends every partition again. Create the topic with its partitions before the source starts, since a topic created by the runtime has one partition. A send that finds its partition, topic or stream missing fails the batch, and the replay reads the partition count fresh; if the count changed, keys move, and a key can split across two partitions. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again. The option is rejected together with `partition_id` or `exactly_once`.
+Order holds per key, and among the keyed messages of one partition; unkeyed messages have no order relative to keyed ones. Up to 16 partitions of a batch are sent at the same time. A batch of more partitions waits out `linger_time` more than once, so keep `linger_time` small on a topic with many partitions. Delivery stays at-least-once: a failed partition send NACKs the batch and the replay sends every partition again. Create the topic with its partitions before the source starts, since a topic created by the runtime has one partition. A send that finds its partition, topic or stream missing fails the batch, and the replay reads the partition count fresh; if the count changed, keys move, and a key can split across two partitions. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again. The option is rejected together with `partition_id` or `exactly_once`.
 
 ## Exactly-once sources
 

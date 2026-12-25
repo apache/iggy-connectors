@@ -9,7 +9,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
 
 **Licence.** Oracle documents that the XStream APIs require a license for the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 
-**Verification.** The test suite (24 tests) ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. The Oracle client was Instant Client Basic 19.33 for Linux x86_64, and other client versions, for example 23.x, were not tested. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform. A kill of the connector process and a saved state of another database with a real second PDB are not tested either. This project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
+**Verification.** The test suite (24 tests, and 4 live statement tests) ran on Oracle Database 19.3 Enterprise Edition, multitenant, in Docker. The 24 include the wallet login test, which skips without `ORACLE_XSTREAM_WALLET_CONNECT` and ran in a separate run with a wallet. The Oracle client was Instant Client Basic 19.33 for Linux x86_64, and other client versions, for example 23.x, were not tested. It did not run on the newest 19c release, on a non-CDB database or on any other edition or platform. A kill of the connector process and a saved state of another database with a real second PDB are not tested either. This project publishes no performance figures. The Oracle tests do not run in PR CI, so test the connector against your own licensed Oracle before you use it for an application. See "Support and verification" in the README.
 
 This page is a curated subset of the documentation. The canonical reference, including the database setup, is the [oracle_xstream_source README](https://github.com/apache/iggy-connectors/tree/master/sources/oracle_xstream_source) in the `apache/iggy-connectors` repository.
 
@@ -73,7 +73,7 @@ tables = ["APP.ORDERS"]
 | `poll_budget` | string | `500ms` | Time a poll may spend collecting a batch when the stream is busy, including time spent skipping rows of tables that are not captured. A poll waits for its receive for at most `poll_budget` plus 30 seconds, see Performance. |
 | `max_batch_events` | usize | `1000` | Changes (rows and schema changes) per batch |
 | `reattach_backoff` | string | `5s` | Pause before re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error |
-| `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account) stops it at once. A receive that fails this many times in a row stops it too |
+| `max_reattach_attempts` | u32 | `5` | Attempt limit for re-attaching. When used up the connector stops. A rejected login (wrong password, locked or expired account, or a wallet that cannot be opened, ORA-12578) stops it at once. A receive that fails this many times in a row stops it too |
 | `allow_position_reset` | bool | `false` | When the saved position is below the outbound server's processed low position (`ORA-21560`), stop with an error. When `true`, attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it |
 | `verbose_logging` | bool | `false` | Log every batch |
 
@@ -110,13 +110,14 @@ Stopping on DDL is not offered, because Oracle replays the DDL record after a re
 
 At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
 
-- On Linux, when `oci_library_path` is set, the connector refuses an Oracle client installation that would crash the whole process at the first OCI call: an Instant Client without its data library (`libociei.so`), or a database home without `ORACLE_HOME`, `nls/data` or `oracore/zoneinfo`. This was measured on 19c. A layout that was not seen failing passes.
+- On Linux, when `oci_library_path` is set, the connector refuses an Oracle client installation that would crash the whole process at the first OCI call: an Instant Client without its data library (`libociei.so`, or `libociicus.so` for Basic Light), or a database home without `ORACLE_HOME`, `nls/data` or `oracore/zoneinfo`. This was measured on 19c. A layout that was not seen failing passes.
 - The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
 - Every `tables` entry is checked in the PDB that the outbound server captures. A table that an entry names is refused when its support mode in `CDB_XSTREAM_OUT_SUPPORT_MODE` is not `FULL` (`NONE` or `ID KEY`). The error names the table and the mode.
 - A table that only an `OWNER.*` entry matches is not refused. A warning that starts with `UNSUPPORTED TABLES` names it with its mode, because that entry also covers tables created later, which no check can see. Changes of a `NONE` table are not retrieved. What XStream sends for an `ID KEY` table was not tested.
 - A table that an entry names is also refused when it has a column of a type that is not listed under Limits. The error names the table, the column and the type. For a table that only an `OWNER.*` entry matches, a warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
 - The wildcard warnings can name a table or a column of a table whose rows never arrive, because the outbound server may capture only some of the tables. List tables by name in `tables`, or drop the column, to avoid the warning.
 - An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under Limits.
+- The table checks need the captured database to be a PDB that `CDB_PDBS` lists. On a database without PDBs, an entry finds no table and only gives a warning. The checks are also skipped, with a warning, when the outbound server reports no source database and no state is saved.
 - The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. Grants for another login user were not tested. Without the grant, `open` fails with the name of the view.
 - With no `tables`, only the outbound server is checked.
 
@@ -143,7 +144,7 @@ Redo retention is set by the capture process of the outbound server, not by the 
 
 What happens in each situation:
 
-- The connection or the session is lost: the connector attaches again after `reattach_backoff`, up to `max_reattach_attempts` times in a row, and resumes after the last acknowledged position. After the last attempt it stops with the Oracle error. A login that Oracle rejects is not retried.
+- The connection or the session is lost: the connector attaches again after `reattach_backoff`, up to `max_reattach_attempts` times in a row, and resumes after the last acknowledged position. After the last attempt it stops with the Oracle error. A login that Oracle rejects, including ORA-12578 for a wallet that cannot be opened, is not retried.
 - The saved position is below the processed low position: the changes in between are gone, so the connector stops, unless `allow_position_reset` is `true`. Then the outbound server picks its own start and the changes in between are not replayed.
 - The saved checkpoint belongs to another outbound server: `open` fails. A checkpoint that cannot be decoded fails the start, unless `allow_position_reset` is `true`.
 - The saved checkpoint belongs to another database: the connector fails at the first change of the stream, not at `open`.

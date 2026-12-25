@@ -218,8 +218,9 @@ impl OracleSource {
     /// A saved position below the server's processed low position stops the connector, because resuming from the
     /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
-    /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
-    /// account. The attached session is stored in `self.session`, and the `receiving` guard comes back with it.
+    /// outbound server all clear by themselves. A rejected login and a refused setup are not
+    /// retried: neither can succeed, and a login can lock the account. The attached session is stored in
+    /// `self.session`, and the `receiving` guard comes back with it.
     async fn connect(
         &self,
         mut receiving: OwnedMutexGuard<()>,

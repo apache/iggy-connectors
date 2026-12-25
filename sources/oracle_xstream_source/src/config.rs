@@ -41,7 +41,7 @@ pub struct OracleSourceConfig {
     /// Credentials for the Oracle session. Required unless `external_auth` is true.
     pub password: Option<SecretString>,
     /// Log in with the identity that the client takes from its wallet or TLS certificate, as set up in `sqlnet.ora`
-    /// and the connect string. `username` and `password` must then be absent. It is explicit, so that a forgotten
+    /// and the connect string. `username` and `password` must then be absent or empty. It is explicit, so that a forgotten
     /// password cannot turn into an external login.
     pub external_auth: Option<bool>,
     /// Name of the configured `XStream` outbound server, up to 30 bytes.
@@ -94,7 +94,7 @@ impl OracleSourceConfig {
         if self.uses_external_auth() {
             if !username.trim().is_empty() || !password.is_empty() {
                 return Err(invalid(
-                    "external_auth = true needs username and password to be absent, the client takes the identity \
+                    "external_auth = true needs username and password to be absent or empty, the client takes the identity \
                      from the wallet",
                 ));
             }

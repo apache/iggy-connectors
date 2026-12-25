@@ -65,7 +65,7 @@ pub enum Attach {
     Reattach,
 }
 
-/// One attached `XStream` Out session. All raw handles are owned here and released in `Drop`.
+/// One attached `XStream` Out session. The raw handles belong to `Connection`, which releases them in `Drop`.
 ///
 /// OCI calls are made from whichever blocking thread the caller picks, one call at a time: the source moves the
 /// session out of its mutex for the duration of a call, so two threads never use the handles together.

@@ -700,7 +700,7 @@ impl MssqlSourceFixture {
             (ENV_SOURCE_STREAMS_0_SCHEMA.to_string(), "json".to_string()),
             (
                 ENV_SOURCE_PATH.to_string(),
-                "../../target/debug/libiggy_connector_mssql_source".to_string(),
+                "libiggy_connector_mssql_source".to_string(),
             ),
         ]);
         if let Some(max_batch_bytes) = self.settings.max_batch_bytes {

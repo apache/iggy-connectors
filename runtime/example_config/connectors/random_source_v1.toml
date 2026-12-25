@@ -29,12 +29,16 @@ topic = "example_topic"
 schema = "json"
 batch_length = 1000
 linger_time = "5ms"
+# Route each message to a partition by the value of this header (unset: balanced).
+# partition_key_header = "key"
 
 [plugin_config]
 interval = "1000ms"
 max_count = 1_000_000
 messages_range = [1, 5]
 payload_size = 200
+# Put a key in this header of each message, for partition_key_header above.
+# key_header = "key"
 
 [transforms.add_fields]
 enabled = true

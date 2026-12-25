@@ -29,7 +29,7 @@ use client::{
     ListedLsns, TrackedTable,
 };
 use encode::{ChangeRow, Cut, EncodedEvent, group, keep_first_batch, to_events};
-use error::MssqlError;
+use error::{GapFound, MssqlError};
 use humantime::Duration as HumanDuration;
 use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
 use iggy_connector_sdk::{
@@ -283,8 +283,10 @@ enum Choice {
         unreadable: usize,
         chosen: usize,
     },
+    /// `unreadable` is a listed instance with a zero minimum that may still hold the changes.
     Gap {
         min_lsn: Lsn,
+        unreadable: Option<usize>,
     },
     NoUsable,
 }
@@ -488,12 +490,12 @@ impl MssqlSource {
                     chosen: listed[chosen].name.clone(),
                 });
             }
-            Choice::Gap { min_lsn } => {
-                return Err(MssqlError::LsnGap {
-                    table: key,
-                    next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
-                    min_lsn,
-                });
+            Choice::Gap {
+                min_lsn,
+                unreadable,
+            } => {
+                let unreadable = unreadable.map(|index| listed[index].name.clone());
+                return Err(startup_gap(key, needed, min_lsn, unreadable));
             }
             Choice::NoUsable => {
                 return Err(MssqlError::NoUsableInstance {
@@ -1836,8 +1838,36 @@ fn choose_instance(
         (None, _) => lowest_minimum(instances),
         (Some(_), Some((_, lsns))) => Choice::Gap {
             min_lsn: lsns.min_lsn,
+            unreadable: unreadable_from(instances, next_needed),
         },
         (Some(_), None) => Choice::NoUsable,
+    }
+}
+
+/// An instance the login cannot read whose change table starts at or below `next_needed`, so it
+/// may still hold what the readable ones lost. One that starts above cannot close the gap.
+fn unreadable_from(instances: &[ListedInstance], next_needed: Lsn) -> Option<usize> {
+    instances.iter().position(|instance| {
+        !instance.lsns.is_readable()
+            && instance
+                .lsns
+                .start_lsn
+                .is_some_and(|start_lsn| start_lsn <= next_needed)
+    })
+}
+
+/// The gap that startup reports once no instance the login can read holds what the table needs.
+fn startup_gap(
+    table: String,
+    needed: Option<Position>,
+    min_lsn: Lsn,
+    unreadable: Option<String>,
+) -> MssqlError {
+    MssqlError::LsnGap {
+        table,
+        next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+        min_lsn,
+        found: GapFound::AtStartup { unreadable },
     }
 }
 
@@ -1890,6 +1920,7 @@ fn check_minimum(
         table: instance.key.clone(),
         next_needed: next_needed.start_lsn,
         min_lsn,
+        found: GapFound::WhileRunning,
     })
 }
 
@@ -3493,7 +3524,10 @@ mod tests {
 
         assert_eq!(
             choose_instance(&listed, Some(lsn(5)), Some("dbo_users_v2")),
-            Choice::Gap { min_lsn: lsn(6) }
+            Choice::Gap {
+                min_lsn: lsn(6),
+                unreadable: Some(1)
+            }
         );
     }
 
@@ -3525,12 +3559,103 @@ mod tests {
     }
 
     #[test]
+    fn given_gap_and_unreadable_instance_starting_at_next_needed_should_name_it() {
+        let listed = [
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 5),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users_v2")),
+            Choice::Gap {
+                min_lsn: lsn(6),
+                unreadable: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn given_gap_and_unreadable_instances_around_next_needed_should_name_the_one_at_or_below() {
+        let listed = [
+            listed_instance("dbo_users_v3", 0, 8),
+            listed_instance("dbo_users_v2", 6, 6),
+            listed_instance("dbo_users", 0, 3),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users_v2")),
+            Choice::Gap {
+                min_lsn: lsn(6),
+                unreadable: Some(2)
+            }
+        );
+    }
+
+    #[test]
+    fn given_gap_and_unreadable_instance_without_a_start_should_not_name_it() {
+        let listed = instances(&[("dbo_users_v2", 0), ("dbo_users", 7)]);
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: None
+            }
+        );
+    }
+
+    #[test]
+    fn given_recorded_newer_instance_cleaned_up_and_readable_older_covering_should_switch_to_it() {
+        let listed = instances(&[("dbo_users_v2", 7), ("dbo_users", 3)]);
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users_v2")),
+            Choice::Use(1)
+        );
+    }
+
+    #[test]
+    fn given_gap_and_unreadable_instance_starting_above_next_needed_should_not_name_it() {
+        let listed = [
+            listed_instance("dbo_users_v2", 0, 6),
+            listed_instance("dbo_users", 7, 7),
+        ];
+
+        assert_eq!(
+            choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: None
+            }
+        );
+    }
+
+    #[test]
+    fn given_gap_at_startup_should_carry_the_unreadable_instance_and_the_startup_advice() {
+        let error = startup_gap(
+            "dbo.users".to_string(),
+            Some(position(5, 2, 2)),
+            lsn(7),
+            Some("dbo_users_v2".to_string()),
+        );
+
+        assert!(matches!(
+            error,
+            MssqlError::LsnGap { table, next_needed, min_lsn, found: GapFound::AtStartup { unreadable: Some(name) } }
+                if table == "dbo.users" && next_needed == lsn(5) && min_lsn == lsn(7) && name == "dbo_users_v2"
+        ));
+    }
+
+    #[test]
     fn given_recorded_table_below_every_minimum_should_report_gap() {
         let listed = instances(&[("dbo_users_v2", 9), ("dbo_users", 7)]);
 
         assert_eq!(
             choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
-            Choice::Gap { min_lsn: lsn(7) }
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: None
+            }
         );
     }
 
@@ -3636,7 +3761,10 @@ mod tests {
 
         assert_eq!(
             choose_instance(&listed, Some(lsn(5)), Some("dbo_users")),
-            Choice::Gap { min_lsn: lsn(7) }
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: None
+            }
         );
     }
 
@@ -3664,7 +3792,13 @@ mod tests {
     fn given_minimum_above_next_needed_should_report_gap() {
         let error = check_minimum(&users_instance(), position(5, 2, 2), lsn(6));
 
-        assert!(matches!(error, Some(MssqlError::LsnGap { .. })));
+        assert!(matches!(
+            error,
+            Some(MssqlError::LsnGap {
+                found: GapFound::WhileRunning,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -4454,6 +4588,7 @@ mod tests {
                 table: "dbo.users".to_string(),
                 next_needed: lsn(5),
                 min_lsn: lsn(6),
+                found: GapFound::WhileRunning,
             }));
 
             assert!(block_on(source.on_batch_result(result)).is_err());

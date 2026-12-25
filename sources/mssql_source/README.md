@@ -446,7 +446,7 @@ connector in the `Error` state. The log names the cause.
 | --- | --- |
 | Invalid configuration, login failure, CDC not enabled, table missing or not captured, unsupported column type, capture instance with only computed columns, two names for one table | Startup fails |
 | Saved state cannot be decoded | Startup fails |
-| CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops |
+| CDC cleanup deleted changes the connector has not read | Startup fails, or a running source stops. Restart a stopped source before any reset: a running source checks only the capture instance it reads, and startup switches to another instance of the table that still holds the changes. If startup fails, see [Recovering from a stop](#recovering-from-a-stop) |
 | Capture instance dropped | Startup fails if no other instance holds every needed change, or a running source stops |
 | Login loses access to the capture instance it reads, for example its gating role | Startup fails, or a running source stops. The connector does not switch to a second instance, because the first still holds the changes. Restore access and restart |
 | First read of a table with a capture instance that the login cannot read and that holds changes the readable one does not | Startup fails. Grant the login access to the unreadable instance, wait until CDC cleanup has removed what only it holds (three to four days with the default retention), or drop it. Waiting and dropping both give up the changes only it holds. Then restart |
@@ -454,7 +454,7 @@ connector in the `Error` state. The log names the cause.
 | Captured column altered to an unsupported type | A running source stops, and the restart fails, both with the unsupported type error. See [Recovering from a stop](#recovering-from-a-stop) |
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
 | Capture instance dropped and its name given to another table | As for a dropped instance: changes captured after the last checkpoint are lost with it, and no change of the other table is sent. If the table has another instance, follow [Capture Instance Rotation](#capture-instance-rotation). Otherwise create one under a new name, then reset the saved state and restart. If the other table is the configured table itself, re-created, the row "Table dropped and re-created under its name" applies |
-| Capture instance re-created under the same name | A running source stops with the cleanup error. Startup then fails with the same error until the saved state is reset |
+| Capture instance re-created under the same name | A running source stops with the cleanup error, which says to restart first. Startup switches to another capture instance of the table if one still holds the changes. Otherwise it fails with an error that says what to do next. See [Recovering from a stop](#recovering-from-a-stop) |
 | Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
 | Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` uses the new name. The message id does not change, so a change sent again after the rename keeps its id |
@@ -486,12 +486,21 @@ SELECT capture_instance FROM cdc.change_tables WHERE source_object_id = <object_
 From then on the start fails with the error that asks for a reset of the saved state, as the dropped table's
 changes after the checkpoint are gone.
 
-A gap or a restored database cannot be repaired in place. Reset the connector's saved state and restart. With the file
-state backend, that means deleting `source_<key>.state` in the runtime state directory. With `start_position =
-"earliest"`, the connector then reads all retained history again, so consumers see changes they already have. After a
-restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those changes carry new message ids, so
-consumers cannot drop them by id. A rollback that keeps the fork, such as a storage or VM snapshot, is the opposite
-case: new changes can reuse ids that were already sent, so do not deduplicate by message id across it.
+When a running source stops because changes were cleaned up, restart it with its saved state first. A running source
+checks only the capture instance it reads. If cleanup ran on that instance alone, for example a manual
+`sys.sp_cdc_cleanup_change_table`, another instance of the table can still hold every change after the checkpoint.
+Startup then switches to it and nothing is lost. A reset would give those changes up with `start_position = "latest"`.
+If startup fails instead, its error says what to do next. When it names a capture instance that the login cannot read,
+for example one with another gating role, that instance may still hold the changes: grant the login access and
+restart. When it says to reset, no other instance can close the gap.
+
+A gap that startup says to reset for, or a restored database, cannot be repaired in place. Reset the connector's saved
+state and restart. With the file state backend, that means deleting `source_<key>.state` in the runtime state
+directory. With `start_position = "earliest"`, the connector then reads all retained history again, so consumers see
+changes they already have. After a restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those
+changes carry new message ids, so consumers cannot drop them by id. A rollback that keeps the fork, such as a storage
+or VM snapshot, is the opposite case: new changes can reuse ids that were already sent, so do not deduplicate by
+message id across it.
 
 ### A change that cannot be converted
 

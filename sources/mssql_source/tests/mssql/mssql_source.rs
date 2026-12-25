@@ -58,6 +58,15 @@ const STATE_FILE: &str = "source_mssql.state";
 const DATABASE_CHANGED_MARKER: &str = "restored, re-created or replaced";
 const RECONNECT_IDENTITY_MARKER: &str = "but the connection reaches";
 const LSN_GAP_MARKER: &str = "were cleaned up";
+const RESTART_AFTER_GAP_MARKER: &str = "Restart the connector without resetting its saved state";
+// Through the access sentence: an earlier stop of the same test logs that sentence too, so it is
+// matched only as part of the gap message.
+const GAP_NAMES_UNREADABLE_MARKER: &str = "The login cannot read the change data of capture instance dbo_gated, which may still hold them. It needs SELECT on every captured column of the table and membership in the instance's gating role, if one was set";
+const GATED_INSTANCE_SWITCH_MARKER: &str =
+    "switches dbo.gated from capture instance dbo_gated_v2 to dbo_gated";
+const RESET_AFTER_GAP_MARKER: &str = "Reset the connector's saved state to resume";
+const INSTANCE_SWITCH_MARKER: &str =
+    "switches dbo.orders from capture instance dbo_orders to dbo_orders_v2";
 // The runtime logs this when the source stops itself through on_batch_result.
 const RUNTIME_STOP_MARKER: &str = "batch result could not be applied";
 const NO_USABLE_INSTANCE_MARKER: &str = "no capture instance of";
@@ -256,6 +265,88 @@ async fn cleanup_past_undelivered_changes_stops_running_source(
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_log(runtime, LSN_GAP_MARKER).await;
     wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+}
+
+// Cleanup of only the instance being read stops the running source, but `dbo_orders_v2` still
+// holds every change after the checkpoint. A restart with the saved state switches to it without
+// loss, so no reset is needed.
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn restart_after_cleanup_of_only_the_read_instance_switches_without_loss(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    const ORDERS: usize = 20;
+    const CLEANED_THROUGH: usize = 15;
+    const SECOND_INSTANCE: &str = "dbo_orders_v2";
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness
+        .server_mut()
+        .connectors_runtime_mut()
+        .expect("connectors runtime")
+        .set_iggy_connection_options("reconnection_retries=0");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    fixture.add_orders_instance(SECOND_INSTANCE).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 2.00)")
+        .await;
+    let mut received = receive_from(harness, "mssql_active_instance_cleanup", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+
+    harness.kill_node(0).expect("kill Iggy server");
+    for id in 2..=ORDERS {
+        fixture
+            .execute(&format!(
+                "INSERT INTO dbo.orders (id, amount) VALUES ({id}, 2.00)"
+            ))
+            .await;
+    }
+    fixture
+        .wait_for_change_rows(MSSQL_ORDERS_INSTANCE, ORDERS)
+        .await;
+    fixture.wait_for_change_rows(SECOND_INSTANCE, ORDERS).await;
+    let low_water_mark = fixture
+        .change_lsn(MSSQL_ORDERS_INSTANCE, CLEANED_THROUGH)
+        .await;
+    fixture
+        .cleanup_below(MSSQL_ORDERS_INSTANCE, &low_water_mark)
+        .await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_log(runtime, RESTART_AFTER_GAP_MARKER).await;
+    wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness.restart_node(0).expect("restart the Iggy server");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_active_instance_cleanup", ORDERS - 1).await);
+
+    assert_eq!(
+        received.len(),
+        ORDERS,
+        "every change must arrive exactly once"
+    );
+    assert_unique_ids(&received);
+    let restarted = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(restarted, INSTANCE_SWITCH_MARKER);
 }
 
 // The retry fails on the second bad change before it reaches the minimum check of a normal poll.
@@ -1209,6 +1300,14 @@ async fn stale_checkpoint_fails_source_initialization(
         .expect("start connectors runtime");
 
     assert_stops_with(harness, LSN_GAP_MARKER).await;
+    // Startup has tried every instance it can read, so it must say to reset, not to restart.
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(runtime, RESET_AFTER_GAP_MARKER);
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(RESTART_AFTER_GAP_MARKER) && !stderr.contains(RESTART_AFTER_GAP_MARKER),
+        "a gap found at startup should not advise a restart\n{stdout}\n{stderr}"
+    );
 }
 
 #[iggy_harness(
@@ -2255,6 +2354,91 @@ async fn restricted_login_starts_on_newer_instance_once_cleanup_levels_the_older
     let received = receive_from(harness, "mssql_levelled_instances", 1).await;
     let ops: Vec<_> = received.iter().map(Received::op).collect();
     assert_eq!(ops, ["insert"]);
+}
+
+// Cleanup passes the checkpoint on the instance being read, and the older instance, which the
+// login cannot read, still holds the changes. Startup names that instance and does not say to
+// reset. Once the login is in the gating role, a restart switches to it without loss.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn startup_gap_names_unreadable_instance_and_switches_once_access_is_granted(
+    harness: &mut TestHarness,
+    fixture: MssqlRestrictedLoginWithoutOlderRoleFixture,
+) {
+    assert_stops_with(harness, EARLIER_INSTANCE_UNREADABLE_MARKER).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (1, 1, NULL)")
+        .await;
+    fixture.wait_for_change_rows("dbo_gated", 1).await;
+    fixture.wait_for_change_rows("dbo_gated_v2", 1).await;
+    let levelled = fixture.change_lsn("dbo_gated_v2", 1).await;
+    fixture.cleanup_below("dbo_gated", &levelled).await;
+    fixture.cleanup_below("dbo_gated_v2", &levelled).await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    let mut received = receive_from(harness, "mssql_unreadable_gap", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (2, 2, NULL)")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.gated (id, qty, body) VALUES (3, 3, NULL)")
+        .await;
+    fixture.wait_for_change_rows("dbo_gated", 3).await;
+    fixture.wait_for_change_rows("dbo_gated_v2", 3).await;
+    let past_checkpoint = fixture.change_lsn("dbo_gated_v2", 3).await;
+    fixture
+        .cleanup_below("dbo_gated_v2", &past_checkpoint)
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, GAP_NAMES_UNREADABLE_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(RESET_AFTER_GAP_MARKER) && !stderr.contains(RESET_AFTER_GAP_MARKER),
+        "the gap should not advise a reset while dbo_gated may hold the changes\n{stdout}\n{stderr}"
+    );
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+
+    fixture.join_gating_role().await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_unreadable_gap", 2).await);
+
+    let ids: Vec<&Value> = received
+        .iter()
+        .map(|message| &message.event["after"]["id"])
+        .collect();
+    assert_eq!(ids, [&json!(1), &json!(2), &json!(3)]);
+    let restarted = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(restarted, GATED_INSTANCE_SWITCH_MARKER);
 }
 
 // The saved instance is still there, so a second instance that covers the checkpoint must not

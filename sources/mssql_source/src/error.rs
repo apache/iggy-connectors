@@ -136,6 +136,7 @@ pub enum MssqlError {
         table: String,
         next_needed: Lsn,
         min_lsn: Lsn,
+        found: GapFound,
     },
     DatabaseChanged {
         reason: String,
@@ -199,6 +200,18 @@ impl MssqlError {
     pub(crate) const fn is_missing_object(&self) -> bool {
         matches!(self, Self::Server { number, .. } if *number == INVALID_OBJECT_NAME)
     }
+}
+
+/// Where a gap was found, which decides what the error advises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapFound {
+    /// A running source checks only the instance it reads. Another instance may still hold the
+    /// changes, and only startup looks for one, so a reset is not the advice.
+    WhileRunning,
+    /// Startup tried every instance the login can read. `unreadable` is an instance it cannot
+    /// read whose change table starts at or below the next needed LSN, so it may still hold the
+    /// changes. Without one, only a reset helps.
+    AtStartup { unreadable: Option<String> },
 }
 
 /// Why one value could not become JSON.
@@ -390,10 +403,8 @@ impl fmt::Display for MssqlError {
                 table,
                 next_needed,
                 min_lsn,
-            } => write!(
-                formatter,
-                "changes of {table} were cleaned up: next needed LSN {next_needed} is below the minimum {min_lsn}. Reset the connector's saved state to resume"
-            ),
+                found,
+            } => write_lsn_gap(formatter, table, *next_needed, *min_lsn, found),
             Self::MissingMetadata(what) => write!(
                 formatter,
                 "cannot read {what}. Check the connector's permissions"
@@ -414,6 +425,37 @@ impl fmt::Display for MssqlError {
     }
 }
 
+fn write_lsn_gap(
+    formatter: &mut fmt::Formatter<'_>,
+    table: &str,
+    next_needed: Lsn,
+    min_lsn: Lsn,
+    found: &GapFound,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "changes of {table} were cleaned up: next needed LSN {next_needed} is below the minimum {min_lsn}. "
+    )?;
+    match found {
+        GapFound::WhileRunning => write!(
+            formatter,
+            "Restart the connector without resetting its saved state. Startup switches to another capture \
+             instance of {table} if one still holds the changes, or fails with an error that says what to do next"
+        ),
+        GapFound::AtStartup {
+            unreadable: Some(capture_instance),
+        } => write!(
+            formatter,
+            "The login cannot read the change data of capture instance {capture_instance}, which may still \
+             hold them. It needs {CHANGE_DATA_ACCESS}. Grant the login access and restart the connector \
+             before any reset of its saved state"
+        ),
+        GapFound::AtStartup { unreadable: None } => {
+            write!(formatter, "Reset the connector's saved state to resume")
+        }
+    }
+}
+
 fn write_column_changed(
     formatter: &mut fmt::Formatter<'_>,
     table: &str,
@@ -430,7 +472,7 @@ fn write_column_changed(
         None => write!(
             formatter,
             "column {column} of {table} is no longer captured, which points to a capture instance re-created \
-             under the same name. Restart the connector. If it then reports a gap, reset its saved state"
+             under the same name. Restart the connector. If it then reports a gap, that error says what to do next"
         ),
     }
 }
@@ -589,6 +631,15 @@ mod tests {
     use super::*;
     use crate::lsn::test_support::lsn;
 
+    fn lsn_gap(found: GapFound) -> MssqlError {
+        MssqlError::LsnGap {
+            table: "dbo.users".to_string(),
+            next_needed: Lsn::ZERO,
+            min_lsn: Lsn::MAX,
+            found,
+        }
+    }
+
     fn server(number: u32) -> MssqlError {
         MssqlError::Server {
             number,
@@ -620,7 +671,7 @@ mod tests {
         assert_eq!(
             column_changed(None),
             "column balance of dbo.users is no longer captured, which points to a capture instance re-created \
-             under the same name. Restart the connector. If it then reports a gap, reset its saved state"
+             under the same name. Restart the connector. If it then reports a gap, that error says what to do next"
         );
     }
 
@@ -779,6 +830,40 @@ mod tests {
         assert!(message.starts_with("no capture instance of dbo.users can be read."));
         assert!(message.contains("the login cannot read its change data"));
         assert!(message.contains("membership in the instance's gating role"));
+    }
+
+    #[test]
+    fn given_gap_found_while_running_should_say_to_restart_before_any_reset() {
+        let message = lsn_gap(GapFound::WhileRunning).to_string();
+
+        assert!(message.starts_with("changes of dbo.users were cleaned up: next needed LSN"));
+        assert!(message.contains("Restart the connector without resetting its saved state"));
+        assert!(!message.contains("Reset the connector's saved state to resume"));
+    }
+
+    #[test]
+    fn given_gap_found_at_startup_should_say_to_reset() {
+        let message = lsn_gap(GapFound::AtStartup { unreadable: None }).to_string();
+
+        assert!(message.starts_with("changes of dbo.users were cleaned up: next needed LSN"));
+        assert!(message.ends_with("Reset the connector's saved state to resume"));
+    }
+
+    #[test]
+    fn given_gap_found_at_startup_with_unreadable_instance_should_name_it_and_not_say_to_reset() {
+        let message = lsn_gap(GapFound::AtStartup {
+            unreadable: Some("dbo_users_v2".to_string()),
+        })
+        .to_string();
+
+        assert!(message.contains(
+            "The login cannot read the change data of capture instance dbo_users_v2, which may still hold them"
+        ));
+        assert!(message.contains("membership in the instance's gating role"));
+        assert!(message.ends_with(
+            "Grant the login access and restart the connector before any reset of its saved state"
+        ));
+        assert!(!message.contains("Reset the connector's saved state to resume"));
     }
 
     #[test]

@@ -467,6 +467,15 @@ impl MssqlSourceFixture {
         .await;
     }
 
+    /// Adds the restricted user, which is named after the database, to the gating role.
+    pub async fn join_gating_role(&self) {
+        self.execute(&format!(
+            "ALTER ROLE [{GATED_ROLE}] ADD MEMBER [{}]",
+            self.database
+        ))
+        .await;
+    }
+
     /// Removes the restricted user, which is named after the database, from the gating role.
     pub async fn leave_gating_role(&self) {
         self.execute(&format!(

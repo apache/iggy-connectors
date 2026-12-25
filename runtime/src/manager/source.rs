@@ -261,12 +261,16 @@ impl SourceManager {
         let stored = crate::exactly_once::StoredState::split(state)
             .map_err(RuntimeError::ConnectorSdkError)?;
 
-        source::init_source(
-            &container,
-            &config.plugin_config.clone().unwrap_or_default(),
-            plugin_id,
-            stored.plugin.as_ref(),
-        )?;
+        // Rejected before the plugin opens, so a bad config never reaches `open`.
+        source::init_if_single_stream(key, config.streams.len(), || {
+            source::init_source(
+                &container,
+                &config.plugin_config.clone().unwrap_or_default(),
+                plugin_id,
+                stored.plugin.as_ref(),
+            )
+        })?;
+
         info!("Source connector with ID: {plugin_id} for plugin: {key} initialized successfully.");
         // Armed from here until the id is recorded below. `PluginInstanceGuard`
         // carries why that window strands the instance.

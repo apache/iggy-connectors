@@ -105,7 +105,7 @@ key = "message"
 value.static = "hello"
 ```
 
-Configure one `[[streams]]` destination per source instance. The runtime currently retains only the last producer when multiple entries are supplied.
+Configure exactly one `[[streams]]` destination per source instance. A source with more than one entry fails to start with an `InvalidConfiguration` error, because the runtime does not yet send to several destinations.
 
 ### Environment Variable Overrides
 

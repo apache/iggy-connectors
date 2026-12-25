@@ -2086,6 +2086,9 @@ async fn latest_start_position_is_not_applied_again_after_restart(
     fixture
         .execute("INSERT INTO dbo.orders (id, amount) VALUES (101, 1.00)")
         .await;
+    // Captured before the restart, so a `latest` applied again would be past order 101 and skip it.
+    // Five rows: the fixture's three seeded orders, then orders 100 and 101.
+    fixture.wait_for_change_rows(MSSQL_ORDERS_INSTANCE, 5).await;
     harness
         .server_mut()
         .start_dependents()

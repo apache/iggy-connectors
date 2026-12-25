@@ -92,7 +92,7 @@ One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `A
 ## Delivery
 
 - The runtime requires `persisted` durability on the destination topic. It creates a missing topic that way and refuses to start with a topic created with another durability, so create a topic ahead of time with `persisted`.
-- Order follows the commit order of Oracle only within one partition. Set `partition_id = 0` on the stream (see the example config), or use a topic with one partition. Without it the runtime spreads messages over the partitions of an existing topic, and the commit order is lost. One Iggy message is produced per row change, with the payload:
+- Order follows the commit order of Oracle only within one partition. Set `partition_id = 0` on the stream (see the example config), or use a topic with one partition. Without it the runtime spreads messages over the partitions of an existing topic, and the commit order is lost. With `partition_key_header = "table"` in place of `partition_id`, the order holds per table only. One Iggy message is produced per row change, with the payload:
 
 ```json
 {
@@ -151,7 +151,7 @@ These are planned for later PRs.
 - One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
-- The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
+- The connector cannot route a change to a partition by primary key, because it sends no header with the key. Routing by table works with `partition_key_header = "table"` on the stream: commit order then holds per table, not across tables, and only while the partition count of the topic does not change. A table name over 255 bytes gets no header, so its changes go with balanced partitioning. Routing by primary key is planned as a separate PR.
 - SDK: when `open` fails, the SDK returns only a status code and drops the error, so the runtime logs a generic "Plugin initialization failed". The Oracle source logs the cause itself before it returns. A fix belongs in the connector SDK and affects every connector.
 - Runtime: the plugin `open` and `close` calls run directly on a Tokio worker, so the Oracle login and retries on open and the up to 30 second wait on close hold that worker. A fix belongs in the runtime (`spawn_blocking`) and affects every connector.
 - The runtime does not tell the plugin that `exactly_once` is on, so the Oracle source cannot refuse it. Do not set `exactly_once = true` on this source.

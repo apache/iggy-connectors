@@ -292,6 +292,20 @@ The sink starts processing when the read is ready, its byte budget is reached or
 
 By default the runtime selects `CommitPolicy::OnRead`. Offsets can advance before a plugin finishes its callback. A failed sink callback is recorded and does not cause the runtime to replay that batch. Deferred reads change waiting and batching, not this delivery guarantee. A `[delivery]` table with `guarantee = "at_least_once"` makes a sink deliver at least once instead, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
 
+## Keyed source partitioning
+
+`partition_key_header` on a source's `[[streams]]` entry names a message header whose value is the partition key. The key is the raw bytes of the header value, as `Partitioning::messages_key(value.as_bytes())` would carry it, so a `Uint64` header hashes its 8 bytes, not its decimal text. The runtime places each key in the partition that Iggy picks for messages-key partitioning, a hash of the key modulo the partition count, and makes one send per partition of a batch, so equal values land in the same partition. The runtime reads the count from the topic details and reads it again every 60 seconds, so for up to 60 seconds after a change the placement can differ from a messages-key send of another client. Without the option, and for a message without the header, the producer uses balanced partitioning. `iggy_connector_messages_without_partition_key_total` counts only the messages of a stream with `partition_key_header` that lack the header, once they are sent.
+
+```toml
+[[streams]]
+stream = "telemetry"
+topic = "hosts"
+schema = "json"
+partition_key_header = "host"
+```
+
+Order holds per key, and among the keyed messages of one partition; unkeyed messages have no order relative to keyed ones. Delivery stays at-least-once: a failed partition send NACKs the batch and the replay sends every partition again. Create the topic with its partitions before the source starts, since a topic created by the runtime has one partition. A send that finds its partition, topic or stream missing fails the batch, and the replay reads the partition count fresh; if the count changed, keys move, and a key can split across two partitions. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again. The option is rejected together with `partition_id` or `exactly_once`.
+
 ## Exactly-once sources
 
 `exactly_once=true` enables producer batch identity for a source. The plugin must reproduce the same messages from its saved state. The runtime stores producer ID, epoch, sequence and partition with the plugin checkpoint before sending.
@@ -306,7 +320,7 @@ schema = "json"
 partition_id = 0
 ```
 
-All batches go to one partition, zero when omitted. Each plugin batch is one request. `batch_length` and `linger_time` do not apply in this mode. Use a topic with `persisted` durability and upgrade every node and reader before enabling producer-aware batches.
+All batches go to one partition, zero when omitted, so `partition_key_header` is rejected in this mode. Each plugin batch is one request. `batch_length` and `linger_time` do not apply in this mode. Use a topic with `persisted` durability and upgrade every node and reader before enabling producer-aware batches.
 
 The guarantee has limits. A partition retains five batches per producer, at most 4096 producers, and expires producers idle for 24 hours. A changed batch count, a changed partition, expired producer state, or more than five unsaved batches can cause duplicates after recovery. The plugin must return new checkpoint state often enough to preserve its replay position.
 

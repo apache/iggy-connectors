@@ -38,7 +38,7 @@ use configs::runtime::ConnectorsRuntimeConfig;
 use dlopen2::wrapper::{Container, WrapperApi};
 use dotenvy::dotenv;
 use error::RuntimeError;
-use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
+use iggy::prelude::{Client, HeaderKey, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
     StreamDecoder, StreamEncoder,
     api::ConnectorStatus,
@@ -666,6 +666,9 @@ struct SourceConnectorProducer {
     producer: IggyProducer,
     /// Set when the source delivers exactly once. See `exactly_once`.
     exactly_once: Option<exactly_once::ExactlyOnce>,
+    /// Set when the stream routes messages by a header value. See
+    /// `StreamProducerConfig::partition_key_header`.
+    partition_key_header: Option<HeaderKey>,
 }
 
 struct SourceConnectorWrapper {

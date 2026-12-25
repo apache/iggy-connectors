@@ -87,6 +87,7 @@ schema = "json"
 batch_length = 100
 linger_time = "5ms"
 # batch_length and linger_time are optional. The runtime defaults are 1000 and "5ms".
+# partition_key_header = "host" # optional: route by this header's value, see the runtime docs
 
 # Custom configuration for the source connector, deserialized to type T from `plugin_config` field
 [plugin_config]

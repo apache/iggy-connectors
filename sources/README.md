@@ -81,6 +81,7 @@ schema = "json"
 batch_length = 100
 linger_time = "5ms"
 partition_id = 0 # Optional: the partition of every message, 0 for an exactly-once source when unset
+# partition_key_header = "host" # Optional: route by this header's value, not with partition_id or exactly_once
 
 # Custom configuration for the source connector, deserialized to type T from `plugin_config` field
 [plugin_config]

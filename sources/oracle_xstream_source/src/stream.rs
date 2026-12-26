@@ -296,6 +296,25 @@ pub fn forwards_ddl(wanted: &dyn Fn(&str) -> bool, table: &str, command: &str) -
     wanted(table) && !HARMLESS_DDL.contains(&command)
 }
 
+/// The upper-case form of a name as the SQL function `UPPER` builds it, which the dictionary checks use too, so both
+/// sides agree. A character whose upper case has several characters stays as it is, because Oracle keeps `ß`
+/// where `str::to_uppercase` makes `SS` (measured on 19c). Oracle reports unquoted names in upper case, so the
+/// common case needs no new string. Titlecase letters are caught, because `char::is_lowercase` does not see them.
+pub fn oracle_upper(name: &str) -> Cow<'_, str> {
+    if name.chars().all(|letter| upper_letter(letter) == letter) {
+        return Cow::Borrowed(name);
+    }
+    Cow::Owned(name.chars().map(upper_letter).collect())
+}
+
+fn upper_letter(letter: char) -> char {
+    let mut upper = letter.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(single), None) => single,
+        _ => letter,
+    }
+}
+
 /// `OWNER.TABLE` entries, plus `OWNER.*` entries that also cover tables created later. An empty filter allows all.
 #[derive(Debug, Default)]
 pub struct TableFilter {
@@ -306,10 +325,11 @@ pub struct TableFilter {
 impl TableFilter {
     pub fn new(entries: &[String]) -> Self {
         let mut filter = Self::default();
-        for entry in entries.iter().map(|entry| entry.to_uppercase()) {
+        for entry in entries {
+            let entry = oracle_upper(entry);
             let _: bool = match entry.strip_suffix(SCHEMA_WILDCARD_SUFFIX) {
                 Some(owner) => filter.schemas.insert(owner.to_owned()),
-                None => filter.tables.insert(entry),
+                None => filter.tables.insert(entry.into_owned()),
             };
         }
         filter
@@ -319,13 +339,7 @@ impl TableFilter {
         if self.tables.is_empty() && self.schemas.is_empty() {
             return true;
         }
-        // Oracle reports unquoted names in upper case, so the common case needs no new string. Comparing the
-        // upper-case form with the name also catches titlecase letters, which `char::is_lowercase` does not.
-        let table = if table.chars().flat_map(char::to_uppercase).eq(table.chars()) {
-            Cow::Borrowed(table)
-        } else {
-            Cow::Owned(table.to_uppercase())
-        };
+        let table = oracle_upper(table);
         self.tables.contains(table.as_ref())
             || table
                 .split_once('.')
@@ -892,6 +906,15 @@ mod tests {
         let filter = TableFilter::new(&["APP.\u{1C4}".to_owned()]);
         assert!(filter.allows("APP.\u{1C5}"));
         assert!(filter.allows("APP.\u{1C6}"));
+    }
+
+    #[test]
+    fn given_sharp_s_in_table_name_when_filtering_should_compare_it_as_oracle_does() {
+        let filter = TableFilter::new(&["APP.Stra\u{DF}e".to_owned()]);
+        assert!(filter.allows("APP.Stra\u{DF}e"));
+        assert!(!filter.allows("APP.STRASSE"));
+        assert!(TableFilter::new(&["APP.STRASSE".to_owned()]).allows("APP.STRASSE"));
+        assert!(!TableFilter::new(&["APP.STRASSE".to_owned()]).allows("APP.Stra\u{DF}e"));
     }
 
     #[test]

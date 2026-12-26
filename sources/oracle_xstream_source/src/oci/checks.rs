@@ -18,12 +18,14 @@
 //! Checks that run at `open`, on the login that the `XStream` attach uses, before the attach. A retry of the attach
 //! runs them again.
 
+use std::collections::HashSet;
+
 use super::connection::Connection;
 use tracing::warn;
 
 use super::statement::{Select, Statement};
 use crate::config::SCHEMA_WILDCARD;
-use crate::stream::{SCHEMA_WILDCARD_SUFFIX, SetupError, StreamError};
+use crate::stream::{SetupError, StreamError, oracle_upper};
 
 /// Bounds the log line of a schema with many undecoded columns or unsupported tables.
 const MAX_LISTED_ITEMS: usize = 20;
@@ -36,7 +38,7 @@ const OUTBOUND_SERVER: Select = Select::new(
 );
 
 const SUPPORT_VIEW: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
-const COLUMNS_VIEW: &str = "CDB_TAB_COLUMNS and CDB_PDBS";
+const COLUMNS_VIEW: &str = "CDB_TAB_COLUMNS, CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
 const SUPPORT_MODE_FULL: &str = "FULL";
 const TIMESTAMP_PREFIX: &str = "TIMESTAMP(";
 const LOCAL_TIME_ZONE_SUFFIX: &str = "WITH LOCAL TIME ZONE";
@@ -63,10 +65,15 @@ const SUPPORT_MODE: Select = Select::new(
      AND UPPER(owner) = :2 AND (:3 = '*' OR UPPER(object_name) = :4)",
     3,
 );
+// `CDB_TAB_COLUMNS` also lists the columns of views, so it is joined to the support view, which lists tables only, on
+// the exact container, owner and name. A view that has the name of a table in other letters must not count as it.
 const TABLE_COLUMNS: Select = Select::new(
-    "SELECT owner, table_name, column_name, data_type FROM cdb_tab_columns \
-     WHERE con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
-     AND UPPER(owner) = :2 AND (:3 = '*' OR UPPER(table_name) = :4) ORDER BY owner, table_name, column_id",
+    "SELECT c.owner, c.table_name, c.column_name, c.data_type FROM cdb_tab_columns c \
+     JOIN cdb_xstream_out_support_mode s \
+     ON s.con_id = c.con_id AND s.owner = c.owner AND s.object_name = c.table_name \
+     WHERE c.con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
+     AND UPPER(c.owner) = :2 AND (:3 = '*' OR UPPER(c.table_name) = :4) \
+     ORDER BY c.owner, c.table_name, c.column_id",
     4,
 );
 
@@ -119,11 +126,12 @@ pub(super) fn tables(
     entries: &[String],
     source_database: &str,
     refuse_named: bool,
+    connector: &str,
 ) -> Result<(), StreamError> {
     if source_database.is_empty() {
         if !entries.is_empty() {
             warn!(
-                "the outbound server reports no source database and no state is saved, so the `tables` entries are not checked at open"
+                "the outbound server reports no source database and no state is saved, so the `tables` entries are not checked at open ({connector})"
             );
         }
         return Ok(());
@@ -131,8 +139,13 @@ pub(super) fn tables(
     let pdb = pdb_name(source_database);
     let mut undecoded = Findings::default();
     let mut unsupported = Findings::default();
-    for entry in entries.iter().map(|entry| entry.to_uppercase()) {
-        let Some((owner, table)) = split_entry(&entry) else {
+    let mut seen = HashSet::new();
+    for entry in entries
+        .iter()
+        .map(|entry| oracle_upper(entry))
+        .filter(|entry| seen.insert(entry.clone()))
+    {
+        let Some((owner, table)) = entry.split_once('.') else {
             continue;
         };
         let binds = [pdb, owner, table, table];
@@ -155,7 +168,7 @@ pub(super) fn tables(
         )?;
         if found == 0 {
             warn!(
-                "tables entry {entry} matches no table of PDB {pdb} at open, or {pdb} is no PDB of this CDB, so its columns are not checked"
+                "tables entry {entry} matches no table of PDB {pdb} at open, or {pdb} is no PDB of this CDB, so its columns are not checked ({connector})"
             );
         }
         if let Some((refused, mode)) = first_refused {
@@ -188,10 +201,10 @@ pub(super) fn tables(
         }
     }
     if unsupported.total > 0 {
-        warn!("{}", unsupported_warning(&unsupported));
+        warn!("{} ({connector})", unsupported_warning(&unsupported));
     }
     if undecoded.total > 0 {
-        warn!("{}", undecoded_warning(&undecoded));
+        warn!("{} ({connector})", undecoded_warning(&undecoded));
     }
     Ok(())
 }
@@ -202,13 +215,6 @@ fn pdb_name(source_database: &str) -> &str {
     source_database
         .split_once('.')
         .map_or(source_database, |(name, _)| name)
-}
-
-fn split_entry(entry: &str) -> Option<(&str, &str)> {
-    entry.strip_suffix(SCHEMA_WILDCARD_SUFFIX).map_or_else(
-        || entry.split_once('.'),
-        |owner| Some((owner, SCHEMA_WILDCARD)),
-    )
 }
 
 /// Hands each row to `on_row` as it arrives and returns how many there were. A schema with many columns must not be
@@ -431,13 +437,6 @@ mod tests {
                 "{data_type}"
             );
         }
-    }
-
-    #[test]
-    fn given_table_or_schema_entry_when_splitting_should_use_the_wildcard_for_schemas() {
-        assert_eq!(split_entry("APP.ORDERS"), Some(("APP", "ORDERS")));
-        assert_eq!(split_entry("APP.*"), Some(("APP", SCHEMA_WILDCARD)));
-        assert_eq!(split_entry("ORDERS"), None);
     }
 
     #[test]

@@ -160,13 +160,15 @@ impl Session {
     /// server derive the start from its processed low position. `expected_database` is the database that the saved
     /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
     /// database ends the stream with an error. With a saved position, a named table that the checks refuse is
-    /// named in a warning instead.
+    /// named in a warning instead. `connector` names the source in the warnings of the checks, because the SDK
+    /// drops separate tracing fields.
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
         position: Option<&[u8]>,
         expected_database: Option<&str>,
         attach: Attach,
+        connector: &str,
     ) -> Result<Self, StreamError> {
         let credentials = if config.uses_external_auth() {
             Credentials::External
@@ -191,6 +193,7 @@ impl Session {
                 config.tables.as_deref().unwrap_or(&[]),
                 &source_database,
                 !saved_position,
+                connector,
             )?;
         }
         let session = Self {

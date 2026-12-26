@@ -344,21 +344,27 @@ mod tests {
         define
     }
 
-    /// Skips like the live tests of `tests/oracle`: `None` when a setting is missing, a failure when
-    /// `ORACLE_XSTREAM_REQUIRE_ALL` is `1`.
+    /// Skips like the live tests of `tests/oracle`: `None` and a message that names the missing setting, a failure
+    /// that names it when `ORACLE_XSTREAM_REQUIRE_ALL` is `1`.
     fn live_connection() -> Option<Connection> {
-        let settings = [
+        const NAMES: [&str; 4] = [
             "ORACLE_XSTREAM_LIBRARY",
             "ORACLE_XSTREAM_CONNECT",
             "ORACLE_XSTREAM_USER",
             "ORACLE_XSTREAM_PASSWORD",
-        ]
-        .map(|name| std::env::var(name).ok());
+        ];
+        let settings = NAMES.map(|name| std::env::var(name).ok());
         let [Some(library), Some(connect), Some(user), Some(password)] = settings else {
+            let missing = NAMES
+                .iter()
+                .zip(&settings)
+                .find_map(|(name, value)| value.is_none().then_some(*name))
+                .unwrap_or_default();
             assert!(
                 std::env::var("ORACLE_XSTREAM_REQUIRE_ALL").as_deref() != Ok("1"),
-                "an ORACLE_XSTREAM_* setting is missing and ORACLE_XSTREAM_REQUIRE_ALL is 1"
+                "{missing} is not set and ORACLE_XSTREAM_REQUIRE_ALL is 1"
             );
+            eprintln!("skipped: {missing} is not set, see the README");
             return None;
         };
         let client = Client::load(Some(&library)).unwrap();

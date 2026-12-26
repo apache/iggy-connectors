@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
 use serde_json::Value;
@@ -39,7 +39,9 @@ const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
 const STATUS_ATTACHED: &str = "ATTACHED";
-const SETUP_REFUSAL_LIMIT: Duration = Duration::from_secs(3);
+/// Far above `DEFAULT_DEADLINE`, so a refusal that is retried waits for the backoff and fails by the deadline, however
+/// slow the first login and the dictionary queries are.
+const REFUSAL_BACKOFF: &str = "1h";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -508,6 +510,14 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
         .expect("nothing is left after the drop");
 }
 
+async fn open_refused(mut config: OracleSourceConfig) -> Error {
+    config.reattach_backoff = Some(REFUSAL_BACKOFF.to_owned());
+    tokio::time::timeout(DEFAULT_DEADLINE, OracleSource::new(1, config, None).open())
+        .await
+        .expect("the refusal was retried: open waited for the reattach backoff")
+        .expect_err("open must fail")
+}
+
 /// A missing outbound server is a setup error. The connector must name the fix and stop at once, not retry the attach.
 #[tokio::test]
 #[serial]
@@ -520,22 +530,38 @@ async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_
     let mut config = fixture.config(None, None);
     config.outbound_server = format!("{}_MISSING", fixture.server());
 
-    let started = Instant::now();
-    let error = OracleSource::new(1, config, None)
-        .open()
-        .await
-        .expect_err("open must fail");
+    let error = open_refused(config).await;
 
     assert!(
         matches!(&error, Error::InitError(message)
             if message.contains("does not exist") && message.contains("CREATE_OUTBOUND")),
         "unexpected error: {error}"
     );
-    assert!(
-        started.elapsed() < SETUP_REFUSAL_LIMIT,
-        "the refusal was retried: {:?}",
-        started.elapsed()
-    );
+}
+
+/// `CDB_TAB_COLUMNS` also lists the columns of views. A view that has the name of a table in other letters, and a column
+/// that the connector cannot decode, must not make the table refused.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_view_named_like_a_table_when_opening_should_not_check_the_columns_of_the_view() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("ORDERS", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&format!(
+        "CREATE VIEW {} AS SELECT ID, TO_CLOB('x') AS C FROM {};\n",
+        fixture.table("\"Orders\""),
+        fixture.table("ORDERS")
+    ));
+    let config = fixture.config(None, Some(&[&fixture.table("ORDERS")]));
+
+    let mut source = OracleSource::new(1, config, None);
+    source
+        .open()
+        .await
+        .expect("the CLOB column of the view must not refuse the table");
+    source.close().await.expect("close");
 }
 
 /// A named table is refused when its support mode is not FULL or when it has a column that the connector cannot decode.
@@ -569,21 +595,12 @@ async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_re
         let table = fixture.table(name);
         let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &table]));
 
-        let started = Instant::now();
-        let error = OracleSource::new(1, config, None)
-            .open()
-            .await
-            .expect_err("open must fail");
+        let error = open_refused(config).await;
 
         assert!(
             matches!(&error, Error::InitError(message)
                 if message.contains(&table) && message.contains(expected)),
             "{name}: unexpected error: {error}"
-        );
-        assert!(
-            started.elapsed() < SETUP_REFUSAL_LIMIT,
-            "{name}: the refusal was retried: {:?}",
-            started.elapsed()
         );
     }
 

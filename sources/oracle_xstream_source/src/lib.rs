@@ -237,14 +237,16 @@ impl OracleSource {
                 state.source_database.clone(),
             )
         };
+        let connector = format!("{CONNECTOR_NAME} ID: {}", self.id);
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let (client, config, from, database) = (
+            let (client, config, from, database, connector) = (
                 Arc::clone(client),
                 Arc::clone(&self.config),
                 position.clone(),
                 database.clone(),
+                connector.clone(),
             );
             let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
             let (guard, outcome) = blocking("attach", move || {
@@ -254,6 +256,7 @@ impl OracleSource {
                     from.as_deref(),
                     database.as_deref(),
                     attach,
+                    &connector,
                 )
                 .map(|session| store_session(&slot, &closed, Box::new(session)));
                 (receiving, outcome)

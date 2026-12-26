@@ -47,7 +47,8 @@ const CRED_EXT: u32 = 2;
 /// Oracle character set id of AL32UTF8. Passing it to `OCIEnvNlsCreate` makes the client independent of `NLS_LANG`.
 const CHARSET_AL32UTF8: u16 = 873;
 const ERROR_MESSAGE_CAPACITY: u32 = 1024;
-/// Longest time one OCI call waits for the database. Without it a receive on a connection that died without a reset
+/// Longest time one round trip to the database waits. Oracle applies it to each round trip, so a call with several
+/// round trips has no deadline for the whole. Without it a receive on a connection that died without a reset
 /// blocks until the host's TCP timeouts end it. An idle receive returns after about 2 seconds, so 10 seconds is no
 /// limit on a healthy one (measured on 19c).
 const CALL_TIMEOUT_MS: u32 = 10_000;

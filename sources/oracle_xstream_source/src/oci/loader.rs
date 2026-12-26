@@ -24,6 +24,7 @@ use std::ffi::c_void;
 
 use libloading::Library;
 
+use super::install::check_configured_client;
 use crate::stream::StreamError;
 
 pub type Sword = i32;
@@ -43,6 +44,7 @@ macro_rules! oci_functions {
 
         impl Client {
             pub fn load(path: Option<&str>) -> Result<Self, StreamError> {
+                check_configured_client(path).map_err(StreamError::Setup)?;
                 let path = path.unwrap_or(default_library_name());
                 // SAFETY: loading a shared library runs its initializers; the path is operator configuration.
                 let library = unsafe { Library::new(path) }.map_err(|error| {
@@ -118,8 +120,8 @@ fn symbol<T: Copy>(library: &Library, path: &str, name: &str) -> Result<T, Strea
         })
 }
 
-/// Whether the platform loader loads `name`, a bare name or a path. The Oracle client looks up its own data library by
-/// name the same way, so this answers whether it will find it.
+/// Whether the platform loader finds `name`. The Oracle client looks up its own data library the same way, so this
+/// answers whether it will find it.
 pub(super) fn is_loadable(name: &str) -> bool {
     // SAFETY: loading runs the initializers of the library. The Oracle client loads this library on its first call
     // anyway, and the handle is dropped at once. The initializers were not inspected.

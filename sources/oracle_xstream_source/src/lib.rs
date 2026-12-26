@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Attach, Client, Session, check_configured_client};
+use oci::{Attach, Client, Session};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -455,8 +455,7 @@ impl OracleSource {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
         self.reset_for_open();
-        check_configured_client(self.config.oci_library_path.as_deref())
-            .map_err(|error| Error::InitError(error.to_string()))?;
+        let saved_position = locked(&self.state).last_acked_position.is_some();
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -465,7 +464,7 @@ impl OracleSource {
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
         drop(
-            self.connect(receiving, Attach::Open)
+            self.connect(receiving, Attach::Open { saved_position })
                 .await
                 .map_err(|error| Error::InitError(error.to_string()))?,
         );

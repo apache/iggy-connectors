@@ -25,21 +25,37 @@
 
 use std::path::{Path, PathBuf};
 
-use super::loader::is_loadable;
 use crate::stream::SetupError;
+
+use super::loader::is_loadable;
 
 const ORACLE_HOME_VARIABLE: &str = "ORACLE_HOME";
 /// The data library of an Instant Client. With it reachable, `ORACLE_HOME` plays no part. The first belongs to Basic,
 /// whose removal was measured to crash. The second belongs to Basic Light and was not measured.
 const DATA_LIBRARIES: [&str; 2] = ["libociei.so", "libociicus.so"];
-/// Entries that a database home or client home needs under `ORACLE_HOME` when the client has no data library. Removing
-/// either `.nlb` file was measured to kill the process, and the other `.nlb` files were not tried, so only these two
-/// are required.
-const ORACLE_HOME_ENTRIES: [&str; 3] = [
-    "nls/data/lx00001.nlb",
-    "nls/data/lx20001.nlb",
-    "oracore/zoneinfo",
+/// Entries that a database home or client home needs under `ORACLE_HOME` when the client has no data library, with their
+/// type. Removing either `.nlb` file was measured to kill the process, and the other `.nlb` files were not tried, so
+/// only these two are required.
+const ORACLE_HOME_ENTRIES: [(&str, EntryKind); 3] = [
+    ("nls/data/lx00001.nlb", EntryKind::File),
+    ("nls/data/lx20001.nlb", EntryKind::File),
+    ("oracore/zoneinfo", EntryKind::Directory),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Directory,
+}
+
+impl EntryKind {
+    fn is_at(self, path: &Path) -> bool {
+        match self {
+            Self::File => path.is_file(),
+            Self::Directory => path.is_dir(),
+        }
+    }
+}
 
 /// Checks the client that `oci_library_path` names, with `ORACLE_HOME` from the environment. Without a configured path
 /// the platform loader picks the library and its directory is unknown, so nothing is checked. The measurements are of
@@ -55,33 +71,21 @@ pub fn check_configured_client(oci_library_path: Option<&str>) -> Result<(), Set
 }
 
 /// `library` is the configured path of the client library and `oracle_home` the value of `ORACLE_HOME`. The data
-/// library counts as present when `loadable` loads it from the directory of the library, from the directory that a
-/// link resolves to, or by name. A file that does not load does not count, because the client then fails the same way
-/// as without it. The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the
-/// loader cache), and the client library has no `RUNPATH` that would point it to its own directory, so loading by
-/// name is the same lookup. A library that does not exist, or a path without a directory, is left to the loader,
-/// which names the problem better.
+/// library counts as present when `loadable` loads it by name. The client finds it that way, through the loader
+/// (`LD_LIBRARY_PATH` or the loader cache), and the client library has no `RUNPATH` that would point it to its own
+/// directory, so a data library next to it that the loader does not find is not found by the client either. A library
+/// that does not exist, or a path without a directory, is left to the loader, which names the problem better.
 fn check_client_install(
     library: &Path,
     oracle_home: Option<&Path>,
     loadable: impl Fn(&str) -> bool,
 ) -> Result<(), SetupError> {
-    let Some(directory) = library.parent().filter(|path| !path.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    if !library.is_file() {
-        return Ok(());
-    }
-    let resolved = library.canonicalize().ok();
-    let directories = [Some(directory), resolved.as_deref().and_then(Path::parent)];
-    let has_data_library = DATA_LIBRARIES.iter().any(|name| {
-        directories
-            .iter()
-            .flatten()
-            .any(|candidate| candidate.join(name).to_str().is_some_and(&loadable))
-            || loadable(name)
-    });
-    if has_data_library {
+    if library
+        .parent()
+        .is_none_or(|directory| directory.as_os_str().is_empty())
+        || !library.is_file()
+        || DATA_LIBRARIES.iter().copied().any(loadable)
+    {
         return Ok(());
     }
     let Some(home) = oracle_home else {
@@ -91,8 +95,8 @@ fn check_client_install(
     };
     ORACLE_HOME_ENTRIES
         .iter()
-        .find(|entry| !home.join(entry).exists())
-        .map_or(Ok(()), |missing| {
+        .find(|(entry, kind)| !kind.is_at(&home.join(entry)))
+        .map_or(Ok(()), |(missing, _)| {
             Err(SetupError::OracleHomeIncomplete {
                 home: home.display().to_string(),
                 missing,
@@ -107,7 +111,6 @@ mod tests {
     use super::*;
 
     const NOT_LOADABLE: fn(&str) -> bool = |_| false;
-    const FILE_LOADS: fn(&str) -> bool = |path| Path::new(path).is_file();
 
     struct Layout(PathBuf);
 
@@ -130,6 +133,19 @@ mod tests {
         fn directory(&self, relative: &str) {
             fs::create_dir_all(self.0.join(relative)).expect("create the directory");
         }
+
+        fn entry(&self, relative: &str, kind: EntryKind) {
+            match kind {
+                EntryKind::File => drop(self.file(relative)),
+                EntryKind::Directory => self.directory(relative),
+            }
+        }
+
+        fn complete_home(&self) {
+            for (entry, kind) in ORACLE_HOME_ENTRIES {
+                self.entry(entry, kind);
+            }
+        }
     }
 
     impl Drop for Layout {
@@ -138,106 +154,83 @@ mod tests {
         }
     }
 
-    fn complete_home(layout: &Layout) {
-        for entry in ORACLE_HOME_ENTRIES {
-            layout.directory(entry);
-        }
-    }
-
     #[test]
     fn given_an_install_that_can_create_its_environment_when_checking_should_pass() {
         for data_library in DATA_LIBRARIES {
             let layout = Layout::new(&format!("flat-{data_library}"));
             let library = layout.file("libclntsh.so");
-            let _: PathBuf = layout.file(data_library);
             assert_eq!(
-                check_client_install(&library, None, FILE_LOADS),
+                check_client_install(&library, None, |name| name == data_library),
                 Ok(()),
-                "{data_library} next to the library"
+                "{data_library} that the loader finds"
             );
             assert_eq!(
-                check_client_install(&library, Some(Path::new("/nonexistent")), FILE_LOADS),
+                check_client_install(&library, Some(Path::new("/nonexistent")), |name| name
+                    == data_library),
                 Ok(()),
                 "{data_library} with a broken ORACLE_HOME"
             );
         }
 
-        let bare = Layout::new("flat-loader");
-        let bare_library = bare.file("libclntsh.so");
-        assert_eq!(
-            check_client_install(&bare_library, None, |name| name == "libociei.so"),
-            Ok(()),
-            "a data library that the loader finds"
-        );
-
         let home = Layout::new("home-complete");
-        let home_library = home.file("lib/libclntsh.so");
-        complete_home(&home);
+        let library = home.file("lib/libclntsh.so");
+        home.complete_home();
         assert_eq!(
-            check_client_install(&home_library, Some(&home.0), NOT_LOADABLE),
+            check_client_install(&library, Some(&home.0), NOT_LOADABLE),
             Ok(()),
             "a complete ORACLE_HOME"
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn given_a_link_to_a_client_with_a_data_library_when_checking_should_pass() {
-        let layout = Layout::new("flat-linked");
-        let _: PathBuf = layout.file("real/libclntsh.so");
-        let _: PathBuf = layout.file("real/libociei.so");
-        layout.directory("link");
-        let library = layout.0.join("link/libclntsh.so");
-        std::os::unix::fs::symlink(layout.0.join("real/libclntsh.so"), &library)
-            .expect("link the library");
-        assert_eq!(check_client_install(&library, None, FILE_LOADS), Ok(()));
-    }
-
-    #[test]
-    fn given_no_data_library_and_no_oracle_home_when_checking_should_name_the_library() {
-        let layout = Layout::new("flat-without-data");
+    fn given_no_data_library_that_the_loader_finds_when_checking_should_name_the_library() {
+        let layout = Layout::new("flat-outside-the-loader-path");
         let library = layout.file("libclntsh.so");
+        let _: PathBuf = layout.file(DATA_LIBRARIES[0]);
         let error = check_client_install(&library, None, NOT_LOADABLE).unwrap_err();
         assert_eq!(
             error,
             SetupError::ClientWithoutData {
                 library: library.display().to_string()
-            }
+            },
+            "a sibling that the loader does not find is not enough"
         );
         assert!(error.to_string().contains("libociei.so"));
         assert!(error.to_string().contains("ORACLE_HOME"));
     }
 
     #[test]
-    fn given_a_data_library_that_does_not_load_when_checking_should_not_count_it() {
-        let layout = Layout::new("flat-unloadable");
-        let library = layout.file("libclntsh.so");
-        let _: PathBuf = layout.file("libociei.so");
-        assert_eq!(
-            check_client_install(&library, None, NOT_LOADABLE),
-            Err(SetupError::ClientWithoutData {
-                library: library.display().to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn given_an_oracle_home_missing_an_entry_when_checking_should_name_it() {
-        for missing in ORACLE_HOME_ENTRIES {
+    fn given_an_oracle_home_missing_an_entry_or_with_the_wrong_type_when_checking_should_name_it() {
+        for (missing, kind) in ORACLE_HOME_ENTRIES {
             let layout = Layout::new(&format!("home-without-{}", missing.replace('/', "-")));
             let library = layout.file("lib/libclntsh.so");
-            complete_home(&layout);
-            fs::remove_dir(layout.0.join(missing)).expect("remove the entry");
-            let error = check_client_install(&library, Some(&layout.0), NOT_LOADABLE).unwrap_err();
-            assert_eq!(
-                error,
-                SetupError::OracleHomeIncomplete {
-                    home: layout.0.display().to_string(),
-                    missing,
+            layout.complete_home();
+            let entry = layout.0.join(missing);
+            let expected = Err(SetupError::OracleHomeIncomplete {
+                home: layout.0.display().to_string(),
+                missing,
+            });
+
+            match kind {
+                EntryKind::File => fs::remove_file(&entry).expect("remove the entry"),
+                EntryKind::Directory => fs::remove_dir(&entry).expect("remove the entry"),
+            }
+            let error = check_client_install(&library, Some(&layout.0), NOT_LOADABLE);
+            assert_eq!(error, expected, "{missing} missing");
+            assert!(error.unwrap_err().to_string().contains(missing));
+
+            layout.entry(
+                missing,
+                match kind {
+                    EntryKind::File => EntryKind::Directory,
+                    EntryKind::Directory => EntryKind::File,
                 },
-                "{missing}"
             );
-            assert!(error.to_string().contains(missing));
+            assert_eq!(
+                check_client_install(&library, Some(&layout.0), NOT_LOADABLE),
+                expected,
+                "{missing} with the other type"
+            );
         }
     }
 

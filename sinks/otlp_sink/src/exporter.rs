@@ -48,9 +48,11 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Debug)]
 pub enum ExportError {
     Transient(String),
+    /// The receiver asked for another attempt after this delay, with a `RetryInfo`.
+    Throttled(String, Duration),
     Permanent(String),
-    /// The receiver hit one of its limits: its memory, or the size it accepts for one
-    /// request. gRPC receivers report both with the same codes, and only the first clears up.
+    /// A tonic receiver answers a request above the size it accepts with `OutOfRange`, which
+    /// the specification retries.
     LimitExceeded(String),
 }
 
@@ -59,9 +61,17 @@ impl ExportError {
     /// a limit has most likely hit the size limit, so it would fail the same way again.
     pub const fn is_retryable(&self, oversized: bool) -> bool {
         match self {
-            Self::Transient(_) => true,
+            Self::Transient(_) | Self::Throttled(..) => true,
             Self::LimitExceeded(_) => !oversized,
             Self::Permanent(_) => false,
+        }
+    }
+
+    /// The delay that the receiver asked for before the next attempt.
+    pub const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Throttled(_, delay) => Some(*delay),
+            Self::Transient(_) | Self::LimitExceeded(_) | Self::Permanent(_) => None,
         }
     }
 
@@ -74,40 +84,55 @@ impl ExportError {
             None => format!("gRPC {:?}: {}", status.code(), status.message()),
         };
         let message = with_causes(head, status.source());
-        match status.code() {
-            tonic::Code::Cancelled
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Aborted
-            | tonic::Code::Unavailable
-            | tonic::Code::DataLoss => Self::Transient(message),
+        match (status.code(), requested_retry_delay(status)) {
+            // The codes that the specification retries. With a `RetryInfo` the receiver has
+            // said that the request itself is fine, whatever its size.
+            (
+                tonic::Code::Cancelled
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::Aborted
+                | tonic::Code::Unavailable
+                | tonic::Code::DataLoss
+                | tonic::Code::ResourceExhausted
+                | tonic::Code::OutOfRange,
+                Some(delay),
+            ) => Self::Throttled(message, delay),
+            (
+                tonic::Code::Cancelled
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::Aborted
+                | tonic::Code::Unavailable
+                | tonic::Code::DataLoss,
+                None,
+            ) => Self::Transient(message),
             // tonic reports a connection that breaks during a call with one of these, built on
             // the client with the cause as its source. `ResourceExhausted` is its code for a
-            // peer that resets the stream with `ENHANCE_YOUR_CALM`, which is about the rate of
-            // the sender and not the size of the request. A status the server sent has no
-            // source, and neither has the one for a response that does not decode. The
+            // peer that resets the stream with `ENHANCE_YOUR_CALM`. A status the server sent
+            // has no source, and neither has the one for a response that does not decode. The
             // receiver has that request, so trying again would export it twice.
-            tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::ResourceExhausted
+            (tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::ResourceExhausted, _)
                 if status.source().is_some() =>
             {
                 Self::Transient(message)
             }
-            // grpc-go receivers, the Collector among them, answer a request above their size
-            // limit with `ResourceExhausted`, and tonic receivers with `OutOfRange`. The
-            // specification retries `ResourceExhausted` only when the server attaches
-            // `RetryInfo`, which this exporter does not read.
-            tonic::Code::ResourceExhausted | tonic::Code::OutOfRange => {
-                Self::LimitExceeded(message)
-            }
-            tonic::Code::Ok
-            | tonic::Code::Unknown
-            | tonic::Code::InvalidArgument
-            | tonic::Code::NotFound
-            | tonic::Code::AlreadyExists
-            | tonic::Code::PermissionDenied
-            | tonic::Code::FailedPrecondition
-            | tonic::Code::Unimplemented
-            | tonic::Code::Internal
-            | tonic::Code::Unauthenticated => Self::Permanent(message),
+            (tonic::Code::OutOfRange, None) => Self::LimitExceeded(message),
+            // The specification retries `ResourceExhausted` only with a `RetryInfo`. Without
+            // one it is what grpc-go receivers, the Collector among them, answer to a request
+            // above their size limit.
+            (
+                tonic::Code::Ok
+                | tonic::Code::Unknown
+                | tonic::Code::InvalidArgument
+                | tonic::Code::NotFound
+                | tonic::Code::AlreadyExists
+                | tonic::Code::PermissionDenied
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::ResourceExhausted
+                | tonic::Code::Unimplemented
+                | tonic::Code::Internal
+                | tonic::Code::Unauthenticated,
+                _,
+            ) => Self::Permanent(message),
         }
     }
 
@@ -146,8 +171,10 @@ impl ExportError {
 
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Transient(message) | Self::Permanent(message) | Self::LimitExceeded(message)) =
-            self;
+        let (Self::Transient(message)
+        | Self::Throttled(message, _)
+        | Self::Permanent(message)
+        | Self::LimitExceeded(message)) = self;
         f.write_str(message)
     }
 }
@@ -156,9 +183,9 @@ impl From<ExportError> for Error {
     fn from(error: ExportError) -> Self {
         match error {
             ExportError::Permanent(message) => Self::PermanentHttpError(message),
-            ExportError::Transient(message) | ExportError::LimitExceeded(message) => {
-                Self::CannotStoreData(message)
-            }
+            ExportError::Transient(message)
+            | ExportError::Throttled(message, _)
+            | ExportError::LimitExceeded(message) => Self::CannotStoreData(message),
         }
     }
 }
@@ -355,6 +382,35 @@ impl GrpcExporter {
             .map(tonic::Response::into_inner)
             .map_err(|status| ExportError::from_status(&status))
     }
+}
+
+/// `google.rpc.Status`, which a gRPC server sends in `grpc-status-details-bin`. The code and
+/// the message are in the status already.
+#[derive(Clone, PartialEq, prost::Message)]
+struct StatusDetails {
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+/// `google.rpc.RetryInfo`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RetryInfo {
+    #[prost(message, optional, tag = "1")]
+    retry_delay: Option<prost_types::Duration>,
+}
+
+/// The delay of the `RetryInfo` in the details of `status`. A `RetryInfo` without a delay
+/// that a wait can use still asks for a retry, so it gives zero.
+fn requested_retry_delay(status: &tonic::Status) -> Option<Duration> {
+    let details = StatusDetails::decode(status.details()).ok()?.details;
+    let retry_info = details
+        .iter()
+        .find(|detail| detail.type_url.rsplit('/').next() == Some("google.rpc.RetryInfo"))?;
+    let retry_info = RetryInfo::decode(retry_info.value.as_slice()).ok()?;
+    let delay = retry_info
+        .retry_delay
+        .and_then(|delay| Duration::try_from(delay).ok());
+    Some(delay.unwrap_or_default())
 }
 
 /// The text of a panic, which is a `&str` or a `String` unless the code panicked with
@@ -572,7 +628,9 @@ impl Encoder for BytesEncoder {
 mod tests {
     use super::*;
     use crate::GRPC_LOGS_METHOD;
-    use crate::grpc_receiver::ScriptedReceiver;
+    use crate::grpc_receiver::{
+        RETRY_INFO_TYPE, ScriptedReceiver, refusal, refusal_with_retry_info, status_with_detail,
+    };
     use crate::logs::rejected_log_records;
     use opentelemetry_proto::tonic::collector::logs::v1::{
         ExportLogsPartialSuccess, ExportLogsServiceRequest,
@@ -751,13 +809,64 @@ mod tests {
     }
 
     #[test]
-    fn given_grpc_limit_codes_should_be_retried_unless_the_request_is_oversized() {
-        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
-            let error = ExportError::from_status(&tonic::Status::new(code, "x"));
-            assert!(error.is_retryable(false), "{code:?} can be a memory limit");
-            assert!(!error.is_retryable(true), "{code:?} is the size limit");
-            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+    fn given_out_of_range_should_be_retried_unless_the_request_is_oversized() {
+        let status = tonic::Status::new(tonic::Code::OutOfRange, "x");
+
+        let error = ExportError::from_status(&status);
+
+        assert!(error.is_retryable(false));
+        assert!(!error.is_retryable(true), "a tonic receiver's size limit");
+        assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+    }
+
+    #[test]
+    fn given_resource_exhausted_should_be_retried_only_with_a_retry_info() {
+        let code = tonic::Code::ResourceExhausted;
+        let asked = Duration::from_millis(1_500);
+        let with = refusal_with_retry_info(code, asked).expect_err("a failure");
+        let without = tonic::Status::new(code, "x");
+        let other = status_with_detail(code, "type.googleapis.com/google.rpc.DebugInfo", &[]);
+        let unreadable = tonic::Status::with_details(code, "x", Bytes::from_static(&[0xff; 4]));
+
+        let throttled = ExportError::from_status(&with);
+        assert!(throttled.is_retryable(true));
+        assert_eq!(throttled.retry_after(), Some(asked));
+        assert!(matches!(Error::from(throttled), Error::CannotStoreData(_)));
+
+        for status in [without, other, unreadable] {
+            let error = ExportError::from_status(&status);
+            assert!(!error.is_retryable(false), "{status:?}");
+            assert_eq!(error.retry_after(), None);
+            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
+    }
+
+    #[test]
+    fn given_retry_info_without_a_usable_delay_should_retry_with_the_backoff_alone() {
+        let code = tonic::Code::Unavailable;
+        // google.rpc.RetryInfo with retry_delay = 1 holding a Duration of -1 seconds.
+        let negative = [
+            0x0a, 0x0b, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        for retry_info in [&[][..], &negative[..]] {
+            let status = status_with_detail(code, RETRY_INFO_TYPE, retry_info);
+
+            let error = ExportError::from_status(&status);
+
+            assert!(error.is_retryable(true));
+            assert_eq!(error.retry_after(), Some(Duration::ZERO), "{retry_info:?}");
+        }
+    }
+
+    #[test]
+    fn given_retry_info_on_a_status_that_is_not_retryable_should_stay_permanent() {
+        let code = tonic::Code::InvalidArgument;
+        let status = refusal_with_retry_info(code, Duration::from_secs(1)).expect_err("a failure");
+
+        let error = ExportError::from_status(&status);
+
+        assert!(!error.is_retryable(false));
+        assert_eq!(error.retry_after(), None);
     }
 
     #[test]
@@ -894,8 +1003,8 @@ mod tests {
     fn given_grpc_status_from_the_receiver_should_be_classified_by_its_code() {
         let (unavailable, invalid) = run(async {
             let receiver = ScriptedReceiver::new([
-                Err(tonic::Code::Unavailable),
-                Err(tonic::Code::InvalidArgument),
+                refusal(tonic::Code::Unavailable),
+                refusal(tonic::Code::InvalidArgument),
             ]);
             let running = receiver.start().await;
             let exporter = grpc_exporter(running.address(), false, &[]);
@@ -934,8 +1043,8 @@ mod tests {
             let Err(ExportError::Transient(message)) = down else {
                 panic!("expected a transient failure, got {down:?}");
             };
+            // The text of the cause comes from the system, so only its place is checked.
             assert_eq!(message.matches("tcp connect error").count(), 1, "{message}");
-            assert!(message.contains("Connection refused"), "{message}");
         }
         assert!(first.is_ok(), "{first:?}");
         assert!(second.is_ok(), "{second:?}");

@@ -59,7 +59,7 @@ Every record is exported under one resource, which holds the `resource_attribute
 | `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
-| `max_retry_delay` | `10s` | Upper bound on one backoff. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
+| `max_retry_delay` | `10s` | Upper bound on one backoff, and on the delay that a gRPC `RetryInfo` asks for. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request, below the 4 MiB limit most receivers use. Messages are packed whole into requests, so a single message larger than this is sent on its own. With `log_record`, a value that the resource and the scope fill before the first record is rejected. |
 | `resource_attributes` | none | `log_record` only. The attributes of the resource that every record is exported under, as strings. A key must not be empty. Set them where `headers` are set: a map cannot come from an environment variable. |
 | `include_metadata` | `true` | `log_record` only. Add the `iggy.*` attributes to each record. |
@@ -129,13 +129,16 @@ encoding = "log_record"
 The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for the failures the OTLP specification calls retryable:
 
 - HTTP: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
-- gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS` and a connection that breaks during a call.
+- gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS` and a connection that breaks during a call.
+- gRPC: `RESOURCE_EXHAUSTED`, only when the receiver sends a `RetryInfo` with it.
 
 Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. A request is encoded once, so every retry sends the same bytes.
 
-The specification retries `RESOURCE_EXHAUSTED` only when the receiver sends a `RetryInfo` with it. The sink does not read `RetryInfo`, and retries this status with or without one.
+Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit.
 
-A gRPC receiver also answers a request above its size limit with `RESOURCE_EXHAUSTED` or `OUT_OF_RANGE`, and it would refuse the same request again. A request that holds one message larger than `max_request_bytes` is therefore not retried after one of these two. Other retryable failures of such a request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
+When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
+
+A tonic receiver answers a request above its size limit with `OUT_OF_RANGE`, and it would refuse the same request again. A request that holds one message larger than `max_request_bytes` is therefore not retried after `OUT_OF_RANGE`, unless the status carries a `RetryInfo`. Other retryable failures of such a request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
 
 When the receiver accepts a request but reports a `partial_success` with rejected log records, those records are logged and counted, and are not retried, as the specification requires.
 
@@ -144,13 +147,13 @@ A success response that the sink cannot use counts as a failed request. Whether 
 - HTTP: a response that cannot be read, that is larger than 64 KiB, or that is not a protobuf `ExportLogsServiceResponse` is not retried, because the receiver already has the request.
 - gRPC: a response that does not decode is not retried, for the same reason.
 - gRPC: a response that stalls until `timeout`, or whose connection breaks, is retried, although the receiver can have the request.
-- gRPC: a response larger than 4 MiB arrives as `OUT_OF_RANGE`, or as `RESOURCE_EXHAUSTED` when it is compressed, and is retried under the rule for those two statuses.
+- gRPC: a response larger than 4 MiB arrives as `OUT_OF_RANGE` and is retried under the rule for that status. A compressed response that expands past 4 MiB arrives as `RESOURCE_EXHAUSTED` and is not retried.
 
 The sink does not support the runtime's [at-least-once delivery](../../runtime/README.md#sink-delivery-guarantees) yet, so a connector with `[delivery] guarantee = "at_least_once"` does not start.
 
 Some limits of this approach:
 
-- The sink uses its own backoff. It does not read the delay that an HTTP `Retry-After` header or a gRPC `RetryInfo` asks for.
+- Over HTTP the sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
 - While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. A connector stop waits for it.
 - A permanent failure has no such wait. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.

@@ -24,8 +24,11 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
+use prost::bytes::Bytes;
+use prost::encoding;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -33,10 +36,54 @@ use tonic::codec::CompressionEncoding;
 use tonic::metadata::MetadataMap;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
-/// How the receiver answers one export: a response, or the code of a failure.
-pub type Reply = Result<ExportLogsServiceResponse, tonic::Code>;
+/// How the receiver answers one export: a response, or the status of a failure.
+pub type Reply = Result<ExportLogsServiceResponse, Status>;
+
+pub const RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
+
+/// A failure with `code` and no details.
+pub fn refusal(code: Code) -> Reply {
+    Err(Status::new(code, "scripted"))
+}
+
+/// A failure with `code` whose details hold a `RetryInfo` that asks for `delay`.
+///
+/// The bytes follow `google/rpc/status.proto` and `google/rpc/error_details.proto` field by
+/// field, so that the test input does not come from the types that the exporter reads with.
+pub fn refusal_with_retry_info(code: Code, delay: Duration) -> Reply {
+    let mut retry_delay = Vec::new();
+    // google.protobuf.Duration: seconds = 1, nanos = 2.
+    encoding::int64::encode(
+        1,
+        &i64::try_from(delay.as_secs()).expect("seconds"),
+        &mut retry_delay,
+    );
+    encoding::int32::encode(
+        2,
+        &i32::try_from(delay.subsec_nanos()).expect("nanos"),
+        &mut retry_delay,
+    );
+    // google.rpc.RetryInfo: retry_delay = 1.
+    let mut retry_info = Vec::new();
+    encoding::bytes::encode(1, &retry_delay, &mut retry_info);
+    Err(status_with_detail(code, RETRY_INFO_TYPE, &retry_info))
+}
+
+/// A status with `code` whose details hold one message of the type `type_url`.
+pub fn status_with_detail(code: Code, type_url: &str, value: &[u8]) -> Status {
+    // google.protobuf.Any: type_url = 1, value = 2.
+    let mut any = Vec::new();
+    encoding::string::encode(1, &type_url.to_owned(), &mut any);
+    encoding::bytes::encode(2, &value.to_vec(), &mut any);
+    // google.rpc.Status: code = 1, message = 2, details = 3.
+    let mut status = Vec::new();
+    encoding::int32::encode(1, &i32::from(code), &mut status);
+    encoding::string::encode(2, &"scripted".to_owned(), &mut status);
+    encoding::bytes::encode(3, &any, &mut status);
+    Status::with_details(code, "scripted", Bytes::from(status))
+}
 
 /// One export as the receiver got it.
 #[derive(Debug)]
@@ -120,7 +167,7 @@ impl LogsService for ScriptedReceiver {
         match reply {
             None => Ok(Response::new(ExportLogsServiceResponse::default())),
             Some(Ok(response)) => Ok(Response::new(response)),
-            Some(Err(code)) => Err(Status::new(code, "scripted")),
+            Some(Err(status)) => Err(status),
         }
     }
 }

@@ -27,7 +27,7 @@ mod logs;
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
 use exporter::{ExportError, Exporter, ExporterSettings, GrpcExporter, HttpExporter};
-use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
+use iggy_connector_sdk::retry::{RetryPolicy, retry_async_with_retry_after};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
@@ -547,10 +547,11 @@ impl OtlpSink {
 
         let mut attempts = 0u32;
         let started = Instant::now();
-        let result = retry_async(
+        let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
             |error: &ExportError| error.is_retryable(oversized),
+            ExportError::retry_after,
             || {
                 attempts += 1;
                 exporter.export(body.clone())
@@ -720,7 +721,7 @@ fn endpoint_for_log(endpoint: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grpc_receiver::{Reply, ScriptedReceiver};
+    use crate::grpc_receiver::{Reply, ScriptedReceiver, refusal, refusal_with_retry_info};
     use iggy_connector_sdk::Schema;
     use opentelemetry_proto::tonic::collector::logs::v1::{
         ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -1276,12 +1277,12 @@ mod tests {
     }
 
     #[test]
-    fn given_grpc_receiver_out_of_resources_should_retry_with_the_same_request() {
+    fn given_grpc_receiver_out_of_resources_that_asks_for_a_retry_should_send_the_same_request() {
         let request = request_with_body("retried");
 
         let (result, received, sink) = consume_over_grpc(
             [
-                Err(tonic::Code::ResourceExhausted),
+                refusal_with_retry_info(tonic::Code::ResourceExhausted, Duration::ZERO),
                 Ok(ExportLogsServiceResponse::default()),
             ],
             |_| {},
@@ -1293,12 +1294,96 @@ mod tests {
         assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 1);
     }
 
+    // The specification retries `RESOURCE_EXHAUSTED` only when the receiver says that it can
+    // recover. grpc-go receivers send it without a `RetryInfo` for a request above their size
+    // limit, which they would refuse again.
+    #[test]
+    fn given_grpc_receiver_out_of_resources_that_asks_for_no_retry_should_not_retry() {
+        let (result, received, sink) = consume_over_grpc(
+            [refusal(tonic::Code::ResourceExhausted)],
+            |_| {},
+            vec![raw_message(request_with_body("refused"))],
+        );
+
+        assert!(
+            matches!(result, Err(Error::PermanentHttpError(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 1);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+    }
+
+    // The runtime has committed the offsets, so giving up here loses the export. A receiver
+    // that sends a `RetryInfo` has said that the request itself is fine.
+    #[test]
+    fn given_grpc_retry_info_for_a_message_above_max_request_bytes_should_retry() {
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
+            let request = request_with_body("larger than the limit");
+            let limit = request.len() - 1;
+
+            let (result, received, _) = consume_over_grpc(
+                [
+                    refusal_with_retry_info(code, Duration::ZERO),
+                    Ok(ExportLogsServiceResponse::default()),
+                ],
+                |config| config.max_request_bytes = Some(limit),
+                vec![raw_message(request)],
+            );
+
+            assert!(result.is_ok(), "{code:?}: {result:?}");
+            assert_eq!(received.len(), 2, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn given_grpc_retry_info_should_wait_for_the_delay_it_asks_for() {
+        let asked = Duration::from_millis(300);
+        let started = Instant::now();
+
+        let (result, received, _) = consume_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, asked),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_retry_delay = Some("1s".to_owned()),
+            vec![raw_message(request_with_body("throttled"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 2);
+        assert!(started.elapsed() >= asked, "{:?}", started.elapsed());
+    }
+
+    // `consume` does not return while it waits, so a receiver must not hold it for longer
+    // than the operator allowed for one backoff.
+    #[test]
+    fn given_grpc_retry_info_above_max_retry_delay_should_wait_no_longer_than_that() {
+        let started = Instant::now();
+
+        let (result, received, _) = consume_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, Duration::from_secs(30)),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_retry_delay = Some("2ms".to_owned()),
+            vec![raw_message(request_with_body("throttled"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn given_grpc_limit_rejection_of_a_request_within_the_limit_should_use_every_attempt() {
         let request = request_with_body("refused");
 
         let (result, received, sink) = consume_over_grpc(
-            [Err(tonic::Code::ResourceExhausted)],
+            [refusal(tonic::Code::OutOfRange)],
             |_| {},
             vec![raw_message(request)],
         );
@@ -1313,27 +1398,21 @@ mod tests {
 
     #[test]
     fn given_grpc_limit_rejection_of_a_message_above_max_request_bytes_should_not_retry() {
-        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
-            let request = request_with_body("larger than the limit");
-            let limit = request.len() - 1;
+        let request = request_with_body("larger than the limit");
+        let limit = request.len() - 1;
 
-            let (result, received, sink) = consume_over_grpc(
-                [Err(code)],
-                |config| config.max_request_bytes = Some(limit),
-                vec![raw_message(request)],
-            );
+        let (result, received, sink) = consume_over_grpc(
+            [refusal(tonic::Code::OutOfRange)],
+            |config| config.max_request_bytes = Some(limit),
+            vec![raw_message(request)],
+        );
 
-            assert!(
-                matches!(result, Err(Error::CannotStoreData(_))),
-                "{code:?}: {result:?}"
-            );
-            assert_eq!(
-                received.len(),
-                1,
-                "{code:?} would refuse the same bytes again"
-            );
-            assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
-        }
+        assert!(
+            matches!(result, Err(Error::CannotStoreData(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 1, "the same bytes would be refused again");
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1343,7 +1422,7 @@ mod tests {
 
         let (result, received, _) = consume_over_grpc(
             [
-                Err(tonic::Code::Unavailable),
+                refusal(tonic::Code::Unavailable),
                 Ok(ExportLogsServiceResponse::default()),
             ],
             |config| config.max_request_bytes = Some(limit),
@@ -1357,7 +1436,7 @@ mod tests {
     #[test]
     fn given_grpc_status_that_a_retry_cannot_fix_should_not_retry() {
         let (result, received, _) = consume_over_grpc(
-            [Err(tonic::Code::InvalidArgument)],
+            [refusal(tonic::Code::InvalidArgument)],
             |_| {},
             vec![raw_message(request_with_body("refused"))],
         );

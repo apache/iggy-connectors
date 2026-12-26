@@ -43,6 +43,7 @@ iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"] }
 prost = { workspace = true }
+prost-types = { workspace = true }
 reqwest = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }

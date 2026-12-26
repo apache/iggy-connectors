@@ -1,0 +1,46 @@
+---
+title: OTLP Sink
+description: "Export logs from Iggy topics to an OpenTelemetry backend over OTLP/HTTP or OTLP/gRPC."
+---
+
+The OTLP sink exports logs from Iggy topics to any backend that speaks the OpenTelemetry Protocol, such as an OpenTelemetry Collector. It sends OTLP over HTTP with protobuf bodies, which is the default, or over gRPC.
+
+This page covers the transport settings. The [sink README](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md) is the full reference, with every key, the log record mapping and the delivery rules.
+
+## Configuration
+
+Use the runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration) and build `iggy_connector_otlp_sink`. Only `endpoint` is required.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `endpoint` | Required | Where the receiver listens. Its form depends on `protocol` |
+| `protocol` | `http/protobuf` | `http/protobuf` or `grpc` |
+| `encoding` | `otlp_proto` | `otlp_proto` forwards messages that hold an OTLP logs request. `log_record` wraps each message in one log record |
+| `compression` | `none` | `none` or `gzip` |
+| `timeout` | `10s` | Timeout of one attempt |
+| `max_retries` | `8` | Total attempts per request, including the first |
+
+## Endpoint and protocol
+
+The two protocols take the endpoint in different forms, and a receiver usually serves them on different ports.
+
+With `http/protobuf`, the endpoint is the base URL. The sink appends `/v1/logs`, and rejects an endpoint that already ends with it:
+
+```toml
+[plugin_config]
+endpoint = "http://localhost:4318"
+```
+
+With `grpc`, the endpoint is the scheme, the host and the port only. The sink rejects a path, such as `/v1/logs`, a query string or credentials in it when the connector starts, because gRPC would send none of them:
+
+```toml
+[plugin_config]
+endpoint = "http://localhost:4317"
+protocol = "grpc"
+```
+
+An `https` endpoint uses TLS with the system's root certificates. Credentials go in `[plugin_config.headers]`, which the sink sends as HTTP headers or gRPC metadata.
+
+## Delivery
+
+The runtime commits offsets on read, so a batch that fails is not replayed. The sink retries inside `consume` for the failures that the OTLP specification calls retryable, and gives up on every other answer after one attempt. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the statuses of each protocol.

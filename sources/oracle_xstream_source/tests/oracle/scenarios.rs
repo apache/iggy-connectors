@@ -620,6 +620,40 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
     }
 }
 
+/// A saved position can lie before the change that made a named table unsupported, so the refusal becomes a warning
+/// and the commits before that change are still delivered.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let (plain, with_clob) = (fixture.table("PLAIN"), fixture.table("WITH_CLOB"));
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (1);\nCOMMIT;\n"));
+    let mut first = OracleSource::new(1, fixture.config(None, Some(&[&plain])), None);
+    first.open().await.expect("open");
+    let mut state = None;
+    collect(&first, &mut state, 1).await;
+    settle(&first, &mut state).await;
+    first.close().await.expect("close");
+
+    let config = fixture.config(None, Some(&[&plain, &with_clob]));
+    let mut restarted = OracleSource::new(1, config, state);
+    restarted
+        .open()
+        .await
+        .expect("a saved position must turn the refusal into a warning");
+    restarted.close().await.expect("close");
+}
+
 /// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and
 /// `SQLNET.WALLET_OVERRIDE = TRUE`, and the wallet maps the alias in `ORACLE_XSTREAM_WALLET_CONNECT` to the `XStream`
 /// administrator. It skips when the variable is missing, also under `ORACLE_XSTREAM_REQUIRE_ALL`, because a wallet is

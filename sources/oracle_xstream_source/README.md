@@ -86,6 +86,12 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 
 `include_ddl => TRUE` creates the DDL rule that the `ddl` messages below depend on. On the 19.3 database we tested, the rule also exists when the argument is left out, but set it anyway so that the setup does not depend on the default. To check, run `SELECT rule_type FROM dba_xstream_rules WHERE streams_name = 'IGGY_XOUT'`: both `DML` and `DDL` must appear.
 
+### Login user other than the administrator
+
+`open` reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS`. The administrator of step 3 reads them. A login user must also be the connect user of the outbound server. For another common user, run `GRANT SELECT ON sys.<view> TO <user> CONTAINER = ALL` for each of the four views, and `ALTER USER <user> SET CONTAINER_DATA = ALL CONTAINER = CURRENT`. Without `CONTAINER_DATA`, the CDB views return no row for the PDBs, and the table checks only warn.
+
+Tested on 19.3: a common user with these grants and `CONTAINER_DATA = ALL` reads all four views, and without `CONTAINER_DATA` it sees no PDB. A full connector run with such a user was not tested.
+
 ### Several PDBs
 
 One connector reads one PDB. For a CDB with several PDBs, create one outbound server per PDB (`source_database` names the PDB) and run one connector per outbound server. Each connector reports its own PDB in `source_database`.
@@ -103,10 +109,12 @@ At `open` the connector refuses a setup that cannot work and does not retry it. 
 - Every `tables` entry is checked in the PDB that the outbound server captures. A table that an entry names is refused when its support mode in `CDB_XSTREAM_OUT_SUPPORT_MODE` is not `FULL` (`NONE` or `ID KEY`). The error names the table and the mode.
 - A table that only an `OWNER.*` entry matches is not refused. A warning that starts with `UNSUPPORTED TABLES` names it with its mode, because that entry also covers tables created later, which no check can see. Changes of a `NONE` table are not retrieved. What XStream sends for an `ID KEY` table was not tested.
 - A table that an entry names is also refused when it has a column of a type that is not listed under [Limits](#limits). The error names the table, the column and the type. For a table that only an `OWNER.*` entry matches, a warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
+  To keep a table whose unsupported column is always NULL on a first start, use an `OWNER.*` entry: it only warns.
+- When the state holds a saved position, a table that an entry names is not refused for either reason. The same warnings name it, because the saved position can lie before the change that made the table unsupported, and the commits before that change must still be delivered. A row that carries such a column stops the connector at that row, as described under [Limits](#limits).
 - The wildcard warnings can name a table or a column of a table whose rows never arrive, because the outbound server may capture only some of the tables. List tables by name in `tables`, or drop the column, to avoid the warning.
-- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits).
+- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits). The checks match entries in upper case, so a table with a quoted mixed-case name is reported as matching no table, and is not checked.
 - The table checks need the captured database to be a PDB that `CDB_PDBS` lists. On a database without PDBs, an entry finds no table and only gives a warning. The checks are also skipped, with a warning, when the outbound server reports no source database and no state is saved.
-- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. Grants for another login user were not tested. Without the grant, `open` fails with the name of the view.
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. For another login user, see [Login user other than the administrator](#login-user-other-than-the-administrator). Without the grant, `open` fails with the name of the view.
 - With no `tables`, only the outbound server is checked.
 
 ## Delivery
@@ -161,6 +169,7 @@ A checkpoint of another database fails at the first change of the stream, not at
 Redo retention is set by the capture process of the outbound server, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet, and while the connector is stopped.
 
 - Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN`, `FIRST_SCN` and `APPLIED_SCN`, and the free space of the archive log destination. A stopped or lagging connector lets the archived logs from `REQUIRED_CHECKPOINT_SCN` onward pile up. On the test database, RMAN refused to delete such logs with `RMAN-08137` ("needed for standby or upstream capture process").
+- On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - The connector never runs DDL. It does not create, alter or drop the outbound server or the capture process.
 
 What happens in each situation:
@@ -191,8 +200,8 @@ Not tested: RAC, Data Guard, Standard Edition 2 and managed cloud databases. Tes
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. A poll waits `poll_budget` plus 30 seconds for its receive, see [Performance](#performance).
   Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host.
+  The queries of the checks at `open` run under the same timeout. A query that runs longer fails with `ORA-03156` and is retried like any other attach error. No query was measured above the limit, and a very large dictionary was not tested.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
-- On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - An excluded row can carry LOB data. Oracle requires all pending chunks of an LCR before the next LCR, so the connector reads them first, and a very large excluded LOB can keep the drain past `poll_budget` until the chunks end. Commits read before it are held back for that time.
 - Retention and high availability: see [Retention and recovery](#retention-and-recovery).
 

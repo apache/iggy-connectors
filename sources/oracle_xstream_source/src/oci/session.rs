@@ -157,7 +157,8 @@ impl Session {
     /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
     /// server derive the start from its processed low position. `expected_database` is the database that the saved
     /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
-    /// database ends the stream with an error.
+    /// database ends the stream with an error. With a saved position, a named table that the checks refuse is
+    /// named in a warning instead.
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
@@ -187,6 +188,7 @@ impl Session {
                 &connection,
                 config.tables.as_deref().unwrap_or(&[]),
                 &source_database,
+                position.is_none(),
             )?;
         }
         let session = Self {

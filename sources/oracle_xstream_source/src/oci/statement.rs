@@ -98,8 +98,8 @@ impl Define {
             )));
         }
         let length = usize::from(*self.length).min(self.value.len());
-        String::from_utf8(self.value[..length].to_vec())
-            .map(Some)
+        std::str::from_utf8(&self.value[..length])
+            .map(|text| Some(text.to_owned()))
             .map_err(|_| StreamError::Protocol("a database value is not valid UTF-8".to_owned()))
     }
 }

@@ -139,11 +139,11 @@ pub enum StreamError {
     Protocol(String),
     #[error("the receive did not finish within {0:?}")]
     ReceiveTimeout(Duration),
-    #[error("{0}")]
+    #[error(transparent)]
     Setup(SetupError),
 }
 
-/// A database setup that the connector refuses at `open`. Retrying cannot change the setup, so none is retried.
+/// A database or client setup that the connector refuses at `open`. Retrying cannot change the setup, so none is retried.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SetupError {
     #[error(
@@ -204,16 +204,10 @@ impl StreamError {
 
     /// An error that no retry can clear: a rejected login, which can also lock the account, or a refused setup.
     pub fn is_permanent(&self) -> bool {
-        self.is_login_rejected() || self.is_setup_refusal()
-    }
-
-    fn is_login_rejected(&self) -> bool {
-        self.ora_code()
-            .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
-    }
-
-    const fn is_setup_refusal(&self) -> bool {
         matches!(self, Self::Setup(_))
+            || self
+                .ora_code()
+                .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
     }
 
     /// Turns the Oracle error of a read of `view` into a [`SetupError::MissingPrivilege`] when a grant is missing.
@@ -917,7 +911,7 @@ mod tests {
                 message: String::new(),
             };
             let refusal = error.or_missing_privilege("DBA_XSTREAM_OUTBOUND");
-            assert!(refusal.is_setup_refusal());
+            assert!(refusal.is_permanent());
             assert!(refusal.to_string().contains("DBA_XSTREAM_OUTBOUND"));
         }
     }
@@ -940,13 +934,13 @@ mod tests {
             message: String::new(),
         };
         for code in [1017, 1045, 12578, 28000, 28001] {
-            assert!(oci(code).is_login_rejected(), "ORA-{code}");
+            assert!(oci(code).is_permanent(), "ORA-{code}");
         }
         for code in [1033, 1034, 12528, 26804, 26812, 26947] {
-            assert!(!oci(code).is_login_rejected(), "ORA-{code}");
+            assert!(!oci(code).is_permanent(), "ORA-{code}");
         }
         assert!(oci(ORA_POSITION_BELOW_LOW_POSITION).is_position_below_low_position());
-        assert!(!StreamError::Library("x".to_owned()).is_login_rejected());
+        assert!(!StreamError::Library("x".to_owned()).is_permanent());
     }
 
     #[test]

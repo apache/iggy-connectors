@@ -97,7 +97,7 @@ oci_functions! {
     stmt_release: "OCIStmtRelease", unsafe extern "C" fn(Handle, Handle, *const u8, u32, u32) -> Sword;
     stmt_execute: "OCIStmtExecute", unsafe extern "C" fn(
         Handle, Handle, Handle, u32, u32, Handle, Handle, u32) -> Sword;
-    stmt_fetch: "OCIStmtFetch2", unsafe extern "C" fn(Handle, Handle, u32, u16, u32, u32) -> Sword;
+    stmt_fetch: "OCIStmtFetch2", unsafe extern "C" fn(Handle, Handle, u32, u16, i32, u32) -> Sword;
     bind_by_pos: "OCIBindByPos", unsafe extern "C" fn(
         Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32, *mut u32,
         u32) -> Sword;

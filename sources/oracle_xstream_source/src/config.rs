@@ -27,7 +27,7 @@ const DEFAULT_POLL_BUDGET: Duration = Duration::from_millis(500);
 const DEFAULT_REATTACH_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BATCH_EVENTS: usize = 1000;
 const DEFAULT_MAX_REATTACH_ATTEMPTS: u32 = 5;
-const SCHEMA_WILDCARD: &str = "*";
+pub const SCHEMA_WILDCARD: &str = "*";
 /// Oracle's documented limit for an `XStream` server name.
 const MAX_SERVER_NAME_BYTES: usize = 30;
 
@@ -92,7 +92,7 @@ impl OracleSourceConfig {
             .as_ref()
             .map_or("", |password| password.expose_secret());
         if self.uses_external_auth() {
-            if !username.trim().is_empty() || !password.is_empty() {
+            if !username.trim().is_empty() || !password.trim().is_empty() {
                 return Err(invalid(
                     "external_auth = true needs username and password to be absent or empty, the client takes the identity \
                      from the wallet",

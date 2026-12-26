@@ -600,7 +600,9 @@ async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_re
 
 /// Entries that only warn must still open: a schema wildcard that also matches a table with support mode NONE or ID KEY
 /// or a column that the connector cannot decode (the entry does not name them, and it also covers tables created
-/// later), and a table of decodable types by name. The warnings are checked by unit tests of their text.
+/// later), and a table of decodable types by name. The test proves that these entries do not refuse. It does not prove
+/// that the check found the tables: the check reports only through log lines, and the refusal test covers the same
+/// queries for named entries. Unit tests cover the text of the warnings.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -657,11 +659,18 @@ async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still
     first.close().await.expect("close");
 
     let config = fixture.config(None, Some(&[&plain, &with_clob]));
-    let mut restarted = OracleSource::new(1, config, state);
+    let mut restarted = OracleSource::new(1, config, state.take());
     restarted
         .open()
         .await
         .expect("a saved position must turn the refusal into a warning");
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (2);\nCOMMIT;\n"));
+    let delivered = collect(&restarted, &mut state, 1).await;
+    assert_eq!(
+        delivered[0].1["after"]["ID"], 2,
+        "the restart must resume after row 1 and deliver row 2: {delivered:?}"
+    );
+    settle(&restarted, &mut state).await;
     restarted.close().await.expect("close");
 }
 

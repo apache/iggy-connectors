@@ -58,10 +58,12 @@ const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
 /// Why a session attaches. Only `Open` checks the outbound server and the tables, and a `Reattach` after a lost
-/// session does not repeat the checks.
+/// session does not repeat the checks. `saved_position` tells whether the state of the open holds a position. It stays
+/// true when a position reset drops the position for the retry, because the commits since the processed low position
+/// still lie before any change that made a named table unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attach {
-    Open,
+    Open { saved_position: bool },
     Reattach,
 }
 
@@ -179,7 +181,7 @@ impl Session {
         };
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
-        if attach == Attach::Open {
+        if let Attach::Open { saved_position } = attach {
             let server_database = checks::outbound_server(&connection, &config.outbound_server)?;
             if source_database.is_empty() {
                 source_database = server_database.unwrap_or_default();
@@ -188,7 +190,7 @@ impl Session {
                 &connection,
                 config.tables.as_deref().unwrap_or(&[]),
                 &source_database,
-                position.is_none(),
+                !saved_position,
             )?;
         }
         let session = Self {

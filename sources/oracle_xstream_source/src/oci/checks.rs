@@ -293,7 +293,8 @@ fn undecoded_warning(columns: &Findings) -> String {
          connector starts anyway, because a wildcard entry also covers tables that the outbound server may not \
          capture, and a saved position can lie before the change that added the column. If a captured row of one of \
          them arrives, the connector delivers the commits before it and then stops with an error that names the \
-         column. To avoid that, list the other tables by name or drop the column.",
+         column. To avoid that, list the other tables by name, and keep that list non-empty, because an empty list forwards every \
+         captured table.",
         columns.total,
         columns.list()
     )

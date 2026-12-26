@@ -171,20 +171,23 @@ pub enum SetupError {
     )]
     MissingPrivilege { view: &'static str, code: i32 },
     #[error(
-        "table {table} has support mode {mode}, and the connector accepts only support mode FULL. Remove it from `tables`. \
+        "table {table} has support mode {mode}, and the connector accepts only support mode FULL. Leave it out of `tables` \
+         and keep a list of the tables that you want, because an empty list forwards every captured table. \
          CDB_XSTREAM_OUT_SUPPORT_MODE shows the mode only, not the reason. On 19.3 a table with no scalar column, for \
          example one with only a LOB column, has mode NONE, and a table with a ROWID column has mode ID KEY"
     )]
     UnsupportedTable { table: String, mode: String },
     #[error(
         "a table of `tables` has columns that the connector cannot decode: {columns}. The connector would stop at \
-         the first row that carries one of them. Remove the table from `tables` or drop the column"
+         the first row that carries one of them. Leave the table out of `tables` and keep a list of the tables that you \
+         want, because an empty list forwards every captured table"
     )]
     UnsupportedColumns { columns: String },
     #[error(
-        "the Oracle client {library} has no data library (libociei.so) next to it and ORACLE_HOME is not set, so \
-         the client cannot create its environment and would crash the process. Use an Instant Client Basic package, \
-         or set ORACLE_HOME to a home that holds nls/data and oracore/zoneinfo"
+        "the loader does not find the data library (libociei.so) of the Oracle client {library}, and ORACLE_HOME is \
+         not set, so the client cannot create its environment and would crash the process. Use an Instant Client \
+         Basic package and put its directory in LD_LIBRARY_PATH, or set ORACLE_HOME to a home that holds nls/data \
+         and oracore/zoneinfo"
     )]
     ClientWithoutData { library: String },
     #[error(
@@ -259,8 +262,9 @@ pub struct Drained {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Unsupported {
     #[error(
-        "unsupported column type in {table}.{column}: the column cannot be retrieved. Remove the table from `tables` \
-         or drop the column from the captured table"
+        "unsupported column type in {table}.{column}: the column cannot be retrieved, and Oracle replays this row from \
+         its redo, so a column dropped later does not help. Leave the table out of `tables` and keep a list of the \
+         tables that you want, because an empty list forwards every captured table, or keep the source stopped"
     )]
     Column { table: String, column: String },
     #[error(

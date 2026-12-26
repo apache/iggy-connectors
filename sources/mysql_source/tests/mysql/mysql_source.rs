@@ -19,22 +19,25 @@ use super::{DatabaseRecord, POLL_ATTEMPTS, POLL_INTERVAL_MS, TEST_MESSAGE_COUNT}
 use crate::fixtures::{
     MySqlOps, MySqlSourceAliasedTextTrackingFixture, MySqlSourceAliasedTrackingFixture,
     MySqlSourceBinCollationTrackingAtPollFixture, MySqlSourceBinCollationTrackingAtStartupFixture,
-    MySqlSourceBinCollationTrackingFixture, MySqlSourceCascadeAtPollFixture,
-    MySqlSourceCascadeAtStartupFixture, MySqlSourceCaseMismatchedTrackingFixture,
-    MySqlSourceComputedBinaryTrackingFixture, MySqlSourceComputedTrackingDeleteAtPollFixture,
+    MySqlSourceBinCollationTrackingFixture, MySqlSourceBooleanFixture,
+    MySqlSourceCascadeAtPollFixture, MySqlSourceCascadeAtStartupFixture,
+    MySqlSourceCaseMismatchedTrackingFixture, MySqlSourceComputedBinaryTrackingFixture,
+    MySqlSourceComputedTrackingDeleteAtPollFixture,
     MySqlSourceComputedTrackingDeleteAtStartupFixture, MySqlSourceComputedTrackingFixture,
     MySqlSourceDecimalTrackingFixture, MySqlSourceDeleteFixture, MySqlSourceDescendingQueryFixture,
-    MySqlSourceDroppedUniqueKeyFixture, MySqlSourceInclusiveOffsetFixture,
-    MySqlSourceJsonDirectFixture, MySqlSourceJsonFixture, MySqlSourceJsonTrackingFixture,
-    MySqlSourceLateBinaryTrackingFixture, MySqlSourceLateForeignKeyFixture,
-    MySqlSourceLateSetTrackingFixture, MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
+    MySqlSourceDroppedUniqueKeyFixture, MySqlSourceFailingStateFixture,
+    MySqlSourceInclusiveOffsetFixture, MySqlSourceJsonDirectFixture, MySqlSourceJsonFixture,
+    MySqlSourceJsonTrackingFixture, MySqlSourceLateBinaryTrackingFixture,
+    MySqlSourceLateForeignKeyFixture, MySqlSourceLateSetTrackingFixture,
+    MySqlSourceLateTrackingTypeFixture, MySqlSourceMarkFixture,
+    MySqlSourceMissingPayloadColumnAtPollFixture, MySqlSourceMissingPayloadColumnAtStartupFixture,
     MySqlSourceMissingPayloadColumnFixture, MySqlSourceNoMetadataFixture,
-    MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNullKeyDeleteFixture,
-    MySqlSourceNullTrackingFixture, MySqlSourceOps, MySqlSourceQueueSwitchFixture,
-    MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture, MySqlSourceRestrictFixture,
-    MySqlSourceReusedKeyDeleteFixture, MySqlSourceReusedKeyFixture,
+    MySqlSourceNonUniqueKeyDeleteFixture, MySqlSourceNonUniqueTrackingFixture,
+    MySqlSourceNullKeyDeleteFixture, MySqlSourceNullTrackingFixture, MySqlSourceOps,
+    MySqlSourceQueueSwitchFixture, MySqlSourceRawFixture, MySqlSourceRepeatedTableFixture,
+    MySqlSourceRestrictFixture, MySqlSourceReusedKeyDeleteFixture, MySqlSourceReusedKeyFixture,
     MySqlSourceReusedKeyQueueFixture, MySqlSourceRevokedTableFixture,
-    MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
+    MySqlSourceTextPayloadFixture, MySqlSourceTextTrackingFixture, MySqlSourceTimeColumnFixture,
     MySqlSourceTimestampDeleteFixture, MySqlSourceTimestampTrackingFixture,
     MySqlSourceTinyintTrackingFixture, MySqlSourceUpdateCascadeFixture,
     MySqlSourceWritingQueryFixture, MySqlSourceWrongProcessedColumnAtPollFixture,
@@ -43,7 +46,7 @@ use crate::fixtures::{
 use iggy_common::MessageClient;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
-    CommitPolicy, Consumer, Identifier, IggyTimestamp, PollOptions, PollingStrategy,
+    CommitPolicy, Consumer, Identifier, IggyMessage, IggyTimestamp, PollOptions, PollingStrategy,
 };
 use iggy_connector_mysql_source::MySqlSource;
 use iggy_connector_sdk::source::SourceBatchResult;
@@ -279,7 +282,38 @@ async fn raw_rows_source_produces_raw_messages_to_iggy(
 )]
 async fn missing_payload_column_source_produces_no_messages(
     harness: &TestHarness,
-    fixture: MySqlSourceMissingPayloadColumnFixture,
+    fixture: MySqlSourceMissingPayloadColumnAtStartupFixture,
+) {
+    assert_missing_payload_publishes_nothing(
+        harness,
+        &fixture,
+        "payload_column 'missing_payload' not found on table",
+    )
+    .await;
+}
+
+/// A `custom_query` skips the schema check, so the row loop is what has to refuse a
+/// result set without the payload column.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn missing_payload_column_in_a_custom_query_produces_no_messages(
+    harness: &TestHarness,
+    fixture: MySqlSourceMissingPayloadColumnAtPollFixture,
+) {
+    assert_missing_payload_publishes_nothing(
+        harness,
+        &fixture,
+        "payload_column 'missing_payload' not present in the result set",
+    )
+    .await;
+}
+
+async fn assert_missing_payload_publishes_nothing<const CUSTOM_QUERY: bool>(
+    harness: &TestHarness,
+    fixture: &MySqlSourceMissingPayloadColumnFixture<CUSTOM_QUERY>,
+    diagnostic: &str,
 ) {
     let pool = fixture.create_pool().await.expect("Failed to create pool");
     fixture.create_table(&pool).await;
@@ -287,21 +321,20 @@ async fn missing_payload_column_source_produces_no_messages(
     for id in 1..=i32::try_from(TEST_MESSAGE_COUNT).unwrap() {
         fixture.insert_payload(&pool, id, b"hello world").await;
     }
-    pool.close().await;
 
+    assert!(
+        wait_for_log(harness, diagnostic).await,
+        "Expected the source to report: {diagnostic}"
+    );
     let received = count_published_messages(harness, "missing_payload_consumer").await;
     assert_eq!(
         received, 0,
-        "Expected no messages when payload_column is absent from the table, got {received}"
+        "Expected no messages when payload_column is absent from the result set, got {received}"
     );
 
     // The rows stay in MySQL so the operator can fix the config and replay them.
-    let check_pool = fixture
-        .create_pool()
-        .await
-        .expect("Failed to recreate pool");
-    let remaining = fixture.count_rows(&check_pool).await;
-    check_pool.close().await;
+    let remaining = fixture.count_rows(&pool).await;
+    pool.close().await;
     assert_eq!(
         remaining,
         i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
@@ -796,6 +829,20 @@ async fn poll_json_messages<T: DeserializeOwned>(
     consumer: &str,
     expected: usize,
 ) -> Vec<T> {
+    poll_published_messages(harness, consumer, Some(expected))
+        .await
+        .iter()
+        .filter_map(|msg| serde_json::from_slice(&msg.payload).ok())
+        .collect()
+}
+
+/// The messages published until `expected` have arrived or the poll attempts run out.
+/// `None` reads for the whole window, so a late replay is counted too.
+async fn poll_published_messages(
+    harness: &TestHarness,
+    consumer: &str,
+    expected: Option<usize>,
+) -> Vec<IggyMessage> {
     let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
     let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
     let consumer = Consumer::new(consumer.try_into().unwrap());
@@ -817,13 +864,8 @@ async fn poll_json_messages<T: DeserializeOwned>(
             )
             .await
         {
-            received.extend(
-                polled
-                    .messages
-                    .iter()
-                    .filter_map(|msg| serde_json::from_slice(&msg.payload).ok()),
-            );
-            if received.len() >= expected {
+            received.extend(polled.messages);
+            if expected.is_some_and(|expected| received.len() >= expected) {
                 break;
             }
         }
@@ -986,42 +1028,8 @@ async fn state_persists_across_connector_restart(
         fixture.insert_row(&pool, msg).await;
     }
 
-    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
-    let consumer_id: Identifier = "state_test_consumer".try_into().unwrap();
-
-    let client = harness.root_client().await.unwrap();
-    let received_before = {
-        let mut received: Vec<DatabaseRecord> = Vec::new();
-        for _ in 0..POLL_ATTEMPTS {
-            if let Ok(polled) = client
-                .poll_messages(
-                    &stream_id,
-                    &topic_id,
-                    DEFAULT_PARTITION_ID,
-                    &Consumer::new(consumer_id.clone()),
-                    &PollingStrategy::next(),
-                    PollOptions {
-                        count: 10,
-                        commit: CommitPolicy::OnRead,
-                        ..PollOptions::default()
-                    },
-                )
-                .await
-            {
-                for msg in polled.messages {
-                    if let Ok(record) = serde_json::from_slice(&msg.payload) {
-                        received.push(record);
-                    }
-                }
-                if received.len() >= TEST_MESSAGE_COUNT {
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-        }
-        received
-    };
+    let received_before: Vec<DatabaseRecord> =
+        poll_json_messages(harness, "state_test_consumer", TEST_MESSAGE_COUNT).await;
     assert_eq!(received_before.len(), TEST_MESSAGE_COUNT);
 
     harness
@@ -1041,35 +1049,8 @@ async fn state_persists_across_connector_restart(
         .expect("Failed to restart connectors");
     sleep(Duration::from_secs(2)).await;
 
-    let mut received_after: Vec<DatabaseRecord> = Vec::new();
-    for _ in 0..POLL_ATTEMPTS {
-        if let Ok(polled) = client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                DEFAULT_PARTITION_ID,
-                &Consumer::new(consumer_id.clone()),
-                &PollingStrategy::next(),
-                PollOptions {
-                    count: 10,
-                    commit: CommitPolicy::OnRead,
-                    ..PollOptions::default()
-                },
-            )
-            .await
-        {
-            for msg in polled.messages {
-                if let Ok(record) = serde_json::from_slice(&msg.payload) {
-                    received_after.push(record);
-                }
-            }
-            if received_after.len() >= TEST_MESSAGE_COUNT {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-    }
-
+    let received_after: Vec<DatabaseRecord> =
+        poll_json_messages(harness, "state_test_consumer", TEST_MESSAGE_COUNT).await;
     assert_eq!(received_after.len(), TEST_MESSAGE_COUNT);
 
     for record in &received_after {
@@ -2043,7 +2024,7 @@ async fn zero_dates_are_published_apart_from_null_but_never_track() {
         "SET SESSION sql_mode = ''",
         "CREATE TABLE test_zero_dates (
             id INT PRIMARY KEY,
-            updated_at TIMESTAMP NOT NULL,
+            updated_at TIMESTAMP NOT NULL UNIQUE,
             day DATE,
             local_time DATETIME,
             instant TIMESTAMP NULL
@@ -2246,19 +2227,18 @@ async fn json_tracking_column_fails_startup_even_with_a_custom_query(
     );
 
     // Refusing at startup is what separates this from a connector that runs and
-    // rejects every batch; both publish nothing. Which check refused is not visible
-    // here - the SDK reduces open()'s error to a status code, so the runtime logs
-    // only that init failed. The fixture's query therefore has to satisfy every
-    // other startup check for this to mean anything, which is why it filters on
-    // $offset and orders by it.
-    let (stdout, stderr) = harness
-        .connectors_runtime()
-        .expect("connectors runtime should be running")
-        .collect_logs();
-    let logs = format!("{stdout}{stderr}");
+    // rejects every batch; both publish nothing and log the same reason.
     assert!(
-        logs.contains("Plugin initialization failed"),
-        "Expected the connector to fail open() on a JSON tracking column"
+        wait_for_log(
+            harness,
+            "tracking_column 'doc' on table 'test_json_tracking' has type 'json'"
+        )
+        .await,
+        "Expected the JSON tracking column to be refused for its type"
+    );
+    assert!(
+        wait_for_log(harness, "Plugin initialization failed").await,
+        "Expected the refusal in open(), not at poll time"
     );
 }
 
@@ -2860,5 +2840,264 @@ async fn computed_binary_tracking_column_publishes_nothing_and_disables_the_tabl
     assert!(
         logs.contains("Table disabled until restart"),
         "Expected the table to be disabled, since the query cannot correct itself"
+    );
+}
+
+/// The runtime Nacks a batch whose checkpoint it could not save, although Iggy already
+/// holds it. Deleting the rows then would leave a restart nothing to replay from.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn failed_checkpoint_save_keeps_rows_until_their_replay_is_saved(
+    harness: &TestHarness,
+    fixture: MySqlSourceFailingStateFixture,
+) {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    for i in 0..TEST_MESSAGE_COUNT {
+        fixture.insert_row(&pool, &format!("row_{i}")).await;
+    }
+
+    assert!(
+        wait_for_log(harness, "Failed to save state for source connector").await,
+        "Expected the runtime to fail the checkpoint save after delivering the batch"
+    );
+    // Several rounds, so a delete on the Nack would have run by now.
+    for _ in 0..POLL_ATTEMPTS {
+        if fixture.failed_saves() >= 6 {
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    assert!(
+        fixture.failed_saves() >= 6,
+        "Expected repeated failed saves"
+    );
+    assert_eq!(
+        fixture.count_rows(&pool).await,
+        i64::try_from(TEST_MESSAGE_COUNT).unwrap(),
+        "Expected every row to stay while no checkpoint is saved"
+    );
+
+    fixture.restore_saves();
+    let mut remaining = -1i64;
+    for _ in 0..POLL_ATTEMPTS {
+        remaining = fixture.count_rows(&pool).await;
+        if remaining == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    pool.close().await;
+    assert_eq!(
+        remaining, 0,
+        "Expected the rows deleted once the replay's checkpoint is saved"
+    );
+
+    let ids: Vec<u128> = poll_published_messages(harness, "failing_state_consumer", None)
+        .await
+        .iter()
+        .map(|message| message.header.id)
+        .collect();
+    let distinct: BTreeSet<u128> = ids.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        TEST_MESSAGE_COUNT,
+        "Expected each row under one message id across the replay, got {ids:?}"
+    );
+    assert!(
+        ids.len() > TEST_MESSAGE_COUNT,
+        "Expected the Nacked batch to be sent again, got {ids:?}"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mysql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn text_payload_column_publishes_utf8_and_an_empty_payload_for_null(
+    harness: &TestHarness,
+    fixture: MySqlSourceTextPayloadFixture,
+) {
+    const TEXT: &str = "zażółć gęślą jaźń, 日本語, ✓";
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_body(&pool, Some(TEXT)).await;
+    fixture.insert_body(&pool, None).await;
+    pool.close().await;
+
+    let payloads: Vec<Vec<u8>> = poll_published_messages(harness, "text_payload_consumer", Some(2))
+        .await
+        .into_iter()
+        .map(|message| message.payload.to_vec())
+        .collect();
+
+    assert_eq!(
+        payloads,
+        [TEXT.as_bytes().to_vec(), Vec::new()],
+        "Expected the UTF-8 bytes of the text, then an empty payload for NULL"
+    );
+}
+
+#[tokio::test]
+async fn boolean_column_publishes_stored_values_other_than_zero_and_one_as_numbers() {
+    let fixture = MySqlSourceBooleanFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+
+    // MySQL reports a `TINYINT(1)` as `BOOLEAN`, but it stores any value from -128 to 127.
+    let signed = published_flags(
+        &fixture,
+        "TINYINT(1) NOT NULL",
+        &[(1, 0), (2, 1), (3, 2), (4, -1)],
+    )
+    .await;
+    assert_eq!(
+        signed,
+        [
+            serde_json::json!(false),
+            serde_json::json!(true),
+            serde_json::json!(2),
+            serde_json::json!(-1)
+        ],
+        "Expected 0 and 1 as booleans and every other stored value unchanged"
+    );
+
+    let unsigned = published_flags(&fixture, "TINYINT(1) UNSIGNED NOT NULL", &[(1, 200)]).await;
+    assert_eq!(
+        unsigned,
+        [serde_json::json!(200)],
+        "Expected an unsigned value above 127 not to wrap"
+    );
+}
+
+/// The `flag` of each row a fresh source publishes from a table with `flag_type`.
+async fn published_flags(
+    fixture: &MySqlSourceBooleanFixture,
+    flag_type: &str,
+    rows: &[(i32, i16)],
+) -> Vec<serde_json::Value> {
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool, flag_type).await;
+    for &(id, flag) in rows {
+        fixture.insert_row(&pool, id, flag).await;
+    }
+    pool.close().await;
+
+    let mut source = fixture.source(false);
+    source.open().await.expect("Failed to open source");
+    let polled = source.poll().await.expect("Failed to poll");
+    source.close().await.expect("Failed to close source");
+
+    polled
+        .messages
+        .iter()
+        .map(|message| {
+            let record: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+            record["data"]["flag"].clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn boolean_cleanup_key_deletes_the_rows_it_published() {
+    let fixture = MySqlSourceBooleanFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool, "BOOLEAN NOT NULL UNIQUE").await;
+    fixture.insert_row(&pool, 1, 0).await;
+    fixture.insert_row(&pool, 2, 1).await;
+
+    let mut source = fixture.source(true);
+    source.open().await.expect("Failed to open source");
+    let polled = source.poll().await.expect("Failed to poll");
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("Failed to acknowledge the batch");
+    source.close().await.expect("Failed to close source");
+    let remaining = fixture.count_rows(&pool).await;
+    pool.close().await;
+
+    assert_eq!(polled.messages.len(), 2, "Expected both rows");
+    assert_eq!(remaining, 0, "Expected both rows deleted by their keys");
+}
+
+#[tokio::test]
+async fn non_unique_tracking_column_fails_startup_under_the_built_in_query() {
+    let fixture = MySqlSourceNonUniqueTrackingFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    pool.close().await;
+
+    // A batch ending inside two rows with the same `seq` stores that value, and
+    // `seq > offset` then skips the other row, whatever key the cleanup uses.
+    let mut built_in = fixture.source(None);
+    let refused = built_in.open().await;
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::InitError(message))
+                if message.contains("tracking_column 'seq'")
+                    && message.contains("single-column PRIMARY KEY or UNIQUE index")
+        ),
+        "Expected startup to refuse the non-unique tracking column, got {refused:?}"
+    );
+
+    // A custom_query can order by more than the cursor, so it is only warned about.
+    let mut custom = fixture.source(Some(
+        "SELECT * FROM $table WHERE seq > $offset ORDER BY seq LIMIT $limit",
+    ));
+    custom
+        .open()
+        .await
+        .expect("Expected a custom_query to start despite the non-unique column");
+    custom.close().await.expect("Failed to close source");
+}
+
+#[tokio::test]
+async fn cursor_retyped_to_text_while_its_cleanup_is_pending_rolls_the_cleanup_back() {
+    let fixture = MySqlSourceQueueSwitchFixture::setup()
+        .await
+        .expect("Failed to start MySQL");
+    let pool = fixture.create_pool().await.expect("Failed to create pool");
+    fixture.create_table(&pool).await;
+    fixture.insert_row(&pool, 100, "ready").await;
+
+    let mut source = fixture.source(None, None);
+    source.open().await.expect("Failed to open source");
+    let polled = source.poll().await.expect("Failed to poll");
+    assert_eq!(polled.messages.len(), 1, "Expected row 100");
+
+    // The staged cleanup is bounded by the number 100. Compared with a text column it
+    // runs in doubles, where distinct values above 2^53 round together.
+    let table = fixture.table_name();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE `{table}` MODIFY id VARCHAR(40) NOT NULL"
+    )))
+    .execute(&pool)
+    .await
+    .expect("Failed to retype the cursor column");
+
+    source
+        .on_batch_result(SourceBatchResult::Ack)
+        .await
+        .expect("Expected the failed cleanup to stay pending, not stop the source");
+    source.close().await.expect("Failed to close source");
+    let processed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT is_processed FROM `{table}` WHERE id = '100'"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to read the row");
+    pool.close().await;
+
+    assert!(
+        !processed,
+        "Expected the cleanup compared under the old type to be rolled back"
     );
 }

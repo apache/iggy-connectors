@@ -30,6 +30,11 @@ use iggy_connector_testing::TestMessage;
 use integration::harness::{TestBinaryError, TestFixture};
 use sqlx::{MySql, Pool};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use wiremock::http::Method;
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn base_envs(container: &MySqlContainer, table: &str, schema: &str) -> HashMap<String, String> {
     let mut envs = HashMap::new();
@@ -261,23 +266,34 @@ impl TestFixture for MySqlSourceRawFixture {
 /// MySQL source fixture whose `payload_column` names a column the table does not
 /// have, so the source must fail the table instead of falling back to whole-row
 /// JSON that would contradict the `raw` schema the stream is configured with.
-pub struct MySqlSourceMissingPayloadColumnFixture {
+///
+/// The built-in query selects the column by name, so its schema check refuses the
+/// table first. A `custom_query` is not checked that way, which leaves the refusal
+/// to the row loop.
+pub struct MySqlSourceMissingPayloadColumnFixture<const CUSTOM_QUERY: bool> {
     container: MySqlContainer,
 }
 
-impl MySqlOps for MySqlSourceMissingPayloadColumnFixture {
+pub type MySqlSourceMissingPayloadColumnAtStartupFixture =
+    MySqlSourceMissingPayloadColumnFixture<false>;
+pub type MySqlSourceMissingPayloadColumnAtPollFixture =
+    MySqlSourceMissingPayloadColumnFixture<true>;
+
+impl<const CUSTOM_QUERY: bool> MySqlOps for MySqlSourceMissingPayloadColumnFixture<CUSTOM_QUERY> {
     fn container(&self) -> &MySqlContainer {
         &self.container
     }
 }
 
-impl MySqlSourceOps for MySqlSourceMissingPayloadColumnFixture {
+impl<const CUSTOM_QUERY: bool> MySqlSourceOps
+    for MySqlSourceMissingPayloadColumnFixture<CUSTOM_QUERY>
+{
     fn table_name(&self) -> &str {
         Self::TABLE
     }
 }
 
-impl MySqlSourceMissingPayloadColumnFixture {
+impl<const CUSTOM_QUERY: bool> MySqlSourceMissingPayloadColumnFixture<CUSTOM_QUERY> {
     const TABLE: &'static str = "test_missing_payload";
     const MISSING_PAYLOAD_COLUMN: &'static str = "missing_payload";
 
@@ -307,7 +323,9 @@ impl MySqlSourceMissingPayloadColumnFixture {
 }
 
 #[async_trait]
-impl TestFixture for MySqlSourceMissingPayloadColumnFixture {
+impl<const CUSTOM_QUERY: bool> TestFixture
+    for MySqlSourceMissingPayloadColumnFixture<CUSTOM_QUERY>
+{
     async fn setup() -> Result<Self, TestBinaryError> {
         let container = MySqlContainer::start().await?;
         Ok(Self { container })
@@ -321,6 +339,13 @@ impl TestFixture for MySqlSourceMissingPayloadColumnFixture {
             Self::MISSING_PAYLOAD_COLUMN.to_string(),
         );
         envs.insert(ENV_SOURCE_PAYLOAD_FORMAT.to_string(), "bytea".to_string());
+        if CUSTOM_QUERY {
+            envs.insert(
+                ENV_SOURCE_CUSTOM_QUERY.to_string(),
+                "SELECT id FROM $table WHERE id > $offset ORDER BY id LIMIT $limit".to_string(),
+            );
+            envs.insert(ENV_SOURCE_INITIAL_OFFSET.to_string(), "0".to_string());
+        }
         envs
     }
 }
@@ -2359,11 +2384,12 @@ impl MySqlSourceTimestampTrackingFixture {
         // NOT NULL is explicit because `explicit_defaults_for_timestamp` (ON since
         // MySQL 8.0) makes a bare TIMESTAMP nullable, which the built-query path
         // refuses. No ON UPDATE clause either: a value that moves under the cursor
-        // is the mutable-column case the connector documents as unsupported.
+        // is the mutable-column case the connector documents as unsupported. UNIQUE
+        // because the built-in query refuses a tracking column that can repeat.
         let query = format!(
             "CREATE TABLE IF NOT EXISTS `{}` (
                 id INT AUTO_INCREMENT PRIMARY KEY,
-                updated_at TIMESTAMP(6) NOT NULL,
+                updated_at TIMESTAMP(6) NOT NULL UNIQUE,
                 name VARCHAR(255) NOT NULL
             )",
             Self::TABLE
@@ -2962,6 +2988,344 @@ impl TestFixture for MySqlSourceComputedBinaryTrackingFixture {
                 .to_string(),
         );
         envs.insert(ENV_SOURCE_INCLUDE_METADATA.to_string(), "false".to_string());
+        envs
+    }
+}
+
+/// MySQL source fixture publishing a nullable `TEXT` column as the payload.
+pub struct MySqlSourceTextPayloadFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceTextPayloadFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceTextPayloadFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceTextPayloadFixture {
+    const TABLE: &'static str = "test_text_payload";
+
+    pub async fn create_table(&self, pool: &Pool<MySql>) {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS `{}` (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                body TEXT CHARACTER SET utf8mb4 NULL
+            )",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+    }
+
+    pub async fn insert_body(&self, pool: &Pool<MySql>, body: Option<&str>) {
+        let query = format!("INSERT INTO `{}` (body) VALUES (?)", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(body)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert body: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceTextPayloadFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "text");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_PAYLOAD_COLUMN.to_string(), "body".to_string());
+        envs.insert(ENV_SOURCE_PAYLOAD_FORMAT.to_string(), "text".to_string());
+        envs
+    }
+}
+
+/// MySQL source fixture with `TINYINT(1)` columns, which MySQL reports as `BOOLEAN`
+/// whatever integer they store.
+pub struct MySqlSourceBooleanFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceBooleanFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceBooleanFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceBooleanFixture {
+    const TABLE: &'static str = "test_boolean";
+
+    /// A source outside the runtime. With `delete_by_flag` it deletes by the unique
+    /// `BOOLEAN` column.
+    pub fn source(&self, delete_by_flag: bool) -> MySqlSource {
+        let mut config = serde_json::json!({
+            "connection_string": self.container.connection_string,
+            "tables": [Self::TABLE],
+            "poll_interval": "10ms",
+            "tracking_column": "id",
+        });
+        if delete_by_flag {
+            config["primary_key_column"] = "flag".into();
+            config["delete_after_read"] = true.into();
+        }
+        let config = serde_json::from_value(config).expect("Failed to build source config");
+        MySqlSource::new(1, config, None)
+    }
+
+    /// Replaces any table an earlier call created, so one container serves each type.
+    pub async fn create_table(&self, pool: &Pool<MySql>, flag_type: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS `{}`",
+            Self::TABLE
+        )))
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to drop table: {e}"));
+        let query = format!(
+            "CREATE TABLE `{}` (id INT PRIMARY KEY, flag {flag_type})",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+    }
+
+    pub async fn insert_row(&self, pool: &Pool<MySql>, id: i32, flag: i16) {
+        let query = format!("INSERT INTO `{}` (id, flag) VALUES (?, ?)", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(id)
+            .bind(flag)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceBooleanFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        base_envs(&self.container, Self::TABLE, "json")
+    }
+}
+
+/// MySQL source fixture whose tracking column has an index that is not unique, so two
+/// rows can share a tracking value.
+pub struct MySqlSourceNonUniqueTrackingFixture {
+    container: MySqlContainer,
+}
+
+impl MySqlOps for MySqlSourceNonUniqueTrackingFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceNonUniqueTrackingFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceNonUniqueTrackingFixture {
+    const TABLE: &'static str = "test_non_unique_tracking";
+
+    /// A source outside the runtime that tracks the non-unique `seq` column.
+    pub fn source(&self, custom_query: Option<&str>) -> MySqlSource {
+        let mut config = serde_json::json!({
+            "connection_string": self.container.connection_string,
+            "tables": [Self::TABLE],
+            "poll_interval": "10ms",
+            "tracking_column": "seq",
+            "primary_key_column": "id",
+            "batch_size": 2,
+            "initial_offset": "0",
+        });
+        if let Some(query) = custom_query {
+            config["custom_query"] = query.into();
+        }
+        let config = serde_json::from_value(config).expect("Failed to build source config");
+        MySqlSource::new(1, config, None)
+    }
+
+    pub async fn create_table(&self, pool: &Pool<MySql>) {
+        let query = format!(
+            "CREATE TABLE `{}` (id INT PRIMARY KEY, seq INT NOT NULL, INDEX (seq))",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceNonUniqueTrackingFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        Ok(Self { container })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        base_envs(&self.container, Self::TABLE, "json")
+    }
+}
+
+/// HTTP state server whose saves answer `503` until the test restores them. A failed
+/// save after a send makes the runtime Nack the batch that Iggy already holds.
+struct FailingStateStore {
+    body: StdMutex<Option<Vec<u8>>>,
+    version: AtomicU64,
+    failing: AtomicBool,
+    failed_saves: AtomicU64,
+}
+
+struct FailingStateResponder(Arc<FailingStateStore>);
+
+impl Respond for FailingStateResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let store = &self.0;
+        if request.method == Method::GET {
+            let body = store.body.lock().expect("state store lock").clone();
+            return body.map_or_else(
+                || ResponseTemplate::new(404),
+                |body| {
+                    let etag = format!("\"v{}\"", store.version.load(Ordering::SeqCst));
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", etag.as_str())
+                        .set_body_bytes(body)
+                },
+            );
+        }
+        if store.failing.load(Ordering::SeqCst) {
+            store.failed_saves.fetch_add(1, Ordering::SeqCst);
+            return ResponseTemplate::new(503);
+        }
+        *store.body.lock().expect("state store lock") = Some(request.body.clone());
+        let version = store.version.fetch_add(1, Ordering::SeqCst) + 1;
+        ResponseTemplate::new(200).insert_header("etag", format!("\"v{version}\"").as_str())
+    }
+}
+
+/// MySQL source fixture that deletes after read while its checkpoint saves fail.
+pub struct MySqlSourceFailingStateFixture {
+    container: MySqlContainer,
+    state_server: MockServer,
+    store: Arc<FailingStateStore>,
+}
+
+impl MySqlOps for MySqlSourceFailingStateFixture {
+    fn container(&self) -> &MySqlContainer {
+        &self.container
+    }
+}
+
+impl MySqlSourceOps for MySqlSourceFailingStateFixture {
+    fn table_name(&self) -> &str {
+        Self::TABLE
+    }
+}
+
+impl MySqlSourceFailingStateFixture {
+    const TABLE: &'static str = "test_failing_state";
+
+    pub async fn create_table(&self, pool: &Pool<MySql>) {
+        let query = format!(
+            "CREATE TABLE IF NOT EXISTS `{}` (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(255) NOT NULL
+            )",
+            Self::TABLE
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to create table: {e}"));
+    }
+
+    pub async fn insert_row(&self, pool: &Pool<MySql>, name: &str) {
+        let query = format!("INSERT INTO `{}` (name) VALUES (?)", Self::TABLE);
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to insert row: {e}"));
+    }
+
+    pub fn failed_saves(&self) -> u64 {
+        self.store.failed_saves.load(Ordering::SeqCst)
+    }
+
+    pub fn restore_saves(&self) {
+        self.store.failing.store(false, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl TestFixture for MySqlSourceFailingStateFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let container = MySqlContainer::start().await?;
+        let state_server = MockServer::start().await;
+        let store = Arc::new(FailingStateStore {
+            body: StdMutex::new(None),
+            version: AtomicU64::new(0),
+            failing: AtomicBool::new(true),
+            failed_saves: AtomicU64::new(0),
+        });
+        Mock::given(path("/source_mysql"))
+            .respond_with(FailingStateResponder(store.clone()))
+            .mount(&state_server)
+            .await;
+        Ok(Self {
+            container,
+            state_server,
+            store,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = base_envs(&self.container, Self::TABLE, "json");
+        envs.insert(ENV_SOURCE_TRACKING_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_PRIMARY_KEY_COLUMN.to_string(), "id".to_string());
+        envs.insert(ENV_SOURCE_DELETE_AFTER_READ.to_string(), "true".to_string());
+        envs.insert(ENV_SOURCE_INCLUDE_METADATA.to_string(), "true".to_string());
+        envs.insert(
+            "IGGY_CONNECTORS_STATE_HTTP_URL".to_string(),
+            self.state_server.uri(),
+        );
+        // Short retries, so each failed save is Nacked quickly.
+        for (name, value) in [
+            ("IGGY_CONNECTORS_STATE_STORAGE", "http"),
+            ("IGGY_CONNECTORS_STATE_HTTP_RETRY_MAX_ATTEMPTS", "1"),
+            ("IGGY_CONNECTORS_STATE_HTTP_RETRY_INITIAL_BACKOFF", "10ms"),
+            ("IGGY_CONNECTORS_STATE_HTTP_RETRY_MAX_BACKOFF", "50ms"),
+        ] {
+            envs.insert(name.to_string(), value.to_string());
+        }
         envs
     }
 }

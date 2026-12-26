@@ -39,7 +39,7 @@ processed_column = "is_processed"
 primary_key_column = "id"
 
 # Custom query (optional)
-custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit"
+custom_query = "SELECT * FROM $table WHERE id > $offset AND is_processed = FALSE ORDER BY id LIMIT $limit"
 ```
 
 ## Configuration Options
@@ -50,8 +50,8 @@ custom_query = "SELECT * FROM $table WHERE id > $offset ORDER BY id LIMIT $limit
 | `tables` | array | required | List of tables to monitor, each `table` or `database.table`. An empty name or part fails startup, and so does listing a table twice, also as `users` and `shop.users` when `shop` is the default database |
 | `poll_interval` | string | `10s` | How often to poll (e.g., `1s`, `5m`). After a batch that fills `batch_size` on any table, the next poll starts at once, unless a cleanup is being retried |
 | `batch_size` | u32 | `1000` | Max rows per poll; must be greater than 0, greater than 1 when `custom_query` filters on `$offset`, and at most 65535 when `delete_after_read` or `processed_column` is set (see [Ordering is checked on the rows](#ordering-is-checked-on-the-rows)) |
-| `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing (see [Tracking Column Requirements](#tracking-column-requirements)) |
-| `initial_offset` | string | none | Starting value for tracking column. Required with a `custom_query` that uses `$offset` while any table has no saved offset. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
+| `tracking_column` | string | required | Column for incremental polling; must be unique and monotonically increasing. The built-in query refuses to start without a single-column `PRIMARY KEY` or `UNIQUE` index on it (see [Tracking Column Requirements](#tracking-column-requirements)) |
+| `initial_offset` | string | none | Starting value for tracking column when a table has no saved offset. The built-in query reads only rows above it. A `custom_query` compares `$offset` the way its SQL does, so `>= $offset` also reads the row at this value. Required with a `custom_query` that uses `$offset` while any table has no saved offset. An integer from an environment variable is read as its decimal string, so set a value with leading zeros or a decimal point in the config file |
 | `max_connections` | u32 | `10` | Max database connections |
 | `snake_case_columns` | bool | `false` | Convert column names to snake_case (see [Column names must stay distinct](#column-names-must-stay-distinct)) |
 | `include_metadata` | bool | `true` | Wrap results with metadata envelope |
@@ -71,11 +71,15 @@ Polling is **insert-only**. Each poll runs roughly `SELECT ... WHERE tracking_co
 
 Which order that is depends on the type. Numeric columns sort by value; string columns sort by their collation, which is a different contract and an easy one to fail. See [Text columns sort by collation, not by value](#text-columns-sort-by-collation-not-by-value).
 
-`tracking_column` is required. It is the single field that decides whether polling loses rows, and the connector cannot check the choice for you: on the built-in query it reads the column's type and nullability but not the schema's intent, and a `custom_query` is substituted as text and never parsed, so nothing can confirm that the column you named is the one the query orders by.
+`tracking_column` is required. It is the single field that decides whether polling loses rows, and the connector cannot check the choice for you: on the built-in query it reads the column's type, nullability and unique index but not the schema's intent, and a `custom_query` is substituted as text and never parsed, so nothing can confirm that the column you named is the one the query orders by.
 
 There is no default, because a wrong guess fails silently. A `CHAR(36)` column named `id` holding a UUIDv4 passes every startup check the connector can run and still drops most of the table, since v4 UUIDs are unordered and every row sorting below the stored cursor is never selected again.
 
-The requirement is not cosmetic: if more than `batch_size` rows share the same tracking value, only the first `batch_size` are read and the next poll's `>` filter skips the rest of that value permanently. The same skip applies to `processed_column` and `delete_after_read`, because the tracking filter runs before those.
+The requirement is not cosmetic: when a batch ends inside a run of rows that share a tracking value, the next poll's `>` filter skips the rest of that run permanently. Two such rows at a batch boundary are enough. The same skip applies to `processed_column` and `delete_after_read`, because the tracking filter runs before those.
+
+The built-in query therefore requires a single-column `PRIMARY KEY` or `UNIQUE` index on the tracking column. Without one, startup fails, and a table created later is disabled until restart before anything is read from it. A unique `primary_key_column` does not lift this, because the cursor alone decides which rows the next poll reads.
+
+A composite index does not count, so a view, a partitioned table whose unique keys must include the partition column, or an `AUTO_INCREMENT` column inside a composite primary key needs a `custom_query`. Under a `custom_query` the connector only logs a warning, since the query may filter on more than the cursor.
 
 For this reason a mutable, low-resolution column such as `updated_at` is **not** a safe tracking column: many rows commonly share the same second, and rows updated in place are never re-read. Capturing updates to existing rows is out of scope for polling.
 
@@ -91,7 +95,7 @@ The name is matched the way MySQL matches identifiers, case-insensitively, so `t
 At startup the connector also reads the column from `information_schema` and refuses to start on a type that cannot carry a cursor, whether or not a `custom_query` is set — a projection cannot change a column's type. Rejected types and why:
 
 - `JSON` has no ordered scalar form, so no row would ever produce a cursor.
-- `TINYINT` holds at most 256 distinct values, which cannot be unique per row, and at display width 1 MySQL spells the type `BOOLEAN`, which reaches the connector as `true`/`false` with no ordered scalar form at all. The whole family is refused rather than the `tinyint(1)` spelling alone, because MySQL 8.0.19 and later drop the display width for unsigned columns while MariaDB keeps it, so the declared type cannot be trusted to reveal which case it is.
+- `TINYINT` holds at most 256 distinct values, which cannot be unique per row, and at display width 1 MySQL spells the type `BOOLEAN`, whose `0` and `1` are published as `true`/`false`, which have no ordered scalar form. The whole family is refused rather than the `tinyint(1)` spelling alone, because MySQL 8.0.19 and later drop the display width for unsigned columns while MariaDB keeps it, so the declared type cannot be trusted to reveal which case it is.
 - `BINARY`, `VARBINARY` and the `BLOB` family are carried as base64 text, which does not order the way the underlying bytes do. The cursor would be compared in one order while `ORDER BY` used another, and the base64 literal would be compared against raw bytes. `BINARY(16)` UUID keys are the common case here; track an auto-increment key or a `CHAR(36)` column instead.
 - `ENUM` and `SET` are sorted by MySQL on declaration index, not on the label the connector sees, so the two disagree whenever the members are not declared in alphabetical order. A bounded set of labels cannot be unique per row either.
 - `TIME` is either a time of day, which repeats every day, or a duration, which has no relation to insertion order, so neither is unique and monotonically increasing. Track a `DATETIME`, `TIMESTAMP` or auto-increment column instead.
@@ -424,8 +428,8 @@ were never read. The connector checks for a single-column `PRIMARY KEY` or
 read from it, and is disabled until restart if the check fails, with nothing
 published or deleted. A composite index does not count. A row whose key is `NULL`
 stops its table until the row is fixed. `primary_key_column`
-defaults to `tracking_column`, so set it explicitly when the tracking column is
-not unique.
+defaults to `tracking_column`, so set it explicitly when a `custom_query` tracks
+a column that is not unique.
 
 Both options are refused the same way when the cleanup would also delete or
 change rows of a configured table, directly or through other tables:
@@ -503,8 +507,13 @@ does the connector take over the offsets and run the `DELETE` or `UPDATE`.
   a restart runs it before reading anything new. It refuses to start if
   `delete_after_read`, `processed_column` or `primary_key_column` changed in the
   meantime, if `tables` no longer lists the table, or if the tracking column's
-  type changed between number and text, also under a `custom_query`. Cleanup of a
-  table that no longer exists is dropped with a warning. MySQL hides a table the
+  type changed between number and text, also under a `custom_query`. The type is
+  read again inside every retry, so a change while the connector runs rolls the
+  cleanup back and counts as a failed cleanup. A change between an integer or
+  `DECIMAL` and `FLOAT` or `DOUBLE` is not detected. Cleanup of a table that no longer
+  exists is dropped with a warning. Its saved offset is kept, so if a table
+  recreated under that name can reuse values at or below it, remove the state
+  before starting. MySQL hides a table the
   user lost access to the same way, so a table that cannot be read refuses
   startup instead: grant access again, or remove the state.
 - **The connector crashes after the send but before the state is saved.** The
@@ -549,7 +558,7 @@ The connector handles these MySQL types in JSON mode:
 
 | MySQL Type | JSON Output |
 | ---------- | ----------- |
-| `BOOLEAN` | boolean |
+| `BOOLEAN` (`TINYINT(1)`) | boolean for `0` and `1`, number for any other stored value |
 | `TINYINT` | number (i8 → i64) |
 | `SMALLINT` | number (i16 → i64) |
 | `MEDIUMINT`, `INT` | number (i32 → i64) |

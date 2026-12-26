@@ -1613,13 +1613,15 @@ impl MySqlSource {
                 collation_name,
             },
         )?;
-        self.warn_if_tracking_column_not_unique(pool, table).await?;
+        self.ensure_tracking_column_unique(pool, table).await?;
         Ok(TrackingColumnProbe::Resolved(column))
     }
 
     /// A batch that ends inside a run of equal tracking values stores that value as the
-    /// cursor, so `> offset` skips the rest of the run.
-    async fn warn_if_tracking_column_not_unique(
+    /// cursor, so `> offset` skips the rest of the run, whatever key the cleanup uses.
+    /// Refused for the built-in query. A `custom_query` only warns, since it may filter
+    /// on an expression the index check cannot see.
+    async fn ensure_tracking_column_unique(
         &self,
         pool: &Pool<MySql>,
         table: &str,
@@ -1640,14 +1642,23 @@ impl MySqlSource {
                      table '{table}': {e}"
                 ))
             })?;
-        if matches!(check, CleanupKeyCheck::NotUnique) {
-            warn!(
-                "tracking_column '{tracking_column}' on table '{table}' is not backed by a \
-                 single-column PRIMARY KEY or UNIQUE index; rows sharing a value are skipped \
-                 when a batch ends inside them. Track a unique column such as an \
-                 auto-increment primary key."
-            );
+        if !matches!(check, CleanupKeyCheck::NotUnique) {
+            return Ok(());
         }
+        let reason = format!(
+            "tracking_column '{tracking_column}' on table '{table}' is not backed by a \
+             single-column PRIMARY KEY or UNIQUE index; rows sharing a value are skipped \
+             when a batch ends inside them. Track a unique column such as an \
+             auto-increment primary key"
+        );
+        if self.config.custom_query.is_none() {
+            // A view or a partitioned table cannot carry such an index, so the way out
+            // is a custom_query, which is only warned about.
+            return Err(ProbeError::Rejected(format!(
+                "{reason}, add a UNIQUE index, or use a custom_query"
+            )));
+        }
+        warn!("{reason}.");
         Ok(())
     }
 
@@ -1928,9 +1939,22 @@ impl MySqlSource {
         let mut kept = Vec::with_capacity(state.pending_operations.len());
         for operation in &state.pending_operations {
             if dropped.contains(&operation.table) {
+                // Kept because the name may come back with the same rows, but a new table
+                // that starts its ids at one again would be read only above it.
+                let retained_offset = state
+                    .tracking_offsets
+                    .get(&offset_key(&operation.table, default_database, ignore_case))
+                    .map_or_default(|offset| {
+                        format!(
+                            "; its saved offset '{offset}' is kept, so a table recreated under \
+                             this name is read only above it. If the new table can reuse \
+                             values at or below '{offset}', remove this connector's state to \
+                             re-read from initial_offset"
+                        )
+                    });
                 warn!(
                     "table '{}' no longer exists, dropping the pending cleanup of {} delivered \
-                     row(s) for {CONNECTOR_NAME} connector ID: {}",
+                     row(s) for {CONNECTOR_NAME} connector ID: {}{retained_offset}",
                     operation.table,
                     operation.ids.len(),
                     self.id
@@ -2142,8 +2166,7 @@ impl MySqlSource {
     /// The same for every spelling of a table, so respelling it in `tables` keeps its
     /// offset and message ids.
     fn full_table_name(&self, table: &str, default_database: &str) -> String {
-        let (database, name) = resolve_table(table, default_database, self.ignore_table_case);
-        format!("{database}.{name}")
+        offset_key(table, default_database, self.ignore_table_case)
     }
 
     async fn default_database(&self) -> String {
@@ -2661,6 +2684,13 @@ impl MySqlSource {
                 }
                 let rows_affected = prepared.execute(&mut *transaction).await?.rows_affected();
                 let mut rejection = cleanup_overreach(operation, rows_affected);
+                if rejection.is_none()
+                    && let Some(bound) = tracking_bound
+                {
+                    rejection =
+                        changed_bound_reason(&mut transaction, operation, bound, &default_database)
+                            .await?;
+                }
                 if rejection.is_none() {
                     // Read after the statement: until the commit its metadata locks keep
                     // a new foreign key off every table it reached, so these are all the
@@ -3425,12 +3455,26 @@ fn is_zero_date(row: &MySqlRow, column_index: usize) -> Result<bool, Error> {
     Ok(value.is_null() && <&[u8] as Decode<MySql>>::decode(value).is_ok())
 }
 
+/// sqlx names every `TINYINT` of display width 1 `BOOLEAN` and decodes it as `!= 0`,
+/// which would publish a stored 2 as `true`. Unsigned is read as `u8` so 200 does not
+/// wrap to -56.
+fn decode_boolean_column(row: &MySqlRow, column_index: usize) -> Result<Option<i16>, Error> {
+    if <u8 as Type<MySql>>::compatible(row.columns()[column_index].type_info()) {
+        return Ok(decode_column::<u8>(row, column_index)?.map(i16::from));
+    }
+    Ok(decode_column::<i8>(row, column_index)?.map(i16::from))
+}
+
 fn extract_column_value(row: &MySqlRow, column_index: usize) -> Result<serde_json::Value, Error> {
     let column = &row.columns()[column_index];
     let type_name = column.type_info().name();
 
     Ok(match type_name {
-        "BOOLEAN" => decode_column::<bool>(row, column_index)?.into(),
+        "BOOLEAN" => match decode_boolean_column(row, column_index)? {
+            Some(0) => false.into(),
+            Some(1) => true.into(),
+            stored => stored.into(),
+        },
         "TINYINT" => decode_column::<i8>(row, column_index)?.into(),
         "SMALLINT" => decode_column::<i16>(row, column_index)?.into(),
         "MEDIUMINT" | "INT" => decode_column::<i32>(row, column_index)?.into(),
@@ -3571,8 +3615,13 @@ fn column_value_as_string(
         return Ok(None);
     }
     let column = &row.columns()[column_index];
-    if column.type_info().name() != "TIMESTAMP" {
-        return Ok(value_as_string(value));
+    match column.type_info().name() {
+        // Its JSON form is `true` or `false`, which has no key a `WHERE` can match.
+        "BOOLEAN" => {
+            return Ok(decode_boolean_column(row, column_index)?.map(|stored| stored.to_string()));
+        }
+        "TIMESTAMP" => {}
+        _ => return Ok(value_as_string(value)),
     }
 
     let timestamp: Option<DateTime<Utc>> = row.try_get(column_index).map_err(|e| {
@@ -3755,6 +3804,12 @@ fn redact_connection_string(conn_str: &str) -> String {
 fn resolve_table(table: &str, default_database: &str, ignore_case: bool) -> TableKey {
     let (database, name) = table.split_once('.').unwrap_or((default_database, table));
     table_key(database, name, ignore_case)
+}
+
+/// The key of `tracking_offsets`, also read where `self` is borrowed.
+fn offset_key(table: &str, default_database: &str, ignore_case: bool) -> String {
+    let (database, name) = resolve_table(table, default_database, ignore_case);
+    format!("{database}.{name}")
 }
 
 fn table_key(database: &str, name: &str, ignore_case: bool) -> TableKey {
@@ -4060,6 +4115,59 @@ async fn cleanup_key_check(
         (_, _, 0) => CleanupKeyCheck::TrackingColumnMissing,
         _ => CleanupKeyCheck::Unique,
     })
+}
+
+/// Why a cleanup must be rolled back because its tracking column changed between number
+/// and text since the bound was saved, or `None` when it did not. A text column compared
+/// with a number is converted to a double, which rounds distinct values above 2^53
+/// together, so `<=` can cover an unread row. Read after the statement: its metadata
+/// lock keeps an `ALTER` of the column out until the commit, so this is the type the
+/// statement compared under.
+async fn changed_bound_reason(
+    connection: &mut MySqlConnection,
+    operation: &PendingOperation,
+    bound: &TrackingBound,
+    default_database: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    if bound.kind == OffsetKind::Unknown {
+        return Ok(None);
+    }
+    let (database, name) = qualified_table(&operation.table, default_database);
+    let row = sqlx::query(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_schema = ? AND table_name = ? AND column_name = ?",
+    )
+    .bind(&database)
+    .bind(&name)
+    .bind(&bound.column)
+    .fetch_optional(&mut *connection)
+    .await?;
+    // Unreachable while the statement's lock is held, but a type that cannot be read
+    // cannot be trusted either.
+    let Some(row) = row else {
+        return Ok(Some(format!(
+            "tracking_column '{}' on table '{}' could not be read while cleanup of {} \
+             delivered row(s) is pending, so the cleanup was rolled back",
+            bound.column,
+            operation.table,
+            operation.ids.len()
+        )));
+    };
+    let data_type: String = row.try_get(0)?;
+    let current = offset_kind_for_data_type(&data_type);
+    if current == bound.kind {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "tracking_column '{}' on table '{}' changed from {:?} to {:?} order while cleanup of \
+         {} delivered row(s) is pending, so the cleanup was rolled back; restore its type, or \
+         remove this connector's state to re-read from initial_offset",
+        bound.column,
+        operation.table,
+        bound.kind,
+        current,
+        operation.ids.len()
+    )))
 }
 
 /// Why a mark/delete must be rolled back because its key is no longer unique, or `None`

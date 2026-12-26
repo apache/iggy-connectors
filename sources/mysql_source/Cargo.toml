@@ -60,6 +60,7 @@ integration = { workspace = true }
 serial_test = { workspace = true }
 testcontainers-modules = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

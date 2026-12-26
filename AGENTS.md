@@ -225,6 +225,7 @@ is adapted from the apache/iggy skill. Run
 | ----------------------------------------- | ---------------------------------------- |
 | `cargo fmt`, `cargo sort`, `cargo clippy` | pre-commit + CI                          |
 | `cargo machete`                           | CI `machete` task                        |
+| `cargo deny`                              | pre-push + CI `deny` task                |
 | `cargo nextest` + `cargo-rail`            | CI `test-*` DAG-scoped                   |
 | `cargo llvm-cov`                          | CI coverage                              |
 | `cargo http-registry`                     | `scripts/verify-sdk-publish.sh`          |

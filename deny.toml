@@ -1,0 +1,66 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+[advisories]
+# Transitive unmaintained crates do not fail, but direct workspace dependencies do.
+unmaintained = "workspace"
+ignore = [
+    # Review by 2027-02-27: migrate these unmaintained workspace dependencies.
+    { id = "RUSTSEC-2025-0134", reason = "MQTT client TLS, the RabbitMQ source, and the pinned Iggy core still use rustls-pemfile for PEM loading" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime remains in use pending migration of connector duration parsing and formatting" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono remains in use pending migration of connector date and time APIs" },
+]
+
+[licenses]
+# Keep aligned with about.toml and ASF redistribution policy.
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-3-Clause-Clear",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    "OpenSSL",
+    "BSL-1.0",
+    "NCSA",
+]
+
+exceptions = [
+    # Allow CDLA-Permissive-2.0 only for the specified certificate crates.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # Transitive build dependency of psm, excluded from cargo-about.
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
+
+[bans]
+# Informational: duplicate versions warn and there are no enforced bans.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    "https://github.com/apache/iggy",
+    "https://github.com/testcontainers/testcontainers-rs-modules-community",
+]

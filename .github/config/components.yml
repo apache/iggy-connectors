@@ -34,6 +34,16 @@ components:
     paths:
       - ".github/**"
 
+  # Dependency policy applies across the workspace, including optional features.
+  rust-deny:
+    depends_on: ["ci-infrastructure"]
+    paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "scripts/ci/cargo-deny.sh"
+    tasks: ["deny"]
+
   # crates.io publish chain verification. Runs scripts/verify-sdk-publish.sh,
   # which spins up cargo-http-registry as a local alt-registry and publishes
   # the core crates at the core pin and then the SDK.

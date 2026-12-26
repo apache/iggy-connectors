@@ -126,7 +126,8 @@ libloading = "0.9.1"
 meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
     "reqwest",
     "tls",
-    "jwt_rust_crypto",
+    # Use the SDK's default JWT backend to avoid its older RustCrypto dependencies.
+    "jwt_aws_lc_rs",
 ] }
 mimalloc = "0.1"
 mongodb = { version = "3.10.2", features = ["rustls-tls"] }

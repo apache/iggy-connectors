@@ -455,8 +455,8 @@ connector in the `Error` state. The log names the cause.
 | Captured column altered so that it is read the same way, for example `int` to `bigint`, a new precision, or `varchar` to `int` | A running source keeps reading. The JSON value follows the new type, so `varchar` to `int` turns a string into a number |
 | Capture instance dropped and its name given to another table | As for a dropped instance: changes captured after the last checkpoint are lost with it, and no change of the other table is sent. If the table has another instance, follow [Capture Instance Rotation](#capture-instance-rotation). Otherwise create one under a new name, then reset the saved state and restart. If the other table is the configured table itself, re-created, the row "Table dropped and re-created under its name" applies |
 | Capture instance re-created under the same name | A running source stops with the cleanup error, which says to restart first. Startup switches to another capture instance of the table if one still holds the changes. Otherwise it fails with an error that says what to do next. See [Recovering from a stop](#recovering-from-a-stop) |
-| Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops |
-| Database renamed | Startup fails. The saved state names the old database, so a rename needs a state reset |
+| Database restored or re-created (new `recovery_fork_guid`, or checkpoint above the newest LSN) | Startup fails, or a running source stops. A `connection_string` that reaches another database, or an older copy of this one, gives the same error. Check the target before any reset. See [Recovering from a stop](#recovering-from-a-stop) |
+| Database renamed | Startup fails with the same error. The saved state names the old database, so keeping the new name needs a state reset. Renaming the database back keeps the checkpoint |
 | Table renamed | A running source keeps reading. The next startup fails until `tables` names the new name. The saved state moves to the new name, because the table keeps its `object_id`, and the source resumes from the checkpoint. From then on, `table` uses the new name. The message id does not change, so a change sent again after the rename keeps its id |
 | A new table took the name of a renamed table that is still captured | Startup fails, because the renamed table can hold changes the connector has not sent. Add the renamed table's new name to `tables` to read them. To give them up, reset the saved state. Every configured table then starts over |
 | A new table took the name of a table that CDC still lists but whose name the login cannot read, as after `ALTER SCHEMA ... TRANSFER`, which drops the grants made on the table itself | Startup fails with an error that names the table's `object_id` and capture instance. Restore access and restart. The error then names the table, and the row above applies. A dropped table reads the same until the capture job has processed the drop |
@@ -494,13 +494,21 @@ If startup fails instead, its error says what to do next. When it names a captur
 for example one with another gating role, that instance may still hold the changes: grant the login access and
 restart. When it says to reset, no other instance can close the gap.
 
+When the error says the database no longer matches the checkpoint, first check where `connection_string` points. A
+wrong server or database name, or an older copy of the database, gives the same error as a restore. The saved
+checkpoint is then still valid for the original database: point the connection back at it and restart. A reset would
+give up the unread changes there with `start_position = "latest"`. Reset only when the database was restored,
+re-created, renamed or rolled back, or when reading another database is intended. A renamed database keeps its
+checkpoint if it is renamed back.
+
 A gap that startup says to reset for, or a restored database, cannot be repaired in place. Reset the connector's saved
 state and restart. With the file state backend, that means deleting `source_<key>.state` in the runtime state
 directory. With `start_position = "earliest"`, the connector then reads all retained history again, so consumers see
 changes they already have. After a restore that starts a new recovery fork (`RESTORE ... WITH RECOVERY`), those
-changes carry new message ids, so consumers cannot drop them by id. A rollback that keeps the fork, such as a storage
-or VM snapshot, is the opposite case: new changes can reuse ids that were already sent, so do not deduplicate by
-message id across it.
+changes carry new message ids, so consumers cannot drop them by id. The same holds after a reset that keeps a renamed
+database or reads a copy under another name, because the message id includes the database name. A rollback that keeps
+the fork, such as a storage or VM snapshot, is the opposite case: new changes can reuse ids that were already sent, so
+do not deduplicate by message id across it.
 
 ### A change that cannot be converted
 

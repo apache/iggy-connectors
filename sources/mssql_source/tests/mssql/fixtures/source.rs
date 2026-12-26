@@ -592,6 +592,18 @@ impl MssqlSourceFixture {
         }
     }
 
+    /// Drops the database and creates an empty one with the same name and no CDC, which is what
+    /// a connection string pointed at another database mostly reaches.
+    pub async fn replace_database_without_cdc(&self) {
+        let mut master = self.container.connect("master").await.expect("connect");
+        drop_database(&mut master, &self.database)
+            .await
+            .expect("drop database");
+        execute(&mut master, &format!("CREATE DATABASE [{}]", self.database))
+            .await
+            .expect("create empty database");
+    }
+
     /// Drops the database and creates a new one with the same name, tables and CDC setup.
     pub async fn recreate_database(&self) {
         let mut master = self.container.connect("master").await.expect("connect");

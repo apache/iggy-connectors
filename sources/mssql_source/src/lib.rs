@@ -29,7 +29,7 @@ use client::{
     ListedLsns, TrackedTable,
 };
 use encode::{ChangeRow, Cut, EncodedEvent, group, keep_first_batch, to_events};
-use error::{GapFound, MssqlError};
+use error::{DatabaseChange, GapFound, MssqlError};
 use humantime::Duration as HumanDuration;
 use iggy_common::{HeaderKey, HeaderValue, IGGY_MESSAGE_HEADER_SIZE, INDEX_SIZE, MAX_PAYLOAD_SIZE};
 use iggy_connector_sdk::{
@@ -1550,56 +1550,52 @@ async fn read_identity(
     state: &State,
 ) -> Result<(DatabaseIdentity, Option<Lsn>), MssqlError> {
     let (name, recovery_fork_guid) = client.database().await?;
-    client.check_cdc_enabled(&name).await?;
-    let max_lsn = client.max_lsn().await?;
     let identity = DatabaseIdentity {
         name,
         recovery_fork_guid,
     };
-    check_identity(state, &identity, max_lsn)?;
+    // Before the CDC check. A connection string that reaches another database mostly reaches one
+    // without CDC, and that has to read as the wrong database, not as CDC switched off.
+    check_identity(state, &identity)?;
+    client.check_cdc_enabled(&identity.name).await?;
+    let max_lsn = client.max_lsn().await?;
+    if let Some(max_lsn) = max_lsn {
+        check_checkpoint(state.checkpoint, max_lsn)?;
+    }
     Ok((identity, max_lsn))
 }
 
-fn check_identity(
-    state: &State,
-    identity: &DatabaseIdentity,
-    max_lsn: Option<Lsn>,
-) -> Result<(), MssqlError> {
+/// Fails when the saved state belongs to another database than the one the connection reaches.
+fn check_identity(state: &State, identity: &DatabaseIdentity) -> Result<(), MssqlError> {
     match &state.database {
-        Some(saved) if saved != identity => {
-            return Err(MssqlError::DatabaseChanged {
-                reason: format!(
-                    "the checkpoint belongs to database {} (fork {}), but the connection reaches {} (fork {}). It was restored, re-created or replaced",
-                    saved.name,
-                    saved.recovery_fork_guid,
-                    identity.name,
-                    identity.recovery_fork_guid
-                ),
-            });
-        }
+        Some(saved) if saved != identity => Err(MssqlError::DatabaseChanged {
+            cause: DatabaseChange::Identity {
+                saved_name: saved.name.clone(),
+                saved_fork: saved.recovery_fork_guid,
+                name: identity.name.clone(),
+                fork: identity.recovery_fork_guid,
+            },
+        }),
         // Only a state without progress is a fresh start. A position of an unknown database
         // would be applied to this one.
         None if state.checkpoint.is_some() || !state.tables.is_empty() => {
-            return Err(MssqlError::DatabaseChanged {
-                reason: "the saved state has a checkpoint or tables but names no database, so it cannot be matched to this one"
-                    .to_string(),
-            });
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::NoSavedIdentity,
+            })
         }
-        _ => {}
+        _ => Ok(()),
     }
-    max_lsn.map_or(Ok(()), |max_lsn| {
-        check_checkpoint(state.checkpoint, max_lsn)
-    })
 }
 
-/// A checkpoint above the newest LSN means the database was restored or replaced under the connector.
+/// A checkpoint above the newest LSN means the connection reaches an older state of the database:
+/// it was restored or rolled back, or the connection string points at an older copy.
 fn check_checkpoint(checkpoint: Option<Position>, max_lsn: Lsn) -> Result<(), MssqlError> {
     match checkpoint {
         Some(checkpoint) if checkpoint.start_lsn > max_lsn => Err(MssqlError::DatabaseChanged {
-            reason: format!(
-                "checkpoint {} is above the maximum LSN {max_lsn}",
-                checkpoint.start_lsn
-            ),
+            cause: DatabaseChange::CheckpointAboveMaximum {
+                checkpoint: checkpoint.start_lsn,
+                max_lsn,
+            },
         }),
         _ => Ok(()),
     }
@@ -3828,16 +3824,29 @@ mod tests {
 
     #[test]
     fn given_different_recovery_fork_should_report_database_changed() {
-        let error = check_identity(&saved_state(), &identity(2), Some(lsn(9)));
+        let error = check_identity(&saved_state(), &identity(2));
 
-        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+        assert!(matches!(
+            error,
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::Identity { saved_name, saved_fork, name, fork }
+            }) if saved_name == "shop"
+                && saved_fork == Uuid::from_u128(1)
+                && name == "shop"
+                && fork == Uuid::from_u128(2)
+        ));
     }
 
     #[test]
     fn given_checkpoint_above_max_lsn_should_report_database_changed() {
-        let error = check_identity(&saved_state(), &identity(1), Some(lsn(4)));
+        let error = check_checkpoint(saved_state().checkpoint, lsn(4));
 
-        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+        assert!(matches!(
+            error,
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::CheckpointAboveMaximum { checkpoint, max_lsn }
+            }) if checkpoint == lsn(5) && max_lsn == lsn(4)
+        ));
     }
 
     #[test]
@@ -3847,9 +3856,14 @@ mod tests {
             recovery_fork_guid: Uuid::from_u128(1),
         };
 
-        let error = check_identity(&saved_state(), &renamed, Some(lsn(9)));
+        let error = check_identity(&saved_state(), &renamed);
 
-        assert!(matches!(error, Err(MssqlError::DatabaseChanged { .. })));
+        assert!(matches!(
+            error,
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::Identity { saved_name, saved_fork, name, fork }
+            }) if saved_name == "shop" && name == "shop_archive" && saved_fork == fork
+        ));
     }
 
     // No client is connected, so a poll that tried to read changes would fail to connect.
@@ -3932,11 +3946,13 @@ mod tests {
             ..saved_state()
         };
 
-        let error = check_identity(&state, &identity(1), Some(lsn(9)));
+        let error = check_identity(&state, &identity(1));
 
         assert!(matches!(
             error,
-            Err(MssqlError::DatabaseChanged { reason }) if reason.contains("names no database")
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::NoSavedIdentity
+            })
         ));
     }
 
@@ -3948,19 +3964,27 @@ mod tests {
             ..saved_state()
         };
 
-        let error = check_identity(&state, &identity(1), Some(lsn(9)));
+        let error = check_identity(&state, &identity(1));
 
         assert!(matches!(
             error,
-            Err(MssqlError::DatabaseChanged { reason }) if reason.contains("names no database")
+            Err(MssqlError::DatabaseChanged {
+                cause: DatabaseChange::NoSavedIdentity
+            })
         ));
     }
 
     #[test]
     fn given_matching_identity_should_pass() {
-        assert!(check_identity(&saved_state(), &identity(1), Some(lsn(5))).is_ok());
-        assert!(check_identity(&State::default(), &identity(1), None).is_ok());
-        assert!(check_identity(&State::default(), &identity(1), Some(lsn(9))).is_ok());
+        assert!(check_identity(&saved_state(), &identity(1)).is_ok());
+        assert!(check_identity(&State::default(), &identity(1)).is_ok());
+    }
+
+    #[test]
+    fn given_checkpoint_at_or_below_max_lsn_should_pass() {
+        assert!(check_checkpoint(saved_state().checkpoint, lsn(5)).is_ok());
+        assert!(check_checkpoint(saved_state().checkpoint, lsn(9)).is_ok());
+        assert!(check_checkpoint(None, lsn(9)).is_ok());
     }
 
     #[test]
@@ -4600,7 +4624,7 @@ mod tests {
         let source = MssqlSource::new(1, test_config(), None);
 
         let batch = block_on(source.stage_stop(MssqlError::DatabaseChanged {
-            reason: "restored".to_string(),
+            cause: DatabaseChange::NoSavedIdentity,
         }));
 
         assert!(batch.messages.is_empty());

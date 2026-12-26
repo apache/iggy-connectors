@@ -18,6 +18,7 @@
 use crate::lsn::{InvalidLsnLength, Lsn, Position};
 use std::fmt;
 use std::time::Duration;
+use uuid::Uuid;
 
 const INVALID_OBJECT_NAME: u32 = 208;
 /// What `sys.fn_cdc_get_min_lsn` checks before it returns a minimum other than zero.
@@ -139,7 +140,7 @@ pub enum MssqlError {
         found: GapFound,
     },
     DatabaseChanged {
-        reason: String,
+        cause: DatabaseChange,
     },
     MissingMetadata(&'static str),
     /// Fewer change rows came back than the key query counted. The batch is read again.
@@ -200,6 +201,25 @@ impl MssqlError {
     pub(crate) const fn is_missing_object(&self) -> bool {
         matches!(self, Self::Server { number, .. } if *number == INVALID_OBJECT_NAME)
     }
+}
+
+/// How the database the connection reaches differs from the one the checkpoint was saved for.
+/// A connection string that reaches another database, or an older copy of the same one, shows
+/// up as the first two, and the checkpoint is then still valid for the original database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseChange {
+    Identity {
+        saved_name: String,
+        saved_fork: Uuid,
+        name: String,
+        fork: Uuid,
+    },
+    CheckpointAboveMaximum {
+        checkpoint: Lsn,
+        max_lsn: Lsn,
+    },
+    /// The saved state has progress but names no database, so there is nothing to compare.
+    NoSavedIdentity,
 }
 
 /// Where a gap was found, which decides what the error advises.
@@ -409,10 +429,7 @@ impl fmt::Display for MssqlError {
                 formatter,
                 "cannot read {what}. Check the connector's permissions"
             ),
-            Self::DatabaseChanged { reason } => write!(
-                formatter,
-                "database no longer matches the checkpoint: {reason}. Reset the connector's saved state to resume"
-            ),
+            Self::DatabaseChanged { cause } => write_database_changed(formatter, cause),
             Self::MissingRows {
                 table,
                 expected,
@@ -422,6 +439,58 @@ impl fmt::Display for MssqlError {
                 "read {found} of {expected} change rows of {table}. The batch is read again"
             ),
         }
+    }
+}
+
+fn write_database_changed(
+    formatter: &mut fmt::Formatter<'_>,
+    cause: &DatabaseChange,
+) -> fmt::Result {
+    write!(formatter, "database no longer matches the checkpoint: ")?;
+    match cause {
+        DatabaseChange::Identity {
+            saved_name,
+            saved_fork,
+            name,
+            fork,
+        } => {
+            write!(
+                formatter,
+                "the checkpoint belongs to database {saved_name} (fork {saved_fork}), but the connection \
+                 reaches {name} (fork {fork}). "
+            )?;
+            if saved_fork == fork {
+                write!(
+                    formatter,
+                    "The fork is the same, so the database was renamed or the connection reaches a copy of it. \
+                     Rename it back, or point connection_string back at the original: the checkpoint is still \
+                     valid there. Reset the connector's saved state only to keep the new name or to read the \
+                     copy on purpose"
+                )
+            } else {
+                write!(
+                    formatter,
+                    "Check that connection_string reaches the database the checkpoint was saved for, and point \
+                     it back there: the checkpoint is still valid for that database. Reset the connector's \
+                     saved state only if that database was restored or re-created, or to read another \
+                     database on purpose"
+                )
+            }
+        }
+        DatabaseChange::CheckpointAboveMaximum {
+            checkpoint,
+            max_lsn,
+        } => write!(
+            formatter,
+            "checkpoint {checkpoint} is above the maximum LSN {max_lsn}. Check that connection_string reaches \
+             the database the checkpoint was saved for and not an older copy of it. Reset the connector's \
+             saved state only if the database was restored or rolled back"
+        ),
+        DatabaseChange::NoSavedIdentity => write!(
+            formatter,
+            "the saved state has a checkpoint or tables but names no database, so it cannot be matched to \
+             this one. Reset the connector's saved state to resume"
+        ),
     }
 }
 
@@ -830,6 +899,86 @@ mod tests {
         assert!(message.starts_with("no capture instance of dbo.users can be read."));
         assert!(message.contains("the login cannot read its change data"));
         assert!(message.contains("membership in the instance's gating role"));
+    }
+
+    #[test]
+    fn given_other_database_should_say_to_check_the_connection_before_any_reset() {
+        let message = MssqlError::DatabaseChanged {
+            cause: DatabaseChange::Identity {
+                saved_name: "shop".to_string(),
+                saved_fork: Uuid::from_u128(1),
+                name: "shop_test".to_string(),
+                fork: Uuid::from_u128(2),
+            },
+        }
+        .to_string();
+
+        assert!(message.starts_with(
+            "database no longer matches the checkpoint: the checkpoint belongs to database shop (fork \
+             00000000-0000-0000-0000-000000000001), but the connection reaches shop_test (fork \
+             00000000-0000-0000-0000-000000000002). Check that"
+        ));
+        assert!(message.contains(
+            "only if that database was restored or re-created, or to read another database on purpose"
+        ));
+        assert!(message.contains(
+            "Check that connection_string reaches the database the checkpoint was saved for, and point it back there"
+        ));
+        assert!(message.contains("Reset the connector's saved state only if"));
+        assert!(!message.contains("Reset the connector's saved state to resume"));
+    }
+
+    #[test]
+    fn given_other_name_on_the_same_fork_should_say_that_renaming_back_keeps_the_checkpoint() {
+        let message = MssqlError::DatabaseChanged {
+            cause: DatabaseChange::Identity {
+                saved_name: "shop".to_string(),
+                saved_fork: Uuid::from_u128(1),
+                name: "shop_v2".to_string(),
+                fork: Uuid::from_u128(1),
+            },
+        }
+        .to_string();
+
+        assert!(message.contains("the checkpoint belongs to database shop (fork"));
+        assert!(message.contains("but the connection reaches shop_v2 (fork"));
+        assert!(message.contains(
+            "The fork is the same, so the database was renamed or the connection reaches a copy of it. \
+             Rename it back, or point connection_string back at the original"
+        ));
+        assert!(message.ends_with(
+            "Reset the connector's saved state only to keep the new name or to read the copy on purpose"
+        ));
+    }
+
+    #[test]
+    fn given_checkpoint_above_maximum_should_say_to_check_for_an_older_copy_before_any_reset() {
+        let message = MssqlError::DatabaseChanged {
+            cause: DatabaseChange::CheckpointAboveMaximum {
+                checkpoint: Lsn::MAX,
+                max_lsn: Lsn::ZERO,
+            },
+        }
+        .to_string();
+
+        assert!(message.contains(
+            "checkpoint 0xFFFFFFFFFFFFFFFFFFFF is above the maximum LSN 0x00000000000000000000"
+        ));
+        assert!(message.contains("and not an older copy of it"));
+        assert!(message.ends_with(
+            "Reset the connector's saved state only if the database was restored or rolled back"
+        ));
+    }
+
+    #[test]
+    fn given_state_without_database_should_say_to_reset() {
+        let message = MssqlError::DatabaseChanged {
+            cause: DatabaseChange::NoSavedIdentity,
+        }
+        .to_string();
+
+        assert!(message.contains("names no database"));
+        assert!(message.ends_with("Reset the connector's saved state to resume"));
     }
 
     #[test]

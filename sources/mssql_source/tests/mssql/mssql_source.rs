@@ -55,7 +55,8 @@ const SETTLE_TIME: Duration = Duration::from_secs(2);
 const STUCK_RETRY_TIMEOUT: Duration = Duration::from_secs(150);
 const HEADER_COMMIT_TIME: &str = "mssql.commit_time";
 const STATE_FILE: &str = "source_mssql.state";
-const DATABASE_CHANGED_MARKER: &str = "restored, re-created or replaced";
+// Through "point it back there", which only the message for another fork has.
+const DATABASE_CHANGED_MARKER: &str = "Check that connection_string reaches the database the checkpoint was saved for, and point it back there";
 const RECONNECT_IDENTITY_MARKER: &str = "but the connection reaches";
 const LSN_GAP_MARKER: &str = "were cleaned up";
 const RESTART_AFTER_GAP_MARKER: &str = "Restart the connector without resetting its saved state";
@@ -461,6 +462,38 @@ async fn recreated_database_fails_source_initialization(
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_status(&Client::new(), runtime, ConnectorStatus::Error).await;
     assert_logs_contain(runtime, DATABASE_CHANGED_MARKER);
+}
+
+// A connection string that reaches another database mostly reaches one without CDC. With saved
+// state that has to stop as the wrong database. As "CDC is not enabled" it would send the
+// operator to enable CDC there and reset.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn database_without_cdc_under_saved_state_fails_as_another_database(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    deliver_three_orders(harness, &fixture, "mssql_other_database").await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    fixture.replace_database_without_cdc().await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    assert_stops_with(harness, DATABASE_CHANGED_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(CDC_NOT_ENABLED_MARKER) && !stderr.contains(CDC_NOT_ENABLED_MARKER),
+        "another database should not be reported as CDC switched off\n{stdout}\n{stderr}"
+    );
 }
 
 #[iggy_harness(

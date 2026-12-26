@@ -15,12 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The only place with `unsafe`: a runtime-loaded binding to the Oracle Call Interface functions that `XStream` Out
-//! needs. Nothing here links against Oracle, so the crate builds without an Oracle installation.
+//! A runtime-loaded binding to the Oracle Call Interface functions that `XStream` Out and the statement layer need.
+//! Nothing here links against Oracle, so the crate builds without an Oracle installation. `unsafe` code sits in
+//! `loader`, `connection`, `session` and `statement`.
 
+mod checks;
+mod connection;
+mod install;
 mod loader;
 mod session;
+mod statement;
 mod value;
 
+pub use install::check_configured_client;
 pub use loader::Client;
-pub use session::Session;
+pub use session::{Attach, Session};

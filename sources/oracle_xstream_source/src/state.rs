@@ -27,8 +27,9 @@ pub struct State {
     /// Opaque position of the last commit the runtime confirmed. Never parsed here.
     pub last_acked_position: Option<Vec<u8>>,
     pub messages_produced: u64,
-    /// Database of the first change this state covers. Every attach checks the stream against it, because a position
-    /// of one database means nothing in another.
+    /// Database this state covers: the one that the outbound server reported at the first open, or that of the first
+    /// change when the server reported none. Every attach checks the stream against it, because a position of one
+    /// database means nothing in another.
     #[serde(default)]
     pub source_database: Option<String>,
 }

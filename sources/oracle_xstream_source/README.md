@@ -4,14 +4,15 @@ The Oracle Source connector streams committed row changes (`INSERT`, `UPDATE`, `
 
 > **Licence.** Per Oracle documentation, the XStream APIs are available with the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 
-Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
+Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB. On a non-CDB, the table checks at open do not run, so a named table with an unsupported column is not refused at open.
 
 ## Support and verification
 
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
 - **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`.
-  All 20 tests passed, including the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`. The pull request that added the suite names the tested commit and has the run log.
+  All 24 tests passed, and the 4 live statement tests of `src/oci/statement.rs` passed in the same run. The 24 include the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`.
+  They also include the wallet login test, which skips without `ORACLE_XSTREAM_WALLET_CONNECT` and ran in a separate run with a wallet. The pull request that added the suite names the tested commit and has the run log. The Oracle client was Instant Client Basic 19.33 for Linux x86_64. Other client versions, for example 23.x, were not tested.
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
 - **Not run in PR CI.** The [`Oracle XStream suite`](../../.github/workflows/oracle-xstream-suite.yml) workflow has never run on GitHub and runs only when started by hand. See [Tests](#tests) for how to turn it on.
@@ -33,7 +34,11 @@ Before you use the connector for an application, test it against your own licens
 ## Configuration
 
 - `connect_string`: Easy Connect string of the CDB root service, for example `dbhost:1521/ORCLCDB`.
-- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged.
+- `username`, `password`: the user that ran `CREATE_OUTBOUND`. The password is a secret and is not logged. Both are required unless `external_auth` is `true`.
+- `external_auth`: defaults to `false`. When `true`, the connector logs in with the identity that the Oracle client takes from its wallet (`OCI_CRED_EXT`), and `username` and `password` must be absent or empty. It is a separate field so that a forgotten password cannot become an external login.
+- Wallet and TLS settings for `external_auth` come from the connect string (for example `tcps://dbhost:1522/ORCLCDB?wallet_location="/path"`, not tested) or from `sqlnet.ora`, which the client finds through `TNS_ADMIN` in the environment of the runtime process.
+- Tested on 19c: the secure external password store over plain TCP, with `WALLET_LOCATION` and `SQLNET.WALLET_OVERRIDE = TRUE` in `sqlnet.ora` and a wallet entry made with `mkstore -createCredential`. A wrong stored password gives ORA-01017 and a missing wallet gives ORA-12578, and both stop the connector at once.
+- ORA-12578 also stops a running connector that has lost its session and reattaches, so a wallet that is replaced while the connector runs can stop it. Restart it then. Not tested: TCPS, TLS client certificates, and other wallet errors, which are retried like any other attach error.
 - `outbound_server`: the outbound server name, at most 30 bytes.
 - `oci_library_path`: optional path of `libclntsh`.
 - `tables`: optional list of `OWNER.TABLE` names or `OWNER.*`, which also covers tables created later. Write bare names: an entry with a quote is rejected. Names match without regard to case, so a table created with a quoted mixed-case name, such as `APP."Orders"`, and `APP.ORDERS` are not told apart. Absent or empty forwards every table the outbound server captures.
@@ -42,7 +47,7 @@ Before you use the connector for an application, test it against your own licens
   A poll waits for its receive for at most `poll_budget` plus 30 seconds, see [Performance](#performance).
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. When the attempts are used up the connector stops instead of trying again on the next poll.
-- A rejected login (wrong password, locked or expired account) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
+- A rejected login (wrong password, locked or expired account, or a wallet that cannot be opened, ORA-12578) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
 - `verbose_logging`: log every batch.
 - `allow_position_reset`: defaults to `false`. When the saved position is below the outbound server's processed low position (`ORA-21560`), the connector stops with an error. Set it to `true` to attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it, so a restart before then resets again, from the same server position.
 
@@ -81,13 +86,36 @@ The database must be in `ARCHIVELOG` mode, and the captured tables need suppleme
 
 `include_ddl => TRUE` creates the DDL rule that the `ddl` messages below depend on. On the 19.3 database we tested, the rule also exists when the argument is left out, but set it anyway so that the setup does not depend on the default. To check, run `SELECT rule_type FROM dba_xstream_rules WHERE streams_name = 'IGGY_XOUT'`: both `DML` and `DDL` must appear.
 
+### Login user other than the administrator
+
+`open` reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS`. The administrator of step 3 reads them. A login user must also be the connect user of the outbound server. For another common user, run `GRANT SELECT ON sys.<view> TO <user> CONTAINER = ALL` for each of the four views, and `ALTER USER <user> SET CONTAINER_DATA = ALL CONTAINER = CURRENT`. Without `CONTAINER_DATA`, the CDB views return no row for the PDBs, and the table checks only warn.
+
+Tested on 19.3: a common user with these grants and `CONTAINER_DATA = ALL` reads all four views, and without `CONTAINER_DATA` it sees no PDB. A full connector run with such a user was not tested.
+
 ### Several PDBs
 
 One connector reads one PDB. For a CDB with several PDBs, create one outbound server per PDB (`source_database` names the PDB) and run one connector per outbound server. Each connector reports its own PDB in `source_database`.
 
 A new PDB needs a `USERS` tablespace. Without it the PDB opens restricted (`ORA-959`), because the common administrator cannot synchronize. [`scripts/oracle/create_second_pdb.sql`](scripts/oracle/create_second_pdb.sql) shows the steps.
 
-One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the first PDB it sees and stops at the first change of another one, with an error that names both.
+One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `ADD_SCHEMA_RULES` with `source_database` set to the second PDB, for the capture and for the outbound server). The connector does not read such a server yet. It delivers the changes of the PDB that the outbound server reports as its source database, and stops at the first change of another one, with an error that names both. A saved state keeps its PDB.
+
+## Checks at open
+
+At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix.
+
+- On Linux, when `oci_library_path` is set, the connector refuses an Oracle client installation that would crash the whole process at the first OCI call: an Instant Client without its data library (`libociei.so`, or `libociicus.so` for Basic Light), or a database home without `ORACLE_HOME`, `nls/data` or `oracore/zoneinfo`. This was measured on 19c. A layout that was not seen failing passes.
+- The outbound server must exist, must not be `ABORTED`, and must have the login user as its connect user.
+- Every `tables` entry is checked in the PDB that the outbound server captures. A table that an entry names is refused when its support mode in `CDB_XSTREAM_OUT_SUPPORT_MODE` is not `FULL` (`NONE` or `ID KEY`). The error names the table and the mode.
+- A table that only an `OWNER.*` entry matches is not refused. A warning that starts with `UNSUPPORTED TABLES` names it with its mode, because that entry also covers tables created later, which no check can see. Changes of a `NONE` table are not retrieved. What XStream sends for an `ID KEY` table was not tested.
+- A table that an entry names is also refused when it has a column of a type that is not listed under [Limits](#limits). The error names the table, the column and the type. For a table that only an `OWNER.*` entry matches, a warning that starts with `UNSUPPORTED COLUMN TYPES` names the columns, which are not retrieved. If a captured row carries such a column, the connector delivers the commits before it and then stops with an error that names the column.
+  To keep a table whose unsupported column is always NULL on a first start, use an `OWNER.*` entry: it only warns.
+- When the state holds a saved position, a table that an entry names is not refused for either reason. The same warnings name it, because the saved position can lie before the change that made the table unsupported, and the commits before that change must still be delivered. A row that carries such a column stops the connector at that row, as described under [Limits](#limits).
+- The wildcard warnings can name a table or a column of a table whose rows never arrive, because the outbound server may capture only some of the tables. List tables by name in `tables`, or drop the column, to avoid the warning.
+- An entry that matches no table passes with a warning, because the table may be created later. A table created later, or a column added later, is not checked, and a row with such a column still stops the connector as described under [Limits](#limits). The checks compare owner and table name in upper case, as the table filter of the connector does, so an entry also covers a table with a quoted mixed-case name.
+- The table checks need the captured database to be a PDB that `CDB_PDBS` lists. On a database without PDBs, an entry finds no table and only gives a warning. The checks are also skipped, with a warning, when the outbound server reports no source database and no state is saved.
+- The login user reads `DBA_XSTREAM_OUTBOUND`, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. For another login user, see [Login user other than the administrator](#login-user-other-than-the-administrator). Without the grant, `open` fails with the name of the view.
+- With no `tables`, only the outbound server is checked.
 
 ## Delivery
 
@@ -124,13 +152,47 @@ One outbound server can carry two PDBs (`DBMS_XSTREAM_ADM.ADD_TABLE_RULES` or `A
 
 ## State
 
-The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit, the source database of the first change and a counter.
+The checkpoint holds a version, the outbound server name, the opaque position of the last acknowledged commit, the source database that the outbound server reports at open and a counter.
 
-A change from another database ends the stream with an error, also after a reconnect. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
+A change from another database ends the stream with an error, also after a reconnect.
+
+The database name is compared byte for byte with the name that the outbound server reported at the first open (or with the name of the first change, when the server reported none).
+
+This was checked only on 19.3, where both names are the same.
+
+A saved checkpoint is not compared with the database that the outbound server reports now.
+
+A checkpoint of another database fails at the first change of the stream, not at `open`. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
+
+## Retention and recovery
+
+Redo retention is set by the capture process of the outbound server, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet, and while the connector is stopped.
+
+- Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN`, `FIRST_SCN` and `APPLIED_SCN`, and the free space of the archive log destination. A stopped or lagging connector lets the archived logs from `REQUIRED_CHECKPOINT_SCN` onward pile up. On the test database, RMAN refused to delete such logs with `RMAN-08137` ("needed for standby or upstream capture process").
+- On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
+- The connector never runs DDL. It does not create, alter or drop the outbound server or the capture process.
+
+What happens in each situation:
+
+- The connection or the session is lost: the connector attaches again after `reattach_backoff`, up to `max_reattach_attempts` times in a row, and resumes after the last acknowledged position. After the last attempt it stops with the Oracle error. A login that Oracle rejects, including ORA-12578 for a wallet that cannot be opened, is not retried.
+- The saved position is below the processed low position: the changes in between are gone, so the connector stops, unless `allow_position_reset` is `true`. Then the outbound server picks its own start and the changes in between are not replayed.
+- The saved checkpoint belongs to another outbound server: `open` fails. A checkpoint that cannot be decoded fails the start, unless `allow_position_reset` is `true`.
+- The saved checkpoint belongs to another database: the connector fails at the first change of the stream, not at `open`, see [State](#state).
+- The outbound server is missing, aborted or has another connect user: `open` fails with a message that names the problem.
+
+To decommission a connector, stop it and have the DBA drop the outbound server, for example with `DBMS_XSTREAM_ADM.DROP_OUTBOUND` (the teardown script in `scripts/oracle/xstream_teardown.sql` does this for the test setup). Until then the database keeps the archived logs that the capture process needs.
+
+### High availability
+
+The connector does not detect a failover or a switchover. It sees a lost session and attaches again to the same connect string. The connector does not manage the capture process. After a switchover, the outbound server, its capture process and its position must exist at the new primary, and that depends on your setup. If the position of the saved checkpoint is below the low position there, the connector stops as described above.
+
+Not tested: RAC, Data Guard, Standard Edition 2 and managed cloud databases. Test them against your own database before you rely on them.
 
 ## Limits
 
-- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT` and `BINARY_DOUBLE` are forwarded. A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there. The commits read before it are delivered and acknowledged, then the connector stops.
+- `NUMBER`, `VARCHAR2`, `NVARCHAR2`, `CHAR`, `NCHAR`, `DATE`, `TIMESTAMP` and `TIMESTAMP WITH TIME ZONE`, `RAW`, `BINARY_FLOAT`, `BINARY_DOUBLE` and `FLOAT` are forwarded. Oracle stores `FLOAT` as `NUMBER`, so it is decoded like `NUMBER`, and no live test uses it.
+  A forwarded row with any other column type (LOB, `LONG`, `XMLType`, `INTERVAL`, `ROWID`, `TIMESTAMP WITH LOCAL TIME ZONE`) ends the poll there (a table named in `tables` with such a column is refused at `open`, and a wildcard entry only draws a warning, see [Checks at open](#checks-at-open)).
+  The commits read before it are delivered and acknowledged, then the connector stops.
 - The same applies to a text column whose bytes are not valid UTF-8: the error says `invalid UTF-8` and names the table and column.
 - The error that names the table and column is written to the connector log. The runtime reports only a generic stop reason.
 - Oracle replays the stopped transaction from its redo, with the column still in it, so the connector cannot get past it by itself. The `tables` setting skips every change of an excluded table, so an unsupported column or command in a table that you leave out does not stop the connector: list the tables you want without the offending one, then restart. This holds for rows of the same PDB only: a row from a second PDB stops the connector before the table filter runs.
@@ -138,17 +200,16 @@ A change from another database ends the stream with an error, also after a recon
 - There is no initial snapshot: the stream starts at the outbound server's position.
 - On shutdown the connector waits up to 30 seconds for a receive in progress. A poll waits `poll_budget` plus 30 seconds for its receive, see [Performance](#performance).
   Each OCI call has a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`), so a receive on a connection that died without a reset (the database host vanished) fails with `ORA-03156` and the connector attaches again. The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host.
+  The queries of the checks at `open` run under the same timeout. A query that runs longer fails with `ORA-03156` and is retried like any other attach error. No query was measured above the limit, and a very large dictionary was not tested.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
-- Redo retention is set by the capture process, not by the connector. The connector moves the processed low position only on acknowledgement, so it stays put while the captured tables are quiet.
-- On Oracle 19c, with quiet tables, the database kept every archived log from `FIRST_SCN` onward and followed the low position only after minutes (`APPLIED_SCN` lagged it). No extra retention from a stale low position was seen, but runs past `checkpoint_retention_time` (default 60 days) were not tested. Monitor `DBA_CAPTURE.REQUIRED_CHECKPOINT_SCN` and set `checkpoint_retention_time` to the retention you need.
 - An excluded row can carry LOB data. Oracle requires all pending chunks of an LCR before the next LCR, so the connector reads them first, and a very large excluded LOB can keep the drain past `poll_budget` until the chunks end. Commits read before it are held back for that time.
-- Not tested: Standard Edition 2, RAC, Data Guard, managed cloud databases.
+- Retention and high availability: see [Retention and recovery](#retention-and-recovery).
 
 ## Known issues
 
 These are planned for later PRs.
 
-- One connector cannot read several PDBs behind one outbound server. See [Several PDBs](#several-pdbs).
+- One connector reads one PDB. One outbound server over two PDBs delivers the PDB that the server reports as its source database, and stops the connector at the first change of the other PDB, with an error that names both. See [Several PDBs](#several-pdbs).
 - Messages carry the `table` and `op` headers only. A sink that deduplicates has to read `xid` and `position` from the payload. Headers for both are planned.
 - The payload has no commit SCN, only the opaque `position` of each row and the `xid`. A decoded `commit_scn` field is planned.
 - The connector cannot route a change to a partition by table or primary key, because a produced message has no key or partition field in the connector SDK. Commit order holds only within one partition, so use `partition_id = 0`. Key routing needs an SDK change and is planned as a separate PR.
@@ -175,7 +236,7 @@ This project publishes no performance figures. The notes below describe how the 
 
 `cargo nextest run -p iggy_connector_oracle_xstream_source --lib` needs no Oracle, and it is all that PR CI runs.
 
-The live tests in `tests/oracle/` run against a real database and are ignored by default. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
+The live tests in `tests/oracle/` and four tests of the statement layer in `src/oci/statement.rs` run against a real database and are ignored by default. The command below runs both sets. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
 The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and prints the `xstream_teardown.sql` command that removes each one. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
 Run the live tests with `cargo test`, as below, and not with `cargo nextest`: nextest starts one process for each test, every process names its first fixture `IGGYT_0`, and the processes would see each other's objects as leftovers.
 
@@ -184,7 +245,7 @@ ORACLE_XSTREAM_CONNECT=localhost:15211/ORCLCDB ORACLE_XSTREAM_USER=c##xstrmadmin
 ORACLE_XSTREAM_LIBRARY=/opt/oracle/instantclient/libclntsh.so ORACLE_XSTREAM_PDB=ORCLPDB1 \
 ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" ORACLE_XSTREAM_SQLPLUS_CONNECT=localhost:1521/ORCLCDB \
 ORACLE_XSTREAM_PDB2=ORCLPDB2 ORACLE_XSTREAM_REQUIRE_ALL=1 LD_LIBRARY_PATH=/opt/oracle/instantclient \
-cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+cargo test -p iggy_connector_oracle_xstream_source --lib --test oracle -- --ignored --test-threads=1 --show-output
 ```
 
 The example uses the port that [`scripts/oracle/docker-compose.yml`](scripts/oracle/docker-compose.yml) publishes (15211, or the value of `ORACLE_PORT`). `sqlplus` runs inside the container, where the listener port is 1521, so it needs its own connect string. Install the client `sqlnet.ora` of [Requirements](#requirements) as well.
@@ -198,6 +259,7 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_SQLPLUS_CONNECT`: the connect string that `sqlplus` uses for the XStream administrator. Defaults to `ORACLE_XSTREAM_CONNECT`. Set it when `sqlplus` runs inside the database container, where the listener port is 1521 and not the published port.
 - `ORACLE_XSTREAM_DBA_LOGIN`: the login of that DBA session. Defaults to `/ as sysdba`.
 - `ORACLE_XSTREAM_PDB2`: a second PDB with a `USERS` tablespace. Only the tests of several PDBs need it.
+- `ORACLE_XSTREAM_WALLET_CONNECT`: optional. A connect string or alias whose login the client takes from a wallet, with `TNS_ADMIN` set for the test process. Only the wallet login test uses it, and that test skips without it, also under `ORACLE_XSTREAM_REQUIRE_ALL`.
 - `ORACLE_XSTREAM_REQUIRE_ALL`: set it to `1` to make a test with a missing variable fail and name the variable. The workflow sets it.
 
 Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints `skipped: set <name> ...` and passes, so read the output of a run for that line. The runtime test skips the same way.
@@ -229,7 +291,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In the latest full run the suite took 2881 seconds (about 48 minutes), and the runtime test alone took about 3 minutes.
+In the latest full run the suite took 2938 seconds (about 49 minutes).
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 
@@ -242,7 +304,7 @@ docker run --rm --network container:iggy-test-oracle-19c --security-opt seccomp=
   -e ORACLE_XSTREAM_CONNECT=localhost:1521/ORCLCDB -e ORACLE_XSTREAM_USER=c##xstrmadmin -e ORACLE_XSTREAM_PASSWORD=... \
   -e ORACLE_XSTREAM_PDB=ORCLPDB1 -e ORACLE_XSTREAM_PDB2=ORCLPDB2 \
   -e ORACLE_XSTREAM_SQLPLUS="docker exec -i iggy-test-oracle-19c sqlplus" \
-  iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+  iggy-oracle-test-runner cargo test -p iggy_connector_oracle_xstream_source --lib --test oracle -- --ignored --test-threads=1 --show-output
 ```
 
 The container shares the network of the database container, so the connect string is `localhost:1521`.

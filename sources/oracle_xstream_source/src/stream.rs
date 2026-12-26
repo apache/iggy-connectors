@@ -21,10 +21,12 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-/// Invalid credentials, a locked or expired account, and a missing CREATE SESSION privilege. Retrying these cannot
-/// succeed and can lock the account.
-const ORA_REJECTED_LOGIN: [i32; 4] = [1017, 1045, 28000, 28001];
+/// Invalid credentials, a locked or expired account, a missing CREATE SESSION privilege, and a wallet that cannot be
+/// opened (ORA-12578, measured with a missing wallet on 19c). Retrying these cannot succeed, and can lock the account.
+const ORA_REJECTED_LOGIN: [i32; 5] = [1017, 1045, 12578, 28000, 28001];
 pub const ORA_POSITION_BELOW_LOW_POSITION: i32 = 21560;
+/// ORA-00942 and ORA-01031: the account cannot read a dictionary view. A grant does not appear by itself.
+const ORA_MISSING_PRIVILEGE: [i32; 2] = [942, 1031];
 
 /// One decoded column value, owned so that no OCI memory escapes the `oci` module.
 #[derive(Debug, Clone, PartialEq)]
@@ -111,7 +113,7 @@ pub enum Received {
     /// A row LCR, or an LCR with a command the connector does not decode, for a table that `receive` was told it
     /// does not want. The columns were not read.
     Skipped,
-    /// An LCR from another database than the one of the first LCR of the attachment. Its columns were not read.
+    /// An LCR from another database than the one that the attachment accepts. Its columns were not read.
     OtherDatabase {
         first: String,
         other: String,
@@ -137,19 +139,85 @@ pub enum StreamError {
     Protocol(String),
     #[error("the receive did not finish within {0:?}")]
     ReceiveTimeout(Duration),
+    #[error(transparent)]
+    Setup(SetupError),
+}
+
+/// A database or client setup that the connector refuses at `open`. Retrying cannot change the setup, so none is retried.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SetupError {
+    #[error(
+        "outbound server {name} does not exist in the database of the connection. A DBA creates it with \
+         DBMS_XSTREAM_ADM.CREATE_OUTBOUND (see the README, Database setup). The connector never creates it"
+    )]
+    MissingServer { name: String },
+    #[error(
+        "outbound server {name} is ABORTED, which means that Oracle disabled it after an error. Read the alert log \
+         of the database, fix the cause and start the server again"
+    )]
+    AbortedServer { name: String },
+    #[error(
+        "the login user {user} is not the connect user {connect_user} of outbound server {name}. Log in as \
+         {connect_user} or change the connect user of the server"
+    )]
+    OtherConnectUser {
+        name: String,
+        user: String,
+        connect_user: String,
+    },
+    #[error(
+        "the login user cannot read {view} (ORA-{code:05}). Grant SELECT on {view} to the user, see the README, \
+         Database setup"
+    )]
+    MissingPrivilege { view: &'static str, code: i32 },
+    #[error(
+        "table {table} has support mode {mode}, and the connector accepts only support mode FULL. Remove it from `tables`. \
+         CDB_XSTREAM_OUT_SUPPORT_MODE shows the mode only, not the reason. On 19.3 a table with no scalar column, for \
+         example one with only a LOB column, has mode NONE, and a table with a ROWID column has mode ID KEY"
+    )]
+    UnsupportedTable { table: String, mode: String },
+    #[error(
+        "a table of `tables` has columns that the connector cannot decode: {columns}. The connector would stop at \
+         the first row that carries one of them. Remove the table from `tables` or drop the column"
+    )]
+    UnsupportedColumns { columns: String },
+    #[error(
+        "the Oracle client {library} has no data library (libociei.so) next to it and ORACLE_HOME is not set, so \
+         the client cannot create its environment and would crash the process. Use an Instant Client Basic package, \
+         or set ORACLE_HOME to a home that holds nls/data and oracore/zoneinfo"
+    )]
+    ClientWithoutData { library: String },
+    #[error(
+        "ORACLE_HOME {home} has no {missing}, so the Oracle client cannot create its environment and would crash \
+         the process. Point ORACLE_HOME at a complete database home or client home"
+    )]
+    OracleHomeIncomplete { home: String, missing: &'static str },
 }
 
 impl StreamError {
     pub const fn ora_code(&self) -> Option<i32> {
         match self {
             Self::Oci { code, .. } => Some(*code),
-            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) => None,
+            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) | Self::Setup(_) => None,
         }
     }
 
-    pub fn is_login_rejected(&self) -> bool {
-        self.ora_code()
-            .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
+    /// An error that no retry can clear: a rejected login, which can also lock the account, or a refused setup.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Setup(_))
+            || self
+                .ora_code()
+                .is_some_and(|code| ORA_REJECTED_LOGIN.contains(&code))
+    }
+
+    /// Turns the Oracle error of a read of `view` into a [`SetupError::MissingPrivilege`] when a grant is missing.
+    pub fn or_missing_privilege(self, view: &'static str) -> Self {
+        match self.ora_code() {
+            Some(code) if ORA_MISSING_PRIVILEGE.contains(&code) => {
+                Self::Setup(SetupError::MissingPrivilege { view, code })
+            }
+            _ => self,
+        }
     }
 
     pub fn is_position_below_low_position(&self) -> bool {
@@ -163,8 +231,8 @@ pub trait LcrStream: Send {
     /// columns are decoded, because decoding is most of the cost of a row.
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
-    /// The database of the first LCR of this attachment, or the one it was told to expect. Any LCR sets it, also a
-    /// commit or a skipped row.
+    /// The database that this attachment accepts: the one it was told to expect, else the one of the outbound server,
+    /// else that of the first LCR, also a commit or a skipped row.
     fn source_database(&self) -> Option<&str>;
     /// Receives until the stream is idle, then detaches. A receive that last returned an LCR is still
     /// active, and Oracle refuses to detach it (ORA-03127).
@@ -190,7 +258,10 @@ pub struct Drained {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Unsupported {
-    #[error("unsupported column type in {table}.{column}")]
+    #[error(
+        "unsupported column type in {table}.{column}: the column cannot be retrieved. Remove the table from `tables` \
+         or drop the column from the captured table"
+    )]
     Column { table: String, column: String },
     #[error(
         "invalid UTF-8 in {table}.{column} of transaction {transaction_id}: the value cannot be decoded as text and the \
@@ -213,7 +284,7 @@ pub enum Unsupported {
 /// DDL that changes neither the shape of a row nor which rows exist. Anything else, including statements not in
 /// this list, is forwarded so that nothing is dropped silently.
 const HARMLESS_DDL: [&str; 3] = ["COMMENT", "CREATE INDEX", "GRANT OBJECT"];
-const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
+pub const SCHEMA_WILDCARD_SUFFIX: &str = ".*";
 
 /// Whether a DDL record is forwarded: its table is wanted and it is not one of the harmless statements. `receive` asks
 /// this before it reads the statement text.
@@ -396,6 +467,11 @@ pub mod testing {
         /// The teardown of the stream takes this long, so a reply before it ends shows as a flag that is still unset.
         pub fn with_drop_delay(mut self, delay: Duration) -> Self {
             self.drop_delay = delay;
+            self
+        }
+
+        pub fn with_source_database(mut self, database: &str) -> Self {
+            self.source_database = Some(database.to_owned());
             self
         }
 
@@ -827,6 +903,20 @@ mod tests {
     }
 
     #[test]
+    fn given_a_missing_grant_when_reading_a_view_should_become_a_setup_refusal() {
+        for code in ORA_MISSING_PRIVILEGE {
+            let error = StreamError::Oci {
+                operation: "OCIStmtExecute",
+                code,
+                message: String::new(),
+            };
+            let refusal = error.or_missing_privilege("DBA_XSTREAM_OUTBOUND");
+            assert!(refusal.is_permanent());
+            assert!(refusal.to_string().contains("DBA_XSTREAM_OUTBOUND"));
+        }
+    }
+
+    #[test]
     fn given_ddl_when_deciding_should_forward_only_wanted_tables_and_meaningful_commands() {
         let wanted = |table: &str| table == "APP.ORDERS";
         assert!(forwards_ddl(&wanted, "APP.ORDERS", "ALTER TABLE"));
@@ -843,13 +933,32 @@ mod tests {
             code,
             message: String::new(),
         };
-        for code in [1017, 1045, 28000, 28001] {
-            assert!(oci(code).is_login_rejected(), "ORA-{code}");
+        for code in [1017, 1045, 12578, 28000, 28001] {
+            assert!(oci(code).is_permanent(), "ORA-{code}");
         }
         for code in [1033, 1034, 12528, 26804, 26812, 26947] {
-            assert!(!oci(code).is_login_rejected(), "ORA-{code}");
+            assert!(!oci(code).is_permanent(), "ORA-{code}");
         }
         assert!(oci(ORA_POSITION_BELOW_LOW_POSITION).is_position_below_low_position());
-        assert!(!StreamError::Library("x".to_owned()).is_login_rejected());
+        assert!(!StreamError::Library("x".to_owned()).is_permanent());
+    }
+
+    #[test]
+    fn given_a_rejected_login_or_a_setup_refusal_when_classifying_should_be_permanent_and_not_a_timeout()
+     {
+        let oci = |code| StreamError::Oci {
+            operation: "attach",
+            code,
+            message: String::new(),
+        };
+        assert!(oci(1017).is_permanent());
+        assert!(
+            StreamError::Setup(SetupError::MissingServer {
+                name: "S".to_owned()
+            })
+            .is_permanent()
+        );
+        assert!(!oci(3156).or_missing_privilege("V").is_permanent());
+        assert!(!StreamError::Library("x".to_owned()).is_permanent());
     }
 }

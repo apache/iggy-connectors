@@ -39,6 +39,7 @@ const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
 const STATUS_ATTACHED: &str = "ATTACHED";
+const SETUP_REFUSAL_LIMIT: Duration = Duration::from_secs(3);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -505,4 +506,188 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
     fixture
         .find_leftovers(Some(fixture.server()))
         .expect("nothing is left after the drop");
+}
+
+/// A missing outbound server is a setup error. The connector must name the fix and stop at once, not retry the attach.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_hint() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.outbound_server = format!("{}_MISSING", fixture.server());
+
+    let started = Instant::now();
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains("does not exist") && message.contains("CREATE_OUTBOUND")),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < SETUP_REFUSAL_LIMIT,
+        "the refusal was retried: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A named table is refused when its support mode is not FULL or when it has a column that the connector cannot decode.
+/// A table with only a LOB column has support mode NONE, and one with a ROWID column has support mode ID KEY (both
+/// measured on 19.3). The NONE refusal also proves that the table check found the table in the PDB of the outbound
+/// server, which a check that matches no row would not.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_refuse_and_name_it() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("\"Mixed\"", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let refused = [
+        ("ONLY_LOB", "support mode NONE"),
+        ("WITH_ROWID", "support mode ID KEY"),
+        ("WITH_CLOB", ".C (CLOB)"),
+    ];
+
+    for (name, expected) in refused {
+        let table = fixture.table(name);
+        let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &table]));
+
+        let started = Instant::now();
+        let error = OracleSource::new(1, config, None)
+            .open()
+            .await
+            .expect_err("open must fail");
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains(&table) && message.contains(expected)),
+            "{name}: unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < SETUP_REFUSAL_LIMIT,
+            "{name}: the refusal was retried: {:?}",
+            started.elapsed()
+        );
+    }
+
+    let config = fixture.config(None, Some(&[&fixture.table("MIXED")]));
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+    assert!(
+        matches!(&error, Error::InitError(message) if message.contains("Mixed.C (CLOB)")),
+        "a quoted mixed-case table: unexpected error: {error}"
+    );
+}
+
+/// Entries that only warn must still open: a schema wildcard that also matches a table with support mode NONE or ID KEY
+/// or a column that the connector cannot decode (the entry does not name them, and it also covers tables created
+/// later), and a table of decodable types by name. The warnings are checked by unit tests of their text.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_entries_that_only_warn_when_opening_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+        ],
+    );
+    let schema_wildcard = format!(
+        "{}.*",
+        fixture.table("PLAIN").split('.').next().unwrap_or_default()
+    );
+    let entry_lists = [vec![fixture.table("PLAIN")], vec![schema_wildcard]];
+
+    for entries in &entry_lists {
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
+        source.open().await.expect("open");
+        source.close().await.expect("close");
+    }
+}
+
+/// A saved position can lie before the change that made a named table unsupported, so the refusal becomes a warning
+/// and the commits before that change are still delivered.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let (plain, with_clob) = (fixture.table("PLAIN"), fixture.table("WITH_CLOB"));
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (1);\nCOMMIT;\n"));
+    let mut first = OracleSource::new(1, fixture.config(None, Some(&[&plain])), None);
+    first.open().await.expect("open");
+    let mut state = None;
+    collect(&first, &mut state, 1).await;
+    settle(&first, &mut state).await;
+    first.close().await.expect("close");
+
+    let config = fixture.config(None, Some(&[&plain, &with_clob]));
+    let mut restarted = OracleSource::new(1, config, state);
+    restarted
+        .open()
+        .await
+        .expect("a saved position must turn the refusal into a warning");
+    restarted.close().await.expect("close");
+}
+
+/// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and
+/// `SQLNET.WALLET_OVERRIDE = TRUE`, and the wallet maps the alias in `ORACLE_XSTREAM_WALLET_CONNECT` to the `XStream`
+/// administrator. It skips when the variable is missing, also under `ORACLE_XSTREAM_REQUIRE_ALL`, because a wallet is
+/// extra setup that the other tests do not need.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a wallet, see the README"]
+async fn given_external_auth_with_a_wallet_when_opening_should_attach_without_a_password() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let Some(wallet_connect_string) = env.wallet_connect_string.clone() else {
+        eprintln!("skipped: set ORACLE_XSTREAM_WALLET_CONNECT to run the wallet login");
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.connect_string = wallet_connect_string;
+    config.username = None;
+    config.password = None;
+    config.external_auth = Some(true);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open with the wallet login");
+    source.close().await.expect("close");
 }

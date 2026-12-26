@@ -91,6 +91,18 @@ oci_functions! {
         Handle, Handle, Handle, *mut u8, *mut u8, *mut u8, *mut u32) -> Sword;
     date_time_get_offset: "OCIDateTimeGetTimeZoneOffset", unsafe extern "C" fn(
         Handle, Handle, Handle, *mut i8, *mut i8) -> Sword;
+    attr_get: "OCIAttrGet", unsafe extern "C" fn(Handle, u32, *mut c_void, *mut u32, u32, Handle) -> Sword;
+    stmt_prepare: "OCIStmtPrepare2", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, *const u8, u32, *const u8, u32, u32, u32) -> Sword;
+    stmt_release: "OCIStmtRelease", unsafe extern "C" fn(Handle, Handle, *const u8, u32, u32) -> Sword;
+    stmt_execute: "OCIStmtExecute", unsafe extern "C" fn(
+        Handle, Handle, Handle, u32, u32, Handle, Handle, u32) -> Sword;
+    stmt_fetch: "OCIStmtFetch2", unsafe extern "C" fn(Handle, Handle, u32, u16, i32, u32) -> Sword;
+    bind_by_pos: "OCIBindByPos", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32, *mut u32,
+        u32) -> Sword;
+    define_by_pos: "OCIDefineByPos", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32) -> Sword;
 }
 
 /// `name` ends with a NUL byte, as `libloading` expects for a C symbol.
@@ -104,6 +116,14 @@ fn symbol<T: Copy>(library: &Library, path: &str, name: &str) -> Result<T, Strea
                 name.trim_end_matches('\0')
             ))
         })
+}
+
+/// Whether the platform loader loads `name`, a bare name or a path. The Oracle client looks up its own data library by
+/// name the same way, so this answers whether it will find it.
+pub(super) fn is_loadable(name: &str) -> bool {
+    // SAFETY: loading runs the initializers of the library. The Oracle client loads this library on its first call
+    // anyway, and the handle is dropped at once. The initializers were not inspected.
+    unsafe { Library::new(name) }.is_ok()
 }
 
 const fn default_library_name() -> &'static str {

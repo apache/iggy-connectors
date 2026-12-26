@@ -215,11 +215,16 @@ impl Statement<'_> {
 
     fn bind(&mut self, values: &[&str]) -> Result<(), StreamError> {
         let connection = self.connection;
-        for (index, value) in values.iter().enumerate() {
-            let mut value: Box<[u8]> = value.as_bytes().into();
+        self.binds.extend(
+            values
+                .iter()
+                .map(|value| Box::<[u8]>::from(value.as_bytes())),
+        );
+        for (index, value) in self.binds.iter_mut().enumerate() {
             let mut handle: Handle = null_mut();
-            // SAFETY: the statement and error handles are live. The value buffer moves into `self` below and is
-            // neither moved nor freed before the release, which is when OCI stops reading it.
+            // SAFETY: the statement and error handles are live. OCI keeps the pointer of the value until the execute,
+            // so all values are in `self.binds` before the first pointer is taken, and nothing moves or frees them
+            // before the release, which is when OCI stops reading them.
             let rc = unsafe {
                 (connection.client.bind_by_pos)(
                     self.handle,
@@ -238,7 +243,6 @@ impl Statement<'_> {
                 )
             };
             connection.check(rc, "OCIBindByPos")?;
-            self.binds.push(value);
         }
         Ok(())
     }

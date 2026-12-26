@@ -4,7 +4,7 @@ The Oracle Source connector streams committed row changes (`INSERT`, `UPDATE`, `
 
 > **Licence.** Per Oracle documentation, the XStream APIs are available with the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 
-Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
+Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB. On a non-CDB, the table checks at open do not run, so a named table with an unsupported column is not refused at open.
 
 ## Support and verification
 

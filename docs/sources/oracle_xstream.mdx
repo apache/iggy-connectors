@@ -5,7 +5,7 @@ description: "Stream committed row changes from Oracle Database into an Iggy str
 
 The Oracle XStream source connector streams committed row changes (`INSERT`, `UPDATE`, `DELETE`) from Oracle Database into an Iggy stream. An XStream Out outbound server inside the database captures changes from the redo log, assembles whole transactions and delivers them in commit order. The connector is the client of that outbound server. Delivery is at-least-once: the connector tells Oracle that a change is processed only after the runtime has acknowledged the batch.
 
-Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB.
+Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB. On a non-CDB, the table checks at open do not run, so a named table with an unsupported column is not refused at open.
 
 **Licence.** Oracle documents that the XStream APIs require a license for the Oracle GoldenGate product. Every user of this connector needs it. The Oracle client library is loaded at run time and is never redistributed with Iggy.
 

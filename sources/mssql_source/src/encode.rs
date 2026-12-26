@@ -164,7 +164,9 @@ pub fn to_events<'a>(
     database: &'a str,
     recovery_fork_guid: Uuid,
 ) -> Result<Vec<EncodedEvent<'a>>, MssqlError> {
-    rows.sort_by_key(|row| (row.position, row.operation));
+    // The instance comes before the operation. If two tables ever hold an update pair at one
+    // position, each before image must still sit right before its after image.
+    rows.sort_by_key(|row| (row.position, row.instance, row.operation));
     let mut events = Vec::with_capacity(rows.len());
     let mut rows = rows.into_iter().peekable();
     while let Some(row) = rows.next() {
@@ -911,6 +913,88 @@ mod tests {
             .collect();
 
         assert_eq!(first, second);
+    }
+
+    // Sorted by operation alone, both before images would come first and neither would find its
+    // after image next to it. Two change tables did not share a position on SQL Server 2022, so
+    // this guards the sort key and not a state seen there. The order of the two tables at one
+    // position is not part of the contract.
+    #[test]
+    fn given_update_pairs_of_two_tables_at_one_position_should_pair_each_within_its_table() {
+        const ORDERS_OBJECT_ID: i32 = 8;
+        let mut orders = instance("orders", vec![column("id", 1, "int", 4)]);
+        orders.source_object_id = ORDERS_OBJECT_ID;
+        let instances = [users(), orders];
+        let rows = vec![
+            row(5, 1, OPERATION_UPDATE_AFTER, 0x01, vec![json!(20)], 1),
+            row(
+                5,
+                1,
+                OPERATION_UPDATE_AFTER,
+                0x02,
+                vec![json!(1), json!("2.00"), json!("a")],
+                0,
+            ),
+            row(5, 1, OPERATION_UPDATE_BEFORE, 0x01, vec![json!(10)], 1),
+            row(
+                5,
+                1,
+                OPERATION_UPDATE_BEFORE,
+                0x02,
+                vec![json!(1), json!("1.00"), json!("a")],
+                0,
+            ),
+        ];
+
+        let events = to_events(rows, &instances, "shop", FORK).expect("both updates pair");
+
+        let update_of = |table: &str, column: &str| -> Value {
+            let event = events
+                .iter()
+                .find(|event| event.table.table == table)
+                .unwrap_or_else(|| panic!("no event of {table}"));
+            let payload = serde_json::to_value(&event.event).expect("event as JSON");
+            json!([
+                payload["op"],
+                payload["before"][column],
+                payload["after"][column]
+            ])
+        };
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            update_of("users", "balance"),
+            json!(["update", "1.00", "2.00"])
+        );
+        assert_eq!(update_of("orders", "id"), json!(["update", 10, 20]));
+        assert!(events.iter().all(|event| event.rows == 2));
+        let id_of = |table: &str| {
+            events
+                .iter()
+                .find(|event| event.table.table == table)
+                .map(|event| event.id)
+        };
+        let at = position(5, 1, 1);
+        assert_eq!(
+            id_of("users"),
+            Some(message_id(
+                "shop",
+                FORK,
+                USERS_OBJECT_ID,
+                at,
+                OPERATION_UPDATE_AFTER
+            ))
+        );
+        assert_eq!(
+            id_of("orders"),
+            Some(message_id(
+                "shop",
+                FORK,
+                ORDERS_OBJECT_ID,
+                at,
+                OPERATION_UPDATE_AFTER
+            ))
+        );
+        assert_ne!(id_of("users"), id_of("orders"));
     }
 
     #[test]

@@ -55,15 +55,16 @@ pub fn check_configured_client(oci_library_path: Option<&str>) -> Result<(), Set
 }
 
 /// `library` is the configured path of the client library and `oracle_home` the value of `ORACLE_HOME`. The data
-/// library counts as present when it sits next to the library, next to the library that a link resolves to, or when
-/// `loadable_by_name` finds it. The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the
+/// library counts as present when `loadable` loads it from the directory of the library, from the directory that a
+/// link resolves to, or by name. A file that does not load does not count, because the client then fails the same way
+/// as without it. The client finds its data library by name through the loader (`LD_LIBRARY_PATH` or the
 /// loader cache), and the client library has no `RUNPATH` that would point it to its own directory, so loading by
 /// name is the same lookup. A library that does not exist, or a path without a directory, is left to the loader,
 /// which names the problem better.
 fn check_client_install(
     library: &Path,
     oracle_home: Option<&Path>,
-    loadable_by_name: impl Fn(&str) -> bool,
+    loadable: impl Fn(&str) -> bool,
 ) -> Result<(), SetupError> {
     let Some(directory) = library.parent().filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(());
@@ -77,8 +78,8 @@ fn check_client_install(
         directories
             .iter()
             .flatten()
-            .any(|candidate| candidate.join(name).is_file())
-            || loadable_by_name(name)
+            .any(|candidate| candidate.join(name).to_str().is_some_and(&loadable))
+            || loadable(name)
     });
     if has_data_library {
         return Ok(());
@@ -106,6 +107,7 @@ mod tests {
     use super::*;
 
     const NOT_LOADABLE: fn(&str) -> bool = |_| false;
+    const FILE_LOADS: fn(&str) -> bool = |path| Path::new(path).is_file();
 
     struct Layout(PathBuf);
 
@@ -149,12 +151,12 @@ mod tests {
             let library = layout.file("libclntsh.so");
             let _: PathBuf = layout.file(data_library);
             assert_eq!(
-                check_client_install(&library, None, NOT_LOADABLE),
+                check_client_install(&library, None, FILE_LOADS),
                 Ok(()),
                 "{data_library} next to the library"
             );
             assert_eq!(
-                check_client_install(&library, Some(Path::new("/nonexistent")), NOT_LOADABLE),
+                check_client_install(&library, Some(Path::new("/nonexistent")), FILE_LOADS),
                 Ok(()),
                 "{data_library} with a broken ORACLE_HOME"
             );
@@ -188,7 +190,7 @@ mod tests {
         let library = layout.0.join("link/libclntsh.so");
         std::os::unix::fs::symlink(layout.0.join("real/libclntsh.so"), &library)
             .expect("link the library");
-        assert_eq!(check_client_install(&library, None, NOT_LOADABLE), Ok(()));
+        assert_eq!(check_client_install(&library, None, FILE_LOADS), Ok(()));
     }
 
     #[test]
@@ -204,6 +206,19 @@ mod tests {
         );
         assert!(error.to_string().contains("libociei.so"));
         assert!(error.to_string().contains("ORACLE_HOME"));
+    }
+
+    #[test]
+    fn given_a_data_library_that_does_not_load_when_checking_should_not_count_it() {
+        let layout = Layout::new("flat-unloadable");
+        let library = layout.file("libclntsh.so");
+        let _: PathBuf = layout.file("libociei.so");
+        assert_eq!(
+            check_client_install(&library, None, NOT_LOADABLE),
+            Err(SetupError::ClientWithoutData {
+                library: library.display().to_string()
+            })
+        );
     }
 
     #[test]

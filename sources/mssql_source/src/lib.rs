@@ -1985,27 +1985,38 @@ fn check_columns(instance: &CaptureInstance, current: &[CapturedColumn]) -> Opti
     if current.is_empty() || instance.columns == current {
         return None;
     }
-    instance.columns.iter().find_map(|planned| {
-        let now = current.iter().find(|column| column.name == planned.name);
-        if now.is_some_and(|now| planned.reads_like(now)) {
-            return None;
-        }
-        // A restart cannot read this type either, so the stop says what `open()` would say.
-        if let Some(now) = now
-            && now.select_expression().is_none()
-        {
-            return Some(MssqlError::UnsupportedType {
+    instance
+        .columns
+        .iter()
+        .enumerate()
+        .find_map(|(index, planned)| {
+            // Both lists are in ordinal order, so a column that is still captured sits at the same
+            // place unless the list shifted. Only then is it looked up by name.
+            let now = match current.get(index) {
+                Some(same_place) if same_place.name == planned.name => Some(same_place),
+                _ => current.iter().find(|column| column.name == planned.name),
+            };
+            // After one compatible change the lists differ on every poll. An equal pair is settled
+            // here, without building the select expressions that `reads_like` compares.
+            if now == Some(planned) || now.is_some_and(|now| planned.reads_like(now)) {
+                return None;
+            }
+            // A restart cannot read this type either, so the stop says what `open()` would say.
+            if let Some(now) = now
+                && now.select_expression().is_none()
+            {
+                return Some(MssqlError::UnsupportedType {
+                    table: instance.key.clone(),
+                    columns: vec![(now.name.clone(), now.sql_type.clone())],
+                });
+            }
+            Some(MssqlError::ColumnChanged {
                 table: instance.key.clone(),
-                columns: vec![(now.name.clone(), now.sql_type.clone())],
-            });
-        }
-        Some(MssqlError::ColumnChanged {
-            table: instance.key.clone(),
-            column: planned.name.clone(),
-            was: planned.type_label(),
-            now: now.map(CapturedColumn::type_label),
+                column: planned.name.clone(),
+                was: planned.type_label(),
+                now: now.map(CapturedColumn::type_label),
+            })
         })
-    })
 }
 
 /// Serializes the events in order and keeps the positions the byte budget admits. Only their
@@ -2284,12 +2295,7 @@ mod tests {
     }
 
     fn instance_with(sql_type: &str, max_length: i16) -> CaptureInstance {
-        let discovered = DiscoveredInstance {
-            name: "dbo_users".to_string(),
-            source_object_id: 7,
-            columns: vec![balance_column(sql_type, max_length)],
-        };
-        CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+        instance_of(vec![balance_column(sql_type, max_length)])
     }
 
     fn balance_column(sql_type: &str, max_length: i16) -> CapturedColumn {
@@ -3358,6 +3364,111 @@ mod tests {
         let instance = instance_with("int", 4);
 
         assert!(check_columns(&instance, &[balance_column("bigint", 8)]).is_none());
+    }
+
+    fn three_columns(balance_type: &str, note_type: &str) -> Vec<CapturedColumn> {
+        vec![
+            CapturedColumn::new("id".to_string(), 1, "int".to_string(), 4),
+            CapturedColumn::new("balance".to_string(), 2, balance_type.to_string(), 8),
+            CapturedColumn::new("note".to_string(), 3, note_type.to_string(), 100),
+        ]
+    }
+
+    fn instance_of(columns: Vec<CapturedColumn>) -> CaptureInstance {
+        let discovered = DiscoveredInstance {
+            name: "dbo_users".to_string(),
+            source_object_id: 7,
+            columns,
+        };
+        CaptureInstance::new(discovered, TableName::new("dbo", "users")).expect("supported")
+    }
+
+    #[test]
+    fn given_one_compatible_change_among_unchanged_columns_should_read_the_same() {
+        let instance = instance_of(three_columns("int", "nvarchar"));
+
+        assert!(check_columns(&instance, &three_columns("bigint", "nvarchar")).is_none());
+    }
+
+    #[test]
+    fn given_compatible_change_before_an_incompatible_one_should_report_the_incompatible_column() {
+        let instance = instance_of(three_columns("int", "money"));
+
+        let error = check_columns(&instance, &three_columns("bigint", "decimal"));
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { column, was, now, .. })
+                if column == "note" && was == "money" && now.as_deref() == Some("decimal")
+        ));
+    }
+
+    #[test]
+    fn given_columns_in_another_order_should_be_matched_by_name() {
+        let instance = instance_of(three_columns("int", "nvarchar"));
+        let mut reordered = three_columns("bigint", "nvarchar");
+        reordered.rotate_left(1);
+
+        assert!(check_columns(&instance, &reordered).is_none());
+    }
+
+    #[test]
+    fn given_column_found_by_name_with_an_incompatible_change_should_report_it() {
+        let instance = instance_of(three_columns("int", "money"));
+        let mut reordered = three_columns("int", "decimal");
+        reordered.rotate_left(1);
+
+        let error = check_columns(&instance, &reordered);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { column, was, now, .. })
+                if column == "note" && was == "money" && now.as_deref() == Some("decimal")
+        ));
+    }
+
+    #[test]
+    fn given_column_found_by_name_with_an_unsupported_type_should_report_unsupported_type() {
+        let instance = instance_of(three_columns("int", "nvarchar"));
+        let mut reordered = three_columns("sql_variant", "nvarchar");
+        reordered.rotate_left(1);
+
+        let error = check_columns(&instance, &reordered);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::UnsupportedType { columns, .. })
+                if columns == [("balance".to_string(), "sql_variant".to_string())]
+        ));
+    }
+
+    #[test]
+    fn given_shifted_list_should_report_the_missing_column() {
+        let instance = instance_of(three_columns("int", "nvarchar"));
+        let mut shifted = three_columns("int", "nvarchar");
+        let _removed: CapturedColumn = shifted.remove(1);
+
+        let error = check_columns(&instance, &shifted);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { column, now: None, .. }) if column == "balance"
+        ));
+    }
+
+    #[test]
+    fn given_shifted_list_with_a_changed_column_behind_the_gap_should_report_the_first_planned_one()
+    {
+        let instance = instance_of(three_columns("int", "money"));
+        let mut shifted = three_columns("int", "decimal");
+        let _removed: CapturedColumn = shifted.remove(0);
+
+        let error = check_columns(&instance, &shifted);
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::ColumnChanged { column, now: None, .. }) if column == "id"
+        ));
     }
 
     #[test]

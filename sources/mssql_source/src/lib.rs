@@ -470,9 +470,9 @@ impl MssqlSource {
             Some(entry) => Some(next_needed(state.checkpoint, entry.floor)),
             None => state.checkpoint,
         };
-        let choice = choose_instance(
+        let choice = choose_instance_after(
             &listed,
-            needed.map(|position| position.start_lsn),
+            needed,
             recorded.map(|entry| entry.capture_instance.as_str()),
         );
         let index = match choice {
@@ -504,6 +504,7 @@ impl MssqlSource {
                         .into_iter()
                         .map(|instance| (instance.name, instance.lsns.min_lsn))
                         .collect(),
+                    // The message says "after", so it names the checkpoint's own LSN.
                     next_needed: needed.map(|position| position.start_lsn),
                 });
             }
@@ -511,8 +512,7 @@ impl MssqlSource {
         let (name, min_lsn) = (listed[index].name.clone(), listed[index].lsns.min_lsn);
         if let Some(needed) = needed
             && first_read
-            && !needed.start_lsn.is_zero()
-            && min_lsn > needed.start_lsn
+            && starts_past(needed, min_lsn)
         {
             warn!(
                 "{CONNECTOR_NAME} connector with ID {}: no capture instance of {key} holds every change after checkpoint {}, so it can only start at {name} with minimum {min_lsn}",
@@ -1800,6 +1800,23 @@ fn still_listed(
     (kept, listed)
 }
 
+/// True when a table read for the first time starts at an instance whose minimum lies past the
+/// first LSN that can hold a change after `needed`, so changes in between may be missing. Not
+/// for a zero LSN, which stands for no position: every table then reads from its minimum.
+fn starts_past(needed: Position, min_lsn: Lsn) -> bool {
+    !needed.start_lsn.is_zero() && min_lsn > needed.next_lsn()
+}
+
+/// [`choose_instance`] for the changes after `needed`. After a completed transaction the first
+/// LSN that can hold one is the next LSN, so an instance that starts right there covers them.
+fn choose_instance_after(
+    instances: &[ListedInstance],
+    needed: Option<Position>,
+    recorded: Option<&str>,
+) -> Choice {
+    choose_instance(instances, needed.map(Position::next_lsn), recorded)
+}
+
 /// The recorded instance while it covers `next_needed`, else the oldest instance whose minimum is
 /// at or below `next_needed`. Zero minimums are unusable.
 ///
@@ -1875,7 +1892,7 @@ fn startup_gap(
 ) -> MssqlError {
     MssqlError::LsnGap {
         table,
-        next_needed: needed.map_or(Lsn::ZERO, |position| position.start_lsn),
+        next_needed: needed.map_or(Lsn::ZERO, Position::next_lsn),
         min_lsn,
         found: GapFound::AtStartup { unreadable },
     }
@@ -1926,9 +1943,9 @@ fn check_minimum(
             source_object_id: instance.source_object_id,
         });
     }
-    (min_lsn > next_needed.start_lsn).then(|| MssqlError::LsnGap {
+    (min_lsn > next_needed.next_lsn()).then(|| MssqlError::LsnGap {
         table: instance.key.clone(),
-        next_needed: next_needed.start_lsn,
+        next_needed: next_needed.next_lsn(),
         min_lsn,
         found: GapFound::WhileRunning,
     })
@@ -3799,15 +3816,115 @@ mod tests {
     }
 
     #[test]
-    fn given_minimum_above_next_needed_should_report_gap() {
+    fn given_minimum_right_after_completed_transaction_should_have_no_gap() {
+        let completed = Position::end_of(lsn(5));
+
+        assert!(check_minimum(&users_instance(), completed, lsn(6)).is_none());
+    }
+
+    #[test]
+    fn given_minimum_past_the_lsn_after_completed_transaction_should_report_gap() {
+        let completed = Position::end_of(lsn(5));
+
+        let error = check_minimum(&users_instance(), completed, lsn(7));
+
+        assert!(matches!(
+            error,
+            Some(MssqlError::LsnGap { next_needed, min_lsn, .. })
+                if next_needed == lsn(6) && min_lsn == lsn(7)
+        ));
+    }
+
+    #[test]
+    fn given_minimum_right_after_partly_read_transaction_should_report_gap() {
         let error = check_minimum(&users_instance(), position(5, 2, 2), lsn(6));
 
         assert!(matches!(
             error,
-            Some(MssqlError::LsnGap {
-                found: GapFound::WhileRunning,
-                ..
-            })
+            Some(MssqlError::LsnGap { next_needed, found: GapFound::WhileRunning, .. })
+                if next_needed == lsn(5)
+        ));
+    }
+
+    #[test]
+    fn given_recorded_minimum_right_after_completed_transaction_should_keep_the_instance() {
+        let listed = instances(&[("dbo_users", 6)]);
+
+        assert_eq!(
+            choose_instance_after(&listed, Some(Position::end_of(lsn(5))), Some("dbo_users")),
+            Choice::Use(0)
+        );
+    }
+
+    #[test]
+    fn given_gap_after_completed_transaction_should_name_unreadable_instance_at_the_next_lsn() {
+        let listed = [
+            listed_instance("dbo_users_v2", 7, 7),
+            listed_instance("dbo_users", 0, 6),
+        ];
+
+        assert_eq!(
+            choose_instance_after(
+                &listed,
+                Some(Position::end_of(lsn(5))),
+                Some("dbo_users_v2")
+            ),
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn given_first_read_minimum_should_count_as_past_only_beyond_the_first_needed_lsn() {
+        let completed = Position::end_of(lsn(5));
+
+        assert!(!starts_past(completed, lsn(6)));
+        assert!(starts_past(completed, lsn(7)));
+        assert!(starts_past(position(5, 2, 2), lsn(6)));
+        assert!(!starts_past(position(5, 2, 2), lsn(5)));
+        assert!(!starts_past(Position::start_of(Lsn::ZERO), lsn(6)));
+    }
+
+    #[test]
+    fn given_recorded_minimum_past_the_lsn_after_completed_transaction_should_report_gap() {
+        let listed = instances(&[("dbo_users", 7)]);
+
+        assert_eq!(
+            choose_instance_after(&listed, Some(Position::end_of(lsn(5))), Some("dbo_users")),
+            Choice::Gap {
+                min_lsn: lsn(7),
+                unreadable: None
+            }
+        );
+    }
+
+    #[test]
+    fn given_recorded_minimum_right_after_partly_read_transaction_should_report_gap() {
+        let listed = instances(&[("dbo_users", 6)]);
+
+        assert_eq!(
+            choose_instance_after(&listed, Some(position(5, 2, 2)), Some("dbo_users")),
+            Choice::Gap {
+                min_lsn: lsn(6),
+                unreadable: None
+            }
+        );
+    }
+
+    #[test]
+    fn given_startup_gap_after_completed_transaction_should_name_the_next_lsn() {
+        let error = startup_gap(
+            "dbo.users".to_string(),
+            Some(Position::end_of(lsn(5))),
+            lsn(8),
+            None,
+        );
+
+        assert!(matches!(
+            error,
+            MssqlError::LsnGap { next_needed, .. } if next_needed == lsn(6)
         ));
     }
 

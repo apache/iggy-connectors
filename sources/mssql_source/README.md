@@ -493,6 +493,17 @@ If startup fails instead, its error says what to do next. When it names a captur
 for example one with another gating role, that instance may still hold the changes: grant the login access and
 restart. When it says to reset, no other instance can close the gap.
 
+A cleanup counts as a gap as soon as its low-water mark lies past the saved checkpoint, also when no change of the
+table lay in between: the range it deleted can no longer be read, so the connector cannot tell. SQL Server's own
+`cdc.fn_cdc_get_all_changes_<capture_instance>` rejects that range too, with error 313. The one exception is a mark at
+the LSN right after the checkpoint (`sys.fn_cdc_increment_lsn`) when the source was caught up, which the `Saved
+checkpoint` line shows as `command_id 2147483647 seqval 0xFFFFFFFFFFFFFFFFFFFF`. Nothing lies in between then. For a
+manual `sys.sp_cdc_cleanup_change_table`, pass the `start_lsn` of the `Saved checkpoint` log line as
+`@low_water_mark`, or the `start_lsn` of an earlier entry in `cdc.lsn_time_mapping`. SQL Server accepts no other LSN
+as the mark. Steps 3 and 4 under [Capture Instance Rotation](#capture-instance-rotation) say how to get that line. If
+it shows `none` or `not saved yet`, there is no safe mark yet: start the connector, let it save a checkpoint and stop
+it again.
+
 When the error says the database no longer matches the checkpoint, first check where `connection_string` points. A
 wrong server or database name, or an older copy of the database, gives the same error as a restore. The saved
 checkpoint is then still valid for the original database: point the connection back at it and restart. A reset would

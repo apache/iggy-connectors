@@ -35,6 +35,20 @@ impl Lsn {
     pub(crate) fn is_zero(&self) -> bool {
         self == &Self::ZERO
     }
+
+    /// The LSN right after this one, as `sys.fn_cdc_increment_lsn` gives it: greater, with no
+    /// LSN in between. The highest LSN stays as it is.
+    pub(crate) fn next(self) -> Self {
+        let mut bytes = self.0;
+        for byte in bytes.iter_mut().rev() {
+            let (incremented, carried) = byte.overflowing_add(1);
+            *byte = incremented;
+            if !carried {
+                return Self(bytes);
+            }
+        }
+        Self::MAX
+    }
 }
 
 /// A value read as an LSN did not have 10 bytes.
@@ -98,6 +112,17 @@ impl Position {
     pub(crate) const fn end_of(start_lsn: Lsn) -> Self {
         Self::new(start_lsn, i32::MAX, Lsn::MAX)
     }
+
+    /// The lowest start LSN a change after this position can have. Inside a transaction that is
+    /// its own LSN, as more of its changes can follow. After a whole transaction it is the next
+    /// LSN, so a change table that starts right there has lost nothing.
+    pub(crate) fn next_lsn(self) -> Lsn {
+        if self == Self::end_of(self.start_lsn) {
+            self.start_lsn.next()
+        } else {
+            self.start_lsn
+        }
+    }
 }
 
 impl fmt::Display for Position {
@@ -157,6 +182,35 @@ mod tests {
         assert!(lsn(higher) > lsn(lower));
         assert!(Lsn::ZERO < Lsn::MAX);
         assert!(Lsn::ZERO.is_zero());
+    }
+
+    #[test]
+    fn given_lsn_should_give_the_next_one_with_carry() {
+        assert_eq!(test_support::lsn(5).next(), test_support::lsn(6));
+        let mut low_bytes_full = [0u8; LSN_LENGTH];
+        low_bytes_full[8] = 0xFF;
+        low_bytes_full[9] = 0xFF;
+        let mut carried = [0u8; LSN_LENGTH];
+        carried[7] = 1;
+        assert_eq!(lsn(low_bytes_full).next(), lsn(carried));
+        assert_eq!(Lsn::MAX.next(), Lsn::MAX);
+        assert!(test_support::lsn(5) < test_support::lsn(5).next());
+    }
+
+    #[test]
+    fn given_position_should_need_its_own_lsn_until_the_transaction_is_complete() {
+        assert_eq!(
+            test_support::position(5, 2, 2).next_lsn(),
+            test_support::lsn(5)
+        );
+        assert_eq!(
+            Position::start_of(test_support::lsn(5)).next_lsn(),
+            test_support::lsn(5)
+        );
+        assert_eq!(
+            Position::end_of(test_support::lsn(5)).next_lsn(),
+            test_support::lsn(6)
+        );
     }
 
     #[test]

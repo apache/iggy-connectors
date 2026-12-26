@@ -991,11 +991,15 @@ impl MssqlSource {
         error
     }
 
-    /// Logs at `error` at most once a minute per stuck position, and at `debug` in between.
+    /// Logs at `error` at most once a minute per stuck position, and at `debug` in between. It
+    /// also starts the wait before the change is read again. The wait is set here and not where
+    /// `poll()` sees the stuck error, because the age query can fail first and `poll()` then
+    /// sees that failure instead.
     async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
         let location = stuck_location(error, position, age_seconds);
         let mut stuck = self.stuck.lock().await;
         let now = Instant::now();
+        stuck.retry_at = Some(now + STUCK_LOG_INTERVAL);
         if should_log_stuck(stuck.last_log, position, now) {
             error!(
                 "{CONNECTOR_NAME} connector with ID {} is stuck {location}. Rows are lost once CDC retention passes it. {error}",
@@ -1193,10 +1197,10 @@ impl Source for MssqlSource {
         if let Err(error) = &outcome
             && let Some(position) = error.stuck_position()
         {
+            // Every other stuck error was reported, and its wait started, where it was found.
             if matches!(error, MssqlError::Undecodable { .. }) {
                 self.report_stuck(position, None, error).await;
             }
-            self.stuck.lock().await.retry_at = Some(Instant::now() + STUCK_LOG_INTERVAL);
             return self.state_only_batch().await;
         }
         let (messages, candidate) = outcome?;
@@ -4643,6 +4647,33 @@ mod tests {
             stuck_location(&error, position(5, 1, 1), None),
             format!("at start_lsn {}", lsn(5))
         );
+    }
+
+    // The age query can time out before the change is reported. `poll()` then sees the timeout,
+    // which has no stuck position, so the wait has to be set by the report itself. This covers
+    // only that half: the path through `log_stuck` and `poll()` needs a live connection.
+    #[tokio::test(start_paused = true)]
+    async fn given_reported_stuck_change_should_start_the_wait_before_it_is_read_again() {
+        let source = MssqlSource::new(1, test_config(), None);
+        let stuck_at = position(5, 2, 2);
+        let error = MssqlError::PayloadTooLarge {
+            table: "dbo.users".to_string(),
+            position: stuck_at,
+            bytes: 65_000_000,
+            limit: MAX_PAYLOAD_SIZE,
+        };
+        assert!(stuck_retry_due(
+            source.stuck.lock().await.retry_at,
+            Instant::now()
+        ));
+
+        source.report_stuck(stuck_at, None, &error).await;
+
+        let retry_at = source.stuck.lock().await.retry_at;
+        assert_eq!(retry_at, Some(Instant::now() + STUCK_LOG_INTERVAL));
+        assert!(!stuck_retry_due(retry_at, Instant::now()));
+        tokio::time::advance(STUCK_LOG_INTERVAL).await;
+        assert!(stuck_retry_due(retry_at, Instant::now()));
     }
 
     #[test]

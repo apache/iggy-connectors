@@ -20,9 +20,9 @@ use crate::fixtures::{
     MssqlComputedOnlyFixture, MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture,
     MssqlLatestStartFixture, MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture,
     MssqlRestrictedLoginFixture, MssqlRestrictedLoginWithoutOlderRoleFixture,
-    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
-    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
-    MssqlUnsupportedTypeFixture,
+    MssqlRestrictedLoginWithoutRoleFixture, MssqlSlowPollFixture, MssqlSmallByteBudgetFixture,
+    MssqlSourceFixture, MssqlSourceManualScanFixture, MssqlUncapturedTableFixture,
+    MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1428,6 +1428,57 @@ async fn cdc_disabled_while_running_stops_source(
     assert_stops_with(harness, CDC_NOT_ENABLED_MARKER).await;
     let runtime = harness.connectors_runtime().expect("connectors runtime");
     wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+}
+
+// Disabled and enabled again between two polls, CDC has an empty mapping table, so the maximum
+// LSN reads as NULL, like on a database without changes. The capture instances are gone all the
+// same, and the source must stop instead of polling an idle database.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn cdc_disabled_and_enabled_between_polls_stops_source(
+    harness: &TestHarness,
+    fixture: MssqlSlowPollFixture,
+) {
+    // The poll that read the seeded orders is over once their checkpoint is saved, and the next
+    // one waits for the poll interval.
+    let received = receive_from(harness, "mssql_cdc_reenabled", 3).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+
+    fixture.disable_and_enable_cdc().await;
+
+    assert_stops_with(harness, INSTANCE_MISSING_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(CDC_NOT_ENABLED_MARKER) && !stderr.contains(CDC_NOT_ENABLED_MARKER),
+        "no poll should have seen CDC disabled\n{stdout}\n{stderr}"
+    );
+}
+
+// As above, but `dbo.orders` is enabled again under its old instance name before the next poll.
+// The new instance starts above the checkpoint, so the stop names the cleaned-up changes.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn capture_instance_recreated_with_cdc_between_polls_stops_source_with_a_gap(
+    harness: &TestHarness,
+    fixture: MssqlSlowPollFixture,
+) {
+    let received = receive_from(harness, "mssql_cdc_recreated", 3).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+
+    fixture.disable_and_enable_cdc_with_orders_instance().await;
+
+    assert_stops_with(harness, LSN_GAP_MARKER).await;
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    let (stdout, stderr) = runtime.collect_logs();
+    assert!(
+        !stdout.contains(CDC_NOT_ENABLED_MARKER) && !stderr.contains(CDC_NOT_ENABLED_MARKER),
+        "no poll should have seen CDC disabled\n{stdout}\n{stderr}"
+    );
 }
 
 // SQL Server gives the change table the new type, where the cast planned for money would round.

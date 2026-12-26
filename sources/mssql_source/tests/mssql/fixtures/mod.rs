@@ -23,7 +23,7 @@ pub use source::{
     MssqlComputedOnlyFixture, MssqlDuplicateTableFixture, MssqlInvalidCredentialsFixture,
     MssqlLatestStartFixture, MssqlMissingTableFixture, MssqlOlderInstanceHistoryFixture,
     MssqlRestrictedLoginFixture, MssqlRestrictedLoginWithoutOlderRoleFixture,
-    MssqlRestrictedLoginWithoutRoleFixture, MssqlSmallByteBudgetFixture, MssqlSourceFixture,
-    MssqlSourceManualScanFixture, MssqlUncapturedTableFixture, MssqlUniqueSwapFixture,
-    MssqlUnsupportedTypeFixture,
+    MssqlRestrictedLoginWithoutRoleFixture, MssqlSlowPollFixture, MssqlSmallByteBudgetFixture,
+    MssqlSourceFixture, MssqlSourceManualScanFixture, MssqlUncapturedTableFixture,
+    MssqlUniqueSwapFixture, MssqlUnsupportedTypeFixture,
 };

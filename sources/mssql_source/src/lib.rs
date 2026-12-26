@@ -623,7 +623,16 @@ impl MssqlSource {
             }
             result => result?,
         };
+        let needed = self.needed_positions(&state);
+        let names = self.instance_refs();
         let Some(to) = max_lsn else {
+            // No change is captured yet, or CDC was disabled and enabled again between two polls.
+            // That empties the mapping table too, and drops every instance, so the instances are
+            // checked here as well.
+            let minimums = client.min_lsns(&names).await?;
+            if let Some(error) = self.first_gap(&minimums, &needed) {
+                return Ok((Vec::new(), Candidate::Stop(error)));
+            }
             return Ok((
                 Vec::new(),
                 self.batch_candidate(state.checkpoint, state, 0, false, BatchSize::default()),
@@ -636,27 +645,6 @@ impl MssqlSource {
         let idle = state.checkpoint == Some(Position::end_of(to));
         let readable: &[CaptureInstance] = if idle { &[] } else { &self.instances };
 
-        let needed: Vec<Position> = self
-            .instances
-            .iter()
-            .map(|instance| {
-                let floor = state
-                    .tables
-                    .get(&instance.key)
-                    .map_or(Lsn::ZERO, |entry| entry.floor);
-                next_needed(state.checkpoint, floor)
-            })
-            .collect();
-
-        // By name and table: once an instance is dropped, another table can take its name.
-        let names: Vec<InstanceRef<'_>> = self
-            .instances
-            .iter()
-            .map(|instance| InstanceRef {
-                name: &instance.name,
-                source_object_id: instance.source_object_id,
-            })
-            .collect();
         if let Some(error) = self.gap_behind_stuck(client, &names, &needed).await? {
             return Ok((Vec::new(), Candidate::Stop(error)));
         }
@@ -716,6 +704,32 @@ impl MssqlSource {
             encoded.messages,
             self.batch_candidate(checkpoint, state, count, behind, size),
         ))
+    }
+
+    /// What each instance's table needs next, in the order of the instances.
+    fn needed_positions(&self, state: &State) -> Vec<Position> {
+        self.instances
+            .iter()
+            .map(|instance| {
+                let floor = state
+                    .tables
+                    .get(&instance.key)
+                    .map_or(Lsn::ZERO, |entry| entry.floor);
+                next_needed(state.checkpoint, floor)
+            })
+            .collect()
+    }
+
+    /// The instances by name and table: once an instance is dropped, another table can take its
+    /// name.
+    fn instance_refs(&self) -> Vec<InstanceRef<'_>> {
+        self.instances
+            .iter()
+            .map(|instance| InstanceRef {
+                name: &instance.name,
+                source_object_id: instance.source_object_id,
+            })
+            .collect()
     }
 
     /// How many change rows this poll reads.

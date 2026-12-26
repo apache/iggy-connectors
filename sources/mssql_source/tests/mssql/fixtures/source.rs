@@ -178,6 +178,18 @@ fixture_variant!(
 );
 
 fixture_variant!(
+    /// Polls every 30 s, so a test can change the database between two polls. Three orders are
+    /// captured before the connector starts. Once their checkpoint is saved, the poll that read
+    /// them is over.
+    MssqlSlowPollFixture,
+    Settings {
+        poll_interval: "30s",
+        seeded_orders: 3,
+        ..Settings::default()
+    }
+);
+
+fixture_variant!(
     /// The connection string carries a wrong password.
     MssqlInvalidCredentialsFixture,
     Settings {
@@ -421,6 +433,31 @@ impl MssqlSourceFixture {
             .and_then(|row| row.get::<&str, _>(0))
             .map(str::to_string)
             .expect("recovery_fork_guid row")
+    }
+
+    /// Disables CDC on the database and enables it again, with no table enabled. That leaves an
+    /// empty `cdc.lsn_time_mapping` and no capture instance.
+    pub async fn disable_and_enable_cdc(&self) {
+        self.execute("EXEC sys.sp_cdc_disable_db; EXEC sys.sp_cdc_enable_db")
+            .await;
+    }
+
+    /// As [`Self::disable_and_enable_cdc`], and then enables `dbo.orders` again under its old
+    /// instance name. The capture job is created first and left unstarted. Enabling the table
+    /// then does not start it, so the mapping table stays empty.
+    pub async fn disable_and_enable_cdc_with_orders_instance(&self) {
+        self.execute(&format!(
+            "EXEC sys.sp_cdc_disable_db; EXEC sys.sp_cdc_enable_db; \
+             EXEC sys.sp_cdc_add_job @job_type = N'capture', @start_job = 0; {}",
+            enable_orders_instance(MSSQL_ORDERS_INSTANCE)
+        ))
+        .await;
+        let maximum = self
+            .one_word(
+                "SELECT CASE WHEN sys.fn_cdc_get_max_lsn() IS NULL THEN 'absent' ELSE 'set' END",
+            )
+            .await;
+        assert_eq!(maximum, "absent", "the capture job must not have run");
     }
 
     /// Disables CDC on the database, which drops every capture instance and the capture job.

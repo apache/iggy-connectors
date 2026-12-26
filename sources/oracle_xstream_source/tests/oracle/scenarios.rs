@@ -556,6 +556,7 @@ async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_re
             ("ONLY_LOB", "(BODY CLOB)"),
             ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
             ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("\"Mixed\"", "(ID NUMBER PRIMARY KEY, C CLOB)"),
         ],
     );
     let refused = [
@@ -585,6 +586,16 @@ async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_re
             started.elapsed()
         );
     }
+
+    let config = fixture.config(None, Some(&[&fixture.table("MIXED")]));
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+    assert!(
+        matches!(&error, Error::InitError(message) if message.contains("Mixed.C (CLOB)")),
+        "a quoted mixed-case table: unexpected error: {error}"
+    );
 }
 
 /// Entries that only warn must still open: a schema wildcard that also matches a table with support mode NONE or ID KEY

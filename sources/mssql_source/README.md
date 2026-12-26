@@ -191,10 +191,13 @@ runtime sends the whole batch as one request, whatever `batch_length` is. The se
 1000 rows of 100 KB. Such a batch would be rejected on every attempt, so the connector ends a batch before the
 position whose changes would take it past `max_batch_bytes`. The changes left out are read again by the next poll,
 which starts without waiting. The connector sizes each read by the bytes per row of the last acknowledged batch that
-held changes, so it fetches about as many rows as the budget holds at that size. Until such a batch is acknowledged, a
-poll reads about `batch_size` rows. A poll whose rows are much wider than those of that batch, for example rows of
-another table, reads the number of rows that was sized for the narrower ones, which can be far more than the budget
-holds.
+held changes, so it fetches about as many rows as the budget holds at that size. From one such batch to the next, a
+read can at most double in rows, and it shrinks in one step. A backlog that alternates narrow and wide rows therefore
+does not swing between a full read and a single row. The cost is a slower climb: after one batch of wide rows, the
+reads need several acknowledged batches to grow back to the size the budget holds, at most `batch_size`. Until a batch
+with changes is acknowledged, a poll reads about `batch_size` rows. A poll whose rows are much wider than those of
+that batch, for example rows of another table, reads the number of rows that was sized for the narrower ones, which
+can be far more than the budget holds.
 
 On a table enabled for CDC, SQL Server rejects a single `(max)` value above `max text repl size` (65,536 bytes by
 default, error 7139). Rows much larger than that need several such columns or a raised setting.

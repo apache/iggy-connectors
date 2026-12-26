@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use table::TableName;
 use tokio::sync::Mutex;
@@ -66,6 +66,8 @@ const HEADER_COMMIT_TIME: &str = "mssql.commit_time";
 /// A user header is a kind byte and a four-byte length for its key, and the same for its value.
 const HEADER_FRAMING_BYTES: usize = 10;
 const STUCK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// A read can grow to this many times the read of the last `ACKed` batch that sent rows.
+const ROW_LIMIT_GROWTH: usize = 2;
 
 /// Runtime configuration for the SQL Server CDC source.
 #[derive(Debug, Deserialize)]
@@ -121,6 +123,10 @@ pub struct MssqlSource {
     /// Zero until then. It sizes the next read, so rows the byte budget would leave out are not
     /// fetched and converted on every poll.
     bytes_per_row: AtomicU64,
+    /// How many rows the read of that batch asked for. Zero until then. The next read grows from
+    /// it by a bounded step. Sized by the bytes alone, a backlog that alternates narrow and wide
+    /// rows would swing between a full read and a single row.
+    acked_row_limit: AtomicUsize,
     /// The next poll starts without waiting. Set when the last `ACKed` batch left changes behind
     /// or only saved the `open()` state, and by `open()` when it changed the state.
     skip_next_sleep: AtomicBool,
@@ -196,21 +202,13 @@ enum Candidate {
 /// What a poll read and what its batch sends.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BatchSize {
+    /// How many rows the read asked for.
+    row_limit: usize,
     rows_read: usize,
     /// The change rows behind the messages. An update is one message from two rows.
     rows_sent: usize,
     /// The messages as the byte budget counts them.
     bytes_sent: usize,
-}
-
-impl EncodedBatch {
-    const fn size(&self, rows_read: usize) -> BatchSize {
-        BatchSize {
-            rows_read,
-            rows_sent: self.rows_sent,
-            bytes_sent: self.bytes_sent,
-        }
-    }
 }
 
 impl BatchSize {
@@ -308,6 +306,7 @@ impl MssqlSource {
             candidate: Mutex::new(None),
             rows_emitted: AtomicU64::new(0),
             bytes_per_row: AtomicU64::new(0),
+            acked_row_limit: AtomicUsize::new(0),
             skip_next_sleep: AtomicBool::new(false),
             stuck: Mutex::new(Stuck::default()),
         }
@@ -699,7 +698,14 @@ impl MssqlSource {
             to,
         );
         let count = encoded.messages.len() as u64;
-        let size = encoded.size(rows_read);
+        // By field name: the read size and the rows read are both counts, and the next read
+        // grows from the first.
+        let size = BatchSize {
+            row_limit: limit,
+            rows_read,
+            rows_sent: encoded.rows_sent,
+            bytes_sent: encoded.bytes_sent,
+        };
         Ok((
             encoded.messages,
             self.batch_candidate(checkpoint, state, count, behind, size),
@@ -734,11 +740,12 @@ impl MssqlSource {
 
     /// How many change rows this poll reads.
     fn row_limit(&self, validated: &ValidatedConfig) -> usize {
-        row_limit(
+        let fitting = row_limit(
             validated.batch_size,
             validated.max_batch_bytes,
             self.bytes_per_row.load(Ordering::Relaxed),
-        )
+        );
+        grown_from(self.acked_row_limit.load(Ordering::Relaxed), fitting)
     }
 
     /// A retried stuck change can fail again before the minimum check after the reads, and a
@@ -1257,6 +1264,8 @@ impl Source for MssqlSource {
                 let bytes_per_row = size.bytes_per_row();
                 if bytes_per_row > 0 {
                     self.bytes_per_row.store(bytes_per_row, Ordering::Relaxed);
+                    self.acked_row_limit
+                        .store(size.row_limit, Ordering::Relaxed);
                 }
                 if let Some(state) = state {
                     *self.state.lock().await = state;
@@ -2049,9 +2058,10 @@ fn place_events(
     })
 }
 
-/// How many change rows the next poll reads: about as many as `max_batch_bytes` holds at the size
-/// of the last `ACKed` rows, at least one and at most `batch_size`. Without an estimate it is
-/// `batch_size`. The cut still extends to the end of its last position.
+/// How many change rows fit a batch: about as many as `max_batch_bytes` holds at the size of the
+/// last `ACKed` rows, at least one and at most `batch_size`. Without an estimate it is
+/// `batch_size`. The poll reads no more than that, and fewer while `grown_from` still caps the
+/// read. The cut still extends to the end of its last position.
 fn row_limit(batch_size: usize, max_batch_bytes: usize, bytes_per_row: u64) -> usize {
     if bytes_per_row == 0 {
         return batch_size;
@@ -2060,6 +2070,15 @@ fn row_limit(batch_size: usize, max_batch_bytes: usize, bytes_per_row: u64) -> u
     usize::try_from(fitting)
         .unwrap_or(usize::MAX)
         .clamp(1, batch_size)
+}
+
+/// `fitting` rows, but at most [`ROW_LIMIT_GROWTH`] times the read of the last `ACKed` batch that
+/// sent rows. A read shrinks in one step and grows in several. Without such a batch, `fitting`.
+fn grown_from(acked_row_limit: usize, fitting: usize) -> usize {
+    if acked_row_limit == 0 {
+        return fitting;
+    }
+    fitting.min(acked_row_limit.saturating_mul(ROW_LIMIT_GROWTH))
 }
 
 /// The checkpoint a batch stages, and whether changes are left for the next poll. A batch cut by
@@ -2314,7 +2333,9 @@ mod tests {
             state: Some(saved_state()),
             messages: 3,
             behind,
+            // The read asked for more rows than came back, so a test can tell the two apart.
             size: BatchSize {
+                row_limit: 16,
                 rows_read: 10,
                 rows_sent: 4,
                 bytes_sent: 1001,
@@ -4277,6 +4298,7 @@ mod tests {
     fn given_ack_of_batch_that_sent_nothing_should_keep_the_estimate() {
         let source = MssqlSource::new(1, test_config(), None);
         source.bytes_per_row.store(251, Ordering::Relaxed);
+        source.acked_row_limit.store(16, Ordering::Relaxed);
         *source.candidate.blocking_lock() = Some(Candidate::Batch {
             state: None,
             messages: 0,
@@ -4287,6 +4309,21 @@ mod tests {
         block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
 
         assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 251);
+        assert_eq!(source.acked_row_limit.load(Ordering::Relaxed), 16);
+    }
+
+    // Through the source itself: the read size of the acknowledged batch, not the rows it read,
+    // is what the next read grows from.
+    #[test]
+    fn given_acked_batch_of_narrow_rows_should_let_the_source_read_twice_its_read_size() {
+        let source = MssqlSource::new(1, test_config(), None);
+        let validated = validate_config(&test_config()).expect("valid configuration");
+        assert_eq!(source.row_limit(&validated), DEFAULT_BATCH_SIZE);
+        stage_batch(&source, true);
+
+        block_on(source.on_batch_result(SourceBatchResult::Ack)).expect("ack");
+
+        assert_eq!(source.row_limit(&validated), 32);
     }
 
     #[test]
@@ -4312,8 +4349,76 @@ mod tests {
     }
 
     #[test]
+    fn given_no_acked_read_should_take_the_rows_that_fit() {
+        assert_eq!(grown_from(0, 64), 64);
+    }
+
+    #[test]
+    fn given_acked_read_should_let_the_next_one_at_most_double() {
+        assert_eq!(grown_from(1, 64), 2);
+        assert_eq!(grown_from(16, 64), 32);
+        assert_eq!(grown_from(64, 64), 64);
+        assert_eq!(grown_from(usize::MAX, 64), 64);
+    }
+
+    #[test]
+    fn given_fewer_fitting_rows_should_shrink_in_one_step() {
+        assert_eq!(grown_from(64, 1), 1);
+    }
+
+    /// Reads and deliveries of a backlog that alternates narrow and wide rows, each one position.
+    /// A batch holds its first row and every further one that still fits `max_batch_bytes`.
+    fn alternating_backlog(
+        polls: usize,
+        limit_of: impl Fn(usize, usize) -> usize,
+    ) -> (usize, usize) {
+        const BATCH_SIZE: usize = 64;
+        const MAX_BATCH_BYTES: usize = 32 * 1024;
+        const SIZES: [usize; 2] = [512, 32_512];
+        let (mut next_row, mut rows_read, mut rows_sent) = (0, 0, 0);
+        let (mut acked_row_limit, mut bytes_per_row) = (0, 0);
+        for _ in 0..polls {
+            let fitting = row_limit(BATCH_SIZE, MAX_BATCH_BYTES, bytes_per_row);
+            let limit = limit_of(acked_row_limit, fitting);
+            rows_read += limit;
+            let (mut sent, mut bytes) = (0, 0);
+            while sent < limit {
+                let size = SIZES[(next_row + sent) % SIZES.len()];
+                if sent > 0 && bytes + size > MAX_BATCH_BYTES {
+                    break;
+                }
+                bytes += size;
+                sent += 1;
+            }
+            next_row += sent;
+            rows_sent += sent;
+            bytes_per_row = (bytes as u64).div_ceil(sent as u64);
+            acked_row_limit = limit;
+        }
+        (rows_read, rows_sent)
+    }
+
+    #[test]
+    fn given_alternating_narrow_and_wide_rows_should_not_read_a_full_batch_for_each_wide_one() {
+        const POLLS: usize = 100;
+
+        let (rows_read, rows_sent) = alternating_backlog(POLLS, grown_from);
+
+        assert_eq!(rows_sent, POLLS, "each poll delivers one row");
+        // The first two polls read a full batch each. After that the reads go 1, 2, 1, 2.
+        assert!(
+            rows_read <= 2 * 64 + POLLS * 3 / 2,
+            "{rows_read} rows read for {rows_sent} sent"
+        );
+        // Sized by the bytes alone, every second poll reads a full batch for one delivery.
+        let (unbounded_read, _) = alternating_backlog(POLLS, |_, fitting| fitting);
+        assert!(unbounded_read >= POLLS / 2 * 65, "{unbounded_read}");
+    }
+
+    #[test]
     fn given_sent_rows_should_round_bytes_per_row_up() {
         let size = BatchSize {
+            row_limit: 10,
             rows_read: 10,
             rows_sent: 4,
             bytes_sent: 1001,
@@ -4727,6 +4832,7 @@ mod tests {
         assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 3);
         // 1001 bytes from 4 rows, rounded up. It sizes the next read.
         assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 251);
+        assert_eq!(source.acked_row_limit.load(Ordering::Relaxed), 16);
     }
 
     #[test]
@@ -4742,6 +4848,7 @@ mod tests {
         assert!(source.candidate.blocking_lock().is_none());
         assert_eq!(source.rows_emitted.load(Ordering::Relaxed), 0);
         assert_eq!(source.bytes_per_row.load(Ordering::Relaxed), 0);
+        assert_eq!(source.acked_row_limit.load(Ordering::Relaxed), 0);
         assert!(!source.skip_next_sleep.load(Ordering::SeqCst));
     }
 

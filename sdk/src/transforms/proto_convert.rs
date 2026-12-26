@@ -61,7 +61,8 @@ pub struct ProtoConvertConfig {
     reason = "These independent switches are part of the public serialized configuration"
 )]
 pub struct ConversionOptions {
-    /// Reserved for compatibility. Invalid fields are skipped regardless of this value.
+    /// Reserved for compatibility. Invalid fields are handled the same way regardless of this
+    /// value.
     pub validate_messages: bool,
     /// Preference for indented JSON output.
     pub pretty_json: bool,
@@ -165,8 +166,13 @@ impl ProtoConvert {
             let Some(value) = fields.get(field.name()) else {
                 continue;
             };
-            if let Err(error) = Self::encode_field(&mut buffer, field, value) {
-                error!("Failed to encode field {}: {error}", field.name());
+            match Self::encode_field(&mut buffer, field, value) {
+                Ok(()) => {}
+                // A number or text that an integer field cannot hold. Without the field, a
+                // reader sees its default, or refuses the message when the field is required,
+                // so the message fails instead.
+                Err(error @ Error::Serialization(_)) => return Err(error),
+                Err(error) => error!("Failed to encode field {}: {error}", field.name()),
             }
         }
         Ok(buffer)
@@ -400,6 +406,8 @@ impl ProtoConvert {
         if let Some(descriptor) = &self.message_descriptor {
             match Self::encode_json_with_schema(&json_value, descriptor) {
                 Ok(bytes) => return Ok(Payload::Raw(bytes)),
+                // The text would carry the same number to a reader that expects the message.
+                Err(error @ Error::Serialization(_)) => return Err(error),
                 Err(error) => {
                     error!("Schema-based conversion failed: {error}, falling back to proto text");
                 }
@@ -608,7 +616,7 @@ mod tests {
                 true,
             ),
             (
-                simd_json::json!({"name": "kept", "count": "invalid", "active": true}),
+                simd_json::json!({"name": "kept", "count": [1], "active": true}),
                 "kept",
                 0,
                 true,
@@ -618,12 +626,6 @@ mod tests {
                 "kept",
                 300,
                 false,
-            ),
-            (
-                simd_json::json!({"name": "kept", "count": 4_294_967_296_i64, "active": true}),
-                "kept",
-                0,
-                true,
             ),
         ] {
             let output = converter
@@ -709,19 +711,61 @@ mod tests {
         }
     }
 
-    // A field that cannot be encoded is logged and left out. It is the only field here, so
-    // nothing is written, where a zero would be written as a tag and a value.
     #[test]
-    fn given_number_that_an_integer_field_cannot_hold_when_converting_should_omit_the_field() {
+    fn given_number_that_an_integer_field_cannot_hold_when_converting_should_fail_the_message() {
         let converter = integers_converter();
         for (fields, number, _) in NUMBERS.iter().filter(|(_, _, held)| held.is_none()) {
             for field in *fields {
-                assert_eq!(
-                    convert_integer(&converter, field, number),
-                    Vec::<u8>::new(),
-                    "{field}: {number}"
+                let result = try_convert_integer(&converter, field, number);
+                assert!(
+                    matches!(result, Err(Error::Serialization(_))),
+                    "{field}: {number} gave {result:?}"
                 );
             }
+        }
+    }
+
+    // Without the field, a reader that checks required fields refuses the whole message, and
+    // the producer of the JSON has no way to learn that.
+    #[test]
+    fn given_number_that_a_required_integer_field_cannot_hold_when_converting_should_fail_the_message()
+     {
+        let descriptor = protox_parse::parse(
+            "order.proto",
+            r#"syntax = "proto2";
+            message Order {
+                required int32 quantity = 1;
+                optional string note = 2;
+            }"#,
+        )
+        .expect("test schema must parse");
+        let descriptor_set = prost_types::FileDescriptorSet {
+            file: vec![descriptor],
+        };
+        let converter = ProtoConvert::new(ProtoConvertConfig {
+            source_format: Schema::Json,
+            target_format: Schema::Proto,
+            message_type: Some("Order".to_string()),
+            descriptor_set: Some(descriptor_set.encode_to_vec()),
+            ..ProtoConvertConfig::default()
+        });
+        let convert = |quantity: i64| {
+            let payload = Payload::Json(simd_json::json!({"quantity": quantity, "note": "kept"}));
+            converter.transform(&create_test_metadata(), create_test_message(payload))
+        };
+
+        let held = convert(2_147_483_647).expect("the field holds the number");
+        assert!(matches!(
+            held.map(|message| message.payload),
+            Some(Payload::Raw(_))
+        ));
+
+        for quantity in [2_147_483_648, 4_294_967_296] {
+            let result = convert(quantity);
+            assert!(
+                matches!(result, Err(Error::Serialization(_))),
+                "{quantity} gave {result:?}"
+            );
         }
     }
 
@@ -729,13 +773,18 @@ mod tests {
     fn given_number_as_text_for_an_integer_field_when_converting_should_encode_it_only_in_range() {
         let converter = integers_converter();
         for (field, text, expected) in TEXT {
-            let bytes = convert_integer(&converter, field, text);
-            let encoded = (!bytes.is_empty()).then(|| {
+            let encoded = try_convert_integer(&converter, field, text).map(|bytes| {
                 Integers::decode(bytes.as_slice())
                     .expect("a loaded schema must produce binary protobuf")
                     .value_of(field)
             });
-            assert_eq!(encoded, *expected, "{field}: {text}");
+            match expected {
+                Some(expected) => assert_eq!(encoded, Ok(*expected), "{field}: {text}"),
+                None => assert!(
+                    matches!(encoded, Err(Error::Serialization(_))),
+                    "{field}: {text} gave {encoded:?}"
+                ),
+            }
         }
     }
 
@@ -749,17 +798,33 @@ mod tests {
             ("2147483648", None),
             ("4294967296", None),
             ("1.5", None),
-            // A name is not resolved to its number, and text is not read as a number.
-            (r#""KIND_UNSPECIFIED""#, None),
-            (r#""1""#, None),
         ] {
-            let bytes = convert_integer(&converter, "kind", number);
-            let encoded = (!bytes.is_empty()).then(|| {
+            let encoded = try_convert_integer(&converter, "kind", number).map(|bytes| {
                 Integers::decode(bytes.as_slice())
                     .expect("a loaded schema must produce binary protobuf")
                     .value_of("kind")
             });
-            assert_eq!(encoded, expected, "{number}");
+            match expected {
+                Some(expected) => assert_eq!(encoded, Ok(expected), "{number}"),
+                None => assert!(
+                    matches!(encoded, Err(Error::Serialization(_))),
+                    "{number} gave {encoded:?}"
+                ),
+            }
+        }
+    }
+
+    // A name is not resolved to its number, and text is not read as a number. The field is
+    // the only one here, so leaving it out writes nothing.
+    #[test]
+    fn given_text_for_an_enum_field_when_converting_should_omit_the_field() {
+        let converter = integers_converter();
+        for text in [r#""KIND_UNSPECIFIED""#, r#""1""#] {
+            assert_eq!(
+                try_convert_integer(&converter, "kind", text),
+                Ok(Vec::new()),
+                "{text}"
+            );
         }
     }
 
@@ -774,15 +839,22 @@ mod tests {
     }
 
     fn convert_integer(converter: &ProtoConvert, field: &str, number: &str) -> Vec<u8> {
+        try_convert_integer(converter, field, number).expect("the field holds the number")
+    }
+
+    fn try_convert_integer(
+        converter: &ProtoConvert,
+        field: &str,
+        number: &str,
+    ) -> Result<Vec<u8>, Error> {
         let payload = Payload::Json(integer_cases::document(field, number));
         let output = converter
-            .transform(&create_test_metadata(), create_test_message(payload))
-            .expect("a field that cannot be encoded is skipped")
+            .transform(&create_test_metadata(), create_test_message(payload))?
             .expect("the message is kept");
         let Payload::Raw(bytes) = output.payload else {
             panic!("a loaded schema must produce binary protobuf");
         };
-        bytes
+        Ok(bytes)
     }
 
     fn create_test_message(payload: Payload) -> DecodedMessage {

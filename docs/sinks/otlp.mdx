@@ -11,7 +11,7 @@ This page covers the transport settings. The [sink README](https://github.com/ap
 
 Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#quick-start). The fat image holds this sink. For a local build, run `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink` from the root of the connectors repository, and set `path` to `target/release/libiggy_connector_otlp_sink`.
 
-Save this connector file in the runtime's connector directory. The repository copy is at `runtime/example_config/connectors/otlp_sink.toml`.
+Save this connector file in the runtime's connector directory. The repository has a longer example at `runtime/example_config/connectors/otlp_sink.toml`.
 
 ```toml
 type = "sink"
@@ -33,6 +33,8 @@ endpoint = "http://localhost:4318"
 ```
 
 The stream uses `schema = "raw"`: with the default `encoding`, each message holds one OTLP logs request, and the sink drops a message that is not one. Only `endpoint` is required in `[plugin_config]`.
+
+`localhost` in `endpoint` is the network of the runtime. The quick start runs the runtime in the network of the `iggy-demo` container, which has only its own loopback, so start the receiver in that network too, with `--network container:iggy-demo`. The sink connects on the first export, so a receiver that it cannot reach shows up as failed exports in the runtime log, not as a failed start. With a local build, `localhost` is your machine.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |

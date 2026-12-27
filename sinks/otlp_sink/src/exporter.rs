@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tonic::body::Body;
-use tonic::codec::{BufferSettings, Codec, CompressionEncoding, EncodeBuf, Encoder};
+use tonic::codec::{Codec, CompressionEncoding, EncodeBuf, Encoder};
 use tonic::codegen::Service;
 use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -51,6 +51,9 @@ const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// The header or trailer that holds the status of a gRPC call.
 const GRPC_STATUS: &str = "grpc-status";
+/// The most that the response headers of a gRPC call can hold, the status and its details
+/// among them.
+const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
 
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
@@ -92,7 +95,7 @@ impl ExportError {
         let head = match status.source() {
             // tonic built this status on the client and took its message from the source.
             Some(_) => format!("gRPC {:?}", status.code()),
-            None => format!("gRPC {:?}: {}", status.code(), status.message()),
+            None => format!("gRPC {:?}: {}", status.code(), excerpt(status.message())),
         };
         let message = with_causes(head, status.source());
         match (status.code(), requested_retry_delay(status)) {
@@ -103,19 +106,15 @@ impl ExportError {
                 | tonic::Code::DeadlineExceeded
                 | tonic::Code::Aborted
                 | tonic::Code::Unavailable
-                | tonic::Code::DataLoss
-                | tonic::Code::ResourceExhausted
-                | tonic::Code::OutOfRange,
-                Some(delay),
-            ) => Self::Throttled(message, delay),
-            (
-                tonic::Code::Cancelled
-                | tonic::Code::DeadlineExceeded
-                | tonic::Code::Aborted
-                | tonic::Code::Unavailable
                 | tonic::Code::DataLoss,
-                None,
-            ) => Self::Transient(message),
+                delay,
+            ) => match delay {
+                Some(delay) => Self::Throttled(message, delay),
+                None => Self::Transient(message),
+            },
+            (tonic::Code::ResourceExhausted | tonic::Code::OutOfRange, Some(delay)) => {
+                Self::Throttled(message, delay)
+            }
             // tonic reports a connection that breaks during a call with one of these, built on
             // the client with the cause as its source. `ResourceExhausted` is its code for a
             // peer that resets the stream with `ENHANCE_YOUR_CALM`. A status the server sent
@@ -274,7 +273,11 @@ impl GrpcExporter {
             // among them, count a ping on an idle connection and a ping within 5 minutes of
             // the last one, and close the connection after more than two of them.
             .http2_keep_alive_interval(settings.timeout)
-            .keep_alive_timeout(settings.timeout / 2);
+            .keep_alive_timeout(settings.timeout / 2)
+            // hyper reads 16 KiB of response headers and resets the stream above that, which
+            // tonic reports like a connection that broke. A refusal with a long message or
+            // long details would then be retried.
+            .http2_max_header_list_size(MAX_GRPC_HEADER_BYTES);
         if endpoint.uri().scheme_str() == Some("https") {
             // Not `with_enabled_roots`, which also trusts the roots compiled into the binary
             // when another plugin of the same build turns that tonic feature on.
@@ -392,6 +395,15 @@ impl GrpcExporter {
                 ExportError::from_status(&status, status_from_receiver.load(Ordering::Relaxed))
             })
     }
+}
+
+/// The start of a message from the receiver, as long as the excerpt of an HTTP error body.
+fn excerpt(message: &str) -> &str {
+    let end = message
+        .char_indices()
+        .nth(MAX_ERROR_BODY_BYTES)
+        .map_or(message.len(), |(index, _)| index);
+    &message[..end]
 }
 
 fn ended_by_tonic_timeout(status: &tonic::Status) -> bool {
@@ -736,7 +748,7 @@ impl Codec for EncodedCodec {
     }
 
     fn decoder(&mut self) -> ProstDecoder<ExportLogsServiceResponse> {
-        ProstDecoder::new(BufferSettings::default())
+        ProstDecoder::default()
     }
 }
 
@@ -877,6 +889,19 @@ mod tests {
                     .map(axum::body::Body::new)
             }),
         )
+        .await
+    }
+
+    /// The address of a receiver that refuses every export with a message above the 16 KiB
+    /// of response headers that hyper reads by default.
+    async fn receiver_with_a_long_status_message() -> SocketAddr {
+        serve(axum::Router::new().fallback(|| async {
+            [
+                (CONTENT_TYPE.as_str(), "application/grpc".to_owned()),
+                ("grpc-status", "3".to_owned()),
+                ("grpc-message", "x".repeat(20 * 1024)),
+            ]
+        }))
         .await
     }
 
@@ -1379,6 +1404,24 @@ mod tests {
         assert!(
             matches!(result, Err(ExportError::Permanent(_))),
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn given_grpc_refusal_with_a_long_message_should_keep_the_status_of_the_receiver() {
+        let result = run(async {
+            let address = receiver_with_a_long_status_message().await;
+            let exporter = grpc_exporter(address, false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        });
+
+        let Err(ExportError::Permanent(message)) = &result else {
+            panic!("the receiver refused the request: {result:?}");
+        };
+        assert_eq!(
+            *message,
+            format!("gRPC InvalidArgument: {}", "x".repeat(MAX_ERROR_BODY_BYTES))
         );
     }
 

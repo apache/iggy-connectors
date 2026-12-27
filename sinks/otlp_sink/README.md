@@ -51,12 +51,12 @@ Every record is exported under one resource, which holds the `resource_attribute
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `endpoint` | Required | Must start with `http://` or `https://`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string or credentials in it are rejected, because gRPC would not send them. |
+| `endpoint` | Required | Must start with `http://` or `https://`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string, a fragment or credentials in it are rejected, because gRPC would not send them. |
 | `protocol` | `http/protobuf` | `http/protobuf` or `grpc`. `http` is another name for `http/protobuf`. |
 | `encoding` | `otlp_proto` | `otlp_proto` or `log_record`. See [What a message holds](#what-a-message-holds). |
 | `compression` | `none` | `none` or `gzip`. Over HTTP the sink compresses a request once. Over gRPC it compresses the request again on each attempt. |
 | `headers` | none | Sent with every export as HTTP headers or gRPC metadata. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. Some names are rejected, as listed below the table. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
-| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call. |
+| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, and a connection is closed when its keep-alive ping gets no answer within half of it. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
 | `max_retry_delay` | `10s` | Upper bound on one backoff, and on the delay that a gRPC `RetryInfo` asks for. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
@@ -163,7 +163,7 @@ Some limits of this approach:
 
 - Over HTTP the sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
-- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. A connector stop waits for it.
+- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. Over gRPC, a `RetryInfo` on every attempt raises the backoff to `max_retry_delay` per retry, 70 s with the defaults. A connector stop waits for it.
 - A permanent failure has no such wait. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.

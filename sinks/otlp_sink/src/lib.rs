@@ -245,7 +245,10 @@ impl Settings {
         let mut header_names = HashSet::new();
         for name in config.headers.iter().flatten().map(|(name, _)| name) {
             if protocol.reserves(name) {
-                let advice = if name.to_ascii_lowercase().ends_with("encoding") {
+                // `transfer-encoding` frames an HTTP/1 body, which `compression` does not set.
+                let lowercase = name.to_ascii_lowercase();
+                let advice = if lowercase.ends_with("encoding") && lowercase != "transfer-encoding"
+                {
                     ": use compression to choose the encoding"
                 } else {
                     ""
@@ -578,7 +581,12 @@ impl OtlpSink {
             }
             Err(failure) => {
                 error!("{context} {failure}");
-                Err(failure.into_error().into())
+                let error = failure.into_error();
+                // The receiver would refuse the same message again.
+                if oversized && matches!(error, ExportError::LimitExceeded(_)) {
+                    return Err(Error::PermanentHttpError(error.to_string()));
+                }
+                Err(error.into())
             }
         }
     }
@@ -1177,6 +1185,18 @@ mod tests {
                 "gRPC sets or drops {name}, or fails the call for it"
             );
         }
+        // `compression` chooses the content encoding, and not the framing of HTTP/1.
+        for (protocol, name, advised) in [
+            (Protocol::HttpProtobuf, "Content-Encoding", true),
+            (Protocol::Grpc, "grpc-encoding", true),
+            (Protocol::Grpc, "grpc-accept-encoding", true),
+            (Protocol::Grpc, "Transfer-Encoding", false),
+        ] {
+            let Err(Error::InvalidConfigValue(message)) = open_with_header(protocol, name) else {
+                panic!("{name} is reserved");
+            };
+            assert_eq!(message.contains("use compression"), advised, "{message}");
+        }
         // A name that only one transport sets is an ordinary header for the other.
         for (protocol, name) in [
             (Protocol::HttpProtobuf, "grpc-timeout"),
@@ -1417,7 +1437,7 @@ mod tests {
         );
 
         assert!(
-            matches!(result, Err(Error::CannotStoreData(_))),
+            matches!(result, Err(Error::PermanentHttpError(_))),
             "{result:?}"
         );
         assert_eq!(received.len(), 1, "the same bytes would be refused again");

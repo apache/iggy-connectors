@@ -453,6 +453,10 @@ impl ProtoStreamEncoder {
 
             if let Some(json_value) = json_map.get(field_name) {
                 if Self::holds_packed_text(json_value, field_desc) {
+                    error!(
+                        "Failed to encode field {field_name}: text in a repeated field of type {:?}",
+                        field_desc.r#type()
+                    );
                     return Err(Error::InvalidJsonPayload);
                 }
                 let field_bytes = match Self::encode_field_value(json_value, field_desc) {
@@ -576,8 +580,8 @@ impl ProtoStreamEncoder {
         }
     }
 
-    /// Text in a repeated scalar field is the base64 of a packed field, as the decoder
-    /// gives it, and not a value that the field holds.
+    /// Text in a repeated numeric, bool or enum field is the base64 of a packed field, as
+    /// the decoder gives it, and not a value that the field holds.
     pub(crate) fn holds_packed_text(
         json_value: &simd_json::OwnedValue,
         field_desc: &prost_types::FieldDescriptorProto,
@@ -675,8 +679,16 @@ impl ProtoStreamEncoder {
             | simd_json::OwnedValue::Object(_) => return Err(Error::InvalidJsonPayload),
         };
         T::try_from(integer).map_err(|_| {
+            // `Display` writes every digit of a float, 301 of them for `1e300`.
+            let number = if let simd_json::OwnedValue::Static(simd_json::StaticNode::F64(float)) =
+                json_value
+            {
+                format!("{float:?}")
+            } else {
+                json_value.to_string()
+            };
             Error::Serialization(format!(
-                "JSON number {json_value} is out of range for a protobuf integer ({})",
+                "JSON number {number} is out of range for a protobuf integer ({})",
                 type_name::<T>()
             ))
         })
@@ -1650,6 +1662,11 @@ mod tests {
                 "Field sint64: JSON number 1e-300 has a fraction, which a protobuf integer (i64) cannot hold",
             ),
             (
+                "int64",
+                "1e300",
+                "Field int64: JSON number 1e300 is out of range for a protobuf integer (i64)",
+            ),
+            (
                 "fixed32",
                 r#""4294967296""#,
                 "Field fixed32: JSON text is not an integer that a protobuf integer (u32) can hold",
@@ -1664,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn given_text_in_a_repeated_scalar_field_should_return_error() {
+    fn given_packed_text_in_a_repeated_field_should_return_error() {
         let file = protox_parse::parse(
             "packed.proto",
             r#"syntax = "proto3";

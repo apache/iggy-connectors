@@ -1136,8 +1136,8 @@ impl SinkTask {
         // own. No decoder mixes variants within one configured instance, but a
         // transform can: `ProtoConvert` returns `Payload::Raw` when it encodes a
         // message against its descriptor and `Payload::Proto` for a document that is
-        // not an object, which turns on the message rather than the config. A uniform batch stays one run
-        // and one call.
+        // not an object, which turns on the message rather than the config. A uniform
+        // batch stays one run and one call.
         let mut runs: Vec<(Schema, Vec<RawMessage>)> = Vec::with_capacity(1);
         let mut remaining = decoded.len();
         for input in decoded {

@@ -2208,10 +2208,26 @@ async fn database_without_cdc_fails_source_initialization(
     seed = seeds::connector_stream
 )]
 async fn invalid_credentials_fail_source_initialization(
-    harness: &TestHarness,
+    harness: &mut TestHarness,
     _fixture: MssqlInvalidCredentialsFixture,
 ) {
     assert_stops_with(harness, LOGIN_FAILED_MARKER).await;
+
+    // The SDK keeps no instance whose open failed, so the stop of the runtime closes nothing in
+    // the plugin and it writes no close line. That is why the README's rotation steps treat a
+    // reader with saved state and no such line as a `wait`. This source has no saved state.
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(runtime, "Closed source connector with ID: 1 for plugin:");
+    let (stdout, stderr) = runtime.collect_logs();
+    let close_line = "Closed MSSQL source connector";
+    assert!(
+        !stdout.contains(close_line) && !stderr.contains(close_line),
+        "a source whose open failed should write no close line\n{stdout}\n{stderr}"
+    );
 }
 
 #[iggy_harness(
@@ -2713,8 +2729,22 @@ fn stop_and_read_checkpoint(harness: &mut TestHarness) -> String {
         .expect("a Closed line with a saved checkpoint");
     let line = before.rsplit('\n').next().unwrap_or_default();
     assert!(
-        line.contains("for tables [") && line.contains("dbo.orders"),
-        "the Closed line should list the tables: {line}"
+        line.contains("on database iggy_test_")
+            && line.contains("for tables [")
+            && line.contains("dbo.orders"),
+        "the Closed line should name the database and list the tables: {line}"
+    );
+    // The README pairs this line with the runtime's own close line by the connector ID.
+    let id: String = line
+        .rsplit_once("connector with ID ")
+        .map_or_else(String::new, |(_, rest)| {
+            rest.chars().take_while(char::is_ascii_digit).collect()
+        });
+    assert!(!id.is_empty(), "the Closed line should carry an ID: {line}");
+    let runtime_line = format!("Closed source connector with ID: {id} for plugin: {SOURCE_KEY}");
+    assert!(
+        logs.contains(&runtime_line),
+        "the runtime should log '{runtime_line}' for the same source"
     );
     let logged: String = after
         .chars()

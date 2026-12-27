@@ -503,9 +503,11 @@ the LSN right after the checkpoint (`sys.fn_cdc_increment_lsn`) when the source 
 checkpoint` line shows as `command_id 2147483647 seqval 0xFFFFFFFFFFFFFFFFFFFF`. Nothing lies in between then. For a
 manual `sys.sp_cdc_cleanup_change_table`, pass the `start_lsn` of the `Saved checkpoint` log line as
 `@low_water_mark`, or the `start_lsn` of an earlier entry in `cdc.lsn_time_mapping`. SQL Server accepts no other LSN
-as the mark. Steps 3 and 4 under [Capture Instance Rotation](#capture-instance-rotation) say how to get that line. If
-it shows `none` or `not saved yet`, there is no safe mark yet: start the connector, let it save a checkpoint and stop
-it again.
+as the mark. Steps 3 and 4 under [Capture Instance Rotation](#capture-instance-rotation) say how to get that line.
+When several connectors read the table, the mark is the lowest `start_lsn` among their lines. A reader with saved
+state and no line, for example after a failed start, has no safe mark yet either. If a line shows `none` or `not saved
+yet`, there is no safe mark yet. In both cases enable that connector if it is disabled, or fix what made its start
+fail, then start it, let it save a checkpoint and stop it again.
 
 When the error says the database no longer matches the checkpoint, first check where `connection_string` points. A
 wrong server or database name, or an older copy of the database, gives the same error as a restore. The saved
@@ -547,15 +549,23 @@ A schema change needs a new capture instance. SQL Server allows two per table. T
    SQL Server 2022. While the call waits, it blocks new readers and writers of the table, and by default it waits
    without limit. Run `SET LOCK_TIMEOUT 5000` first, which applies to the session, and retry: a call that times
    out creates no capture instance and can be run again.
-2. Commit at least one captured change in the database, and let the connector read it. With a backlog this takes
-   as long as the backlog does.
-3. Stop the connector. A running connector stops in the `Error` state when its instance is dropped. On a stop it
-   logs `Closed MSSQL source connector with ID <id> on database <database> for tables [...] ... Saved checkpoint:
-   start_lsn 0x...`. That checkpoint is the saved one, or the one before it if the stop cut off the last
-   acknowledgment. A runtime with several MSSQL sources logs one such line for each, so take the line that lists
-   the table being rotated. If the runtime was killed and wrote no such line, start it, stop it, and use the line
-   of that stop.
-4. As the connector's login, run this query with that `start_lsn` in place of `<start_lsn>`:
+2. Commit at least one captured change in the database, and let every connector that reads the table read it. With
+   a backlog this takes as long as the backlog does.
+3. Stop every connector that reads the table. More than one can: several sources in this runtime, and sources in other
+   runtimes that read the same database. Each keeps its own checkpoint, so one can be past `_v2`'s start while another
+   still needs changes that only `_v1` holds. List the readers from the source configuration of each runtime: every
+   MSSQL source on this database whose `tables` include the table, enabled or not. A running connector stops in the
+   `Error` state when its instance is dropped. On a stop each source that had started logs `Closed MSSQL source
+   connector with ID <id> on database <database> for tables [...] ... Saved checkpoint: start_lsn 0x...`. That
+   checkpoint is the saved one, or the one before it if the stop cut off the last acknowledgment. Find that line for
+   each reader in the latest stop of its runtime. The ID is counted per runtime and changes with each start, so match
+   a line to its source through the runtime's own `Closed source connector with ID: <id> for plugin: <key>` line of
+   that stop. A reader with saved state and no such line counts as a `wait`: it is disabled, or its last start failed.
+   Enable it, or fix what made its start fail, then start it, let it save a checkpoint and stop it. A reader that has
+   never run has no saved state and needs nothing from `_v1`. If a runtime was killed and wrote no such line, start
+   it, stop it, and use the lines of that stop.
+4. Run this query once for each of those lines, as the login of that line's connector and with its `start_lsn`
+   in place of `<start_lsn>`:
 
    ```sql
    SELECT CASE WHEN v2.min_lsn <> 0x00000000000000000000 AND <start_lsn> >= v2.min_lsn
@@ -564,24 +574,25 @@ A schema change needs a new capture instance. SQL Server allows two per table. T
          FROM cdc.change_tables WHERE capture_instance = N'dbo_users_v2') AS v2;
    ```
 
-   On `wait`, `_v1` still holds changes that `_v2` does not. Start the connector, let it catch up, and repeat from
-   step 3. If the answer is still `wait` once the connector has caught up, one of two things is wrong. The capture
-   job is stopped or has not reached `_v2` yet, so check SQL Server Agent and the job. Or the login cannot read
-   `_v2`, so give it `SELECT` on every captured column and membership in `_v2`'s gating role. No row means `_v2`
+   On `wait`, `_v1` still holds changes that `_v2` does not for that connector. Start it, let it catch up, and repeat
+   from step 3. If the answer is still `wait` once the connector has caught up, one of two things is wrong. The
+   capture job is stopped or has not reached `_v2` yet, so check SQL Server Agent and the job. Or the login cannot
+   read `_v2`, so give it `SELECT` on every captured column and membership in `_v2`'s gating role. No row means `_v2`
    does not exist. A checkpoint of `none` or `not saved yet` also means wait.
-5. On `drop`, drop `_v1` with `sys.sp_cdc_disable_table`.
-6. Start the connector. It switches to `_v2` at startup and logs `switches <table> from capture instance ...`.
+5. When the answer is `drop` for every one of those connectors, drop `_v1` with `sys.sp_cdc_disable_table`. One
+   `wait` is enough to keep it.
+6. Start the connectors. Each switches to `_v2` at startup and logs `switches <table> from capture instance ...`.
 
-Dropping `_v1` before the query answers `drop` destroys the changes between the checkpoint and the start of `_v2`, and
-startup then fails. An acknowledged batch is not enough: with a backlog it can hold changes from before `_v2`. The
-connector switches instances only at startup, and only once the instance it reads no longer holds every needed change:
-it was dropped, or CDC cleanup moved its minimum past the checkpoint. It does not switch when the login only lost
-access to `_v1`, and startup fails instead. A restart while both instances exist keeps reading `_v1`. Event shapes can
-change at the switch, because `_v2` can capture other columns. A connector first started while both instances exist
-reads the oldest instance that holds its start position, normally `_v1`, until that instance is dropped and the
-connector restarts. If the login cannot read `_v1`, for example because `_v2` has another gating role, that first
-start fails while `_v1` holds changes that `_v2` does not. It does not fail when `_v2` holds every change after the
-checkpoint, as described under [Configuration Options](#configuration-options-plugin_config).
+Dropping `_v1` before the query answers `drop` for every reader destroys the changes between that reader's checkpoint
+and the start of `_v2`, and its startup then fails. An acknowledged batch is not enough: with a backlog it can hold
+changes from before `_v2`. The connector switches instances only at startup, and only once the instance it reads no
+longer holds every needed change: it was dropped, or CDC cleanup moved its minimum past the checkpoint. It does not
+switch when the login only lost access to `_v1`, and startup fails instead. A restart while both instances exist keeps
+reading `_v1`. Event shapes can change at the switch, because `_v2` can capture other columns. A connector first
+started while both instances exist reads the oldest instance that holds its start position, normally `_v1`, until that
+instance is dropped and the connector restarts. If the login cannot read `_v1`, for example because `_v2` has another
+gating role, that first start fails while `_v1` holds changes that `_v2` does not. It does not fail when `_v2` holds
+every change after the checkpoint, as described under [Configuration Options](#configuration-options-plugin_config).
 
 ---
 

@@ -153,7 +153,7 @@ When the receiver accepts a request but reports a `partial_success` with rejecte
 
 A success response that the sink cannot use counts as a failed request. Whether it is retried depends on the transport:
 
-- HTTP: a response that cannot be read, that is larger than 64 KiB, or whose `application/x-protobuf` body is not an `ExportLogsServiceResponse` is not retried, because the receiver already has the request. A body of another content type is not read, and the request counts as accepted.
+- HTTP: a response that cannot be read, that is larger than 64 KiB, or whose `application/x-protobuf` body is not an `ExportLogsServiceResponse` is not retried, because the receiver already has the request. A body of another content type is read under the same limit but not decoded, and the request then counts as accepted.
 - gRPC: a response that does not decode, or that is larger than 4 MiB before or after it is expanded, is not retried, for the same reason.
 - gRPC: a response that stalls until `timeout`, or whose connection breaks, is retried, although the receiver can have the request.
 
@@ -163,8 +163,8 @@ Some limits of this approach:
 
 - Over HTTP the sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
-- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. Over gRPC, a `RetryInfo` on every attempt raises the backoff to `max_retry_delay` per retry, 70 s with the defaults. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`. A connector stop waits for it.
-- A permanent failure has no such wait. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
+- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. Over gRPC, a `RetryInfo` delay on every attempt can raise the backoff to `max_retry_delay` per retry, up to 70 s with the defaults. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`. A connector stop waits for it.
+- A permanent failure has no such wait. The SDK logs it as a `Permanent HTTP error`, over gRPC too. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.
 

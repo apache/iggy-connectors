@@ -80,4 +80,4 @@ The runtime commits offsets on read, so a batch that fails is not replayed. The 
 - HTTP: `429`, `502`, `503`, `504` and transport errors. The OTLP specification also retries `408`, which the sink does not.
 - gRPC: the statuses that the OTLP specification retries, and a connection that breaks during a call.
 
-Every other answer ends the request after one attempt. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.
+Every other answer ends the request after one attempt. The sink does not support at-least-once delivery yet, so a connector with `guarantee = "at_least_once"` in its `[delivery]` table does not start. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.

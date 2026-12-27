@@ -163,8 +163,8 @@ impl ExportError {
         }
     }
 
-    /// Classify an HTTP status the way the OTLP/HTTP specification does: only 429, 502, 503
-    /// and 504 are retryable, every other 4xx or 5xx must not be retried.
+    /// Classify an HTTP status: 429, 502, 503 and 504 are retryable, and every other 4xx or
+    /// 5xx is not. The OTLP/HTTP specification retries 408 as well.
     fn from_http_status(status: StatusCode, body: &[u8]) -> Self {
         let excerpt = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]);
         let message = format!("HTTP {status}: {excerpt}");
@@ -315,8 +315,9 @@ impl GrpcExporter {
             generation,
         } = self.current();
         // tonic reads the status details of a response with an `expect`. A panic that leaves
-        // `consume` ends the runtime with every connector in it, so it stops here. The
-        // receiver answered, so another attempt could export the request twice.
+        // `consume` ends the runtime with every connector in it, so it stops here. The panic
+        // hides the status, so the failure is permanent, even when the receiver refused the
+        // request with a status that the sink retries.
         let attempt = AssertUnwindSafe(self.call(channel, generation, body)).catch_unwind();
         // tonic's own timeout ends when the response headers arrive, so a receiver that stalls
         // the body or the trailers would hold the attempt open without this one.
@@ -401,13 +402,10 @@ impl GrpcExporter {
     }
 }
 
-/// The start of a message from the receiver, as long as the excerpt of an HTTP error body.
+/// The start of a message from the receiver, at most as long as the excerpt of an HTTP
+/// error body.
 fn excerpt(message: &str) -> &str {
-    let end = message
-        .char_indices()
-        .nth(MAX_ERROR_BODY_BYTES)
-        .map_or(message.len(), |(index, _)| index);
-    &message[..end]
+    &message[..message.floor_char_boundary(MAX_ERROR_BODY_BYTES)]
 }
 
 fn ended_by_tonic_timeout(status: &tonic::Status) -> bool {
@@ -779,8 +777,9 @@ fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(|error| Error::Serialization(format!("gzip: {error}")))
 }
 
-/// Sends a request that is already encoded, so that a retry reuses its bytes instead of
-/// encoding or cloning the message again, and decodes the response.
+/// Sends a request that is already encoded, so that a retry does not encode the message
+/// again, and decodes the response. tonic copies the bytes into its own buffer on each
+/// attempt.
 struct EncodedCodec;
 
 impl Codec for EncodedCodec {
@@ -1483,6 +1482,17 @@ mod tests {
             *message,
             format!("gRPC InvalidArgument: {}", "x".repeat(MAX_ERROR_BODY_BYTES))
         );
+    }
+
+    #[test]
+    fn given_message_of_wide_characters_should_cut_the_excerpt_at_the_byte_limit() {
+        let whole_characters = MAX_ERROR_BODY_BYTES / "€".len();
+
+        assert_eq!(
+            excerpt(&"€".repeat(MAX_ERROR_BODY_BYTES)),
+            "€".repeat(whole_characters)
+        );
+        assert_eq!(excerpt("€"), "€");
     }
 
     #[test]

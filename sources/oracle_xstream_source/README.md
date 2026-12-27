@@ -134,6 +134,7 @@ At `open` the connector refuses a setup that cannot work and does not retry it. 
   When the support view lists the tables of an entry but `CDB_TAB_COLUMNS` shows no column of them (`CONTAINER_DATA` set for single views), `open` refuses a named table and a wildcard entry only warns.
 - The login user reads `DBA_XSTREAM_OUTBOUND` and, when `tables` has entries, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS` from the CDB root. Tested on 19.3: the administrator that `xstream_setup_19c.sql` creates reads them. For another login user, see [Login user other than the administrator](#login-user-other-than-the-administrator). Without the grant, `open` fails with the name of the view.
 - With no `tables`, only the outbound server is checked.
+- `open` runs two queries for each distinct `tables` entry, one on `CDB_XSTREAM_OUT_SUPPORT_MODE` and one on `CDB_TAB_COLUMNS`, one after the other, so thousands of named entries make `open` slow. Use an `OWNER.*` entry for many tables of one schema.
 
 ## Delivery
 
@@ -253,6 +254,7 @@ This project publishes no performance figures. The notes below describe how the 
   One exception exists: a record that the table filter skips can end the batch inside a transaction when the budget is spent.
   The limit `max_batch_events` can also end a batch inside a transaction.
   In both cases the saved position stays at the last commit, and the rest of that transaction arrives in the batches that follow, and one transaction can span several of them.
+  A batch that ends inside a transaction carries no checkpoint, so the runtime saves nothing for it. If the connector stops before the commit arrives, Oracle sends the whole transaction again after the restart, with the same message ids.
 - A poll with no changes lasts as long as the idle receive of Oracle, and each round trip to the database has a 10 second call timeout. Oracle documents a default idle timeout of one second for the receive, and a poll with no changes returned after about 2 seconds on 19c (measured). The connector does not change the idle timeout. A poll waits for its receive for at most `poll_budget` plus 30 seconds.
   After that the poll fails and the failure counts toward `max_reattach_attempts`, but the receive keeps running. Each later poll waits up to 30 seconds for that receive and fails the same way until it ends, so a stalled receive stops the connector after `max_reattach_attempts` polls in a row.
   If the receive ends first, its rows arrive in a later poll. If the connector stops first, no row is lost: the saved position did not move, and a restart replays the rows. The 30 seconds is fixed. The wait for the receive lock and the attach retries are not part of this bound.

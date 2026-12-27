@@ -103,6 +103,8 @@ const UNSUPPORTED_TYPE_AT_OPEN_MARKER: &str = "Failed to open MSSQL source conne
 const CDC_NOT_ENABLED_MARKER: &str = "CDC is not enabled";
 // An undecodable change is reported by the position its table needs next.
 const STUCK_MARKER: &str = "is stuck on a change at or after start_lsn";
+const STUCK_DEADLINE_MARKER: &str =
+    "The source stops with a gap once CDC retention passes start_lsn 0x";
 // The SDK logs this for every poll that returns an error.
 const POLL_FAILURE_MARKER: &str = "Failed to poll messages";
 
@@ -382,6 +384,69 @@ async fn cleanup_past_stuck_change_stops_source_while_another_is_undecodable(
     wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
 }
 
+// A change row without a command id cannot be ordered, so it is stuck with the connection alive
+// and the log line carries both ages. The deadline it names is the saved checkpoint, not the
+// stuck change. Cleanup to a commit between the two then stops the source, although no unread
+// change was deleted.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn stuck_change_deadline_counts_from_the_checkpoint_and_cleanup_before_it_stops_the_source(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    deliver_three_orders(harness, &fixture, "mssql_stuck_deadline").await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    let checkpoint = saved_checkpoint_lsn(harness);
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (4, 4.00)")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (5, 5.00)")
+        .await;
+    fixture.wait_for_change_rows(MSSQL_ORDERS_INSTANCE, 5).await;
+    let between = fixture.change_lsn(MSSQL_ORDERS_INSTANCE, 4).await;
+    let stuck = fixture.change_lsn(MSSQL_ORDERS_INSTANCE, 5).await;
+    assert!(checkpoint < between && between < stuck);
+    fixture
+        .execute(&format!(
+            "UPDATE cdc.dbo_orders_CT SET __$command_id = NULL WHERE __$start_lsn = {stuck}"
+        ))
+        .await;
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+
+    let runtime = harness.connectors_runtime().expect("connectors runtime");
+    wait_for_log(
+        runtime,
+        &format!("is stuck at start_lsn {stuck} (committed "),
+    )
+    .await;
+    assert_logs_contain(
+        runtime,
+        &format!(
+            "The source stops with a gap once CDC retention passes start_lsn {checkpoint}, where reading resumes (committed "
+        ),
+    );
+
+    fixture.cleanup_below(MSSQL_ORDERS_INSTANCE, &between).await;
+    // The two unread changes are still there. Only the delivered ones were cleaned up.
+    let unread = fixture
+        .one_word("SELECT CAST(COUNT(*) AS VARCHAR(10)) FROM cdc.dbo_orders_CT")
+        .await;
+    assert_eq!(unread, "2");
+
+    wait_for_log_within(runtime, LSN_GAP_MARKER, STUCK_RETRY_TIMEOUT).await;
+    wait_for_log(runtime, RUNTIME_STOP_MARKER).await;
+}
+
 // The backup postdates the checkpoint, so only recovery_fork_guid reveals the restore.
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/mssql/source.toml")),
@@ -604,6 +669,10 @@ async fn undecodable_value_holds_progress_and_logs_once(
     let (stdout, stderr) = runtime.collect_logs();
     let logs = format!("{stdout}\n{stderr}");
     assert_eq!(logs.matches(STUCK_MARKER).count(), 1, "{logs}");
+    // The deadline counts from where reading resumes, which is known without a connection.
+    assert_eq!(logs.matches(STUCK_DEADLINE_MARKER).count(), 1, "{logs}");
+    // A value that cannot be decoded leaves no connection to ask for an age.
+    assert!(!logs.contains("where reading resumes (committed"), "{logs}");
     assert_eq!(logs.matches(POLL_FAILURE_MARKER).count(), 0, "{logs}");
     let delivered = drain(
         &harness.root_client().await.expect("root client"),

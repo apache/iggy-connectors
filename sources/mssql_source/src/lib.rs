@@ -265,6 +265,16 @@ struct ChangeSize<'a> {
     header_bytes: usize,
 }
 
+/// Where reading resumes while a change is stuck: the lowest LSN any table needs next. The
+/// source stops once cleanup moves a capture instance's minimum past what its own table needs
+/// next, also when no unread change was deleted yet. This is the lowest of those points, so the
+/// earliest a stop can come, and the deadline counts from here and not from the stuck change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResumePoint {
+    start_lsn: Lsn,
+    age_seconds: Option<i64>,
+}
+
 /// A capture instance that `cdc.change_tables` lists.
 #[derive(Debug, PartialEq, Eq)]
 struct ListedInstance {
@@ -687,7 +697,13 @@ impl MssqlSource {
 
         let rows_read = row_scan.rows.len();
         let encoded = self
-            .encode_rows(client, row_scan.rows, database, validated.max_batch_bytes)
+            .encode_rows(
+                client,
+                row_scan.rows,
+                resume_lsn(&needed),
+                database,
+                validated.max_batch_bytes,
+            )
             .await?;
 
         let (checkpoint, behind) = next_checkpoint(
@@ -793,7 +809,7 @@ impl MssqlSource {
                     break;
                 }
                 Err(error @ MssqlError::Conversion { .. }) => {
-                    return Err(self.log_stuck(client, error).await);
+                    return Err(self.log_stuck(client, error, resume_lsn(needed)).await);
                 }
                 Err(error) => return Err(error),
             }
@@ -841,7 +857,7 @@ impl MssqlSource {
                     break;
                 }
                 Err(error @ MssqlError::Conversion { .. }) => {
-                    return Err(self.log_stuck(client, error).await);
+                    return Err(self.log_stuck(client, error, resume_lsn(needed)).await);
                 }
                 // The row stream stopped mid-read, so poll() drops this client and logs without it.
                 Err(MssqlError::Decode(message)) => {
@@ -926,6 +942,7 @@ impl MssqlSource {
         &self,
         client: &mut CdcClient,
         rows: Vec<ChangeRow>,
+        resume: Option<Lsn>,
         database: &DatabaseIdentity,
         max_batch_bytes: usize,
     ) -> Result<EncodedBatch, MssqlError> {
@@ -936,11 +953,11 @@ impl MssqlSource {
             database.recovery_fork_guid,
         ) {
             Ok(events) => events,
-            Err(error) => return Err(self.log_stuck(client, error).await),
+            Err(error) => return Err(self.log_stuck(client, error, resume).await),
         };
         let placed = match place_events(events, max_batch_bytes) {
             Ok(placed) => placed,
-            Err(error) => return Err(self.log_stuck(client, error).await),
+            Err(error) => return Err(self.log_stuck(client, error, resume).await),
         };
         if placed.cut_at.is_some() {
             debug!(
@@ -976,40 +993,89 @@ impl MssqlSource {
     }
 
     /// Logs a change that blocks progress, with its age when the connection can still read it.
-    async fn log_stuck(&self, client: &mut CdcClient, error: MssqlError) -> MssqlError {
+    async fn log_stuck(
+        &self,
+        client: &mut CdcClient,
+        error: MssqlError,
+        resume: Option<Lsn>,
+    ) -> MssqlError {
         let Some(position) = error.stuck_position() else {
             return error;
         };
-        let age = match client.lsn_age_seconds(position.start_lsn).await {
+        // The LSN needs no query, so it is reported also when a query for an age breaks the
+        // connection.
+        let without_age = resume.map(|start_lsn| ResumePoint {
+            start_lsn,
+            age_seconds: None,
+        });
+        let age = match self.lsn_age(client, position.start_lsn).await {
             Ok(age) => age,
-            Err(age_error) if age_error.breaks_connection() => {
-                self.report_stuck(position, None, &error).await;
+            Err(age_error) => {
+                self.report_stuck(position, None, without_age, &error).await;
                 return age_error;
             }
+        };
+        let resume = match resume {
+            // The stuck change can be the next one needed. Its age is already known then.
+            Some(start_lsn) if start_lsn == position.start_lsn => Some(ResumePoint {
+                start_lsn,
+                age_seconds: age,
+            }),
+            Some(start_lsn) => match self.lsn_age(client, start_lsn).await {
+                Ok(age_seconds) => Some(ResumePoint {
+                    start_lsn,
+                    age_seconds,
+                }),
+                Err(age_error) => {
+                    self.report_stuck(position, age, without_age, &error).await;
+                    return age_error;
+                }
+            },
+            None => None,
+        };
+        self.report_stuck(position, age, resume, &error).await;
+        error
+    }
+
+    /// Seconds since `start_lsn` committed. `Err` only when the connection broke. Any other
+    /// failure is logged and leaves the age unknown.
+    async fn lsn_age(
+        &self,
+        client: &mut CdcClient,
+        start_lsn: Lsn,
+    ) -> Result<Option<i64>, MssqlError> {
+        match client.lsn_age_seconds(start_lsn).await {
+            Ok(age) => Ok(age),
+            Err(age_error) if age_error.breaks_connection() => Err(age_error),
             Err(age_error) => {
                 warn!(
-                    "{CONNECTOR_NAME} connector with ID {} cannot read the commit time of start_lsn {}: {age_error}",
-                    self.id, position.start_lsn
+                    "{CONNECTOR_NAME} connector with ID {} cannot read the commit time of start_lsn {start_lsn}: {age_error}",
+                    self.id
                 );
-                None
+                Ok(None)
             }
-        };
-        self.report_stuck(position, age, &error).await;
-        error
+        }
     }
 
     /// Logs at `error` at most once a minute per stuck position, and at `debug` in between. It
     /// also starts the wait before the change is read again. The wait is set here and not where
     /// `poll()` sees the stuck error, because the age query can fail first and `poll()` then
     /// sees that failure instead.
-    async fn report_stuck(&self, position: Position, age_seconds: Option<i64>, error: &MssqlError) {
+    async fn report_stuck(
+        &self,
+        position: Position,
+        age_seconds: Option<i64>,
+        resume: Option<ResumePoint>,
+        error: &MssqlError,
+    ) {
         let location = stuck_location(error, position, age_seconds);
+        let deadline = retention_warning(resume);
         let mut stuck = self.stuck.lock().await;
         let now = Instant::now();
         stuck.retry_at = Some(now + STUCK_LOG_INTERVAL);
         if should_log_stuck(stuck.last_log, position, now) {
             error!(
-                "{CONNECTOR_NAME} connector with ID {} is stuck {location}. Rows are lost once CDC retention passes it. {error}",
+                "{CONNECTOR_NAME} connector with ID {} is stuck {location}. {deadline}. {error}",
                 self.id
             );
             stuck.last_log = Some((position, now));
@@ -1206,7 +1272,13 @@ impl Source for MssqlSource {
         {
             // Every other stuck error was reported, and its wait started, where it was found.
             if matches!(error, MssqlError::Undecodable { .. }) {
-                self.report_stuck(position, None, error).await;
+                // The connection is gone, so there is no age, but where reading resumes is known.
+                let needed = self.needed_positions(&*self.state.lock().await);
+                let resume = resume_lsn(&needed).map(|start_lsn| ResumePoint {
+                    start_lsn,
+                    age_seconds: None,
+                });
+                self.report_stuck(position, None, resume, error).await;
             }
             return self.state_only_batch().await;
         }
@@ -2132,6 +2204,39 @@ fn stuck_location(error: &MssqlError, position: Position, age_seconds: Option<i6
             )
         },
     )
+}
+
+/// The lowest LSN any table needs next. `None` without tables, or when nothing was read yet and
+/// the position is still zero.
+fn resume_lsn(needed: &[Position]) -> Option<Lsn> {
+    needed
+        .iter()
+        .map(|position| position.start_lsn)
+        .min()
+        .filter(|start_lsn| !start_lsn.is_zero())
+}
+
+/// When the source will stop if the stuck change stays. The age is that of the point where
+/// reading resumes. The stop needs a captured commit after that point, so it can come later
+/// than the age suggests and never earlier.
+fn retention_warning(resume: Option<ResumePoint>) -> String {
+    match resume {
+        None => {
+            "The source stops with a gap once CDC retention passes the saved checkpoint".to_string()
+        }
+        Some(ResumePoint {
+            start_lsn,
+            age_seconds: Some(seconds),
+        }) => format!(
+            "The source stops with a gap once CDC retention passes start_lsn {start_lsn}, where reading resumes (committed {seconds}s ago)"
+        ),
+        Some(ResumePoint {
+            start_lsn,
+            age_seconds: None,
+        }) => format!(
+            "The source stops with a gap once CDC retention passes start_lsn {start_lsn}, where reading resumes"
+        ),
+    }
 }
 
 /// True when no change is stuck, or the wait before reading a stuck change again is over.
@@ -4883,13 +4988,74 @@ mod tests {
             Instant::now()
         ));
 
-        source.report_stuck(stuck_at, None, &error).await;
+        source.report_stuck(stuck_at, None, None, &error).await;
 
         let retry_at = source.stuck.lock().await.retry_at;
         assert_eq!(retry_at, Some(Instant::now() + STUCK_LOG_INTERVAL));
         assert!(!stuck_retry_due(retry_at, Instant::now()));
         tokio::time::advance(STUCK_LOG_INTERVAL).await;
         assert!(stuck_retry_due(retry_at, Instant::now()));
+    }
+
+    #[test]
+    fn given_needed_positions_of_several_tables_should_resume_at_the_lowest_lsn() {
+        let needed = [
+            position(7, 2, 2),
+            Position::end_of(lsn(4)),
+            position(9, 1, 1),
+        ];
+
+        assert_eq!(resume_lsn(&needed), Some(lsn(4)));
+    }
+
+    #[test]
+    fn given_no_tables_should_have_no_resume_point() {
+        assert_eq!(resume_lsn(&[]), None);
+    }
+
+    #[test]
+    fn given_nothing_read_yet_should_have_no_resume_point() {
+        assert_eq!(resume_lsn(&[Position::start_of(Lsn::ZERO)]), None);
+    }
+
+    #[test]
+    fn given_resume_point_with_an_age_should_count_retention_from_it() {
+        let resume = ResumePoint {
+            start_lsn: lsn(4),
+            age_seconds: Some(7200),
+        };
+
+        assert_eq!(
+            retention_warning(Some(resume)),
+            format!(
+                "The source stops with a gap once CDC retention passes start_lsn {}, where reading resumes (committed 7200s ago)",
+                lsn(4)
+            )
+        );
+    }
+
+    #[test]
+    fn given_resume_point_without_an_age_should_still_name_it() {
+        let resume = ResumePoint {
+            start_lsn: lsn(4),
+            age_seconds: None,
+        };
+
+        assert_eq!(
+            retention_warning(Some(resume)),
+            format!(
+                "The source stops with a gap once CDC retention passes start_lsn {}, where reading resumes",
+                lsn(4)
+            )
+        );
+    }
+
+    #[test]
+    fn given_no_resume_point_should_point_at_the_saved_checkpoint() {
+        assert_eq!(
+            retention_warning(None),
+            "The source stops with a gap once CDC retention passes the saved checkpoint"
+        );
     }
 
     #[test]

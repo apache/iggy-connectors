@@ -533,10 +533,16 @@ change when SQL Server has a commit time for it, but never for a value that coul
 never change, so faster retries would not help. The status stays `Running`, so alert on that log line. The whole batch
 that holds the bad change waits, not only that change. A change whose JSON is larger than Iggy's 64 MB message limit
 is handled the same way, except that the changes ahead of it are still sent. That check covers the JSON the connector
-produces, before any transforms. A transform that makes a payload larger is not covered. Nothing is lost until CDC
-retention passes that change (three days by default, set with `sys.sp_cdc_change_job @retention`). Then cleanup
-deletes it, and the next retry stops the source with a gap. Fix the data or the connector before the retention
-deadline.
+produces, before any transforms. A transform that makes a payload larger is not covered. The deadline to fix it counts
+from the saved checkpoint, the point where reading resumes, and not from the bad change. CDC cleanup (after three days
+by default, set with `sys.sp_cdc_change_job @retention`) moves the minimum of a capture instance to a captured commit,
+which can belong to any captured table. Once the minimum of an instance is past what its own table needs next, the
+source stops with a gap, also when no unread change of its tables was deleted yet. The log line gives the lowest of
+those points, which is the earliest a stop can come, and its age, as `The source stops with a gap once CDC retention
+passes start_lsn ..., where reading resumes (committed ...s ago)`. For a value that could not be decoded it gives the
+LSN without the age. The age is that of the checkpoint itself. The stop needs a captured commit after the checkpoint
+to age past retention, so it can come later than that age suggests, never earlier. Fix the data or the connector
+before retention reaches that point.
 
 ---
 

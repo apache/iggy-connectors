@@ -1361,6 +1361,54 @@ async fn dropped_capture_instance_stops_running_source(
     assert_stops_with(harness, INSTANCE_MISSING_MARKER).await;
 }
 
+// The stop of a running source says to restart. With a second instance that holds every change
+// after the checkpoint, that restart switches to it with the saved state, and no reset is needed.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mssql/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn restart_after_instance_dropped_while_running_switches_without_loss(
+    harness: &mut TestHarness,
+    fixture: MssqlSourceFixture,
+) {
+    wait_until_running(harness).await;
+    fixture.add_orders_instance("dbo_orders_v2").await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (1, 1.00)")
+        .await;
+    let mut received = receive_from(harness, "mssql_dropped_while_running", 1).await;
+    wait_for_checkpoint_covering(harness, &received).await;
+
+    fixture.drop_orders_instance(MSSQL_ORDERS_INSTANCE).await;
+    assert_stops_with(harness, INSTANCE_MISSING_MARKER).await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (2, 2.00)")
+        .await;
+    fixture
+        .execute("INSERT INTO dbo.orders (id, amount) VALUES (3, 3.00)")
+        .await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("stop connectors runtime");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("start connectors runtime");
+    wait_until_running(harness).await;
+    received.extend(receive_from(harness, "mssql_dropped_while_running", 2).await);
+
+    let ids: Vec<&Value> = received
+        .iter()
+        .map(|message| &message.event["after"]["id"])
+        .collect();
+    assert_eq!(ids, [&json!(1), &json!(2), &json!(3)]);
+    assert_unique_ids(&received);
+    let restarted = harness.connectors_runtime().expect("connectors runtime");
+    assert_logs_contain(restarted, INSTANCE_SWITCH_MARKER);
+}
+
 // `cdc.dbo_orders_CT` then holds the rows of `dbo.takers`. Looked up by name alone, the instance
 // reads as cleaned up past the checkpoint, and the stop blames cleanup. The swap is one
 // transaction, so the source never sees the name unlisted, which would stop it as a plain drop.

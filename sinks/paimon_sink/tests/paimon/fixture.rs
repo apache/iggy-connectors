@@ -120,8 +120,12 @@ impl PaimonFixture {
     }
 
     pub async fn rows(&self) -> Result<Vec<Row>> {
+        Self::rows_from(&self.table().await?).await
+    }
+
+    pub async fn rows_from(table: &Table) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
-        for batch in self.batches().await? {
+        for batch in Self::read_batches(table).await? {
             let ids = batch
                 .column_by_name("event_id")
                 .and_then(|column| column.as_any().downcast_ref::<Int32Array>())
@@ -324,7 +328,10 @@ impl PaimonFixture {
     }
 
     async fn batches(&self) -> Result<Vec<RecordBatch>> {
-        let table = self.table().await?;
+        Self::read_batches(&self.table().await?).await
+    }
+
+    async fn read_batches(table: &Table) -> Result<Vec<RecordBatch>> {
         let builder = table.new_read_builder();
         let plan = builder.new_scan().plan().await?;
         Ok(builder

@@ -22,9 +22,9 @@ use std::fmt;
 
 use iggy_connector_sdk::{ConsumedMessage, Error, FlushPartition, TopicMetadata};
 use paimon::catalog::Identifier;
-use paimon::spec::CommitKind;
+use paimon::spec::{CommitKind, Snapshot};
 use paimon::table::Table;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, warn};
 
 use crate::write_error;
@@ -267,14 +267,71 @@ impl Appends {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotIdentity {
+    id: i64,
+    uuid: Option<String>,
+    base_manifest_list: String,
+    delta_manifest_list: String,
+}
+
+impl SnapshotIdentity {
+    pub const fn id(&self) -> i64 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub fn for_test(id: i64) -> Self {
+        Self {
+            id,
+            uuid: Some(format!("uuid-{id}")),
+            base_manifest_list: format!("manifest-list-base-{id}"),
+            delta_manifest_list: format!("manifest-list-delta-{id}"),
+        }
+    }
+}
+
+impl From<&Snapshot> for SnapshotIdentity {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            id: snapshot.id(),
+            uuid: snapshot.uuid().map(str::to_owned),
+            base_manifest_list: snapshot.base_manifest_list().to_owned(),
+            delta_manifest_list: snapshot.delta_manifest_list().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RangeScan {
+    latest: Option<SnapshotIdentity>,
+    cleared_before: bool,
+    partitions: HashMap<PartitionKey, Appends>,
+}
+
 #[derive(Debug, Default)]
 struct TableHistory {
     loaded: bool,
-    snapshot_id: Option<i64>,
+    snapshot: Option<SnapshotIdentity>,
     partitions: HashMap<PartitionKey, Appends>,
 }
 
 impl TableHistory {
+    fn apply_scan(&mut self, scan: RangeScan) {
+        if !self.loaded || scan.cleared_before {
+            self.partitions = scan.partitions;
+        } else {
+            for (key, appends) in scan.partitions {
+                let target = self.partitions.entry(key).or_default();
+                for append in appends.by_last.into_values() {
+                    target.record(append);
+                }
+            }
+        }
+        self.loaded = true;
+        self.snapshot = scan.latest;
+    }
+
     fn evaluate(&self, key: &PartitionKey, messages: &[ConsumedMessage]) -> Prefix {
         self.partitions
             .get(key)
@@ -331,7 +388,7 @@ impl HeldMessages {
         origin: &BatchOrigin<'_>,
         table: &Table,
         messages: &[ConsumedMessage],
-        commit_lock: &Mutex<()>,
+        commit_lock: &Semaphore,
     ) -> Result<usize, Error> {
         let key = PartitionKey::from(origin);
         let cached = {
@@ -339,61 +396,103 @@ impl HeldMessages {
             if state.loaded && state.evaluate(&key, messages) == Prefix::Held(0) {
                 return Ok(0);
             }
-            state.loaded.then_some(state.snapshot_id)
+            state.loaded.then(|| state.snapshot.clone())
         };
-        if let Some(snapshot_id) = cached
-            && latest_snapshot_id(table).await? == snapshot_id
-        {
-            let mut state = self.state.lock().await;
-            if state.loaded && state.snapshot_id == snapshot_id {
-                let prefix = state.evaluate(&key, messages);
-                return Ok(state.apply(&key, origin, table.identifier(), messages, prefix));
+        if let Some(cached_snapshot) = cached {
+            let latest_id = latest_snapshot_id(table).await?;
+            let same_snapshot = match (&cached_snapshot, latest_id) {
+                (None, None) => true,
+                (Some(expected), Some(id)) if expected.id == id => {
+                    snapshot_matches(table, expected).await?
+                }
+                _ => false,
+            };
+            if same_snapshot {
+                let mut state = self.state.lock().await;
+                if state.loaded && state.snapshot == cached_snapshot {
+                    let prefix = state.evaluate(&key, messages);
+                    return Ok(state.apply(&key, origin, table.identifier(), messages, prefix));
+                }
             }
         }
 
         // Serialize reloads with local commits. Another partition may already have refreshed the table.
-        let _guard = commit_lock.lock().await;
-        let (loaded, snapshot_id) = {
-            let state = self.state.lock().await;
-            (state.loaded, state.snapshot_id)
-        };
-        let mut state = if loaded && latest_snapshot_id(table).await? == snapshot_id {
-            self.state.lock().await
-        } else {
-            let history = load_table_history(table, &self.sink_id).await?;
-            let mut state = self.state.lock().await;
-            *state = history;
-            state
-        };
+        let _guard = commit_lock
+            .acquire()
+            .await
+            .map_err(|_| Error::InvalidState)?;
+        self.refresh(table).await?;
+        let mut state = self.state.lock().await;
         let prefix = state.evaluate(&key, messages);
         Ok(state.apply(&key, origin, table.identifier(), messages, prefix))
     }
 
     pub async fn committed(
         &self,
+        table: &Table,
         origin: &BatchOrigin<'_>,
         append: Append,
-        append_snapshot_id: Option<i64>,
-        latest_snapshot_id: Option<i64>,
+        append_snapshot: Option<SnapshotIdentity>,
+        latest_snapshot: Option<SnapshotIdentity>,
     ) {
-        let mut state = self.state.lock().await;
-        let contiguous = state.loaded
-            && match (state.snapshot_id, append_snapshot_id) {
-                (None, Some(1)) => true,
-                (Some(prev), Some(id)) => prev.checked_add(1) == Some(id),
-                _ => false,
+        let (prev, append_snapshot) = {
+            let mut state = self.state.lock().await;
+            if !state.loaded {
+                return;
+            }
+            let prev_id = state.snapshot.as_ref().map_or(0, SnapshotIdentity::id);
+            let Some(append_snapshot) = append_snapshot.filter(|snapshot| snapshot.id > prev_id)
+            else {
+                *state = TableHistory::default();
+                return;
             };
-        if !contiguous {
-            // An intervening snapshot could have overwritten any partition.
-            *state = TableHistory::default();
+            (state.snapshot.clone(), append_snapshot)
+        };
+        let prev_id = prev.as_ref().map_or(0, SnapshotIdentity::id);
+        let scan = if prev_id + 1 < append_snapshot.id {
+            let Ok(scan) = scan_snapshot_range(
+                table,
+                &self.sink_id,
+                prev_id + 1..append_snapshot.id,
+                prev_id,
+            )
+            .await
+            else {
+                // The append is already durable. Reload on the next batch instead of retrying it.
+                self.forget().await;
+                return;
+            };
+            Some(scan)
+        } else {
+            None
+        };
+        if let Some(expected) = prev.as_ref()
+            && !scan.as_ref().is_some_and(|scan| scan.cleared_before)
+            && !matches!(snapshot_matches(table, expected).await, Ok(true))
+        {
+            // The append is already durable. Reload on the next batch instead of trusting a replaced anchor.
+            self.forget().await;
             return;
+        }
+        if latest_snapshot
+            .as_ref()
+            .is_some_and(|latest| latest.id > append_snapshot.id)
+            && !matches!(snapshot_matches(table, &append_snapshot).await, Ok(true))
+        {
+            // Maintenance ran after the append was rolled back and replaced.
+            self.forget().await;
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if let Some(scan) = scan {
+            state.apply_scan(scan);
         }
         state
             .partitions
             .entry(PartitionKey::from(origin))
             .or_default()
             .record(append);
-        state.snapshot_id = latest_snapshot_id.or(append_snapshot_id);
+        state.snapshot = latest_snapshot.or(Some(append_snapshot));
     }
 
     pub async fn forget(&self) {
@@ -417,22 +516,122 @@ impl HeldMessages {
             }
         }
     }
+
+    async fn refresh(&self, table: &Table) -> Result<(), Error> {
+        let (loaded, prev) = {
+            let state = self.state.lock().await;
+            (state.loaded, state.snapshot.clone())
+        };
+        let snapshots = table.snapshot_manager();
+        let Some(ids) = consistent_snapshot_ids(table.identifier(), || async {
+            let ids = snapshots.list_all_ids().await?;
+            let hint_latest = snapshots.get_latest_snapshot_id().await?;
+            Ok((ids, hint_latest))
+        })
+        .await?
+        else {
+            self.forget().await;
+            return Ok(());
+        };
+        let dir_max = ids.last().copied();
+        let prev_id = prev.as_ref().map(SnapshotIdentity::id);
+        if loaded && dir_max == prev_id {
+            let intact = match &prev {
+                Some(expected) => snapshot_matches(table, expected).await?,
+                None => true,
+            };
+            if intact {
+                return Ok(());
+            }
+        }
+        debug!(
+            "Loading snapshot history for Paimon table {}",
+            table.identifier()
+        );
+        if loaded
+            && dir_max > prev_id
+            && let Some(expected) = prev.as_ref()
+        {
+            let scan =
+                scan_snapshot_range(table, &self.sink_id, ids.iter().copied(), expected.id).await?;
+            if dir_max.is_some() && scan.latest.is_none() {
+                self.forget().await;
+                return Ok(());
+            }
+            // Verify the cached anchor after scanning the delta so a rollback during the scan
+            // cannot merge stale ranges onto a replacement snapshot.
+            if scan.cleared_before || snapshot_matches(table, expected).await? {
+                self.state.lock().await.apply_scan(scan);
+                return Ok(());
+            }
+        }
+        let mut scan = scan_snapshot_range(table, &self.sink_id, ids.into_iter(), 0).await?;
+        if dir_max.is_some() && scan.latest.is_none() {
+            self.forget().await;
+            return Ok(());
+        }
+        scan.cleared_before = true;
+        self.state.lock().await.apply_scan(scan);
+        Ok(())
+    }
+}
+
+pub async fn validate_latest_hint(table: &Table) -> Result<(), Error> {
+    latest_snapshot_id(table).await.map(|_| ())
 }
 
 async fn latest_snapshot_id(table: &Table) -> Result<Option<i64>, Error> {
     let snapshots = table.snapshot_manager();
+    resolve_latest_snapshot_id(
+        table.identifier(),
+        || async { Ok(snapshots.list_all_ids().await?.last().copied()) },
+        || snapshots.get_latest_snapshot_id(),
+    )
+    .await
+}
+
+async fn resolve_latest_snapshot_id<FL, FH>(
+    table: &Identifier,
+    mut list_max: impl FnMut() -> FL,
+    mut read_hint: impl FnMut() -> FH,
+) -> Result<Option<i64>, Error>
+where
+    FL: Future<Output = paimon::Result<Option<i64>>>,
+    FH: Future<Output = paimon::Result<Option<i64>>>,
+{
     // List first so a concurrent append can advance the hint without making it look stale.
-    let dir_max = snapshots
-        .list_all_ids()
-        .await
-        .map_err(|error| write_error(&error, Error::WriteFailure))?
-        .last()
-        .copied();
-    let hint_latest = snapshots
-        .get_latest_snapshot_id()
+    let mut dir_max = list_max()
         .await
         .map_err(|error| write_error(&error, Error::WriteFailure))?;
-    ensure_latest_hint_consistent(table.identifier(), dir_max, hint_latest)?;
+    for _ in 0..MAX_SNAPSHOT_LIST_ATTEMPTS {
+        let hint_latest = read_hint()
+            .await
+            .map_err(|error| write_error(&error, Error::WriteFailure))?;
+        ensure_latest_hint_consistent(table, dir_max, hint_latest)?;
+        if hint_latest == dir_max {
+            return Ok(dir_max);
+        }
+        // Paimon publishes the snapshot file before updating LATEST, so a second listing must see
+        // at least hint_latest unless LATEST points past the directory to a missing snapshot.
+        let confirmed_max = list_max()
+            .await
+            .map_err(|error| write_error(&error, Error::WriteFailure))?;
+        if hint_latest > confirmed_max {
+            return Err(dangling_latest_hint_error(
+                table,
+                hint_latest,
+                confirmed_max,
+            ));
+        }
+        if hint_latest == confirmed_max {
+            return Ok(confirmed_max);
+        }
+        dir_max = confirmed_max;
+    }
+    let hint_latest = read_hint()
+        .await
+        .map_err(|error| write_error(&error, Error::WriteFailure))?;
+    ensure_latest_hint_consistent(table, dir_max, hint_latest)?;
     Ok(dir_max.max(hint_latest))
 }
 
@@ -451,6 +650,18 @@ fn ensure_latest_hint_consistent(
     Ok(())
 }
 
+fn dangling_latest_hint_error(
+    table: &Identifier,
+    hint_latest: Option<i64>,
+    dir_max: Option<i64>,
+) -> Error {
+    let hint = hint_latest.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let max = dir_max.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    Error::WriteFailure(format!(
+        "Paimon table {table} LATEST hint ({hint}) points past the latest snapshot ({max})"
+    ))
+}
+
 async fn consistent_snapshot_ids<F>(
     table: &Identifier,
     mut read: impl FnMut() -> F,
@@ -458,6 +669,7 @@ async fn consistent_snapshot_ids<F>(
 where
     F: Future<Output = paimon::Result<(Vec<i64>, Option<i64>)>>,
 {
+    let mut prev_hint = None;
     for _ in 0..MAX_SNAPSHOT_LIST_ATTEMPTS {
         let (ids, hint_latest) = read()
             .await
@@ -467,52 +679,77 @@ where
         if hint_latest == dir_max {
             return Ok(Some(ids));
         }
+        if prev_hint.is_some_and(|prev| hint_latest >= Some(prev) && dir_max < Some(prev)) {
+            return Err(dangling_latest_hint_error(table, hint_latest, dir_max));
+        }
+        prev_hint = hint_latest;
     }
     // A concurrent OVERWRITE may be missing from every list we read.
     Ok(None)
 }
 
-async fn load_table_history(table: &Table, sink_id: &str) -> Result<TableHistory, Error> {
+async fn snapshot_matches(table: &Table, expected: &SnapshotIdentity) -> Result<bool, Error> {
     debug!(
-        "Loading snapshot history for Paimon table {}",
+        "Reading snapshot {} for Paimon table {}",
+        expected.id,
         table.identifier()
     );
+    match table.snapshot_manager().get_snapshot(expected.id).await {
+        Ok(snapshot) => Ok(SnapshotIdentity::from(&snapshot) == *expected),
+        Err(error) if is_missing_snapshot(&error) => Ok(false),
+        Err(error) => Err(write_error(&error, Error::WriteFailure)),
+    }
+}
+
+fn is_missing_snapshot(error: &paimon::Error) -> bool {
+    matches!(error, paimon::Error::SnapshotNotExist { .. })
+        || matches!(
+            error,
+            paimon::Error::IoUnexpected { source, .. }
+                if source.kind().into_static() == "NotFound"
+        )
+}
+
+async fn scan_snapshot_range(
+    table: &Table,
+    sink_id: &str,
+    ids: impl DoubleEndedIterator<Item = i64>,
+    lower_exclusive: i64,
+) -> Result<RangeScan, Error> {
     let snapshots = table.snapshot_manager();
-    let Some(ids) = consistent_snapshot_ids(table.identifier(), || async {
-        let ids = snapshots.list_all_ids().await?;
-        let hint_latest = snapshots.get_latest_snapshot_id().await?;
-        Ok((ids, hint_latest))
-    })
-    .await?
-    else {
-        return Ok(TableHistory::default());
-    };
-    let mut history = TableHistory {
-        loaded: true,
-        snapshot_id: ids.last().copied(),
-        partitions: HashMap::new(),
-    };
-    let Some(mut expected_id) = history.snapshot_id else {
-        return Ok(history);
-    };
-    for id in ids.into_iter().rev() {
+    let mut scan = RangeScan::default();
+    let mut ids = ids.rev().peekable();
+    let mut expected_id = ids.peek().copied().unwrap_or(lower_exclusive);
+    for id in ids {
+        if id <= lower_exclusive {
+            break;
+        }
         // A missing snapshot may hide an OVERWRITE, even between unrelated appends.
         if id != expected_id {
+            scan.cleared_before = true;
             break;
         }
         expected_id = id.saturating_sub(1);
+        debug!(
+            "Reading snapshot {id} for Paimon table {}",
+            table.identifier()
+        );
         let snapshot = match snapshots.get_snapshot(id).await {
             Ok(snapshot) => snapshot,
-            Err(paimon::Error::SnapshotNotExist { .. }) => break,
-            Err(paimon::Error::IoUnexpected { source, .. })
-                if source.kind().into_static() == "NotFound" =>
-            {
+            Err(error) if is_missing_snapshot(&error) => {
+                scan.cleared_before = true;
                 break;
             }
             Err(error) => return Err(write_error(&error, Error::WriteFailure)),
         };
+        if scan.latest.is_none() {
+            scan.latest = Some(SnapshotIdentity::from(&snapshot));
+        }
         match snapshot.commit_kind() {
-            CommitKind::OVERWRITE => break,
+            CommitKind::OVERWRITE => {
+                scan.cleared_before = true;
+                break;
+            }
             // Index-only appends can inherit the properties of an earlier data append.
             CommitKind::APPEND if snapshot.delta_record_count().is_some_and(|count| count > 0) => {}
             CommitKind::APPEND | CommitKind::COMPACT | CommitKind::ANALYZE => continue,
@@ -531,7 +768,7 @@ async fn load_table_history(table: &Table, sink_id: &str) -> Result<TableHistory
             continue;
         };
         // Newer histories win at the same offset. Merge only proofs of the same last message.
-        let appends = history.partitions.entry(key).or_default();
+        let appends = scan.partitions.entry(key).or_default();
         match appends.by_last.get_mut(&append.last.offset) {
             Some(existing) if existing.last == append.last => existing.merge_same_last(&append),
             Some(_) => {}
@@ -540,7 +777,8 @@ async fn load_table_history(table: &Table, sink_id: &str) -> Result<TableHistory
             }
         }
     }
-    Ok(history)
+    scan.cleared_before |= expected_id != lower_exclusive;
+    Ok(scan)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -605,8 +843,14 @@ fn covered_prefix(messages: &[ConsumedMessage], ranges: &[(u64, u64)]) -> usize 
 #[cfg(test)]
 mod tests {
     use std::future::ready;
+    use std::path::Path;
+    use std::sync::Arc;
 
+    use arrow_array_59::{Int32Array, RecordBatch};
     use iggy_connector_sdk::Payload;
+    use paimon::arrow::build_target_arrow_schema;
+    use paimon::spec::{DataType as PaimonDataType, IntType, Schema as PaimonSchema};
+    use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
 
     use super::*;
 
@@ -689,6 +933,144 @@ mod tests {
     async fn given_a_lagging_hint_when_listing_snapshots_should_fail_without_retrying() {
         let result = list_from([(vec![1, 3], Some(1))]).await;
         assert!(matches!(result, Err(Error::WriteFailure(_))));
+    }
+
+    #[tokio::test]
+    async fn given_a_dangling_hint_when_listing_snapshots_should_fail_after_one_retry() {
+        for read in [(vec![], Some(1)), (vec![1, 3], Some(4))] {
+            let result = list_from([read.clone(), read]).await;
+            assert!(matches!(result, Err(Error::WriteFailure(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_rollback_between_listing_attempts_when_listing_snapshots_should_reset_the_hint_baseline()
+    -> Result<(), Error> {
+        let ids = list_from([
+            (vec![1, 2, 3], Some(4)),
+            (vec![1], Some(2)),
+            (vec![1, 2], Some(2)),
+        ])
+        .await?;
+        assert_eq!(ids, Some(vec![1, 2]));
+
+        let dangling = list_from([
+            (vec![1, 2, 3], Some(4)),
+            (vec![1], Some(2)),
+            (vec![1], Some(2)),
+        ])
+        .await;
+        assert!(matches!(dangling, Err(Error::WriteFailure(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn given_a_lagging_hint_after_second_listing_when_resolving_latest_should_fail()
+    -> Result<(), Error> {
+        let table = Identifier::new("poc", "events");
+        let mut lists = [Some(1), Some(4)].into_iter();
+        let mut hints = [Some(2), Some(2)].into_iter();
+        let result = resolve_latest_snapshot_id(
+            &table,
+            || ready(Ok(lists.next().expect("unexpected list"))),
+            || ready(Ok(hints.next().expect("unexpected hint"))),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::WriteFailure(_))));
+        assert_eq!(lists.len(), 0);
+        assert_eq!(hints.len(), 0);
+
+        let mut growing_lists = [Some(1), Some(3), Some(5), Some(7)].into_iter();
+        let mut growing_hints = [Some(2), Some(4), Some(6), Some(8)].into_iter();
+        let latest = resolve_latest_snapshot_id(
+            &table,
+            || ready(Ok(growing_lists.next().expect("unexpected list"))),
+            || ready(Ok(growing_hints.next().expect("unexpected hint"))),
+        )
+        .await?;
+        assert_eq!(latest, Some(8));
+        assert_eq!(growing_lists.len(), 0);
+        assert_eq!(growing_hints.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn given_maintenance_after_a_replaced_append_when_recording_commit_should_forget_the_append()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, dir.path().display().to_string());
+        let catalog = FileSystemCatalog::new(options)?;
+        catalog.create_database("poc", true, HashMap::new()).await?;
+        let identifier = Identifier::new("poc", "events");
+        let schema = PaimonSchema::builder()
+            .column("event_id", PaimonDataType::Int(IntType::new()))
+            .option("write-only", "true")
+            .build()?;
+        catalog.create_table(&identifier, schema, false).await?;
+        let table = catalog.get_table(&identifier).await?;
+        let arrow_schema = build_target_arrow_schema(table.schema().fields())?;
+        let commit_row = |event_id: i32, properties: HashMap<String, String>| {
+            let table = table.clone();
+            let arrow_schema = arrow_schema.clone();
+            async move {
+                let batch = RecordBatch::try_new(
+                    arrow_schema,
+                    vec![Arc::new(Int32Array::from(vec![event_id]))],
+                )?;
+                let builder = table.new_write_builder();
+                let mut writer = builder.new_write()?;
+                writer.write_arrow_batch(&batch).await?;
+                let messages = writer.prepare_commit().await?;
+                Box::pin(
+                    builder
+                        .try_new_commit()?
+                        .with_snapshot_properties(properties)
+                        .commit(messages),
+                )
+                .await?;
+                anyhow::Ok(())
+            }
+        };
+
+        let first_msg = message(0);
+        let first_append = Append::from_messages([0], LastMessage::from(&first_msg));
+        commit_row(1, snapshot_properties("sink_a", &ORIGIN, &first_append)).await?;
+        let held = HeldMessages::new("sink_a".to_owned());
+        let lock = Semaphore::new(1);
+        assert_eq!(
+            held.held_count(&ORIGIN, &table, std::slice::from_ref(&first_msg), &lock)
+                .await?,
+            1
+        );
+
+        let second_msg = message(1);
+        let second_append = Append::from_messages([1], LastMessage::from(&second_msg));
+        commit_row(2, snapshot_properties("sink_a", &ORIGIN, &second_append)).await?;
+        let snapshots = table.snapshot_manager();
+        let original_append = SnapshotIdentity::from(&snapshots.get_snapshot(2).await?);
+
+        // Roll back snapshot 2, replace it with an external snapshot 2', then publish snapshot 3.
+        tokio::fs::remove_file(snapshots.snapshot_path(2)).await?;
+        tokio::fs::write(Path::new(&snapshots.snapshot_dir()).join("LATEST"), b"1").await?;
+        commit_row(3, HashMap::new()).await?;
+        commit_row(4, HashMap::new()).await?;
+        let maintenance_snapshot = SnapshotIdentity::from(&snapshots.get_snapshot(3).await?);
+
+        held.committed(
+            &table,
+            &ORIGIN,
+            second_append,
+            Some(original_append),
+            Some(maintenance_snapshot),
+        )
+        .await;
+        assert_eq!(
+            held.held_count(&ORIGIN, &table, &[second_msg], &lock)
+                .await?,
+            0
+        );
+        Ok(())
     }
 
     #[test]

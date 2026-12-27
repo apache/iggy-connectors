@@ -18,8 +18,7 @@
 //! Appends JSON rows to an existing unpartitioned Parquet table in a local Paimon catalog.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use arrow_array_59::RecordBatch;
 use arrow_json_59::reader::{Decoder, ReaderBuilder};
@@ -36,10 +35,12 @@ use paimon::table::{CommitCallback, CommitCallbackContext, Table, TableCommit, T
 use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
 use serde::{Deserialize, Serialize};
 use simd_json::OwnedValue;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, info, warn};
 
-use crate::redelivery::{Append, BatchOrigin, HeldMessages, LastMessage, snapshot_properties};
+use crate::redelivery::{
+    Append, BatchOrigin, HeldMessages, LastMessage, SnapshotIdentity, snapshot_properties,
+};
 
 mod constraints;
 mod numeric;
@@ -195,7 +196,7 @@ struct Destination {
     catalog: FileSystemCatalog,
     table: Table,
     schema: SchemaRef,
-    commit_lock: Mutex<()>,
+    commit_lock: Semaphore,
     held: HeldMessages,
 }
 
@@ -277,7 +278,7 @@ impl Destination {
             catalog,
             table,
             schema,
-            commit_lock: Mutex::new(()),
+            commit_lock: Semaphore::new(1),
             held: HeldMessages::new(config.sink_id.clone()),
         })
     }
@@ -295,15 +296,14 @@ impl Destination {
         let committed_rows = {
             let mut active: Option<ActiveWrite<'_>> = None;
             loop {
-                let chunk: Vec<_> = remaining.by_ref().take(chunk_size).collect();
-                if chunk.is_empty() {
+                if remaining.len() == 0 {
                     break;
                 }
                 let decoded = match decode_rows(
                     &self.schema,
                     self.table.schema().fields(),
                     origin.partition_id,
-                    chunk,
+                    remaining.by_ref().take(chunk_size),
                 ) {
                     Ok(decoded) => decoded,
                     Err(error) => {
@@ -352,8 +352,13 @@ impl Destination {
         }
         // Topic tasks share this table. Overlapping optimistic commits can also conflict
         // during Paimon's automatic compaction and indexing.
-        let guard = self.commit_lock.lock().await;
+        let guard = self
+            .commit_lock
+            .acquire()
+            .await
+            .map_err(|_| Error::InvalidState)?;
         self.ensure_current_table().await?;
+        redelivery::validate_latest_hint(&self.table).await?;
         let builder = self.table.new_write_builder();
         let mut writer = builder
             .new_write()
@@ -402,22 +407,24 @@ impl Destination {
         // Paimon publishes the append before running automatic compaction and indexing.
         // Retrying a confirmed append would write the same rows under a new commit user.
         if let Err(error) = Box::pin(committer.commit(messages)).await {
-            let Some(snapshot_id) = confirmation.snapshot_id.get() else {
+            let Some(snapshot) = confirmation.append_snapshot() else {
                 // The snapshot may have been published before the error surfaced; reload on retry.
                 self.held.forget().await;
                 return Err(write_error(&error, Error::CatalogCommitError));
             };
             warn!(
-                "Paimon sink connector ID: {id} committed snapshot {snapshot_id} for table {}, but automatic maintenance failed: {error:?}",
+                "Paimon sink connector ID: {id} committed snapshot {} for table {}, but automatic maintenance failed: {error:?}",
+                snapshot.id(),
                 self.table.identifier()
             );
         }
         self.held
             .committed(
+                &self.table,
                 origin,
                 active.append,
-                confirmation.snapshot_id.get().copied(),
-                confirmation.latest_snapshot_id(),
+                confirmation.append_snapshot(),
+                confirmation.latest_snapshot(),
             )
             .await;
         Ok(active.rows)
@@ -441,7 +448,7 @@ impl Destination {
 }
 
 struct ActiveWrite<'a> {
-    _guard: MutexGuard<'a, ()>,
+    _guard: SemaphorePermit<'a>,
     writer: TableWrite,
     committer: TableCommit,
     append: Append,
@@ -449,34 +456,57 @@ struct ActiveWrite<'a> {
 }
 
 #[derive(Default)]
+struct CommittedSnapshots {
+    append: Option<SnapshotIdentity>,
+    latest: Option<SnapshotIdentity>,
+}
+
+#[derive(Default)]
 struct AppendConfirmation {
-    snapshot_id: OnceLock<i64>,
-    latest_snapshot_id: AtomicI64,
+    snapshots: StdMutex<CommittedSnapshots>,
 }
 
 impl AppendConfirmation {
-    fn latest_snapshot_id(&self) -> Option<i64> {
-        let id = self.latest_snapshot_id.load(Ordering::Acquire);
-        (id > 0).then_some(id)
+    fn append_snapshot(&self) -> Option<SnapshotIdentity> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append
+            .clone()
     }
 
-    fn record_snapshot(&self, kind: &CommitKind, delta_record_count: Option<i64>, id: i64) {
+    fn latest_snapshot(&self) -> Option<SnapshotIdentity> {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest
+            .clone()
+    }
+
+    fn record_snapshot(
+        &self,
+        kind: &CommitKind,
+        delta_record_count: Option<i64>,
+        snapshot: SnapshotIdentity,
+    ) {
+        let mut guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if kind == &CommitKind::APPEND && delta_record_count.is_some_and(|count| count > 0) {
-            let _snapshot_id = self.snapshot_id.get_or_init(|| id);
-            let _initialized = self.latest_snapshot_id.compare_exchange(
-                0,
-                id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        } else if let Some(prev) = id.checked_sub(1) {
+            if guard.append.is_none() {
+                guard.append = Some(snapshot.clone());
+            }
+            if guard.latest.is_none() {
+                guard.latest = Some(snapshot);
+            }
+        } else if guard
+            .latest
+            .as_ref()
+            .is_some_and(|prev| prev.id().checked_add(1) == Some(snapshot.id()))
+        {
             // Advance only when maintenance snapshots immediately follow the append.
-            let _advanced = self.latest_snapshot_id.compare_exchange(
-                prev,
-                id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            guard.latest = Some(snapshot);
         }
     }
 }
@@ -487,7 +517,7 @@ impl CommitCallback for AppendConfirmation {
         self.record_snapshot(
             context.snapshot.commit_kind(),
             context.snapshot.delta_record_count(),
-            context.snapshot.id(),
+            SnapshotIdentity::from(&context.snapshot),
         );
         Ok(())
     }
@@ -582,8 +612,9 @@ fn decode_rows(
     schema: &SchemaRef,
     table_fields: &[DataField],
     partition_id: u32,
-    messages: Vec<ConsumedMessage>,
+    messages: impl IntoIterator<Item = ConsumedMessage, IntoIter: ExactSizeIterator>,
 ) -> Result<DecodedRows, Error> {
+    let messages = messages.into_iter();
     let mut prepared = Vec::with_capacity(messages.len());
     let mut rejection = None;
     for message in messages {
@@ -975,10 +1006,20 @@ mod tests {
         for maintenance in [CommitKind::COMPACT, CommitKind::APPEND] {
             for (id, expected) in [(2, 2), (3, 1)] {
                 let confirmation = AppendConfirmation::default();
-                confirmation.record_snapshot(&CommitKind::APPEND, Some(3), 1);
-                confirmation.record_snapshot(&maintenance, Some(0), id);
-                assert_eq!(confirmation.snapshot_id.get().copied(), Some(1));
-                assert_eq!(confirmation.latest_snapshot_id(), Some(expected));
+                confirmation.record_snapshot(
+                    &CommitKind::APPEND,
+                    Some(3),
+                    SnapshotIdentity::for_test(1),
+                );
+                confirmation.record_snapshot(&maintenance, Some(0), SnapshotIdentity::for_test(id));
+                assert_eq!(
+                    confirmation.append_snapshot().map(|snap| snap.id()),
+                    Some(1)
+                );
+                assert_eq!(
+                    confirmation.latest_snapshot().map(|snap| snap.id()),
+                    Some(expected)
+                );
             }
         }
     }
@@ -987,8 +1028,8 @@ mod tests {
     fn given_an_append_without_positive_delta_when_recording_should_not_confirm_data() {
         for delta in [None, Some(0), Some(-1)] {
             let confirmation = AppendConfirmation::default();
-            confirmation.record_snapshot(&CommitKind::APPEND, delta, 1);
-            assert_eq!(confirmation.snapshot_id.get(), None);
+            confirmation.record_snapshot(&CommitKind::APPEND, delta, SnapshotIdentity::for_test(1));
+            assert_eq!(confirmation.append_snapshot(), None);
         }
     }
 

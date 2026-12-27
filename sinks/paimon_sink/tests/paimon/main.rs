@@ -1873,6 +1873,186 @@ async fn given_two_sinks_when_replaying_the_same_message_should_deduplicate_each
 }
 
 #[tokio::test]
+async fn given_alternating_sinks_when_appending_and_replaying_should_read_only_new_snapshots() {
+    let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+    let sink_a = open_config(fixture.sink_config_with_id("sink_a")).await;
+    let sink_b = open_config(fixture.sink_config_with_id("sink_b")).await;
+    let logs_a = Arc::new(ReplayLogs::default());
+    let logs_b = Arc::new(ReplayLogs::default());
+
+    for _ in 0..2 {
+        for round in 0..10 {
+            for (sink, logs, event_id) in [
+                (&sink_a, &logs_a, 2 * round + 1),
+                (&sink_b, &logs_b, 2 * round + 2),
+            ] {
+                let _guard = tracing::subscriber::set_default(Arc::clone(logs));
+                consume_one(sink, event_id).await.unwrap();
+            }
+        }
+        assert_eq!(
+            event_ids(&fixture.rows().await.unwrap()),
+            (1..=20).collect::<Vec<_>>()
+        );
+    }
+    // Each sink reads ten external snapshots and validates its cached snapshot on each
+    // write and replay, except for A's first write to the empty table.
+    for (logs, expected_reads) in [(logs_a, 29), (logs_b, 30)] {
+        assert_eq!(logs.reads.load(Ordering::Relaxed), expected_reads);
+        assert_eq!(logs.skips.load(Ordering::Relaxed), 10);
+    }
+}
+
+#[tokio::test]
+async fn given_a_reused_snapshot_id_when_replaying_should_restore_the_deleted_event() {
+    for (advance_external, advance_local) in [(false, false), (true, false), (false, true)] {
+        let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+        let sink = open_sink(&fixture).await;
+        consume_one(&sink, 1).await.unwrap();
+        consume_one(&sink, 2).await.unwrap();
+        let snapshots = fixture.table().await.unwrap().snapshot_manager();
+        let original = snapshots.get_snapshot(2).await.unwrap();
+        tokio::fs::remove_file(snapshots.snapshot_path(2))
+            .await
+            .unwrap();
+        tokio::fs::write(Path::new(&snapshots.snapshot_dir()).join("LATEST"), b"1")
+            .await
+            .unwrap();
+
+        let external = open_config(fixture.sink_config_with_id("external")).await;
+        consume_one(&external, 3).await.unwrap();
+        let replacement = snapshots.get_snapshot(2).await.unwrap();
+        assert_ne!(
+            original.delta_manifest_list(),
+            replacement.delta_manifest_list()
+        );
+        let mut expected = vec![1, 3];
+        if advance_external {
+            consume_one(&external, 4).await.unwrap();
+            expected.push(4);
+        }
+        if advance_local {
+            consume_one(&sink, 5).await.unwrap();
+            expected.push(5);
+        }
+        assert_eq!(event_ids(&fixture.rows().await.unwrap()), expected);
+
+        consume_one(&sink, 2).await.unwrap();
+        consume_one(&sink, 2).await.unwrap();
+        expected.insert(1, 2);
+        assert_eq!(event_ids(&fixture.rows().await.unwrap()), expected);
+    }
+}
+
+#[tokio::test]
+async fn given_a_dangling_latest_hint_when_replaying_or_appending_should_fail_without_writing() {
+    for latest in [1, 4] {
+        let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+        let sink = open_sink(&fixture).await;
+        for event_id in 1..=latest {
+            consume_one(&sink, event_id).await.unwrap();
+        }
+        let snapshots = fixture.table().await.unwrap().snapshot_manager();
+        if latest == 4 {
+            tokio::fs::remove_file(snapshots.snapshot_path(2))
+                .await
+                .unwrap();
+        }
+        let hint = i64::try_from(latest).unwrap();
+        tokio::fs::remove_file(snapshots.snapshot_path(hint))
+            .await
+            .unwrap();
+        let expected_ids = if latest == 1 { vec![] } else { vec![1, 3] };
+        assert_eq!(snapshots.list_all_ids().await.unwrap(), expected_ids);
+        assert_eq!(
+            snapshots.get_latest_snapshot_id().await.unwrap(),
+            Some(hint)
+        );
+        let files = fixture.files().await.unwrap();
+        let logs = Arc::new(ReplayLogs::default());
+        let _guard = tracing::subscriber::set_default(Arc::clone(&logs));
+        for event_id in [latest, latest + 1] {
+            assert!(matches!(
+                consume_one(&sink, event_id).await,
+                Err(Error::WriteFailure(_))
+            ));
+        }
+        assert_eq!(logs.skips.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.files().await.unwrap(), files);
+    }
+}
+
+#[tokio::test]
+async fn given_an_intervening_truncate_when_refreshing_should_discard_ranges_even_across_a_gap() {
+    for remove_overwrite in [false, true] {
+        let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+        let sink_a = open_config(fixture.sink_config_with_id("sink_a")).await;
+        let sink_b = open_config(fixture.sink_config_with_id("sink_b")).await;
+        consume_one(&sink_a, 1).await.unwrap();
+        consume_one(&sink_b, 2).await.unwrap();
+        let table = fixture.table().await.unwrap();
+        truncate(&table).await;
+        consume_one(&sink_b, 4).await.unwrap();
+        if remove_overwrite {
+            tokio::fs::remove_file(table.snapshot_manager().snapshot_path(3))
+                .await
+                .unwrap();
+        }
+
+        // A must discard snapshot 1 even if the overwrite disappeared before A's next commit.
+        consume_one(&sink_a, 5).await.unwrap();
+        consume_one(&sink_a, 1).await.unwrap();
+        consume_one(&sink_b, 2).await.unwrap();
+        assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 4, 5]);
+    }
+}
+
+#[tokio::test]
+async fn given_a_gap_above_the_cached_snapshot_when_replaying_should_discard_older_ranges() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let sink_a = open_config(fixture.sink_config_with_id("sink_a")).await;
+    let sink_b = open_config(fixture.sink_config_with_id("sink_b")).await;
+    consume_one(&sink_a, 1).await.unwrap();
+    let table = fixture.table().await.unwrap();
+    truncate(&table).await;
+    consume_one(&sink_b, 3).await.unwrap();
+    tokio::fs::remove_file(table.snapshot_manager().snapshot_path(2))
+        .await
+        .unwrap();
+
+    consume_one(&sink_a, 1).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 3]);
+}
+
+#[tokio::test]
+async fn given_a_rollback_when_replaying_alternating_sinks_should_restore_only_lost_rows() {
+    let fixture = PaimonFixture::new(&[("write-only", "true")]).await.unwrap();
+    let sink_a = open_config(fixture.sink_config_with_id("sink_a")).await;
+    let sink_b = open_config(fixture.sink_config_with_id("sink_b")).await;
+    for (sink, event_id) in [(&sink_a, 1), (&sink_b, 2), (&sink_a, 3), (&sink_b, 4)] {
+        consume_one(sink, event_id).await.unwrap();
+    }
+    let snapshots = fixture.table().await.unwrap().snapshot_manager();
+    for id in [4, 3] {
+        tokio::fs::remove_file(snapshots.snapshot_path(id))
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(Path::new(&snapshots.snapshot_dir()).join("LATEST"), b"2")
+        .await
+        .unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2]);
+
+    consume_one(&sink_a, 3).await.unwrap();
+    // A detects the rollback on replay. B's fresh append reuses its old snapshot ID.
+    consume_one(&sink_b, 5).await.unwrap();
+    consume_one(&sink_b, 4).await.unwrap();
+    consume_one(&sink_a, 1).await.unwrap();
+    consume_one(&sink_b, 2).await.unwrap();
+    assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
 async fn given_a_missing_overwrite_when_replaying_should_stop_at_the_snapshot_gap() {
     let fixture = PaimonFixture::new(&[]).await.unwrap();
     let batch = || {
@@ -1944,6 +2124,64 @@ async fn given_a_stale_latest_hint_across_a_gap_when_consuming_should_fail_befor
     let recovered = open_sink(&fixture).await;
     consume_one(&recovered, 1).await.unwrap();
     assert_eq!(event_ids(&fixture.rows().await.unwrap()), [1, 3]);
+}
+
+#[tokio::test]
+async fn given_a_stale_hint_when_appending_fresh_or_flushed_offsets_should_leave_files_unchanged() {
+    let fixture = PaimonFixture::new(&[]).await.unwrap();
+    let sink = open_config(fixture.sink_config_with_id("sink_a")).await;
+    let batch = || {
+        (0..=2)
+            .map(|offset| {
+                consumed_message(
+                    offset,
+                    Payload::Json(simd_json::json!({"event_id": offset})),
+                )
+            })
+            .collect()
+    };
+    consume_batch(&sink, batch()).await.unwrap();
+    let table = fixture.table().await.unwrap();
+    truncate(&table).await;
+    let external = open_config(fixture.sink_config_with_id("sink_b")).await;
+    consume_one(&external, 99).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    tokio::fs::remove_file(snapshots.snapshot_path(2))
+        .await
+        .unwrap();
+    tokio::fs::write(Path::new(&snapshots.snapshot_dir()).join("LATEST"), b"1")
+        .await
+        .unwrap();
+    let files = fixture.files().await.unwrap();
+    let latest = table.copy_with_options(HashMap::from([("scan.snapshot-id".into(), "3".into())]));
+
+    assert!(matches!(
+        consume_one(&sink, 78).await,
+        Err(Error::WriteFailure(_))
+    ));
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), [1, 3]);
+    assert_eq!(
+        event_ids(&PaimonFixture::rows_from(&latest).await.unwrap()),
+        [99]
+    );
+    sink.flush(
+        &TopicMetadata {
+            stream: "stream".into(),
+            topic: "topic".into(),
+        },
+        &[FlushPartition {
+            partition_id: PARTITION_ID,
+            offset: 2,
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        consume_batch(&sink, batch()).await,
+        Err(Error::WriteFailure(_))
+    ));
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), [1, 3]);
+    assert_eq!(fixture.files().await.unwrap(), files);
 }
 
 #[tokio::test]
@@ -2423,6 +2661,7 @@ async fn open_error(fixture: &PaimonFixture) -> Error {
 #[derive(Default)]
 struct ReplayLogs {
     scans: AtomicUsize,
+    reads: AtomicUsize,
     skips: AtomicUsize,
     history_warnings: AtomicUsize,
 }
@@ -2438,6 +2677,8 @@ impl Subscriber for ReplayLogs {
                 let message = format!("{value:?}");
                 if message.starts_with("Loading snapshot history") {
                     self.scans.fetch_add(1, Ordering::Relaxed);
+                } else if message.starts_with("Reading snapshot ") {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
                 } else if message.starts_with("Skipping ") {
                     self.skips.fetch_add(1, Ordering::Relaxed);
                 } else if message.contains("has a new history")

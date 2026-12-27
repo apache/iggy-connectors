@@ -44,6 +44,28 @@ pub fn fluss_map<'a>(
     writer.complete()
 }
 
+/// fluss-rs 1.0 parses the table metadata with `serde_json`, which stops at 128 levels, so a
+/// column holds at most 122 levels of `MAP`, the nested type that takes the most stack.
+pub const DEEPEST_MAP_LEVELS: usize = 122;
+
+pub fn deepest_map_type() -> DataType {
+    (0..DEEPEST_MAP_LEVELS).fold(DataTypes::int(), |value_type, _| {
+        DataTypes::map(DataTypes::string(), value_type)
+    })
+}
+
+/// Maps with the one key `k` inside each other, and 7 in the innermost one.
+pub fn deepest_map() -> fluss::error::Result<Datum<'static>> {
+    let mut value_type = DataTypes::int();
+    let mut value: Datum<'static> = 7i32.into();
+    for _ in 0..DEEPEST_MAP_LEVELS {
+        let entries = vec![("k".into(), value)];
+        value = fluss_map(&DataTypes::string(), &value_type, entries)?.into();
+        value_type = DataTypes::map(DataTypes::string(), value_type);
+    }
+    Ok(value)
+}
+
 /// `ROW<id INT, scores MAP<STRING, ARRAY<BIGINT>>>`, so an array of it nests four levels.
 pub fn student_type() -> DataType {
     DataTypes::row(vec![

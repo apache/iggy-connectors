@@ -29,7 +29,9 @@ use super::container::{
     ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
     ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports, start_silent_server,
 };
-use super::nested_values::{fluss_map, int_array, student, student_type};
+use super::nested_values::{
+    deepest_map, deepest_map_type, fluss_map, int_array, student, student_type,
+};
 use async_trait::async_trait;
 use fluss::client::FlussConnection;
 use fluss::config::Config;
@@ -47,8 +49,10 @@ use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::runtime;
 use tokio::time::{sleep, timeout};
 
 const DATABASE: &str = "iggy_test";
@@ -71,6 +75,8 @@ const UNEVEN_START_OFFSET: usize = 10;
 const WIDE_ROW_COUNT: usize = 600;
 /// Eight times the row width at which a 1 MiB fetch stops filling a batch of 500 rows.
 const WIDE_ROW_BYTES: usize = 16 * 1024;
+/// More than fluss-rs takes in a debug build to write the deepest column that it loads.
+const DEEP_WRITE_STACK: usize = 32 * 1024 * 1024;
 const PARTITION_KEY: &str = "region";
 const SASL_USERNAME: &str = "reader";
 const SASL_PASSWORD: &str = "reader-secret-4c1f";
@@ -180,6 +186,38 @@ impl FlussSourceFixture {
     /// Adds a nullable string column at the end of the table.
     pub async fn add_string_column(&self, name: &str) -> Result<(), TestBinaryError> {
         self.add_column(name, DataTypes::string()).await
+    }
+
+    /// Adds a nullable column nested as deep as fluss-rs loads one.
+    pub async fn add_deepest_column(&self, name: &str) -> Result<(), TestBinaryError> {
+        self.add_column(name, deepest_map_type()).await
+    }
+
+    /// Appends one row that also fills the column [`Self::add_deepest_column`] added. The write
+    /// gets a thread of its own, since it does not fit the stack of a test thread.
+    pub fn append_row_with_deepest_column(
+        &self,
+        id: usize,
+        payload: &str,
+    ) -> Result<(), TestBinaryError> {
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .stack_size(DEEP_WRITE_STACK)
+                .spawn_scoped(scope, || {
+                    let mut row = GenericRow::new(3);
+                    row.set_field(0, id as i32);
+                    row.set_field(1, payload);
+                    row.set_field(2, deepest_map().map_err(|error| self.error(error))?);
+                    runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("Failed to build a runtime")
+                        .block_on(self.append(&[row]))
+                })
+                .expect("Failed to start a thread")
+                .join()
+                .expect("Appending the row panicked")
+        })
     }
 
     /// The offset the next row appended to `bucket` gets.

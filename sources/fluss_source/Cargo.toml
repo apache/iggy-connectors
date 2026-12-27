@@ -47,6 +47,7 @@ iggy_connector_sdk = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+stacker = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

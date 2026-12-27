@@ -499,7 +499,10 @@ fn time_of_day(millis: i32) -> Option<NaiveTime> {
 )]
 mod tests {
     use super::*;
-    use crate::nested_values::{fluss_map, int_array, student, student_type};
+    use crate::nested_values::{
+        DEEPEST_MAP_LEVELS, deepest_map, deepest_map_type, fluss_map, int_array, student,
+        student_type,
+    };
     use crate::tests::arrow_reader;
     use base64::Engine;
     use fluss::metadata::DataTypes;
@@ -1236,39 +1239,20 @@ mod tests {
         );
     }
 
-    /// fluss-rs 1.0 parses the table metadata with `serde_json`, which stops at 128 levels, so a
-    /// column holds at most 122 levels of `MAP`, the nested type that takes the most stack.
-    const DEEPEST_MAP_LEVELS: usize = 122;
-
     /// The stack of a tokio worker thread, where the SDK runs `poll`.
     const WORKER_STACK: usize = 2 * 1024 * 1024;
 
     #[test]
     fn given_map_at_the_deepest_level_fluss_rs_loads_when_mapped_should_fit_a_worker_stack() {
-        // fluss-rs needs more stack than the mapping to write a value this deep and to decode it.
-        // In a debug build, its decode fits a worker stack only up to 96 levels, and a release
-        // build fits all 122. So the row is built and decoded on a larger stack.
-        let (row, fields) = thread::Builder::new()
-            .stack_size(16 * WORKER_STACK)
-            .spawn(|| {
-                let mut value_type = DataTypes::int();
-                let mut value: Datum<'static> = 7i32.into();
-                for _ in 0..DEEPEST_MAP_LEVELS {
-                    let entries = vec![("k".into(), value)];
-                    value = fluss_map(&DataTypes::string(), &value_type, entries)
-                        .expect("Failed to build map")
-                        .into();
-                    value_type = DataTypes::map(DataTypes::string(), value_type);
-                }
-                let mut row = GenericRow::new(1);
-                row.set_field(0, value);
-                let fields = vec![field("deep", value_type)];
-                let reader = arrow_reader(&RowType::new(fields.clone()), slice::from_ref(&row));
-                (reader.read(0), fields)
-            })
-            .expect("Failed to start a thread")
-            .join()
-            .expect("Failed to build the row");
+        // fluss-rs needs more stack than the mapping to write a value this deep and to decode it,
+        // so the row is built and decoded on a larger stack, as the source does for the decode.
+        let (row, fields) = stacker::grow(16 * WORKER_STACK, || {
+            let mut row = GenericRow::new(1);
+            row.set_field(0, deepest_map().expect("Failed to build map"));
+            let fields = vec![field("deep", deepest_map_type())];
+            let reader = arrow_reader(&RowType::new(fields.clone()), slice::from_ref(&row));
+            (reader.read(0), fields)
+        });
 
         let payload = thread::Builder::new()
             .stack_size(WORKER_STACK)

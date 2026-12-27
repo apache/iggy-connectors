@@ -19,6 +19,7 @@ mod container;
 mod nested_values;
 mod source;
 
+pub use nested_values::DEEPEST_MAP_LEVELS;
 pub use source::{
     FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
     FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceHealthyFirstBucketFixture,

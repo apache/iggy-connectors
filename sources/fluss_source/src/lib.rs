@@ -39,7 +39,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
@@ -58,6 +60,10 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The client adds `poll_timeout` to the current instant and the connector adds the two limits
 /// together. Both additions panic on overflow, which this cap keeps out of reach.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
+/// The stack that a poll of the scanner runs on. fluss-rs decodes a nested column one level per
+/// call, and in a debug build the deepest column that it loads takes more than the 2 MiB stack
+/// of a tokio worker thread. A release build takes less, so there this is a margin.
+const DECODE_STACK: usize = 8 * 1024 * 1024;
 const MIN_PAUSE_AFTER_FAILED_POLL: Duration = Duration::from_secs(1);
 /// The wait before connecting again doubles up to this. Every client replaced while a server
 /// stays silent is kept in memory by fluss-rs 1.0, so the attempts have to thin out.
@@ -223,7 +229,8 @@ struct ClusterTable {
 #[async_trait]
 impl TableClient for ClusterTable {
     async fn poll(&self, timeout: Duration) -> fluss::error::Result<ScanRecords> {
-        self.scanner.poll(timeout).await
+        let mut records = pin!(self.scanner.poll(timeout));
+        poll_fn(|context| stacker::grow(DECODE_STACK, || records.as_mut().poll(context))).await
     }
 
     async fn seek(&self, offsets: &HashMap<i32, i64>) -> fluss::error::Result<()> {

@@ -24,6 +24,7 @@ use base64::{Engine as Base64Engine, engine::general_purpose};
 use iggy_common::IggyTimestamp;
 use prost::Message;
 use prost_types::Any;
+use prost_types::field_descriptor_proto::{Label, Type};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use tracing::{error, info};
 
@@ -451,6 +452,9 @@ impl ProtoStreamEncoder {
             let field_number = field_desc.number();
 
             if let Some(json_value) = json_map.get(field_name) {
+                if Self::holds_packed_text(json_value, field_desc) {
+                    return Err(Error::InvalidJsonPayload);
+                }
                 let field_bytes = match Self::encode_field_value(json_value, field_desc) {
                     Ok(bytes) => bytes,
                     Err(Error::Serialization(reason)) => {
@@ -477,8 +481,6 @@ impl ProtoStreamEncoder {
         json_value: &simd_json::OwnedValue,
         field_desc: &prost_types::FieldDescriptorProto,
     ) -> Result<Vec<u8>, Error> {
-        use prost_types::field_descriptor_proto::Type;
-
         match field_desc.r#type() {
             Type::Bool => {
                 let value = match json_value {
@@ -574,9 +576,22 @@ impl ProtoStreamEncoder {
         }
     }
 
-    fn get_wire_type_for_field(field_desc: &prost_types::FieldDescriptorProto) -> u8 {
-        use prost_types::field_descriptor_proto::Type;
+    /// Text in a repeated scalar field is the base64 of a packed field, as the decoder
+    /// gives it, and not a value that the field holds.
+    pub(crate) fn holds_packed_text(
+        json_value: &simd_json::OwnedValue,
+        field_desc: &prost_types::FieldDescriptorProto,
+    ) -> bool {
+        let length_delimited = matches!(
+            field_desc.r#type(),
+            Type::String | Type::Bytes | Type::Message | Type::Group
+        );
+        field_desc.label() == Label::Repeated
+            && matches!(json_value, simd_json::OwnedValue::String(_))
+            && !length_delimited
+    }
 
+    fn get_wire_type_for_field(field_desc: &prost_types::FieldDescriptorProto) -> u8 {
         match field_desc.r#type() {
             Type::Fixed64 | Type::Sfixed64 | Type::Double => 1,
             Type::String | Type::Bytes | Type::Message => 2,
@@ -650,7 +665,7 @@ impl ProtoStreamEncoder {
             }
             simd_json::OwnedValue::Static(simd_json::StaticNode::F64(float)) => {
                 return Err(Error::Serialization(format!(
-                    "JSON number {float} has a fraction, which a protobuf integer ({}) cannot hold",
+                    "JSON number {float:?} has a fraction, which a protobuf integer ({}) cannot hold",
                     type_name::<T>()
                 )));
             }
@@ -1630,6 +1645,11 @@ mod tests {
                 "Field sint64: JSON number 1.5 has a fraction, which a protobuf integer (i64) cannot hold",
             ),
             (
+                "sint64",
+                "1e-300",
+                "Field sint64: JSON number 1e-300 has a fraction, which a protobuf integer (i64) cannot hold",
+            ),
+            (
                 "fixed32",
                 r#""4294967296""#,
                 "Field fixed32: JSON text is not an integer that a protobuf integer (u32) can hold",
@@ -1641,6 +1661,44 @@ mod tests {
                 "{field}: {value}"
             );
         }
+    }
+
+    #[test]
+    fn given_text_in_a_repeated_scalar_field_should_return_error() {
+        let file = protox_parse::parse(
+            "packed.proto",
+            r#"syntax = "proto3";
+            message Packed {
+                repeated uint32 unsigned = 1;
+                repeated bool flags = 2;
+                repeated string names = 3;
+            }"#,
+        )
+        .expect("test schema must parse");
+        let encoder = ProtoStreamEncoder::try_new(ProtoEncoderConfig {
+            descriptor_set: Some(
+                prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec(),
+            ),
+            message_type: Some("Packed".to_string()),
+            ..ProtoEncoderConfig::default()
+        })
+        .expect("the descriptor set must load");
+        let encode = |document: simd_json::OwnedValue| encoder.encode(Payload::Json(document));
+
+        // The SDK's decoder gives the packed bytes `d7 6d 38` as the base64 text `1204`.
+        for document in [
+            simd_json::json!({"unsigned": "1204"}),
+            simd_json::json!({"flags": "AQ=="}),
+        ] {
+            assert_eq!(
+                encode(document.clone()),
+                Err(Error::InvalidJsonPayload),
+                "{document}"
+            );
+        }
+        let mut names = Vec::new();
+        prost::encoding::string::encode(3, &"ada".to_owned(), &mut names);
+        assert_eq!(encode(simd_json::json!({"names": "ada"})), Ok(names));
     }
 
     #[test]

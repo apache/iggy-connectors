@@ -18,7 +18,7 @@
 use base64::Engine;
 use iggy_common::IggyTimestamp;
 use prost::Message;
-use prost_types::field_descriptor_proto::{Label, Type};
+use prost_types::field_descriptor_proto::Type;
 use serde::{Deserialize, Serialize};
 use simd_json::prelude::ValueAsScalar;
 use std::collections::HashMap;
@@ -168,9 +168,9 @@ impl ProtoConvert {
             };
             match Self::encode_field(&mut buffer, field, value) {
                 Ok(()) => {}
-                // A number or text that an integer or float field cannot hold. Without the field, a
-                // reader sees its default, or refuses the message when the field is required,
-                // so the message fails instead.
+                // A number that an integer, enum or float field cannot hold, or text that an
+                // integer field cannot hold. Without the field, a reader sees its default, or
+                // refuses the message when the field is required, so the message fails instead.
                 Err(Error::Serialization(reason)) => {
                     return Err(Error::Serialization(format!(
                         "Field {}: {reason}",
@@ -192,13 +192,7 @@ impl ProtoConvert {
         const WIRE_LENGTH_DELIMITED: u64 = 2;
         const WIRE_FIXED32: u64 = 5;
 
-        // Text in a repeated scalar field is the base64 of a packed field, as the decoder
-        // gives it, and not a number that the field holds.
-        let length_delimited = matches!(
-            field.r#type(),
-            Type::String | Type::Bytes | Type::Message | Type::Group
-        );
-        if field.label() == Label::Repeated && value.as_str().is_some() && !length_delimited {
+        if ProtoStreamEncoder::holds_packed_text(value, field) {
             return Err(Error::InvalidJsonPayload);
         }
 
@@ -288,8 +282,8 @@ impl ProtoConvert {
         Ok(())
     }
 
-    /// Reads a float field. The cast gives infinity for a number beyond single precision,
-    /// which is an error here.
+    /// Reads a float field. The cast rounds to single precision, and gives infinity for a
+    /// number out of the float range, which is an error here.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "A protobuf float field requires single precision"
@@ -299,7 +293,7 @@ impl ProtoConvert {
         let single = double as f32;
         if single.is_infinite() && double.is_finite() {
             return Err(Error::Serialization(format!(
-                "JSON number {double} is out of range for a protobuf float"
+                "JSON number {double:?} is out of range for a protobuf float"
             )));
         }
         Ok(single)
@@ -772,13 +766,7 @@ mod tests {
         let descriptor_set = prost_types::FileDescriptorSet {
             file: vec![descriptor],
         };
-        let converter = ProtoConvert::new(ProtoConvertConfig {
-            source_format: Schema::Json,
-            target_format: Schema::Proto,
-            message_type: Some("Order".to_string()),
-            descriptor_set: Some(descriptor_set.encode_to_vec()),
-            ..ProtoConvertConfig::default()
-        });
+        let converter = json_to_proto_converter("Order", descriptor_set.encode_to_vec());
         let convert = |quantity: i64| {
             let payload = Payload::Json(simd_json::json!({"quantity": quantity, "note": "kept"}));
             converter.transform(&create_test_metadata(), create_test_message(payload))
@@ -905,14 +893,18 @@ mod tests {
         }
     }
 
-    fn integers_converter() -> ProtoConvert {
+    fn json_to_proto_converter(message_type: &str, descriptor_set: Vec<u8>) -> ProtoConvert {
         ProtoConvert::new(ProtoConvertConfig {
             source_format: Schema::Json,
             target_format: Schema::Proto,
-            message_type: Some(integer_cases::MESSAGE_TYPE.to_string()),
-            descriptor_set: Some(integer_cases::descriptor_set()),
+            message_type: Some(message_type.to_string()),
+            descriptor_set: Some(descriptor_set),
             ..ProtoConvertConfig::default()
         })
+    }
+
+    fn integers_converter() -> ProtoConvert {
+        json_to_proto_converter(integer_cases::MESSAGE_TYPE, integer_cases::descriptor_set())
     }
 
     fn floats_converter() -> ProtoConvert {
@@ -924,19 +916,14 @@ mod tests {
             }"#,
         )
         .expect("test schema must parse");
-        ProtoConvert::new(ProtoConvertConfig {
-            source_format: Schema::Json,
-            target_format: Schema::Proto,
-            message_type: Some("Floats".to_string()),
-            descriptor_set: Some(
-                prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec(),
-            ),
-            ..ProtoConvertConfig::default()
-        })
+        json_to_proto_converter(
+            "Floats",
+            prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec(),
+        )
     }
 
     #[test]
-    fn given_number_beyond_single_precision_for_a_float_field_should_fail_the_message() {
+    fn given_number_out_of_range_for_a_float_field_should_fail_the_message() {
         let converter = floats_converter();
         let convert = |number: &str| {
             let payload = Payload::Json(integer_cases::document("single", number));
@@ -951,9 +938,17 @@ mod tests {
             };
             assert!(reason.starts_with("Field single: "), "{reason}");
         }
-        // The largest float, and a double that rounds to it.
+        assert_eq!(
+            convert("1e300").err(),
+            Some(Error::Serialization(
+                "Field single: JSON number 1e300 is out of range for a protobuf float".to_owned()
+            ))
+        );
+        // A number in the range is rounded to single precision, up to the largest float.
         for (number, single) in [
             ("1.5", 1.5_f32),
+            ("0.1", 0.1_f32),
+            ("16777217", 16_777_216.0_f32),
             ("3.4028234663852886e38", f32::MAX),
             ("3.4028235e38", f32::MAX),
             ("-3.4028234663852886e38", f32::MIN),
@@ -995,13 +990,7 @@ mod tests {
             use_any_wrapper: false,
             ..ProtoConfig::default()
         });
-        let converter = ProtoConvert::new(ProtoConvertConfig {
-            source_format: Schema::Json,
-            target_format: Schema::Proto,
-            message_type: Some("Packed".to_string()),
-            descriptor_set: Some(descriptor_set),
-            ..ProtoConvertConfig::default()
-        });
+        let converter = json_to_proto_converter("Packed", descriptor_set);
 
         let Ok(Payload::Json(json)) = decoder.decode(wire) else {
             panic!("the decoder reads the message as JSON");

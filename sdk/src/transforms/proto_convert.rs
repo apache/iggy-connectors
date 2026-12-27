@@ -171,7 +171,12 @@ impl ProtoConvert {
                 // A number or text that an integer field cannot hold. Without the field, a
                 // reader sees its default, or refuses the message when the field is required,
                 // so the message fails instead.
-                Err(error @ Error::Serialization(_)) => return Err(error),
+                Err(Error::Serialization(reason)) => {
+                    return Err(Error::Serialization(format!(
+                        "Field {}: {reason}",
+                        field.name()
+                    )));
+                }
                 Err(error) => error!("Failed to encode field {}: {error}", field.name()),
             }
         }
@@ -571,6 +576,8 @@ impl Default for ProtoConvert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StreamDecoder;
+    use crate::decoders::proto::{ProtoConfig, ProtoStreamDecoder};
     use crate::encoders::proto::integer_cases::{self, Integers, NUMBERS, TEXT};
     use crate::{DecodedMessage, TopicMetadata};
     use std::collections::HashMap;
@@ -703,7 +710,8 @@ mod tests {
         for (fields, number, expected) in NUMBERS {
             let Some(expected) = expected else { continue };
             for field in *fields {
-                let bytes = convert_integer(&converter, field, number);
+                let bytes = try_convert_integer(&converter, field, number)
+                    .expect("the field holds the number");
                 let message = Integers::decode(bytes.as_slice())
                     .expect("a loaded schema must produce binary protobuf");
                 assert_eq!(message.value_of(field), *expected, "{field}: {number}");
@@ -814,6 +822,53 @@ mod tests {
         }
     }
 
+    // A negative enum number is a ten-byte varint on the wire. The decoder has to read it as
+    // the int32 that the transform accepts, or a message it decoded cannot be encoded again.
+    #[test]
+    fn given_negative_enum_number_when_decoding_then_converting_should_keep_the_wire_bytes() {
+        let mut wire = Vec::new();
+        prost::encoding::int32::encode(11, &-1, &mut wire);
+        let decoder = ProtoStreamDecoder::new(ProtoConfig {
+            descriptor_set: Some(integer_cases::descriptor_set()),
+            message_type: Some(integer_cases::MESSAGE_TYPE.to_string()),
+            use_any_wrapper: false,
+            ..ProtoConfig::default()
+        });
+
+        let Ok(Payload::Json(json)) = decoder.decode(wire.clone()) else {
+            panic!("the decoder reads the message as JSON");
+        };
+        assert_eq!(json, simd_json::json!({"kind": -1}));
+        let converted = integers_converter()
+            .transform(
+                &create_test_metadata(),
+                create_test_message(Payload::Json(json)),
+            )
+            .expect("the transform holds the number")
+            .expect("the message is kept");
+
+        let Payload::Raw(bytes) = converted.payload else {
+            panic!("a loaded schema must produce binary protobuf");
+        };
+        assert_eq!(bytes, wire);
+    }
+
+    // The error is the only place that says which field failed, and the text is not repeated
+    // in it, because it can be anything that a producer sent.
+    #[test]
+    fn given_value_that_an_integer_field_cannot_hold_when_converting_should_name_the_field() {
+        let converter = integers_converter();
+        let payload = Payload::Json(simd_json::json!({"int32": 1, "fixed64": "five"}));
+
+        let result = converter.transform(&create_test_metadata(), create_test_message(payload));
+
+        let Err(Error::Serialization(reason)) = result else {
+            panic!("expected a serialization error, got {result:?}");
+        };
+        assert!(reason.contains("fixed64"), "{reason}");
+        assert!(!reason.contains("five"), "{reason}");
+    }
+
     // A name is not resolved to its number, and text is not read as a number. The field is
     // the only one here, so leaving it out writes nothing.
     #[test]
@@ -836,10 +891,6 @@ mod tests {
             descriptor_set: Some(integer_cases::descriptor_set()),
             ..ProtoConvertConfig::default()
         })
-    }
-
-    fn convert_integer(converter: &ProtoConvert, field: &str, number: &str) -> Vec<u8> {
-        try_convert_integer(converter, field, number).expect("the field holds the number")
     }
 
     fn try_convert_integer(

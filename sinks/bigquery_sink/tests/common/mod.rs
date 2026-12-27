@@ -30,9 +30,11 @@
 use arrow::array::RecordBatch;
 use arrow::ipc::reader::StreamReader;
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_request::Rows;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_response::{
@@ -45,9 +47,10 @@ use gcloud_googleapis::rpc::Status as RpcStatus;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -87,6 +90,8 @@ struct TableResponse {
     status: u16,
     body: String,
     retry_after: Option<&'static str>,
+    /// The body stops after its first chunk and the connection drops.
+    truncated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -158,6 +163,7 @@ impl FakeBigQuery {
                 status: *status,
                 body: (*body).to_owned(),
                 retry_after: None,
+                truncated: false,
             });
         }
         if let Some(last) = last {
@@ -172,6 +178,19 @@ impl FakeBigQuery {
             status,
             body: String::new(),
             retry_after: Some(retry_after),
+            truncated: false,
+        });
+    }
+
+    /// Answer the next `tables.get` with `status`, a `Retry-After` header and a
+    /// body that ends early.
+    pub fn table_response_truncated(&self, status: u16, retry_after: &'static str) {
+        let mut table = self.state.table.lock().unwrap();
+        table.push_front(TableResponse {
+            status,
+            body: "busy".to_owned(),
+            retry_after: Some(retry_after),
+            truncated: true,
         });
     }
 
@@ -215,11 +234,12 @@ impl TableResponse {
             status: 200,
             body: format!(r#"{{"schema":{{"fields":[{fields}]}}}}"#),
             retry_after: None,
+            truncated: false,
         }
     }
 }
 
-async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, HeaderMap, String) {
+async fn tables_get(State(state): State<Arc<FakeState>>) -> HttpResponse {
     *state.table_calls.lock().unwrap() += 1;
     let mut table = state.table.lock().unwrap();
     let response = if table.len() > 1 {
@@ -230,6 +250,7 @@ async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, HeaderM
             status: only.status,
             body: only.body.clone(),
             retry_after: only.retry_after,
+            truncated: only.truncated,
         }
     };
     drop(table);
@@ -237,11 +258,24 @@ async fn tables_get(State(state): State<Arc<FakeState>>) -> (StatusCode, HeaderM
     if let Some(retry_after) = response.retry_after {
         headers.insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
     }
+    // A stream error after the first chunk makes the server drop the connection
+    // before the chunked body ends. The pause lets the headers reach the client
+    // first, so the failure is in the body and not in the request.
+    let body = if response.truncated {
+        let chunks = [
+            Ok(Bytes::from(response.body)),
+            Err(io::Error::other("body cut short")),
+        ];
+        Body::from_stream(tokio_stream::iter(chunks).throttle(Duration::from_millis(50)))
+    } else {
+        Body::from(response.body)
+    };
     (
         StatusCode::from_u16(response.status).unwrap(),
         headers,
-        response.body,
+        body,
     )
+        .into_response()
 }
 
 // ─── gRPC service ────────────────────────────────────────────────────────────

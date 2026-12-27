@@ -649,6 +649,31 @@ async fn given_second_retry_after_that_cannot_fit_should_fail_open_after_the_fir
 }
 
 #[tokio::test]
+async fn given_throttled_table_lookup_with_truncated_body_should_keep_the_status_and_retry_after() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_truncated(429, "30");
+    let mut sink_config = config(&fake, "");
+    sink_config.max_retry_delay = Some("60s".into());
+    sink_config.timeout = Some("3s".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = sink.open().await;
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(
+        reason.contains("HTTP 429: unreadable error body"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("asked to retry in 30s, which does not fit"),
+        "{reason}"
+    );
+    assert_eq!(fake.table_calls(), 1);
+}
+
+#[tokio::test]
 async fn given_timeout_past_the_clock_range_should_open_without_panic() {
     let (result, _, table_calls) =
         open_through_one_throttled_table_lookup(429, "30", 3, "100ms", "500000000000y").await;

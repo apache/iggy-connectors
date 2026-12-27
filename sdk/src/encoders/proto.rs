@@ -451,7 +451,15 @@ impl ProtoStreamEncoder {
             let field_number = field_desc.number();
 
             if let Some(json_value) = json_map.get(field_name) {
-                let field_bytes = Self::encode_field_value(json_value, field_desc)?;
+                let field_bytes = match Self::encode_field_value(json_value, field_desc) {
+                    Ok(bytes) => bytes,
+                    Err(Error::Serialization(reason)) => {
+                        return Err(Error::Serialization(format!(
+                            "Field {field_name}: {reason}"
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                };
 
                 let wire_type = Self::get_wire_type_for_field(field_desc);
                 let tag = (field_number.cast_unsigned() << 3) | u32::from(wire_type);
@@ -606,7 +614,7 @@ impl ProtoStreamEncoder {
         // The text is not in the message: it can be anything that a producer sent.
         text.parse().map_err(|_| {
             Error::Serialization(format!(
-                "JSON text does not hold a number in the range of a protobuf integer ({})",
+                "JSON text is not an integer that a protobuf integer ({}) can hold",
                 type_name::<T>()
             ))
         })
@@ -1609,22 +1617,22 @@ mod tests {
             (
                 "int32",
                 "4294967296",
-                "JSON number 4294967296 is out of range for a protobuf integer (i32)",
+                "Field int32: JSON number 4294967296 is out of range for a protobuf integer (i32)",
             ),
             (
                 "uint64",
                 "-1",
-                "JSON number -1 is out of range for a protobuf integer (u64)",
+                "Field uint64: JSON number -1 is out of range for a protobuf integer (u64)",
             ),
             (
                 "sint64",
                 "1.5",
-                "JSON number 1.5 has a fraction, which a protobuf integer (i64) cannot hold",
+                "Field sint64: JSON number 1.5 has a fraction, which a protobuf integer (i64) cannot hold",
             ),
             (
                 "fixed32",
                 r#""4294967296""#,
-                "JSON text does not hold a number in the range of a protobuf integer (u32)",
+                "Field fixed32: JSON text is not an integer that a protobuf integer (u32) can hold",
             ),
         ] {
             assert_eq!(

@@ -304,10 +304,10 @@ impl Payload {
     ///
     /// A `Payload::Json` is borrowed as it is. A `Payload::Proto` is parsed,
     /// because `proto_convert` puts the JSON text it was handed there whenever
-    /// it has no descriptor or the encode fails, and puts arbitrary text there
-    /// on its text and raw paths. The parse can therefore fail by design, and
-    /// `None` means the text has to be treated as text. Every other variant is
-    /// `None`.
+    /// it has no descriptor or the document is not an object, and puts
+    /// arbitrary text there on its text and raw paths. The parse can therefore
+    /// fail by design, and `None` means the text has to be treated as text.
+    /// Every other variant is `None`.
     ///
     /// Proto text is parsed from a copy: `simd_json` mutates its buffer even when
     /// the parse fails, and the text has to survive for the fallback.

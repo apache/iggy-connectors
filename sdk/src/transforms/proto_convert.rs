@@ -18,7 +18,7 @@
 use base64::Engine;
 use iggy_common::IggyTimestamp;
 use prost::Message;
-use prost_types::field_descriptor_proto::Type;
+use prost_types::field_descriptor_proto::{Label, Type};
 use serde::{Deserialize, Serialize};
 use simd_json::prelude::ValueAsScalar;
 use std::collections::HashMap;
@@ -168,7 +168,7 @@ impl ProtoConvert {
             };
             match Self::encode_field(&mut buffer, field, value) {
                 Ok(()) => {}
-                // A number or text that an integer field cannot hold. Without the field, a
+                // A number or text that an integer or float field cannot hold. Without the field, a
                 // reader sees its default, or refuses the message when the field is required,
                 // so the message fails instead.
                 Err(Error::Serialization(reason)) => {
@@ -191,6 +191,16 @@ impl ProtoConvert {
         const WIRE_FIXED64: u64 = 1;
         const WIRE_LENGTH_DELIMITED: u64 = 2;
         const WIRE_FIXED32: u64 = 5;
+
+        // Text in a repeated scalar field is the base64 of a packed field, as the decoder
+        // gives it, and not a number that the field holds.
+        let length_delimited = matches!(
+            field.r#type(),
+            Type::String | Type::Bytes | Type::Message | Type::Group
+        );
+        if field.label() == Label::Repeated && value.as_str().is_some() && !length_delimited {
+            return Err(Error::InvalidJsonPayload);
+        }
 
         // Validate before the tag so a skipped field leaves no partial bytes.
         let tag = i64::from(field.number()).cast_unsigned() << 3;
@@ -231,13 +241,8 @@ impl ProtoConvert {
                 WIRE_FIXED64,
                 &ProtoStreamEncoder::extract_integer_from_json::<i64>(value)?.to_le_bytes(),
             ),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "A protobuf float field requires single precision"
-            )]
             Type::Float => {
-                let single = value.cast_f64().ok_or(Error::InvalidJsonPayload)? as f32;
-                write_bytes(WIRE_FIXED32, &single.to_le_bytes());
+                write_bytes(WIRE_FIXED32, &Self::single_from_json(value)?.to_le_bytes());
             }
             Type::Double => {
                 let double = value.cast_f64().ok_or(Error::InvalidJsonPayload)?;
@@ -281,6 +286,23 @@ impl ProtoConvert {
             }
         }
         Ok(())
+    }
+
+    /// Reads a float field. The cast gives infinity for a number beyond single precision,
+    /// which is an error here.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "A protobuf float field requires single precision"
+    )]
+    fn single_from_json(value: &simd_json::OwnedValue) -> Result<f32, Error> {
+        let double = value.cast_f64().ok_or(Error::InvalidJsonPayload)?;
+        let single = double as f32;
+        if single.is_infinite() && double.is_finite() {
+            return Err(Error::Serialization(format!(
+                "JSON number {double} is out of range for a protobuf float"
+            )));
+        }
+        Ok(single)
     }
 
     fn encode_varint_field(buffer: &mut Vec<u8>, tag: u64, value: u64) {
@@ -891,6 +913,115 @@ mod tests {
             descriptor_set: Some(integer_cases::descriptor_set()),
             ..ProtoConvertConfig::default()
         })
+    }
+
+    fn floats_converter() -> ProtoConvert {
+        let file = protox_parse::parse(
+            "floats.proto",
+            r#"syntax = "proto3";
+            message Floats {
+                float single = 1;
+            }"#,
+        )
+        .expect("test schema must parse");
+        ProtoConvert::new(ProtoConvertConfig {
+            source_format: Schema::Json,
+            target_format: Schema::Proto,
+            message_type: Some("Floats".to_string()),
+            descriptor_set: Some(
+                prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec(),
+            ),
+            ..ProtoConvertConfig::default()
+        })
+    }
+
+    #[test]
+    fn given_number_beyond_single_precision_for_a_float_field_should_fail_the_message() {
+        let converter = floats_converter();
+        let convert = |number: &str| {
+            let payload = Payload::Json(integer_cases::document("single", number));
+            converter
+                .transform(&create_test_metadata(), create_test_message(payload))
+                .map(|message| message.expect("the message is kept").payload)
+        };
+
+        for number in ["1e39", "-1e39", "3.4028236692093846e38"] {
+            let Err(Error::Serialization(reason)) = convert(number) else {
+                panic!("{number} would be delivered as infinity");
+            };
+            assert!(reason.starts_with("Field single: "), "{reason}");
+        }
+        // The largest float, and a double that rounds to it.
+        for (number, single) in [
+            ("1.5", 1.5_f32),
+            ("3.4028234663852886e38", f32::MAX),
+            ("3.4028235e38", f32::MAX),
+            ("-3.4028234663852886e38", f32::MIN),
+        ] {
+            let Ok(Payload::Raw(bytes)) = convert(number) else {
+                panic!("a float field holds {number}");
+            };
+            let mut wire = Vec::new();
+            prost::encoding::float::encode(1, &single, &mut wire);
+            assert_eq!(bytes, wire, "{number}");
+        }
+    }
+
+    #[test]
+    fn given_packed_field_from_the_decoder_when_converting_should_omit_it() {
+        let file = protox_parse::parse(
+            "packed.proto",
+            r#"syntax = "proto3";
+            message Packed {
+                repeated int32 signed = 1;
+                repeated uint32 unsigned = 2;
+                int32 other = 3;
+                repeated string names = 4;
+            }"#,
+        )
+        .expect("test schema must parse");
+        let descriptor_set = prost_types::FileDescriptorSet { file: vec![file] }.encode_to_vec();
+        let mut wire = Vec::new();
+        prost::encoding::int32::encode_packed(1, &[1, 2, 3], &mut wire);
+        // The base64 of these bytes has digits only.
+        prost::encoding::bytes::encode(2, &vec![0xd7, 0x6d, 0x38], &mut wire);
+        let mut kept = Vec::new();
+        prost::encoding::int32::encode(3, &7, &mut kept);
+        prost::encoding::string::encode(4, &"ada".to_owned(), &mut kept);
+        wire.extend_from_slice(&kept);
+        let decoder = ProtoStreamDecoder::new(ProtoConfig {
+            descriptor_set: Some(descriptor_set.clone()),
+            message_type: Some("Packed".to_string()),
+            use_any_wrapper: false,
+            ..ProtoConfig::default()
+        });
+        let converter = ProtoConvert::new(ProtoConvertConfig {
+            source_format: Schema::Json,
+            target_format: Schema::Proto,
+            message_type: Some("Packed".to_string()),
+            descriptor_set: Some(descriptor_set),
+            ..ProtoConvertConfig::default()
+        });
+
+        let Ok(Payload::Json(json)) = decoder.decode(wire) else {
+            panic!("the decoder reads the message as JSON");
+        };
+        assert_eq!(
+            json,
+            simd_json::json!({"signed": "AQID", "unsigned": "1204", "other": 7, "names": "ada"})
+        );
+        let output = converter
+            .transform(
+                &create_test_metadata(),
+                create_test_message(Payload::Json(json)),
+            )
+            .expect("base64 is not a number that a field cannot hold")
+            .expect("the message is kept");
+
+        let Payload::Raw(bytes) = output.payload else {
+            panic!("a loaded schema must produce binary protobuf");
+        };
+        assert_eq!(bytes, kept, "base64 text is not read as a number");
     }
 
     fn try_convert_integer(

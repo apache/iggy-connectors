@@ -11,7 +11,7 @@ Target: Oracle 19c Enterprise Edition and later, multitenant (CDB) and non-CDB. 
 XStream needs an Oracle licence, so this project cannot run the Oracle tests in its own CI. The connector is tested, not benchmarked, and what was tested is limited:
 
 - **Tested:** the whole `tests/oracle` suite, on Oracle Database 19.3.0.0 Enterprise Edition, multitenant (CDB) with two PDBs, in Docker. The image is `container-registry.oracle.com/database/enterprise:19.3.0.0`. The tag can move, and the tested digest was `sha256:2df7530ac81566f8659e13d41fda029e5c08a983147e5b372b173476a74ab62e`.
-  All 25 tests passed, and the 4 live statement tests of `src/oci/statement.rs` passed in the same run. The 25 include the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`.
+  All 26 tests passed, and the 4 live statement tests of `src/oci/statement.rs` passed in the same run. The 26 include the cancellation test `given_open_cancelled_during_attach_when_closing_should_detach_the_attached_session`.
   They also include the wallet login test, which skips without `ORACLE_XSTREAM_WALLET_CONNECT` and ran in a separate run with a wallet. The pull request that added the suite names the tested commit and has the run log. The Oracle client was Instant Client Basic 19.33 for Linux x86_64. Other client versions, for example 23.x, were not tested.
 - **Not tested:** the newest 19c release, a non-CDB database, Oracle 21c and later, Standard Edition 2, RAC, Data Guard and managed cloud databases. The setup scripts were written for a CDB and a non-CDB, but only the CDB path was run.
 - **Not measured:** this project publishes no performance figures for the connector.
@@ -292,7 +292,7 @@ The script never drops the administrator, because the suite needs it to log in a
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In the latest full run the suite took 3140 seconds (about 52 minutes).
+In the latest full run the suite took 3218 seconds (about 54 minutes).
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 

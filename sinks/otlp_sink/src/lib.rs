@@ -60,12 +60,15 @@ const GRPC_LOGS_METHOD: &str = "/opentelemetry.proto.collector.logs.v1.LogsServi
 /// uncompressed body as compressed, and a configured `content-type` would be overwritten.
 const HTTP_RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
 /// tonic sets `content-type` and `te` for every call and drops a configured value without an
-/// error. A call has no `content-length`, and a configured one fails every export. The rest
-/// belong to one HTTP/1 connection, and hyper drops them from an HTTP/2 request.
-const GRPC_RESERVED_HEADERS: [&str; 8] = [
+/// error. A call has no `content-length`, and a configured one fails every export. A `host`
+/// goes out next to the `:authority` of the endpoint, and a receiver can refuse a call whose
+/// two names differ. The rest belong to one HTTP/1 connection, and hyper drops them from an
+/// HTTP/2 request.
+const GRPC_RESERVED_HEADERS: [&str; 9] = [
     "connection",
     "content-length",
     "content-type",
+    "host",
     "keep-alive",
     "proxy-connection",
     "te",
@@ -721,7 +724,9 @@ fn endpoint_for_log(endpoint: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grpc_receiver::{Reply, ScriptedReceiver, refusal, refusal_with_retry_info};
+    use crate::grpc_receiver::{
+        Received, Reply, ScriptedReceiver, refusal, refusal_with_retry_info,
+    };
     use iggy_connector_sdk::Schema;
     use opentelemetry_proto::tonic::collector::logs::v1::{
         ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -1105,21 +1110,19 @@ mod tests {
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
     }
 
+    /// Open a sink of `protocol` with the header `name`.
+    fn open_with_header(protocol: Protocol, name: &str) -> Result<(), Error> {
+        let mut config = test_config();
+        config.protocol = Some(protocol);
+        config.headers = Some(HashMap::from([(
+            name.to_owned(),
+            SecretString::from("gzip"),
+        )]));
+        open(&mut OtlpSink::new(1, config))
+    }
+
     #[test]
     fn given_reserved_header_should_point_to_compression_only_for_an_encoding() {
-        let error_for = |protocol, name: &str| {
-            let mut config = test_config();
-            config.protocol = Some(protocol);
-            config.headers = Some(HashMap::from([(
-                name.to_owned(),
-                SecretString::from("gzip"),
-            )]));
-            match open(&mut OtlpSink::new(1, config)) {
-                Err(Error::InvalidConfigValue(message)) => message,
-                other => panic!("{name} must fail open, got {other:?}"),
-            }
-        };
-
         for (protocol, name, names_compression) in [
             (Protocol::HttpProtobuf, "Content-Encoding", true),
             (Protocol::HttpProtobuf, "content-type", false),
@@ -1128,7 +1131,10 @@ mod tests {
             (Protocol::Grpc, "content-length", false),
             (Protocol::Grpc, "grpc-status", false),
         ] {
-            let message = error_for(protocol, name);
+            let result = open_with_header(protocol, name);
+            let Err(Error::InvalidConfigValue(message)) = result else {
+                panic!("{name} must fail open, got {result:?}");
+            };
             assert!(message.contains(name), "{message}");
             assert_eq!(
                 message.contains("compression"),
@@ -1140,16 +1146,6 @@ mod tests {
 
     #[test]
     fn given_header_that_the_sink_sets_itself_should_fail_open() {
-        let open_with_header = |protocol, name: &str| {
-            let mut config = test_config();
-            config.protocol = Some(protocol);
-            config.headers = Some(HashMap::from([(
-                name.to_owned(),
-                SecretString::from("gzip"),
-            )]));
-            open(&mut OtlpSink::new(1, config))
-        };
-
         for name in ["Content-Type", "content-encoding"] {
             assert!(
                 matches!(
@@ -1163,6 +1159,7 @@ mod tests {
             "Content-Type",
             "content-length",
             "Connection",
+            "Host",
             "keep-alive",
             "proxy-connection",
             "transfer-encoding",
@@ -1184,6 +1181,7 @@ mod tests {
         for (protocol, name) in [
             (Protocol::HttpProtobuf, "grpc-timeout"),
             (Protocol::HttpProtobuf, "te"),
+            (Protocol::HttpProtobuf, "host"),
             (Protocol::Grpc, "content-encoding"),
             (Protocol::Grpc, "x-grpc-tenant"),
         ] {
@@ -1210,12 +1208,26 @@ mod tests {
     }
 
     /// Consume `messages` with a gRPC sink of `configure`'s config, against a receiver that
-    /// gives `replies`. Returns the result, the exports received and the sink.
+    /// gives `replies`. Returns the result, the requests received and the sink.
     fn consume_over_grpc(
         replies: impl IntoIterator<Item = Reply>,
         configure: impl FnOnce(&mut OtlpSinkConfig),
         messages: Vec<ConsumedMessage>,
     ) -> (Result<(), Error>, Vec<ExportLogsServiceRequest>, OtlpSink) {
+        let (result, received, sink) = receive_over_grpc(replies, configure, messages);
+        let requests = received
+            .into_iter()
+            .map(|received| received.request)
+            .collect();
+        (result, requests, sink)
+    }
+
+    /// Like `consume_over_grpc`, with the metadata of each export.
+    fn receive_over_grpc(
+        replies: impl IntoIterator<Item = Reply>,
+        configure: impl FnOnce(&mut OtlpSinkConfig),
+        messages: Vec<ConsumedMessage>,
+    ) -> (Result<(), Error>, Vec<Received>, OtlpSink) {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(async {
@@ -1232,12 +1244,7 @@ mod tests {
                 sink.open().await.expect("valid config");
 
                 let result = sink.consume(&topic(), raw_metadata(), messages).await;
-                let requests = receiver
-                    .take_received()
-                    .into_iter()
-                    .map(|received| received.request)
-                    .collect();
-                (result, requests, sink)
+                (result, receiver.take_received(), sink)
             })
     }
 
@@ -1261,19 +1268,25 @@ mod tests {
         assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
     }
 
-    // tonic compresses a gRPC message itself, so the sink must hand it the plain bytes.
+    // tonic compresses a gRPC message itself, so the sink must hand it the plain bytes. The
+    // receiver reads a request with or without compression, so the encoding is checked too.
     #[test]
-    fn given_grpc_protocol_with_gzip_should_export_a_request_the_receiver_can_read() {
+    fn given_grpc_protocol_with_gzip_should_export_a_compressed_request_the_receiver_can_read() {
         let request = request_with_body("compressed");
 
-        let (result, received, _) = consume_over_grpc(
+        let (result, received, _) = receive_over_grpc(
             [],
             |config| config.compression = Some(Compression::Gzip),
             vec![raw_message(request.clone())],
         );
 
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(received, [decoded(&request)]);
+        let [received] = received.as_slice() else {
+            panic!("expected one export, got {}", received.len());
+        };
+        assert_eq!(received.request, decoded(&request));
+        let encoding = received.metadata.get("grpc-encoding");
+        assert_eq!(encoding.and_then(|value| value.to_str().ok()), Some("gzip"));
     }
 
     #[test]
@@ -1355,12 +1368,11 @@ mod tests {
     }
 
     // `consume` does not return while it waits, so a receiver must not hold it for longer
-    // than the operator allowed for one backoff.
+    // than the operator allowed for one backoff. The SDK caps the wait at the `max_delay` of
+    // the policy and tests that on a paused clock.
     #[test]
-    fn given_grpc_retry_info_above_max_retry_delay_should_wait_no_longer_than_that() {
-        let started = Instant::now();
-
-        let (result, received, _) = consume_over_grpc(
+    fn given_grpc_retry_info_above_max_retry_delay_should_retry_under_that_cap() {
+        let (result, received, sink) = consume_over_grpc(
             [
                 refusal_with_retry_info(tonic::Code::Unavailable, Duration::from_secs(30)),
                 Ok(ExportLogsServiceResponse::default()),
@@ -1371,11 +1383,8 @@ mod tests {
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(received.len(), 2);
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
+        let opened = sink.opened.as_ref().expect("the sink is open");
+        assert_eq!(opened.settings.retry.max_delay, Duration::from_millis(2));
     }
 
     #[test]

@@ -6483,6 +6483,7 @@ dependencies = [
  "flate2",
  "futures",
  "http",
+ "http-body",
  "humantime",
  "iggy",
  "iggy_common",

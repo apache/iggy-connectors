@@ -73,6 +73,9 @@ These header names are rejected:
 - gRPC: `content-type`, `te` and every name that starts with `grpc-`, because the sink sets them or gRPC drops them.
 - gRPC: `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, which HTTP/2 does not send.
 - gRPC: `content-length`, which fails every call, and a name that ends with `-bin`, which gRPC keeps for binary values.
+- gRPC: `host`, which would go out next to the `:authority` of the endpoint. A receiver can refuse a call whose two names differ.
+
+Over gRPC the headers also have to fit the grammar of gRPC metadata, or the connector does not start. A name holds only letters, digits, `_`, `.` and `-`. A value holds only printable ASCII, is not empty, and does not start or end with a space.
 
 TLS is used when the endpoint scheme is `https`, verified against the system's root certificates. Client certificates (mTLS) are not supported.
 
@@ -126,28 +129,33 @@ encoding = "log_record"
 
 ## Delivery
 
-The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for the failures the OTLP specification calls retryable:
+The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for these failures:
 
 - HTTP: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
 - gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS` and a connection that breaks during a call.
 - gRPC: `RESOURCE_EXHAUSTED`, only when the receiver sends a `RetryInfo` with it.
+- gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which is the answer of a proxy or a load balancer that cannot reach the receiver.
 
-Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. A request is encoded once, so every retry sends the same bytes.
+Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. Over HTTP, the OTLP specification also retries `408`, which the sink does not. A request is encoded once, so every retry sends the same bytes.
 
 Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit.
 
 When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
 
-A tonic receiver answers a request above its size limit with `OUT_OF_RANGE`, and it would refuse the same request again. A request that holds one message larger than `max_request_bytes` is therefore not retried after `OUT_OF_RANGE`, unless the status carries a `RetryInfo`. Other retryable failures of such a request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
+A tonic receiver refuses a request above its size limit in one of two ways:
+
+- `OUT_OF_RANGE`, when the bytes of the request on the wire are above the limit. It would refuse the same request again, so a request that holds one message larger than `max_request_bytes` is not retried after `OUT_OF_RANGE`, unless the status carries a `RetryInfo`. A smaller request is retried.
+- `RESOURCE_EXHAUSTED` without a `RetryInfo`, when a gzip request passes the limit only once the receiver expands it. That is permanent, whatever the request holds.
+
+Other retryable failures of a large request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
 
 When the receiver accepts a request but reports a `partial_success` with rejected log records, those records are logged and counted, and are not retried, as the specification requires.
 
 A success response that the sink cannot use counts as a failed request. Whether it is retried depends on the transport:
 
 - HTTP: a response that cannot be read, that is larger than 64 KiB, or that is not a protobuf `ExportLogsServiceResponse` is not retried, because the receiver already has the request.
-- gRPC: a response that does not decode is not retried, for the same reason.
+- gRPC: a response that does not decode, or that is larger than 4 MiB before or after it is expanded, is not retried, for the same reason.
 - gRPC: a response that stalls until `timeout`, or whose connection breaks, is retried, although the receiver can have the request.
-- gRPC: a response larger than 4 MiB arrives as `OUT_OF_RANGE` and is retried under the rule for that status. A compressed response that expands past 4 MiB arrives as `RESOURCE_EXHAUSTED` and is not retried.
 
 The sink does not support the runtime's [at-least-once delivery](../../runtime/README.md#sink-delivery-guarantees) yet, so a connector with `[delivery] guarantee = "at_least_once"` does not start.
 

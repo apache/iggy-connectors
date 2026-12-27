@@ -9,7 +9,30 @@ This page covers the transport settings. The [sink README](https://github.com/ap
 
 ## Configuration
 
-Use the runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration) and build `iggy_connector_otlp_sink`. Only `endpoint` is required.
+Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#quick-start). The fat image holds this sink. For a local build, run `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink` from the root of the connectors repository, and set `path` to `target/release/libiggy_connector_otlp_sink`.
+
+Save this connector file in the runtime's connector directory. The repository copy is at `runtime/example_config/connectors/otlp_sink.toml`.
+
+```toml
+type = "sink"
+key = "otlp"
+enabled = true
+version = 0
+name = "OTLP sink"
+path = "libiggy_connector_otlp_sink"
+
+[[streams]]
+stream = "telemetry"
+topics = ["logs"]
+schema = "raw"
+batch_length = 500
+consumer_group = "otlp_sink_connector"
+
+[plugin_config]
+endpoint = "http://localhost:4318"
+```
+
+The stream uses `schema = "raw"`: with the default `encoding`, each message holds one OTLP logs request, and the sink drops a message that is not one. Only `endpoint` is required in `[plugin_config]`.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -43,4 +66,9 @@ An `https` endpoint uses TLS with the system's root certificates. Credentials go
 
 ## Delivery
 
-The runtime commits offsets on read, so a batch that fails is not replayed. The sink retries inside `consume` for the failures that the OTLP specification calls retryable, and gives up on every other answer after one attempt. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the statuses of each protocol.
+The runtime commits offsets on read, so a batch that fails is not replayed. The sink retries inside `consume` instead:
+
+- HTTP: `429`, `502`, `503`, `504` and transport errors. The OTLP specification also retries `408`, which the sink does not.
+- gRPC: the statuses that the OTLP specification retries, and a connection that breaks during a call.
+
+Every other answer ends the request after one attempt. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.

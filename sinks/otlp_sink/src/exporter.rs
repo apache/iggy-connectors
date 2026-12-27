@@ -78,6 +78,21 @@ impl ExportError {
         }
     }
 
+    /// The error that `consume` returns once the attempts end: permanent when another
+    /// attempt could not succeed.
+    pub fn into_sdk_error(self, oversized: bool) -> Error {
+        let retryable = self.is_retryable(oversized);
+        let (Self::Transient(message)
+        | Self::Throttled(message, _)
+        | Self::Permanent(message)
+        | Self::LimitExceeded(message)) = self;
+        if retryable {
+            Error::CannotStoreData(message)
+        } else {
+            Error::PermanentHttpError(message)
+        }
+    }
+
     /// The delay that the receiver asked for before the next attempt.
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -188,17 +203,6 @@ impl fmt::Display for ExportError {
         | Self::Permanent(message)
         | Self::LimitExceeded(message)) = self;
         f.write_str(message)
-    }
-}
-
-impl From<ExportError> for Error {
-    fn from(error: ExportError) -> Self {
-        match error {
-            ExportError::Permanent(message) => Self::PermanentHttpError(message),
-            ExportError::Transient(message)
-            | ExportError::Throttled(message, _)
-            | ExportError::LimitExceeded(message) => Self::CannotStoreData(message),
-        }
     }
 }
 
@@ -467,18 +471,24 @@ struct ObservedChannel {
 
 impl Service<http::Request<Body>> for ObservedChannel {
     type Response = http::Response<Body>;
-    type Error = <Channel as Service<http::Request<Body>>>::Error;
+    type Error = Box<dyn StdError + Send + Sync>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.channel.poll_ready(cx)
+        self.channel.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let response = self.channel.call(request);
+        // The channel that `poll_ready` made ready takes the call.
+        let ready = self.channel.clone();
+        let mut channel = std::mem::replace(&mut self.channel, ready);
         let status_from_receiver = Arc::clone(&self.status_from_receiver);
         Box::pin(async move {
-            let response = response.await?;
+            let (head, message) = request.into_parts();
+            let encoded = EncodedBody::read(message).await?;
+            let response = channel
+                .call(http::Request::from_parts(head, Body::new(encoded)))
+                .await?;
             if response.headers().contains_key(GRPC_STATUS) {
                 status_from_receiver.store(true, Ordering::Relaxed);
             }
@@ -496,6 +506,42 @@ impl Service<http::Request<Body>> for ObservedChannel {
                 })
             }))
         })
+    }
+}
+
+/// A request body that is encoded already. tonic encodes and compresses a message when its
+/// body is read, and hyper reads it in the one task that sends every request of a connection.
+/// Read in the task of the export, a large request does not hold up the other topics of the
+/// sink, which share the connection.
+struct EncodedBody(std::vec::IntoIter<Bytes>);
+
+impl EncodedBody {
+    async fn read(mut body: Body) -> Result<Self, tonic::Status> {
+        let mut encoded = Vec::with_capacity(1);
+        while let Some(frame) =
+            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            if let Ok(data) = frame?.into_data() {
+                encoded.push(data);
+            }
+        }
+        Ok(Self(encoded.into_iter()))
+    }
+}
+
+impl http_body::Body for EncodedBody {
+    type Data = Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, tonic::Status>>> {
+        Poll::Ready(self.0.next().map(|data| Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.len() == 0
     }
 }
 
@@ -778,13 +824,9 @@ mod tests {
     };
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use std::convert::Infallible;
-    use std::future::Future;
     use std::io::Read as _;
     use std::net::SocketAddr;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -1001,8 +1043,8 @@ mod tests {
         .await
     }
 
-    /// The address of an HTTP/2 receiver that allows no streams, so a call waits in the client
-    /// for one, and a signal for the end of the first connection.
+    /// The address of an HTTP/2 receiver that allows no streams and answers no call, and a
+    /// signal for the end of its first connection.
     async fn receiver_that_allows_no_streams() -> (SocketAddr, oneshot::Receiver<()>) {
         const SETTINGS: u8 = 4;
         const PING: u8 = 6;
@@ -1084,7 +1126,10 @@ mod tests {
             let error = ExportError::from_status(&tonic::Status::new(code, "x"), true);
             assert!(error.is_retryable(false), "{code:?} should be retried");
             assert!(error.is_retryable(true), "{code:?} is not about the size");
-            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+            assert!(matches!(
+                error.into_sdk_error(false),
+                Error::CannotStoreData(_)
+            ));
         }
     }
 
@@ -1096,7 +1141,10 @@ mod tests {
 
         assert!(error.is_retryable(false));
         assert!(!error.is_retryable(true), "a tonic receiver's size limit");
-        assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+        assert!(matches!(
+            error.into_sdk_error(false),
+            Error::CannotStoreData(_)
+        ));
     }
 
     // tonic gives its own `OutOfRange` to a response above the size that it reads.
@@ -1107,7 +1155,10 @@ mod tests {
         let error = ExportError::from_status(&status, false);
 
         assert!(!error.is_retryable(false));
-        assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
+        assert!(matches!(
+            error.into_sdk_error(false),
+            Error::PermanentHttpError(_)
+        ));
     }
 
     #[test]
@@ -1122,13 +1173,19 @@ mod tests {
         let throttled = ExportError::from_status(&with, true);
         assert!(throttled.is_retryable(true));
         assert_eq!(throttled.retry_after(), Some(asked));
-        assert!(matches!(Error::from(throttled), Error::CannotStoreData(_)));
+        assert!(matches!(
+            throttled.into_sdk_error(false),
+            Error::CannotStoreData(_)
+        ));
 
         for status in [without, other, unreadable] {
             let error = ExportError::from_status(&status, true);
             assert!(!error.is_retryable(false), "{status:?}");
             assert_eq!(error.retry_after(), None);
-            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
+            assert!(matches!(
+                error.into_sdk_error(false),
+                Error::PermanentHttpError(_)
+            ));
         }
     }
 
@@ -1175,7 +1232,10 @@ mod tests {
         ] {
             let error = ExportError::from_status(&tonic::Status::new(code, "x"), true);
             assert!(!error.is_retryable(false), "{code:?} should not be retried");
-            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
+            assert!(matches!(
+                error.into_sdk_error(false),
+                Error::PermanentHttpError(_)
+            ));
         }
     }
 
@@ -1441,10 +1501,10 @@ mod tests {
     }
 
     // tonic ends a call that got no response headers with the timeout of `export`, so either of
-    // them can come first. hyper keeps the request of that call while it waits for a stream,
-    // and the connection, for as long as the channel is in use.
+    // them can come first. The receiver answers no call, with or without a stream for it, and
+    // hyper keeps the connection for as long as the channel is in use.
     #[test]
-    fn given_grpc_call_that_tonic_timed_out_waiting_for_a_stream_should_close_its_connection() {
+    fn given_grpc_call_that_tonic_timed_out_should_close_its_connection() {
         let (result, generation, closed) = run(async {
             let (address, closed) = receiver_that_allows_no_streams().await;
             let exporter = grpc_exporter(address, false, &[]);
@@ -1452,13 +1512,6 @@ mod tests {
                 channel,
                 generation,
             } = exporter.current();
-            // Connect first, so that the client knows the limit before the call.
-            tonic::client::Grpc::new(channel.clone())
-                .ready()
-                .await
-                .expect("connected");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
             // Without the timeout of `export`, so that tonic's ends the call.
             let result = exporter
                 .call(channel, generation, encoded(&one_record()))
@@ -1473,6 +1526,66 @@ mod tests {
         );
         assert_eq!(generation, 1);
         assert!(closed.is_ok(), "the receiver still has the connection");
+    }
+
+    /// A request body that notes the task that reads it.
+    struct ProbedBody {
+        message: Option<Bytes>,
+        read_in: Arc<Mutex<Option<tokio::task::Id>>>,
+    }
+
+    impl http_body::Body for ProbedBody {
+        type Data = Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, tonic::Status>>> {
+            *self.read_in.lock().expect("lock") = tokio::task::try_id();
+            Poll::Ready(self.message.take().map(|message| Ok(Frame::data(message))))
+        }
+    }
+
+    // tonic encodes and compresses a message when its body is read. hyper reads it in the one
+    // task that sends every request of a connection, which all topics of a sink share.
+    #[test]
+    fn given_grpc_request_should_be_encoded_in_the_task_of_the_export() {
+        let (response, exporting_task, reading_task) = run(async {
+            let receiver = ScriptedReceiver::default();
+            let running = receiver.start().await;
+            let exporter = grpc_exporter(running.address(), false, &[]);
+            let read_in = Arc::new(Mutex::new(None));
+            let request = http::Request::post(GRPC_LOGS_METHOD)
+                .header(CONTENT_TYPE, "application/grpc")
+                .body(Body::new(ProbedBody {
+                    // An empty message, with its five-byte prefix.
+                    message: Some(Bytes::from_static(&[0; 5])),
+                    read_in: Arc::clone(&read_in),
+                }))
+                .expect("valid request");
+            let mut channel = ObservedChannel {
+                channel: exporter.current().channel,
+                status_from_receiver: Arc::default(),
+            };
+
+            let export = tokio::spawn(async move {
+                std::future::poll_fn(|cx| channel.poll_ready(cx))
+                    .await
+                    .expect("ready");
+                let response = channel.call(request).await;
+                (
+                    response.map(|response| response.status()),
+                    tokio::task::id(),
+                )
+            });
+            let (response, exporting_task) = export.await.expect("the export ends");
+            let reading_task = *read_in.lock().expect("lock");
+            (response, exporting_task, reading_task)
+        });
+
+        assert!(matches!(response, Ok(StatusCode::OK)), "{response:?}");
+        assert_eq!(reading_task, Some(exporting_task));
     }
 
     // A panic that leaves `consume` ends the whole runtime, with every connector in it. The
@@ -1675,14 +1788,20 @@ mod tests {
             let status = StatusCode::from_u16(status).expect("valid status");
             let error = ExportError::from_http_status(status, b"bad request");
             assert!(!error.is_retryable(false), "{status} should not be retried");
-            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
+            assert!(matches!(
+                error.into_sdk_error(false),
+                Error::PermanentHttpError(_)
+            ));
         }
     }
 
     #[test]
     fn given_transient_error_should_map_to_retryable_sdk_error() {
         let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, b"");
-        assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+        assert!(matches!(
+            error.into_sdk_error(false),
+            Error::CannotStoreData(_)
+        ));
     }
 
     #[test]

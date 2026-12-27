@@ -581,12 +581,7 @@ impl OtlpSink {
             }
             Err(failure) => {
                 error!("{context} {failure}");
-                let error = failure.into_error();
-                // The receiver would refuse the same message again.
-                if oversized && matches!(error, ExportError::LimitExceeded(_)) {
-                    return Err(Error::PermanentHttpError(error.to_string()));
-                }
-                Err(error.into())
+                Err(failure.into_error().into_sdk_error(oversized))
             }
         }
     }
@@ -1136,6 +1131,8 @@ mod tests {
             (Protocol::HttpProtobuf, "content-type", false),
             (Protocol::Grpc, "grpc-encoding", true),
             (Protocol::Grpc, "grpc-accept-encoding", true),
+            // `compression` chooses the content encoding, and not the framing of HTTP/1.
+            (Protocol::Grpc, "Transfer-Encoding", false),
             (Protocol::Grpc, "content-length", false),
             (Protocol::Grpc, "grpc-status", false),
         ] {
@@ -1184,18 +1181,6 @@ mod tests {
                 ),
                 "gRPC sets or drops {name}, or fails the call for it"
             );
-        }
-        // `compression` chooses the content encoding, and not the framing of HTTP/1.
-        for (protocol, name, advised) in [
-            (Protocol::HttpProtobuf, "Content-Encoding", true),
-            (Protocol::Grpc, "grpc-encoding", true),
-            (Protocol::Grpc, "grpc-accept-encoding", true),
-            (Protocol::Grpc, "Transfer-Encoding", false),
-        ] {
-            let Err(Error::InvalidConfigValue(message)) = open_with_header(protocol, name) else {
-                panic!("{name} is reserved");
-            };
-            assert_eq!(message.contains("use compression"), advised, "{message}");
         }
         // A name that only one transport sets is an ordinary header for the other.
         for (protocol, name) in [

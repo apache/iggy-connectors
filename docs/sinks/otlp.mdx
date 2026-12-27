@@ -9,7 +9,14 @@ This page covers the transport settings. The [sink README](https://github.com/ap
 
 ## Configuration
 
-Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#quick-start). The fat image holds this sink. For a local build, run `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink` from the root of the connectors repository, and set `path` to `target/release/libiggy_connector_otlp_sink`.
+Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#quick-start). The fat image holds this sink. Create the stream and the topic of the sample below before the runtime starts, because a sink does not start without them:
+
+```bash
+docker exec iggy-demo iggy -u iggy -p iggy stream create telemetry
+docker exec iggy-demo iggy -u iggy -p iggy topic create telemetry logs 1 none 1d
+```
+
+For a local build, follow [Build from source](https://github.com/apache/iggy-connectors#build-from-source) in the repository instead. Its broker publishes the port that a runtime on your machine connects to, and its container is named `iggy`. Build the sink with `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink`, and set `path` to `target/release/libiggy_connector_otlp_sink`.
 
 Save this connector file in the runtime's connector directory. The repository has a longer example at `runtime/example_config/connectors/otlp_sink.toml`.
 

@@ -564,6 +564,46 @@ async fn given_a_view_named_like_a_table_when_opening_should_not_check_the_colum
     source.close().await.expect("close");
 }
 
+/// Oracle can show a PDB in one CDB view and hide it in another when `CONTAINER_DATA` is set for single views. A named
+/// table whose columns cannot be read is refused, because its column types cannot be checked. A wildcard entry only
+/// warns, and the check works again when the attribute is removed.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_columns_view_that_hides_the_pdb_when_opening_should_refuse_a_named_table_and_name_the_fix()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("PLAIN");
+    let wildcard = format!("{}.*", fixture.server());
+    {
+        let _hidden = fixture.hide_pdbs_in_columns_view();
+
+        let error = open_refused(fixture.config(None, Some(&[&table]))).await;
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains("CONTAINER_DATA") && message.contains(&table)),
+            "unexpected error: {error}"
+        );
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&[&wildcard])), None);
+        source
+            .open()
+            .await
+            .expect("a wildcard entry only warns when the columns cannot be read");
+        source.close().await.expect("close");
+    }
+
+    let mut source = OracleSource::new(1, fixture.config(None, Some(&[&table])), None);
+    source
+        .open()
+        .await
+        .expect("the table opens again when the attribute is removed");
+    source.close().await.expect("close");
+}
+
 /// A named table is refused when its support mode is not FULL or when it has a column that the connector cannot decode.
 /// A table with only a LOB column has support mode NONE, and one with a ROWID column has support mode ID KEY (both
 /// measured on 19.3). The NONE refusal also proves that the table check found the table in the PDB of the outbound

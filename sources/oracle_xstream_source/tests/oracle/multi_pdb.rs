@@ -81,6 +81,63 @@ async fn given_two_pdbs_with_one_server_each_when_polling_should_report_the_own_
     second_source.close().await.expect("close");
 }
 
+/// The connector learns the database of the outbound server at `open`, before any acknowledgement. When the session is
+/// lost before the first acknowledgement, the attach again must keep that database, so the change of the other PDB
+/// still stops the connector and is not delivered.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator and a second PDB, see the README"]
+async fn given_a_killed_session_before_the_first_acknowledgement_when_the_other_pdb_changes_should_stop_without_delivering_it()
+ {
+    let Some((first_env, second_env)) = OracleEnv::require_two_pdbs() else {
+        return;
+    };
+    let (first_pdb, second_pdb) = (first_env.pdb.clone(), second_env.pdb.clone());
+    let mut fixture = OracleFixture::start(first_env, &[TABLE]);
+    fixture.add_pdb(&second_pdb, &[TABLE]);
+    let (first_database, second_database) = (
+        fixture.global_name(&first_pdb),
+        fixture.global_name(&second_pdb),
+    );
+    let mut config = fixture.config(None, None);
+    config.reattach_backoff = Some("1s".to_owned());
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+
+    fixture.kill_outbound_session();
+    fixture.sql_in(
+        &second_pdb,
+        &format!("INSERT INTO {} VALUES (2);\nCOMMIT;\n", fixture.table("T")),
+    );
+
+    let (mut delivered, mut stop, mut failed_polls) = (Vec::new(), None, 0);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while stop.is_none() && Instant::now() < deadline {
+        match poll_before(&source, deadline).await {
+            Ok(batch) => {
+                delivered.extend(batch.messages);
+                stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
+            }
+            Err(error @ Error::SchemaMismatch(_)) => stop = Some(error),
+            Err(_) => failed_polls += 1,
+        }
+    }
+    let stop = stop.expect("the source did not stop");
+    assert!(
+        matches!(&stop, Error::SchemaMismatch(message) if message.contains(&first_database) && message.contains(&second_database)),
+        "{stop:?}"
+    );
+    assert!(
+        failed_polls > 0,
+        "the connector did not notice the killed session"
+    );
+    assert!(
+        delivered.is_empty(),
+        "the change of the other PDB was delivered: {delivered:?}"
+    );
+    source.close().await.expect("close");
+}
+
 /// The known limit until the connector accepts a list of PDBs: the connector binds to the source database that the
 /// outbound server reports at open, and the first change of the other PDB stops it with the names of both. The server
 /// does not deliver the two PDBs in the order of the commits, so the insert of the first PDB may or may not arrive before

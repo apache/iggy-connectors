@@ -222,10 +222,7 @@ async fn given_a_killed_session_when_polling_should_attach_again_without_replayi
     assert_eq!(first.len(), 1);
     settle(&source, &mut state).await;
 
-    fixture.query_root(&format!(
-        "BEGIN\n  FOR s IN (SELECT sid, serial# FROM v$xstream_outbound_server WHERE server_name = '{}') LOOP\n    EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial# || ''' IMMEDIATE';\n  END LOOP;\nEND;\n/\n",
-        fixture.server()
-    ));
+    fixture.kill_outbound_session();
     fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
 
     let (mut failures, mut rows, mut last_error) = (0, Vec::new(), None);
@@ -322,7 +319,7 @@ async fn given_columns_of_every_supported_type_when_polling_should_deliver_the_d
         "INSERT INTO {table} VALUES (1, 12345.67, -0.5, 12345678901234567890123456789012345678, TO_DATE('2026-11-25 10:11:12', 'YYYY-MM-DD HH24:MI:SS'), TIMESTAMP '2026-11-25 10:11:12.123456', TIMESTAMP '2026-11-25 10:11:12.5 +05:30', HEXTORAW('DEADBEEF'), 1.5f, -2.25d, 1.5, 2.25, UNISTR('calf\\00e9 \\4e2d'), 'ab', NULL);\nCOMMIT;\n"
     ));
 
-    let mut source = OracleSource::new(1, fixture.config(None, None), None);
+    let mut source = OracleSource::new(1, fixture.config(None, Some(&[&table])), None);
     source.open().await.expect("open");
     let mut state = None;
     let events = collect(&source, &mut state, 1).await;

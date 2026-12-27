@@ -184,6 +184,13 @@ pub enum SetupError {
     )]
     UnsupportedColumns { columns: String },
     #[error(
+        "the login user sees the tables of the `tables` entry {entry} in CDB_XSTREAM_OUT_SUPPORT_MODE but no column of \
+         them in CDB_TAB_COLUMNS, so their column types cannot be checked. Oracle can show a PDB in one CDB view and hide \
+         it in another when CONTAINER_DATA is set for single views. Set CONTAINER_DATA of the user as the default \
+         attribute, or for CDB_TAB_COLUMNS as well, see the README, Database setup"
+    )]
+    HiddenColumns { entry: String },
+    #[error(
         "the loader does not find the data library (libociei.so) of the Oracle client {library}, and ORACLE_HOME is \
          not set, so the client cannot create its environment and would crash the process. Use an Instant Client \
          Basic package and put its directory in LD_LIBRARY_PATH, or set ORACLE_HOME to a home that holds nls/data \

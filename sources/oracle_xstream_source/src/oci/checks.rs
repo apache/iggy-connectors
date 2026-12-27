@@ -32,7 +32,7 @@ const MAX_LISTED_ITEMS: usize = 20;
 const OUTBOUND_VIEW: &str = "DBA_XSTREAM_OUTBOUND";
 const STATUS_ABORTED: &str = "ABORTED";
 const OUTBOUND_SERVER: Select = Select::new(
-    "SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER') \
+    c"SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER') \
      FROM dba_xstream_outbound WHERE UPPER(server_name) = UPPER(:1)",
     4,
 );
@@ -60,7 +60,7 @@ const DECODED_TYPES: [&str; 10] = [
 // database without PDBs has no such container, and no rows then means that nothing is refused. Owner and name are
 // compared in upper case, as `TableFilter` does, so that an entry also covers a quoted mixed-case name.
 const SUPPORT_MODE: Select = Select::new(
-    "SELECT owner, object_name, support_mode FROM cdb_xstream_out_support_mode \
+    c"SELECT owner, object_name, support_mode FROM cdb_xstream_out_support_mode \
      WHERE con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
      AND UPPER(owner) = :2 AND (:3 = '*' OR UPPER(object_name) = :4)",
     3,
@@ -68,7 +68,7 @@ const SUPPORT_MODE: Select = Select::new(
 // `CDB_TAB_COLUMNS` also lists the columns of views, so it is joined to the support view, which lists tables only, on
 // the exact container, owner and name. A view that has the name of a table in other letters must not count as it.
 const TABLE_COLUMNS: Select = Select::new(
-    "SELECT c.owner, c.table_name, c.column_name, c.data_type FROM cdb_tab_columns c \
+    c"SELECT c.owner, c.table_name, c.column_name, c.data_type FROM cdb_tab_columns c \
      JOIN cdb_xstream_out_support_mode s \
      ON s.con_id = c.con_id AND s.owner = c.owner AND s.object_name = c.table_name \
      WHERE c.con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
@@ -183,7 +183,7 @@ pub(super) fn tables(
         } else {
             &mut entry_undecoded
         };
-        let _: usize = read_rows(
+        let columns_read = read_rows(
             connection
                 .query(TABLE_COLUMNS, &binds)
                 .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?,
@@ -194,6 +194,17 @@ pub(super) fn tables(
                 }
             },
         )?;
+        if found > 0 && columns_read == 0 {
+            if warn_only {
+                warn!(
+                    "tables entry {entry} matches {found} table(s) in CDB_XSTREAM_OUT_SUPPORT_MODE, but CDB_TAB_COLUMNS shows no column of them, so their column types are not checked ({connector})"
+                );
+            } else {
+                return Err(StreamError::Setup(SetupError::HiddenColumns {
+                    entry: entry.to_string(),
+                }));
+            }
+        }
         if entry_undecoded.total > 0 {
             return Err(StreamError::Setup(SetupError::UnsupportedColumns {
                 columns: entry_undecoded.list(),

@@ -21,12 +21,13 @@
 )]
 
 //! Read-only SQL on a [`Connection`]: constant `SELECT` text, text binds, text columns. Nothing from the configuration
-//! or from the database can become statement text, because a [`Select`] is built from a `&'static str` only.
+//! or from the database can become statement text, because a [`Select`] is built from a `&'static CStr` only.
 //!
 //! The layer cannot prove that a statement writes nothing: a `SELECT` can call a function that does, and
 //! `SELECT ... FOR UPDATE` locks rows. The database account of the connector must not hold privileges that make this
 //! matter.
 
+use std::ffi::CStr;
 use std::ptr::{null, null_mut};
 
 use tracing::warn;
@@ -54,16 +55,17 @@ const INDICATOR_NULL: i16 = -1;
 const INDICATOR_OK: i16 = 0;
 const RETURN_CODE_OK: u16 = 0;
 
-/// The text of one `SELECT` and its column count. It cannot be built from a runtime string.
+/// The text of one `SELECT` and its column count. It cannot be built from a runtime string. `OCIStmtPrepare2` requires
+/// the text to end with a NUL byte, which a C string literal has.
 #[derive(Clone, Copy)]
 pub(super) struct Select {
-    text: &'static str,
+    text: &'static CStr,
     columns: usize,
 }
 
 impl Select {
     /// `columns` is the number of text columns that the statement selects.
-    pub(super) const fn new(text: &'static str, columns: usize) -> Self {
+    pub(super) const fn new(text: &'static CStr, columns: usize) -> Self {
         Self { text, columns }
     }
 }
@@ -163,15 +165,15 @@ impl Statement<'_> {
 
     fn prepare(&mut self, select: Select) -> Result<(), StreamError> {
         let connection = self.connection;
-        let text = select.text.as_bytes();
-        // SAFETY: the service and error handles are live, `text` outlives the call and OCI copies it.
+        let text = select.text;
+        // SAFETY: the service and error handles are live, `text` is NUL-terminated and outlives the call, and OCI copies it.
         let prepare_rc = unsafe {
             (connection.client.stmt_prepare)(
                 connection.service,
                 &raw mut self.handle,
                 connection.error,
-                text.as_ptr(),
-                length::<u32>(text.len())?,
+                text.as_ptr().cast(),
+                length::<u32>(text.count_bytes())?,
                 null(),
                 0,
                 NTV_SYNTAX,
@@ -389,7 +391,7 @@ mod tests {
         };
         let mut rows = connection
             .query(
-                Select::new("SELECT :1, :2, NULL FROM dual", 3),
+                Select::new(c"SELECT :1, :2, NULL FROM dual", 3),
                 &["ORCLPDB1", "own\u{e9}"],
             )
             .unwrap();
@@ -411,7 +413,7 @@ mod tests {
             return;
         };
         let error = connection
-            .query(Select::new("SELECT 1 FROM no_such_table_131", 1), &[])
+            .query(Select::new(c"SELECT 1 FROM no_such_table_131", 1), &[])
             .err()
             .unwrap();
         assert_eq!(error.ora_code(), Some(942));
@@ -426,7 +428,7 @@ mod tests {
         let total = PREFETCH_ROWS * 3 + 7;
         let mut rows = connection
             .query(
-                Select::new("SELECT TO_CHAR(level) FROM dual CONNECT BY level <= :1", 1),
+                Select::new(c"SELECT TO_CHAR(level) FROM dual CONNECT BY level <= :1", 1),
                 &[&total.to_string()],
             )
             .unwrap();
@@ -447,7 +449,7 @@ mod tests {
         let mut rows = connection
             .query(
                 Select::new(
-                    "SELECT CASE WHEN :1 IS NULL THEN 'null' ELSE 'text' END FROM dual",
+                    c"SELECT CASE WHEN :1 IS NULL THEN 'null' ELSE 'text' END FROM dual",
                     1,
                 ),
                 &[""],

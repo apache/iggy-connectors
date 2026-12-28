@@ -17,7 +17,7 @@
 
 //! OTLP transports. A request is encoded once and the same bytes are reused on every retry.
 
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::FutureExt as _;
@@ -29,6 +29,7 @@ use prost::Message;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
 use std::any::Any;
+use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io::Write as _;
@@ -54,6 +55,9 @@ const GRPC_STATUS: &str = "grpc-status";
 /// The most that the response headers of a gRPC call can hold, the status and its details
 /// among them.
 const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
+/// A gRPC message starts with one byte that says whether it is compressed and four bytes of
+/// its length.
+const GRPC_PREFIX_BYTES: usize = 5;
 
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
@@ -226,12 +230,13 @@ pub enum Exporter {
 }
 
 impl Exporter {
-    /// Prepare the bytes sent on every attempt of one request. OTLP/HTTP compresses the body
-    /// here, once. gRPC compresses each message inside tonic, on every attempt.
+    /// Prepare the bytes sent on every attempt of one request, compressed here, once.
+    /// OTLP/HTTP sends them as the body, and gRPC as the one message of the call.
     pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<Bytes, Error> {
         match self {
+            Self::Grpc(grpc) => grpc_message(&encoded, grpc.gzip),
             Self::Http(http) if http.gzip => gzip(&encoded).map(Bytes::from),
-            Self::Grpc(_) | Self::Http(_) => Ok(Bytes::from(encoded)),
+            Self::Http(_) => Ok(Bytes::from(encoded)),
         }
     }
 
@@ -309,7 +314,7 @@ impl GrpcExporter {
         })
     }
 
-    async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
+    async fn export(&self, message: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
         let CurrentChannel {
             channel,
             generation,
@@ -318,7 +323,7 @@ impl GrpcExporter {
         // `consume` ends the runtime with every connector in it, so it stops here. The panic
         // hides the status, so the failure is permanent, even when the receiver refused the
         // request with a status that the sink retries.
-        let attempt = AssertUnwindSafe(self.call(channel, generation, body)).catch_unwind();
+        let attempt = AssertUnwindSafe(self.call(channel, generation, message)).catch_unwind();
         // tonic's own timeout ends when the response headers arrive, so a receiver that stalls
         // the body or the trailers would hold the attempt open without this one.
         match tokio::time::timeout(self.timeout, attempt).await {
@@ -364,13 +369,16 @@ impl GrpcExporter {
         &self,
         channel: Channel,
         generation: u64,
-        body: Bytes,
+        message: Bytes,
     ) -> Result<ExportLogsServiceResponse, ExportError> {
         let status_from_receiver = Arc::new(AtomicBool::new(false));
         let mut grpc = tonic::client::Grpc::new(ObservedChannel {
             channel,
+            message,
             status_from_receiver: Arc::clone(&status_from_receiver),
         });
+        // tonic compresses no request here. It names the encoding of the message in
+        // `grpc-encoding` and reads a compressed response.
         if self.gzip {
             grpc = grpc
                 .send_compressed(CompressionEncoding::Gzip)
@@ -383,12 +391,13 @@ impl GrpcExporter {
             ))
         })?;
 
-        let mut request = tonic::Request::new(body);
+        // An empty stream, because `ObservedChannel` sends the message.
+        let mut request = tonic::Request::new(futures::stream::empty::<Infallible>());
         *request.metadata_mut() = self.metadata.clone();
         // Sent as `grpc-timeout`, so the receiver stops working on a call the sink gave up on.
         // It goes into the metadata, so it must come after the assignment above.
         request.set_timeout(self.timeout);
-        grpc.unary(request, self.path.clone(), EncodedCodec)
+        grpc.client_streaming(request, self.path.clone(), ResponseCodec)
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| {
@@ -460,10 +469,12 @@ fn metadata(headers: &[(String, String)]) -> Result<MetadataMap, Error> {
     Ok(metadata)
 }
 
-/// The channel of one call. It notes whether the receiver sent a status, and keeps tonic from
-/// reading a response that is not gRPC.
+/// The channel of one call. It sends the message that `prepare_body` made, so that a retry
+/// does not compress it again. It notes whether the receiver sent a status, and keeps tonic
+/// from reading a response that is not gRPC.
 struct ObservedChannel {
     channel: Channel,
+    message: Bytes,
     status_from_receiver: Arc<AtomicBool>,
 }
 
@@ -480,12 +491,13 @@ impl Service<http::Request<Body>> for ObservedChannel {
         // The channel that `poll_ready` made ready takes the call.
         let ready = self.channel.clone();
         let mut channel = std::mem::replace(&mut self.channel, ready);
+        let message = EncodedBody(Some(self.message.clone()));
         let status_from_receiver = Arc::clone(&self.status_from_receiver);
         Box::pin(async move {
-            let (head, message) = request.into_parts();
-            let encoded = EncodedBody::read(message).await?;
+            // The body that tonic made holds no message, and nothing reads it.
+            let (head, _) = request.into_parts();
             let response = channel
-                .call(http::Request::from_parts(head, Body::new(encoded)))
+                .call(http::Request::from_parts(head, Body::new(message)))
                 .await?;
             if response.headers().contains_key(GRPC_STATUS) {
                 status_from_receiver.store(true, Ordering::Relaxed);
@@ -507,25 +519,8 @@ impl Service<http::Request<Body>> for ObservedChannel {
     }
 }
 
-/// A request body that is encoded already. tonic encodes and compresses a message when its
-/// body is read, and hyper reads it in the one task that sends every request of a connection.
-/// Read in the task of the export, a large request does not hold up the other topics of the
-/// sink, which share the connection.
-struct EncodedBody(std::vec::IntoIter<Bytes>);
-
-impl EncodedBody {
-    async fn read(mut body: Body) -> Result<Self, tonic::Status> {
-        let mut encoded = Vec::with_capacity(1);
-        while let Some(frame) =
-            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
-        {
-            if let Ok(data) = frame?.into_data() {
-                encoded.push(data);
-            }
-        }
-        Ok(Self(encoded.into_iter()))
-    }
-}
+/// A request body of one gRPC message that is encoded already.
+struct EncodedBody(Option<Bytes>);
 
 impl http_body::Body for EncodedBody {
     type Data = Bytes;
@@ -535,11 +530,11 @@ impl http_body::Body for EncodedBody {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, tonic::Status>>> {
-        Poll::Ready(self.0.next().map(|data| Ok(Frame::data(data))))
+        Poll::Ready(self.0.take().map(|message| Ok(Frame::data(message))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.len() == 0
+        self.0.is_none()
     }
 }
 
@@ -769,27 +764,52 @@ fn with_causes(head: String, mut source: Option<&(dyn StdError + 'static)>) -> S
     text
 }
 
+/// The one message of a gRPC call, with its prefix.
+fn grpc_message(encoded: &[u8], compress: bool) -> Result<Bytes, Error> {
+    let payload = if compress {
+        encoded.len() / 2
+    } else {
+        encoded.len()
+    };
+    let mut message = Vec::with_capacity(GRPC_PREFIX_BYTES + payload);
+    message.extend_from_slice(&[0; GRPC_PREFIX_BYTES]);
+    if compress {
+        message = gzip_onto(message, encoded)?;
+    } else {
+        message.extend_from_slice(encoded);
+    }
+    let length = u32::try_from(message.len() - GRPC_PREFIX_BYTES)
+        .map_err(|_| Error::Serialization("a gRPC message holds less than 4 GiB".to_owned()))?;
+    message[0] = u8::from(compress);
+    message[1..GRPC_PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+    Ok(Bytes::from(message))
+}
+
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::default());
+    gzip_onto(Vec::with_capacity(bytes.len() / 2), bytes)
+}
+
+/// Compress `bytes` onto the end of `output`.
+fn gzip_onto(output: Vec<u8>, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut encoder = GzEncoder::new(output, Compression::default());
     encoder
         .write_all(bytes)
         .and_then(|()| encoder.finish())
         .map_err(|error| Error::Serialization(format!("gzip: {error}")))
 }
 
-/// Sends a request that is already encoded, so that a retry does not encode the message
-/// again, and decodes the response. tonic copies the bytes into its own buffer on each
-/// attempt.
-struct EncodedCodec;
+/// Decodes the response. tonic encodes no request: the stream that it gets is empty, and
+/// `ObservedChannel` sends the message.
+struct ResponseCodec;
 
-impl Codec for EncodedCodec {
-    type Encode = Bytes;
+impl Codec for ResponseCodec {
+    type Encode = Infallible;
     type Decode = ExportLogsServiceResponse;
-    type Encoder = BytesEncoder;
+    type Encoder = NoEncoder;
     type Decoder = ProstDecoder<ExportLogsServiceResponse>;
 
-    fn encoder(&mut self) -> BytesEncoder {
-        BytesEncoder
+    fn encoder(&mut self) -> NoEncoder {
+        NoEncoder
     }
 
     fn decoder(&mut self) -> ProstDecoder<ExportLogsServiceResponse> {
@@ -797,15 +817,14 @@ impl Codec for EncodedCodec {
     }
 }
 
-struct BytesEncoder;
+struct NoEncoder;
 
-impl Encoder for BytesEncoder {
-    type Item = Bytes;
+impl Encoder for NoEncoder {
+    type Item = Infallible;
     type Error = tonic::Status;
 
-    fn encode(&mut self, item: Bytes, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-        dst.put(item);
-        Ok(())
+    fn encode(&mut self, item: Infallible, _: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        match item {}
     }
 }
 
@@ -822,7 +841,6 @@ mod tests {
         ExportLogsPartialSuccess, ExportLogsServiceRequest,
     };
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
-    use std::convert::Infallible;
     use std::io::Read as _;
     use std::net::SocketAddr;
     use std::sync::atomic::AtomicUsize;
@@ -854,8 +872,17 @@ mod tests {
         }
     }
 
+    /// The gRPC message of `request`, not compressed.
     fn encoded(request: &ExportLogsServiceRequest) -> Bytes {
-        Bytes::from(request.encode_to_vec())
+        grpc_message(&request.encode_to_vec(), false).expect("a short message")
+    }
+
+    fn gunzip(compressed: &[u8]) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        let _: usize = flate2::read::GzDecoder::new(compressed)
+            .read_to_end(&mut decoded)
+            .expect("valid gzip");
+        decoded
     }
 
     /// A gRPC exporter for `address`. It must be built and used on one runtime, which runs
@@ -1314,8 +1341,9 @@ mod tests {
             let receiver = ScriptedReceiver::default();
             let running = receiver.start().await;
             let exporter = grpc_exporter(running.address(), true, &[]);
+            let message = grpc_message(&request.encode_to_vec(), true).expect("a short message");
 
-            let response = exporter.export(encoded(&request)).await;
+            let response = exporter.export(message).await;
             (response, receiver.take_received())
         });
 
@@ -1538,10 +1566,9 @@ mod tests {
         assert!(closed.is_ok(), "the receiver still has the connection");
     }
 
-    /// A request body that notes the task that reads it.
+    /// A request body that notes whether it was read.
     struct ProbedBody {
-        message: Option<Bytes>,
-        read_in: Arc<Mutex<Option<tokio::task::Id>>>,
+        read: Arc<AtomicBool>,
     }
 
     impl http_body::Body for ProbedBody {
@@ -1549,53 +1576,53 @@ mod tests {
         type Error = tonic::Status;
 
         fn poll_frame(
-            mut self: Pin<&mut Self>,
+            self: Pin<&mut Self>,
             _: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, tonic::Status>>> {
-            *self.read_in.lock().expect("lock") = tokio::task::try_id();
-            Poll::Ready(self.message.take().map(|message| Ok(Frame::data(message))))
+            self.read.store(true, Ordering::Relaxed);
+            Poll::Ready(None)
         }
     }
 
-    // tonic encodes and compresses a message when its body is read. hyper reads it in the one
-    // task that sends every request of a connection, which all topics of a sink share.
+    // tonic encodes and compresses a message when its body is read, on every attempt.
     #[test]
-    fn given_grpc_request_should_be_encoded_in_the_task_of_the_export() {
-        let (response, exporting_task, reading_task) = run(async {
+    fn given_grpc_call_should_send_the_prepared_message_and_not_read_the_body_of_tonic() {
+        let request = one_record();
+
+        let (response, received, read) = run(async {
             let receiver = ScriptedReceiver::default();
             let running = receiver.start().await;
             let exporter = grpc_exporter(running.address(), false, &[]);
-            let read_in = Arc::new(Mutex::new(None));
-            let request = http::Request::post(GRPC_LOGS_METHOD)
+            let read = Arc::new(AtomicBool::new(false));
+            let call = http::Request::post(GRPC_LOGS_METHOD)
                 .header(CONTENT_TYPE, "application/grpc")
                 .body(Body::new(ProbedBody {
-                    // An empty message, with its five-byte prefix.
-                    message: Some(Bytes::from_static(&[0; 5])),
-                    read_in: Arc::clone(&read_in),
+                    read: Arc::clone(&read),
                 }))
                 .expect("valid request");
             let mut channel = ObservedChannel {
                 channel: exporter.current().channel,
+                message: encoded(&request),
                 status_from_receiver: Arc::default(),
             };
 
-            let export = tokio::spawn(async move {
-                std::future::poll_fn(|cx| channel.poll_ready(cx))
-                    .await
-                    .expect("ready");
-                let response = channel.call(request).await;
-                (
-                    response.map(|response| response.status()),
-                    tokio::task::id(),
-                )
-            });
-            let (response, exporting_task) = export.await.expect("the export ends");
-            let reading_task = *read_in.lock().expect("lock");
-            (response, exporting_task, reading_task)
+            std::future::poll_fn(|cx| channel.poll_ready(cx))
+                .await
+                .expect("ready");
+            let response = channel.call(call).await;
+            (
+                response.map(|response| response.status()),
+                receiver.take_received(),
+                read.load(Ordering::Relaxed),
+            )
         });
 
         assert!(matches!(response, Ok(StatusCode::OK)), "{response:?}");
-        assert_eq!(reading_task, Some(exporting_task));
+        let [received] = received.as_slice() else {
+            panic!("expected one export, got {}", received.len());
+        };
+        assert_eq!(received.request, request);
+        assert!(!read, "the body of tonic was read");
     }
 
     // A panic that leaves `consume` ends the whole runtime, with every connector in it. The
@@ -1897,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn given_gzip_should_compress_the_body_for_http_and_leave_it_to_tonic_for_grpc() {
+    fn given_gzip_should_compress_the_body_once_for_http_and_for_grpc() {
         let endpoint = Url::parse("http://localhost:4318").expect("valid endpoint");
         let settings = |gzip| ExporterSettings {
             endpoint: &endpoint,
@@ -1916,10 +1943,18 @@ mod tests {
         };
 
         assert_eq!(prepared(http(false)), body);
-        assert_eq!(prepared(http(true)), gzip(&body).expect("gzip succeeds"));
+        assert_eq!(gunzip(&prepared(http(true))), body);
         run(async {
-            assert_eq!(prepared(grpc(false)), body);
-            assert_eq!(prepared(grpc(true)), body);
+            // A gRPC message starts with a flag, which is 1 when it is compressed, and its
+            // length.
+            let plain = prepared(grpc(false));
+            assert_eq!(plain[..5], [0, 0, 0, 0, 12]);
+            assert_eq!(plain[5..], body);
+            let compressed = prepared(grpc(true));
+            let length = u32::try_from(compressed.len() - 5).expect("a short message");
+            assert_eq!(compressed[0], 1);
+            assert_eq!(compressed[1..5], length.to_be_bytes());
+            assert_eq!(gunzip(&compressed[5..]), body);
         });
     }
 
@@ -1927,11 +1962,7 @@ mod tests {
     fn given_gzip_should_round_trip() {
         let compressed = gzip(b"otlp payload").expect("gzip succeeds");
 
-        let mut decoded = String::new();
-        let _: usize = flate2::read::GzDecoder::new(compressed.as_slice())
-            .read_to_string(&mut decoded)
-            .expect("valid gzip");
-        assert_eq!(decoded, "otlp payload");
+        assert_eq!(gunzip(&compressed), b"otlp payload");
     }
 
     #[test]

@@ -1273,8 +1273,8 @@ mod tests {
         assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
     }
 
-    // tonic compresses a gRPC message itself, so the sink must hand it the plain bytes. The
-    // receiver reads a request with or without compression, so the encoding is checked too.
+    // The sink compresses the gRPC message and tonic names its encoding, so the two must agree.
+    // The receiver reads a request with or without compression, so the encoding is checked too.
     #[test]
     fn given_grpc_protocol_with_gzip_should_export_a_compressed_request_the_receiver_can_read() {
         let request = request_with_body("compressed");

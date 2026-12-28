@@ -54,7 +54,7 @@ Every record is exported under one resource, which holds the `resource_attribute
 | `endpoint` | Required | Must start with `http://` or `https://`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string, a fragment or credentials in it are rejected, because gRPC would not send them. |
 | `protocol` | `http/protobuf` | `http/protobuf` or `grpc`. `http` is another name for `http/protobuf`. |
 | `encoding` | `otlp_proto` | `otlp_proto` or `log_record`. See [What a message holds](#what-a-message-holds). |
-| `compression` | `none` | `none` or `gzip`. Over HTTP the sink compresses a request once. Over gRPC it compresses the request again on each attempt. |
+| `compression` | `none` | `none` or `gzip`. The sink compresses a request once, before the first attempt. |
 | `headers` | none | Sent with every export as HTTP headers or gRPC metadata. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. Some names are rejected, as listed below the table. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
 | `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, and a connection is closed when its keep-alive ping gets no answer within half of it. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
@@ -136,11 +136,13 @@ The sink delivers at most once: the connectors runtime commits a batch's offsets
 - gRPC: `RESOURCE_EXHAUSTED`, only when the receiver sends a `RetryInfo` with it.
 - gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which is the answer of a proxy or a load balancer that cannot reach the receiver.
 
-Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. Over HTTP, the OTLP specification also retries `408`, which the sink does not. A request is encoded once, so every retry sends the same bytes.
+Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. Over HTTP, the OTLP specification also retries `408`, which the sink does not. A request is encoded and compressed once, so every retry sends the same bytes.
 
 Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit.
 
 When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
+
+A gRPC status with a `grpc-status-details-bin` header that is not base64 is permanent, whatever its code, `UNAVAILABLE` included. The sink cannot read such a status, and the gRPC specification does not allow it.
 
 A tonic receiver refuses a request above its size limit in one of two ways:
 

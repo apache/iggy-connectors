@@ -191,7 +191,7 @@ async fn connect_client_until(
     let connected = tokio::select! {
         biased;
         () = shutdown => {
-            let _ = client.shutdown().await;
+            drop(client.shutdown().await);
             return Err(RuntimeError::ShuttingDown);
         }
         result = tokio::time::timeout(limit, client.connect()) => result,
@@ -199,11 +199,11 @@ async fn connect_client_until(
     match connected {
         Ok(Ok(())) => Ok(client),
         Ok(Err(error)) => {
-            let _ = client.shutdown().await;
+            drop(client.shutdown().await);
             Err(RuntimeError::IggyError(error))
         }
         Err(_) => {
-            let _ = client.shutdown().await;
+            drop(client.shutdown().await);
             Err(RuntimeError::IggyError(
                 IggyError::CannotEstablishConnection,
             ))
@@ -423,11 +423,12 @@ mod tests {
             .await
             .expect("bind a local listener");
         let address = listener.local_addr().expect("listener address").to_string();
-        let _accept = tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
                 held.push(stream);
             }
+            held
         });
         let config = IggyConfig {
             address,
@@ -440,6 +441,7 @@ mod tests {
         )
         .await
         .expect("connect must stop at its limit instead of retrying forever");
+        accept.abort();
 
         assert!(
             matches!(
@@ -458,11 +460,12 @@ mod tests {
             .await
             .expect("bind a local listener");
         let address = listener.local_addr().expect("listener address").to_string();
-        let _accept = tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
                 held.push(stream);
             }
+            held
         });
         let config = IggyConfig {
             address,
@@ -483,6 +486,7 @@ mod tests {
         )
         .await
         .expect("connect must end as soon as shutdown begins");
+        accept.abort();
         let _shutdown_tx = trigger.await.expect("shutdown trigger should complete");
 
         assert!(

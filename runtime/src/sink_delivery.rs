@@ -802,22 +802,19 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     async fn store_now(&mut self) {
         let deadline = deadline_after(BINARY_OPERATION_TIMEOUT);
         if let Some(mut storing) = self.storing.take() {
-            match timeout_at(deadline, &mut storing).await {
-                Ok(outcome) => {
-                    let _ = self.record_stored(outcome, false);
-                }
-                Err(_) => {
-                    storing.abort();
-                    let _cancelled = storing.await;
-                    warn!(
-                        "Timed out waiting for the in-flight offset store of sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
-                        self.task.plugin_id
-                    );
-                    self.task
-                        .metrics
-                        .inc_errors_with_labels(&self.task.labels.counter);
-                    return;
-                }
+            if let Ok(outcome) = timeout_at(deadline, &mut storing).await {
+                let _: Option<_> = self.record_stored(outcome, false);
+            } else {
+                storing.abort();
+                let _cancelled = storing.await;
+                warn!(
+                    "Timed out waiting for the in-flight offset store of sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
+                    self.task.plugin_id
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                return;
             }
         }
         let checkpoints: Vec<Checkpoint> = self
@@ -829,25 +826,22 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             if Instant::now() >= deadline {
                 break;
             }
-            let result = match timeout_at(
+            let Ok(result) = timeout_at(
                 deadline,
                 with_binary_deadline(deadline, self.offsets.store(checkpoint)),
             )
             .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    warn!(
-                        "Timed out storing offset: {} of partition: {} for sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
-                        checkpoint.offset(),
-                        checkpoint.partition_id(),
-                        self.task.plugin_id
-                    );
-                    self.task
-                        .metrics
-                        .inc_errors_with_labels(&self.task.labels.counter);
-                    break;
-                }
+            else {
+                warn!(
+                    "Timed out storing offset: {} of partition: {} for sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
+                    checkpoint.offset(),
+                    checkpoint.partition_id(),
+                    self.task.plugin_id
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                break;
             };
             let _: Option<_> = self.apply_store_result(checkpoint, result, false);
         }

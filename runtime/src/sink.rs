@@ -3277,7 +3277,7 @@ mod tests {
                 matches!(
                     check_sink_settings(
                         "es",
-                        &[stream.clone()],
+                        std::slice::from_ref(&stream),
                         None,
                         &SinkDeliveryConfig::default()
                     ),

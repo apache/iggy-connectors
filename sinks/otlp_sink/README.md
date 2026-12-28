@@ -57,9 +57,9 @@ Every record is exported under one resource, which holds the `resource_attribute
 | `compression` | `none` | `none` or `gzip`. The sink compresses a request once, before the first attempt. |
 | `headers` | none | Sent with every export as HTTP headers or gRPC metadata. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. Some names are rejected, as listed below the table. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
 | `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, and a connection is closed when its keep-alive ping gets no answer within half of it. |
-| `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
+| `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them, or up to about 70 s when every answer carries a long `Retry-After` or `RetryInfo` delay. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
-| `max_retry_delay` | `10s` | Upper bound on one backoff, and on the delay that a gRPC `RetryInfo` asks for. When `retry_delay` is larger, every backoff is `max_retry_delay`. |
+| `max_retry_delay` | `10s` | Upper bound on one wait between attempts. When `retry_delay` is larger, every backoff is `max_retry_delay`. An HTTP `Retry-After` header or a gRPC `RetryInfo` can lengthen a wait up to this bound, never past it. |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request, below the 4 MiB limit most receivers use. Messages are packed whole into requests, so a single message larger than this is sent on its own. With `log_record`, a value that the resource and the scope fill before the first record is rejected. |
 | `resource_attributes` | none | `log_record` only. The attributes of the resource that every record is exported under, as strings. A key must not be empty. Set them where `headers` are set: a map cannot come from an environment variable. |
 | `include_metadata` | `true` | `log_record` only. Add the `iggy.*` attributes to each record. |
@@ -140,7 +140,7 @@ Every other answer is permanent and is not retried: an HTTP status such as `400`
 
 Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit.
 
-When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
+When a retried HTTP response carries a `Retry-After` header in whole seconds, or a retryable gRPC status carries a `RetryInfo`, the sink waits at least that long before the next attempt, up to `max_retry_delay`. A delay shorter than the computed backoff keeps the backoff. To follow longer server windows, raise `max_retry_delay`.
 
 A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and an HTTP `200` response that ends without a `grpc-status`. The gRPC specification allows none of them.
 
@@ -163,9 +163,9 @@ The sink does not support the runtime's [at-least-once delivery](../../runtime/R
 
 Some limits of this approach:
 
-- Over HTTP the sink uses its own backoff. It does not read the delay that a `Retry-After` header asks for.
+- A `Retry-After` or `RetryInfo` delay longer than `max_retry_delay` is not followed. The wait is then just under `max_retry_delay`, within 20% below it. The retry arrives before the receiver asked for it and is likely refused again, which spends an attempt, and the request is lost once the attempts run out. Raise `max_retry_delay`, `max_retries` or both to cover the windows you expect. The date form of `Retry-After` is not read.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
-- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff plus up to `timeout` per attempt. Over gRPC, a `RetryInfo` delay on every attempt can raise the backoff to `max_retry_delay` per retry, up to 70 s with the defaults. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`. A connector stop waits for it.
+- While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff, or up to about 70 s when the receiver keeps asking for long waits, plus up to `timeout` per attempt. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`. A connector stop waits for it.
 - A permanent failure has no such wait. The SDK logs it as a `Permanent HTTP error`, over gRPC too. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.

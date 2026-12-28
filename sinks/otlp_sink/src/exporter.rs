@@ -25,6 +25,7 @@ use http::uri::PathAndQuery;
 use http_body::Frame;
 use hyper::rt::Executor;
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::requested_retry_after;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
@@ -62,9 +63,13 @@ const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
 pub enum ExportError {
-    Transient(String),
-    /// The receiver asked for another attempt after this delay, with a `RetryInfo`.
-    Throttled(String, Duration),
+    /// `retry_after` is the delay the response asked for, in `Retry-After` over HTTP and in
+    /// a `RetryInfo` over gRPC. Over HTTP it is kept for every retried status, though the
+    /// OTLP/HTTP specification asks a client to honor it on 429 and 503 only.
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Permanent(String),
     /// A tonic receiver answers a request above the size it accepts with `OutOfRange`, which
     /// the specification retries.
@@ -76,7 +81,7 @@ impl ExportError {
     /// a limit has most likely hit the size limit, so it would fail the same way again.
     pub const fn is_retryable(&self, oversized: bool) -> bool {
         match self {
-            Self::Transient(_) | Self::Throttled(..) => true,
+            Self::Transient { .. } => true,
             Self::LimitExceeded(_) => !oversized,
             Self::Permanent(_) => false,
         }
@@ -86,8 +91,7 @@ impl ExportError {
     /// attempt could not succeed.
     pub fn into_sdk_error(self, oversized: bool) -> Error {
         let retryable = self.is_retryable(oversized);
-        let (Self::Transient(message)
-        | Self::Throttled(message, _)
+        let (Self::Transient { message, .. }
         | Self::Permanent(message)
         | Self::LimitExceeded(message)) = self;
         if retryable {
@@ -100,8 +104,8 @@ impl ExportError {
     /// The delay that the receiver asked for before the next attempt.
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Throttled(_, delay) => Some(*delay),
-            Self::Transient(_) | Self::LimitExceeded(_) | Self::Permanent(_) => None,
+            Self::Transient { retry_after, .. } => *retry_after,
+            Self::LimitExceeded(_) | Self::Permanent(_) => None,
         }
     }
 
@@ -132,13 +136,16 @@ impl ExportError {
                 | tonic::Code::Aborted
                 | tonic::Code::Unavailable
                 | tonic::Code::DataLoss,
-                delay,
-            ) => match delay {
-                Some(delay) => Self::Throttled(message, delay),
-                None => Self::Transient(message),
+                retry_after,
+            ) => Self::Transient {
+                message,
+                retry_after,
             },
             (tonic::Code::ResourceExhausted | tonic::Code::OutOfRange, Some(delay)) => {
-                Self::Throttled(message, delay)
+                Self::Transient {
+                    message,
+                    retry_after: Some(delay),
+                }
             }
             // tonic reports a connection that breaks during a call with one of these, built on
             // the client with the cause as its source. `ResourceExhausted` is its code for a
@@ -149,7 +156,10 @@ impl ExportError {
             (tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::ResourceExhausted, _)
                 if status.source().is_some() =>
             {
-                Self::Transient(message)
+                Self::Transient {
+                    message,
+                    retry_after: None,
+                }
             }
             (tonic::Code::OutOfRange, None) if from_receiver => Self::LimitExceeded(message),
             // The specification retries `ResourceExhausted` only with a `RetryInfo`. Without
@@ -176,14 +186,17 @@ impl ExportError {
 
     /// Classify an HTTP status: 429, 502, 503 and 504 are retryable, and every other 4xx or
     /// 5xx is not. The OTLP/HTTP specification retries 408 as well.
-    fn from_http_status(status: StatusCode, body: &[u8]) -> Self {
+    fn from_http_status(status: StatusCode, retry_after: Option<Duration>, body: &[u8]) -> Self {
         let excerpt = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]);
         let message = format!("HTTP {status}: {excerpt}");
         match status {
             StatusCode::TOO_MANY_REQUESTS
             | StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => Self::Transient(message),
+            | StatusCode::GATEWAY_TIMEOUT => Self::Transient {
+                message,
+                retry_after,
+            },
             _ => Self::Permanent(message),
         }
     }
@@ -194,7 +207,10 @@ impl ExportError {
         if permanent {
             Self::Permanent(message)
         } else {
-            Self::Transient(message)
+            Self::Transient {
+                message,
+                retry_after: None,
+            }
         }
     }
 
@@ -209,8 +225,7 @@ impl ExportError {
 
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Transient(message)
-        | Self::Throttled(message, _)
+        let (Self::Transient { message, .. }
         | Self::Permanent(message)
         | Self::LimitExceeded(message)) = self;
         f.write_str(message)
@@ -354,10 +369,10 @@ impl GrpcExporter {
             ))),
             Err(_) => {
                 self.replace_channel(generation);
-                Err(ExportError::Transient(format!(
-                    "gRPC export timed out after {:?}",
-                    self.timeout
-                )))
+                Err(ExportError::Transient {
+                    message: format!("gRPC export timed out after {:?}", self.timeout),
+                    retry_after: None,
+                })
             }
         }
     }
@@ -402,11 +417,9 @@ impl GrpcExporter {
                 .send_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Gzip);
         }
-        grpc.ready().await.map_err(|error| {
-            ExportError::Transient(with_causes(
-                format!("gRPC channel not ready: {error}"),
-                error.source(),
-            ))
+        grpc.ready().await.map_err(|error| ExportError::Transient {
+            message: with_causes(format!("gRPC channel not ready: {error}"), error.source()),
+            retry_after: None,
         })?;
 
         // An empty stream, so tonic encodes no message: `ObservedChannel` sends the one that
@@ -718,8 +731,10 @@ impl HttpExporter {
 
         let status = response.status();
         if !status.is_success() {
+            let retry_after = requested_retry_after(response.headers());
             return Err(ExportError::from_http_status(
                 status,
+                retry_after,
                 &error_excerpt(response).await,
             ));
         }
@@ -1324,7 +1339,7 @@ mod tests {
 
     #[test]
     fn given_oversized_request_should_still_retry_an_http_failure() {
-        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, b"");
+        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, None, b"");
 
         assert!(error.is_retryable(true));
     }
@@ -1401,7 +1416,7 @@ mod tests {
             (unavailable, invalid)
         });
 
-        assert!(matches!(unavailable, Err(ExportError::Transient(_))));
+        assert!(matches!(unavailable, Err(ExportError::Transient { .. })));
         assert!(matches!(invalid, Err(ExportError::Permanent(_))));
     }
 
@@ -1427,7 +1442,7 @@ mod tests {
         });
 
         for down in [down_at_first, down_again] {
-            let Err(ExportError::Transient(message)) = down else {
+            let Err(ExportError::Transient { message, .. }) = down else {
                 panic!("expected a transient failure, got {down:?}");
             };
             // The text of the cause comes from the system, so only its place is checked.
@@ -1446,7 +1461,7 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ExportError::Transient(_))),
+            matches!(result, Err(ExportError::Transient { .. })),
             "{result:?}"
         );
     }
@@ -1480,7 +1495,7 @@ mod tests {
         });
 
         assert!(
-            matches!(refused, Err(ExportError::Transient(_))),
+            matches!(refused, Err(ExportError::Transient { .. })),
             "{refused:?}"
         );
         assert!(accepted.is_ok(), "{accepted:?}");
@@ -1567,7 +1582,7 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ExportError::Transient(_))),
+            matches!(result, Err(ExportError::Transient { .. })),
             "{result:?}"
         );
         assert_eq!(generation, 1);
@@ -1593,7 +1608,7 @@ mod tests {
 
         for result in results {
             assert!(
-                matches!(result, Err(ExportError::Transient(_))),
+                matches!(result, Err(ExportError::Transient { .. })),
                 "{result:?}"
             );
         }
@@ -1710,7 +1725,7 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ExportError::Transient(_))),
+            matches!(result, Err(ExportError::Transient { .. })),
             "{result:?}"
         );
     }
@@ -1806,9 +1821,12 @@ mod tests {
             )
         });
 
-        assert!(matches!(first, Err(ExportError::Transient(_))), "{first:?}");
         assert!(
-            matches!(second, Err(ExportError::Transient(_))),
+            matches!(first, Err(ExportError::Transient { .. })),
+            "{first:?}"
+        );
+        assert!(
+            matches!(second, Err(ExportError::Transient { .. })),
             "{second:?}"
         );
         assert_eq!(accepted, 2, "second: {second:?} after {second_took:?}");
@@ -1823,9 +1841,12 @@ mod tests {
 
             let (first, second) = tokio::join!(export(), export());
 
-            assert!(matches!(first, Err(ExportError::Transient(_))), "{first:?}");
             assert!(
-                matches!(second, Err(ExportError::Transient(_))),
+                matches!(first, Err(ExportError::Transient { .. })),
+                "{first:?}"
+            );
+            assert!(
+                matches!(second, Err(ExportError::Transient { .. })),
                 "{second:?}"
             );
             exporter.current().generation
@@ -1860,7 +1881,7 @@ mod tests {
 
         assert_eq!(first_byte, 22);
         assert!(
-            matches!(result, Err(ExportError::Transient(_))),
+            matches!(result, Err(ExportError::Transient { .. })),
             "{result:?}"
         );
     }
@@ -1869,7 +1890,7 @@ mod tests {
     fn given_retryable_http_statuses_should_be_transient() {
         for status in [429, 502, 503, 504] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            assert!(ExportError::from_http_status(status, b"").is_retryable(false));
+            assert!(ExportError::from_http_status(status, None, b"").is_retryable(false));
         }
     }
 
@@ -1877,7 +1898,7 @@ mod tests {
     fn given_other_http_errors_should_be_permanent() {
         for status in [400, 401, 403, 404, 413, 500, 501] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            let error = ExportError::from_http_status(status, b"bad request");
+            let error = ExportError::from_http_status(status, None, b"bad request");
             assert!(!error.is_retryable(false), "{status} should not be retried");
             assert!(matches!(
                 error.into_sdk_error(false),
@@ -1887,8 +1908,21 @@ mod tests {
     }
 
     #[test]
+    fn given_retry_after_should_be_kept_on_transient_errors_only() {
+        let requested = Some(Duration::from_secs(7));
+
+        for status in [429, 502, 503, 504] {
+            let status = StatusCode::from_u16(status).expect("valid status");
+            let error = ExportError::from_http_status(status, requested, b"");
+            assert_eq!(error.retry_after(), requested, "{status}");
+        }
+        let refused = ExportError::from_http_status(StatusCode::BAD_REQUEST, requested, b"");
+        assert_eq!(refused.retry_after(), None);
+    }
+
+    #[test]
     fn given_transient_error_should_map_to_retryable_sdk_error() {
-        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, b"");
+        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, None, b"");
         assert!(matches!(
             error.into_sdk_error(false),
             Error::CannotStoreData(_)
@@ -1898,7 +1932,7 @@ mod tests {
     #[test]
     fn given_long_error_body_should_be_truncated_in_message() {
         let body = vec![b'x'; MAX_ERROR_BODY_BYTES * 4];
-        let error = ExportError::from_http_status(StatusCode::BAD_REQUEST, &body);
+        let error = ExportError::from_http_status(StatusCode::BAD_REQUEST, None, &body);
         assert!(error.to_string().len() < MAX_ERROR_BODY_BYTES + 64);
     }
 

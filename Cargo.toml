@@ -129,7 +129,8 @@ libloading = "0.9.1"
 meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
     "reqwest",
     "tls",
-    "jwt_rust_crypto",
+    # Use the SDK's default JWT backend to avoid its older RustCrypto dependencies.
+    "jwt_aws_lc_rs",
 ] }
 mimalloc = "0.1"
 mongodb = { version = "3.10.2", features = ["rustls-tls"] }
@@ -156,7 +157,7 @@ opentelemetry_sdk = { version = "0.33.1", features = [
 parquet = "60.2.0"
 pges-replication = "0.2.1"
 pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }
-pgwire = "0.43.0"
+pgwire = "0.44.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
 prost = "0.14.6"

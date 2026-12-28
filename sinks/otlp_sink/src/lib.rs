@@ -1582,6 +1582,77 @@ mod tests {
         assert_eq!(bodies, [&refused, &accepted]);
     }
 
+    /// Answers the first export with `status` and a `Retry-After` header, and the second with
+    /// a 200. Returns how long `consume` took, which is the one wait between them.
+    fn consume_through_one_throttled_export(
+        status: u16,
+        retry_after: &str,
+        max_retry_delay: &str,
+    ) -> Duration {
+        let request = request_with_body("throttled");
+
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(
+                        ResponseTemplate::new(status).insert_header("Retry-After", retry_after),
+                    )
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(body_bytes(request.clone()))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let mut config = test_config();
+                config.endpoint = server.uri();
+                config.max_retries = Some(2);
+                config.retry_delay = Some("1ms".to_owned());
+                config.max_retry_delay = Some(max_retry_delay.to_owned());
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let started = Instant::now();
+                sink.consume(&topic(), raw_metadata(), vec![raw_message(request.clone())])
+                    .await
+                    .expect("the retry should succeed");
+                started.elapsed()
+            })
+    }
+
+    #[test]
+    fn given_retry_after_within_max_retry_delay_should_wait_the_requested_delay() {
+        let elapsed = consume_through_one_throttled_export(503, "1", "5s");
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "Retry-After: 1 must hold the retry for a second, waited {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Retry-After: 1 must not wait the 5s max_retry_delay, waited {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn given_retry_after_past_max_retry_delay_should_wait_no_longer_than_max_retry_delay() {
+        for status in [429, 503] {
+            let elapsed = consume_through_one_throttled_export(status, "30", "100ms");
+
+            // Past the cap the wait is drawn from the jitter window just below it.
+            assert!(
+                elapsed >= Duration::from_millis(80),
+                "Retry-After on {status} must lengthen the 1ms backoff, waited {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "Retry-After: 30 on {status} must be capped at the 100ms max_retry_delay, waited {elapsed:?}"
+            );
+        }
+    }
+
     #[test]
     fn given_log_record_encoding_should_export_a_message_as_a_log_record() {
         let (result, received) = tokio::runtime::Runtime::new()

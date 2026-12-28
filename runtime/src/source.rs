@@ -1526,6 +1526,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1614,7 +1615,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
-            shutdown: tokio::sync::watch::Sender::new(false),
+            shutting_down: watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }

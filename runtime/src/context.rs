@@ -46,24 +46,25 @@ pub struct RuntimeContext {
     pub start_time: IggyTimestamp,
     pub iggy_clients: Arc<IggyClients>,
     pub state_factory: Arc<dyn StateStorageFactory>,
-    pub shutdown: watch::Sender<bool>,
+    pub shutting_down: watch::Sender<bool>,
 }
 
 impl RuntimeContext {
     /// Marks the runtime as shutting down, after which it refuses to restart a connector and
-    /// cancels in-flight sink client connections. Call it before the shutdown stops the first
-    /// connector.
+    /// cancels any restart that is still connecting or setting up. Call it before the shutdown
+    /// stops the first connector.
     pub fn begin_shutdown(&self) {
-        let _: bool = self.shutdown.send_replace(true);
+        let _: bool = self.shutting_down.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        *self.shutdown.borrow()
+        *self.shutting_down.borrow()
     }
 
-    /// Resolves once [`Self::begin_shutdown`] has been called.
+    /// Resolves once [`Self::begin_shutdown`] has been called, returning immediately if shutdown
+    /// has already begun.
     pub fn shutdown_requested(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut receiver = self.shutdown.subscribe();
+        let mut receiver = self.shutting_down.subscribe();
         async move {
             drop(receiver.wait_for(|shutting_down| *shutting_down).await);
         }
@@ -109,7 +110,7 @@ pub fn init(
         start_time: IggyTimestamp::now(),
         iggy_clients,
         state_factory,
-        shutdown: watch::Sender::new(false),
+        shutting_down: watch::Sender::new(false),
     }
 }
 
@@ -366,7 +367,7 @@ pub mod test_support {
                 config: IggyConfig::default(),
             }),
             state_factory: Arc::new(FileStateFactory::new(config_dir)),
-            shutdown: watch::Sender::new(false),
+            shutting_down: watch::Sender::new(false),
         })
     }
 }

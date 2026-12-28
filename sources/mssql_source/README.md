@@ -402,7 +402,8 @@ A state save can keep failing. What happens then depends on the state backend:
   `408`, `425`, `429` or `5xx` response. While a save is unresolved the runtime sends nothing, and it tries the save
   again before each batch. When the save goes through, the batch is sent again, so each save that fails after its
   batch was sent can add one more copy.
-  The connector shows `Error` during that time and returns to `Running` when a batch with changes is acknowledged.
+  The connector shows `Error` during that time and returns to `Running` when a batch with changes is acknowledged or
+  when a state save succeeds for an empty batch.
 - With the HTTP backend, a `409` or `412` for a save is not taken as a conflict at once when an earlier attempt of
   that save reached the state server without a final answer, such as a timeout or a `5xx` response, because that
   attempt may have stored the state or may still run. The runtime reads the stored state. If it still holds the

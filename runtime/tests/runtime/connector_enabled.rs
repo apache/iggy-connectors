@@ -25,11 +25,12 @@ use iggy::prelude::{Identifier, IggyClient};
 use iggy_connector_sdk::api::ConnectorStatus;
 use integration::harness::{TestHarness, seeds, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::runtime_process::{API_STARTED, RuntimeProcess};
+use crate::runtime_api::{RuntimeApi, start_runtime_on_copy};
+use crate::runtime_process::RuntimeProcess;
 
 const CONFIG_PATH: &str = "tests/runtime/connector_enabled.toml";
 const CONFIG_DIR: &str = "tests/runtime/connector_enabled_config";
@@ -50,10 +51,10 @@ async fn given_running_connectors_when_restarted_with_disabled_configs_should_st
         .await
         .expect("root client should connect");
     wait_for_sink_members(&client, ENABLED_SINK_KEY, 1).await;
-    let api = Api::new(&runtime).await;
+    let api = RuntimeApi::new(&runtime).await;
 
     for (kind, key) in [("sinks", ENABLED_SINK_KEY), ("sources", ENABLED_SOURCE_KEY)] {
-        api.publish_active_config(kind, key, false).await;
+        publish_active_config(&api, kind, key, false).await;
         let (status, body) = api.restart(kind, key).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{kind}/{key}: {body}");
 
@@ -73,7 +74,7 @@ async fn given_connectors_disabled_at_startup_when_requested_should_show_them_st
     harness: &TestHarness,
 ) {
     let (runtime, _config_dir) = start_runtime(harness).await;
-    let api = Api::new(&runtime).await;
+    let api = RuntimeApi::new(&runtime).await;
 
     for (kind, key) in [
         ("sinks", DISABLED_SINK_KEY),
@@ -87,7 +88,7 @@ async fn given_connectors_disabled_at_startup_when_requested_should_show_them_st
         );
         assert_eq!(connector["enabled"], false, "{kind}/{key}: {connector}");
 
-        api.publish_active_config(kind, key, true).await;
+        publish_active_config(&api, kind, key, true).await;
         let (status, body) = api.restart(kind, key).await;
         assert_eq!(
             status,
@@ -113,7 +114,7 @@ async fn given_connectors_disabled_by_a_restart_when_enabled_again_should_report
 ) {
     const ENABLED_NAME: &str = "Enabled JSON connector";
     let (runtime, _config_dir) = start_runtime(harness).await;
-    let api = Api::new(&runtime).await;
+    let api = RuntimeApi::new(&runtime).await;
 
     for (kind, key) in [("sinks", ENABLED_SINK_KEY), ("sources", ENABLED_SOURCE_KEY)] {
         api.publish_active_config_with(kind, key, |config| {
@@ -148,24 +149,8 @@ async fn given_connectors_disabled_by_a_restart_when_enabled_again_should_report
     }
 }
 
-/// Starts the runtime on a copy of the configuration directory, which it returns with it.
 async fn start_runtime(harness: &TestHarness) -> (RuntimeProcess, TempDir) {
-    let config_dir = TempDir::new().expect("create the configuration directory");
-    for entry in std::fs::read_dir(CONFIG_DIR).expect("list the configurations") {
-        let path = entry.expect("read a configuration entry").path();
-        let name = path.file_name().expect("a file name");
-        std::fs::copy(&path, config_dir.path().join(name)).expect("copy a configuration");
-    }
-    let runtime = RuntimeProcess::start(
-        harness,
-        CONFIG_PATH,
-        &[(
-            "IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR",
-            config_dir.path().as_os_str(),
-        )],
-    );
-    runtime.wait_for_log(API_STARTED).await;
-    (runtime, config_dir)
+    start_runtime_on_copy(harness, CONFIG_PATH, CONFIG_DIR, &[]).await
 }
 
 async fn wait_for_sink_members(client: &IggyClient, key: &str, members: u32) {
@@ -184,99 +169,10 @@ async fn wait_for_sink_members(client: &IggyClient, key: &str, members: u32) {
     .await;
 }
 
-struct Api {
-    client: Client,
-    url: String,
-}
-
-impl Api {
-    async fn new(runtime: &RuntimeProcess) -> Self {
-        Self {
-            client: Client::new(),
-            url: runtime.http_url().await,
-        }
-    }
-
-    async fn connector(&self, kind: &str, key: &str) -> Value {
-        let response = self
-            .client
-            .get(format!("{}/{kind}/{key}", self.url))
-            .send()
-            .await
-            .expect("connector request should complete");
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "{kind}/{key} should be listed"
-        );
-        response.json().await.expect("connector details")
-    }
-
-    /// Publishes the active configuration again with `enabled` set and selects it, so a restart
-    /// reads it whether it starts from the newest or from the active version.
-    async fn publish_active_config(&self, kind: &str, key: &str, enabled: bool) {
-        self.publish_active_config_with(kind, key, |config| {
-            config["enabled"] = Value::Bool(enabled);
-        })
-        .await;
-    }
-
-    /// Publishes the active configuration again with `edit` applied and selects it, like
-    /// [`Api::publish_active_config`].
-    async fn publish_active_config_with(
-        &self,
-        kind: &str,
-        key: &str,
-        edit: impl FnOnce(&mut Value),
-    ) {
-        let active: Value = self
-            .client
-            .get(format!("{}/{kind}/{key}/configs/active", self.url))
-            .send()
-            .await
-            .expect("active config request should complete")
-            .json()
-            .await
-            .expect("active config");
-        let mut config = active;
-        edit(&mut config);
-        let response = self
-            .client
-            .post(format!("{}/{kind}/{key}/configs", self.url))
-            .json(&config)
-            .send()
-            .await
-            .expect("create config request should complete");
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{kind}/{key} config {config}: {body}"
-        );
-        let created: Value = serde_json::from_str(&body).expect("created config");
-        let version = created["version"].clone();
-        let selected = self
-            .client
-            .put(format!("{}/{kind}/{key}/configs/active", self.url))
-            .json(&serde_json::json!({ "version": version }))
-            .send()
-            .await
-            .expect("activate request should complete");
-        assert!(
-            selected.status().is_success(),
-            "{kind}/{key} version {version} should become active"
-        );
-    }
-
-    async fn restart(&self, kind: &str, key: &str) -> (StatusCode, String) {
-        let response = self
-            .client
-            .post(format!("{}/{kind}/{key}/restart", self.url))
-            .send()
-            .await
-            .expect("restart request should complete");
-        let status = response.status();
-        (status, response.text().await.unwrap_or_default())
-    }
+/// Publishes the active configuration again with `enabled` set and selects it.
+async fn publish_active_config(api: &RuntimeApi, kind: &str, key: &str, enabled: bool) {
+    api.publish_active_config_with(kind, key, |config| {
+        config["enabled"] = Value::Bool(enabled);
+    })
+    .await;
 }

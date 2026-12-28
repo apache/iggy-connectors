@@ -297,7 +297,7 @@ impl HttpStateProvider {
     async fn load_with_version(
         &self,
         version: &mut TrackedVersion,
-    ) -> Result<Option<ConnectorState>, Error> {
+    ) -> Result<Option<Bytes>, Error> {
         match self.execute_load_with_retry().await? {
             LoadResponse::Found { etag, bytes } => {
                 debug!(
@@ -308,7 +308,7 @@ impl HttpStateProvider {
                 *version = TrackedVersion::Etag(etag);
                 // A zero-length body is valid state, unlike the file backend
                 // where an empty file means "no state yet".
-                Ok(Some(ConnectorState(bytes.to_vec())))
+                Ok(Some(bytes))
             }
             LoadResponse::NotFound => {
                 info!("No state stored at {}, starting fresh", self.resource_label);
@@ -640,7 +640,7 @@ impl HttpStateProvider {
         if pending.expects_version(&stored_version) {
             return Ok(RepeatOutcome::Unchanged);
         }
-        if stored.is_some_and(|state| pending.body == state.0) {
+        if stored.is_some_and(|stored| stored == pending.body) {
             return Ok(RepeatOutcome::Committed(stored_version));
         }
         Ok(RepeatOutcome::Conflict)
@@ -674,11 +674,10 @@ impl StateProvider for HttpStateProvider {
         if tracker.pending.is_some() {
             self.settle_inherited_save(&mut tracker).await?;
         }
-        let result = self.load_with_version(&mut tracker.version).await;
-        if result.is_ok() {
-            tracker.resolved = None;
-        }
-        result
+        let stored = self.load_with_version(&mut tracker.version).await?;
+        tracker.resolved = None;
+        drop(tracker);
+        Ok(stored.map(|bytes| ConnectorState(bytes.into())))
     }
 
     #[expect(

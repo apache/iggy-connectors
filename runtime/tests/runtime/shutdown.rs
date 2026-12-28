@@ -75,7 +75,10 @@ async fn given_stopped_source_when_restarted_during_shutdown_should_refuse_the_r
     let mut runtime = RuntimeProcess::start(harness, CONFIG_PATH, &[]);
     runtime.wait_for_log(API_STARTED).await;
     runtime.signal("TERM").await;
-    // Sources stop before sinks, so the source is stopped while the sink still closes.
+    // Sources and sinks stop together, so the fast source closes while the slow sink still closes.
+    runtime
+        .wait_for_log("Closed source connector with ID: ")
+        .await;
     runtime.wait_for_log(SINK_CLOSING).await;
 
     let response = Client::new()

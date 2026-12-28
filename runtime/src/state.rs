@@ -219,6 +219,9 @@ impl StateProvider for FileStateProvider {
 fn write_state_file(path: &Path, tmp_path: &Path, bytes: &[u8]) -> Result<(), Error> {
     write_tmp(tmp_path, bytes)?;
 
+    #[cfg(test)]
+    tests::pause_before_rename(path);
+
     if let Err(error) = std::fs::rename(tmp_path, path) {
         error!(
             "Cannot rename {} -> {}. {error}.",
@@ -315,10 +318,86 @@ const fn sync_parent_dir(_path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex as StdMutex, PoisonError, mpsc as std_mpsc};
     use std::time::Duration;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     const LARGE_STATE: usize = 8 << 20;
+
+    struct BeforeRenamePause {
+        entered: oneshot::Sender<()>,
+        release: std_mpsc::Receiver<()>,
+    }
+
+    static BEFORE_RENAME: LazyLock<StdMutex<HashMap<PathBuf, BeforeRenamePause>>> =
+        LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+    pub(super) fn pause_before_rename(path: &Path) {
+        let pause = BEFORE_RENAME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    struct RenameBarrier {
+        path: PathBuf,
+        entered: Option<oneshot::Receiver<()>>,
+        release: Option<std_mpsc::Sender<()>>,
+    }
+
+    impl RenameBarrier {
+        fn arm(path: PathBuf) -> Self {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            let _: Option<_> = BEFORE_RENAME
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    path.clone(),
+                    BeforeRenamePause {
+                        entered: entered_tx,
+                        release: release_rx,
+                    },
+                );
+            Self {
+                path,
+                entered: Some(entered_rx),
+                release: Some(release_tx),
+            }
+        }
+
+        async fn wait_until_paused(&mut self, budget: Duration) {
+            let entered = self.entered.take().expect("barrier wait called once");
+            tokio::time::timeout(budget, entered)
+                .await
+                .expect("writer should reach the rename barrier within the wait budget")
+                .expect("writer should signal before exiting");
+        }
+
+        fn release(mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    impl Drop for RenameBarrier {
+        fn drop(&mut self) {
+            let _: Option<_> = BEFORE_RENAME
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.path);
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
 
     fn provider_in(dir: &TempDir, name: &str) -> FileStateProvider {
         FileStateProvider::new(dir.path().join(name).to_string_lossy().to_string())
@@ -498,24 +577,37 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn given_an_aborted_save_when_a_new_provider_saves_should_keep_the_new_state() {
+        const WAIT_BUDGET: Duration = Duration::from_secs(5);
         for round in 0..10 {
             let dir = TempDir::new().unwrap();
             let older = Arc::new(provider_in(&dir, "source_test.state"));
-            let newer = provider_in(&dir, "source_test.state");
+            let newer = Arc::new(provider_in(&dir, "source_test.state"));
+            let mut barrier = RenameBarrier::arm(older.path.clone());
 
             let older_save = tokio::spawn({
                 let older = Arc::clone(&older);
-                async move { older.save(ConnectorState(vec![1; LARGE_STATE])).await }
+                async move { older.save(ConnectorState(vec![1; 64])).await }
             });
-            // The older save writes its tmp file when it is aborted, as a stopped source whose
-            // save stalls on the disk.
-            while !older.tmp_path.exists() {
-                tokio::task::yield_now().await;
-            }
+            // Pause the older save after writing its tmp file and before renaming it.
+            barrier.wait_until_paused(WAIT_BUDGET).await;
             older_save.abort();
-            newer.save(ConnectorState(vec![2; 64])).await.unwrap();
-            // The file operations of the aborted save that already started run to their end.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let newer_save = tokio::spawn({
+                let newer = Arc::clone(&newer);
+                async move { newer.save(ConnectorState(vec![2; 64])).await }
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !newer_save.is_finished(),
+                "round {round}: the newer save must wait for the aborted save's file operations"
+            );
+            barrier.release();
+
+            tokio::time::timeout(WAIT_BUDGET, newer_save)
+                .await
+                .expect("the newer save should finish once the aborted save completes")
+                .unwrap()
+                .unwrap();
 
             let loaded = newer.load().await.unwrap().unwrap();
             assert_eq!(

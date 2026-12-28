@@ -27,7 +27,6 @@ use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use futures::future::join_all;
 use iggy::prelude::IggyClient;
-use iggy_connector_sdk::ConnectorState;
 use iggy_connector_sdk::api::{ConnectorError, ConnectorStatus};
 use std::collections::HashMap;
 use std::fmt;
@@ -236,7 +235,13 @@ impl SourceManager {
         // The plugin stays open until the forwarding task ends, so the batch in flight gets
         // the result of its send and its save. Without the sender, the batches that the plugin
         // polls meanwhile are refused, and the SDK rejects them, since nothing sent them.
-        source::cleanup_sender(plugin_id);
+        // Sender removal takes the DashMap shard write lock, which waits while the plugin
+        // callback holds the read lock through deserialization, so run it off the async worker.
+        if let Err(error) = spawn_blocking(move || source::cleanup_sender(plugin_id)).await {
+            warn!(
+                "The sender cleanup of source connector with ID: {plugin_id} for plugin: {key} did not run to completion: {error}"
+            );
+        }
         drain_handler_tasks(key, plugin_id, task_handles).await;
         if let Some(container) = container {
             close_instance(container, plugin_id, key).await;
@@ -294,15 +299,12 @@ impl SourceManager {
             .map_err(RuntimeError::ConnectorSdkError)?;
 
         let plugin_config = config.plugin_config.clone().unwrap_or_default();
-        let plugin_state = stored
-            .plugin
-            .as_ref()
-            .map(|stored_plugin| ConnectorState(stored_plugin.0.clone()));
         let opening = Arc::clone(&container);
         // On the blocking pool, because the SDK runs the plugin's `open` to its end under
-        // `block_on`.
-        spawn_blocking(move || {
-            source::init_source(&opening, &plugin_config, plugin_id, plugin_state.as_ref())
+        // `block_on`. Moving `stored` in and returning it avoids cloning the checkpoint.
+        let stored = spawn_blocking(move || {
+            source::init_source(&opening, &plugin_config, plugin_id, stored.plugin.as_ref())?;
+            Ok::<_, RuntimeError>(stored)
         })
         .await
         .map_err(|error| {
@@ -456,7 +458,7 @@ async fn drain_handler_tasks(key: &str, plugin_id: u32, task_handles: Vec<JoinHa
         }
         waited = waited.saturating_add(TASK_WAIT_BUDGET);
         warn!(
-            "Source connector with ID: {plugin_id} for plugin: {key} still waits for its forwarding task after {waited:?}. A send or a state save has not returned yet, and the plugin closes once it ends."
+            "Source connector with ID: {plugin_id} for plugin: {key} still waits for its handler tasks to finish after {waited:?}; the plugin closes once they end."
         );
     };
     for error in ended.into_iter().filter_map(Result::err) {
@@ -1229,5 +1231,50 @@ mod tests {
             matches!(result, Err(RuntimeError::RestartInProgress(_))),
             "a restart that does not run should not report success, got: {result:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_contended_sender_map_when_stopping_should_not_block_tokio_worker() {
+        let plugin_id = u32::MAX - 77;
+        let metrics = Arc::new(Metrics::init());
+        let manager = SourceManager::new(vec![create_test_source_details("contended", plugin_id)]);
+        source::insert_test_sender(plugin_id);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = source::SOURCE_SENDERS
+                .get(&plugin_id)
+                .expect("sender entry should exist");
+            locked_tx.send(()).expect("signal shard read lock held");
+            let released = release_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            drop(guard);
+            released
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder should acquire shard read lock");
+
+        let releaser = tokio::spawn(async move {
+            // Runs on the sole tokio worker; if stop_connector blocked that worker on
+            // cleanup_sender, this task could not run before the holder's timeout expired.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = release_tx.send(());
+        });
+
+        let stop_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.stop_connector("contended", &metrics),
+        )
+        .await
+        .expect("stop_connector must offload cleanup_sender off the tokio worker");
+        assert!(stop_result.is_ok(), "{stop_result:?}");
+        releaser.await.expect("releaser task should finish");
+        let released_by_worker = holder.join().expect("holder thread should finish");
+        assert!(
+            released_by_worker,
+            "the tokio worker stayed blocked during cleanup_sender instead of running sibling tasks"
+        );
+        assert!(!source::SOURCE_SENDERS.contains_key(&plugin_id));
     }
 }

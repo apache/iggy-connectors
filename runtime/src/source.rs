@@ -91,6 +91,20 @@ pub fn cleanup_sender(plugin_id: u32) {
     let _: Option<_> = SOURCE_SENDERS.remove(&plugin_id);
 }
 
+#[cfg(test)]
+pub(crate) fn insert_test_sender(plugin_id: u32) {
+    let (sender, _receiver) = flume::unbounded();
+    let (stop_sender, _stop_receiver) = mpsc::unbounded_channel();
+    let _: Option<_> = SOURCE_SENDERS.insert(
+        plugin_id,
+        SourceSenderEntry {
+            sender,
+            stop_sender,
+            error_counter: Counter::default(),
+        },
+    );
+}
+
 extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
     if let Some(entry) = SOURCE_SENDERS.get(&plugin_id) {
         let _notified = entry.stop_sender.send(SourceStopReason::from(reason));
@@ -631,7 +645,11 @@ impl SourceForwarder {
         };
         info!("Source connector with ID: {plugin_id} stopped.");
         // A self-stopped source must release its sender even when no manager stop follows.
-        cleanup_sender(plugin_id);
+        if let Err(error) = tokio::task::spawn_blocking(move || cleanup_sender(plugin_id)).await {
+            warn!(
+                "The sender cleanup of source connector with ID: {plugin_id} did not run to completion: {error}"
+            );
+        }
         let error_msg = match end {
             ForwardingEnd::Drained => {
                 self.context
@@ -1085,8 +1103,14 @@ fn should_recover_source(
     state_saved: bool,
     cause: Option<ErrorCause>,
 ) -> bool {
-    batch_result == SourceBatchResult::Ack
-        && (sent_count > 0 || (state_saved && cause == Some(ErrorCause::State)))
+    if batch_result != SourceBatchResult::Ack {
+        return false;
+    }
+    match cause {
+        Some(ErrorCause::Batch) => sent_count > 0,
+        Some(ErrorCause::State) => sent_count > 0 || state_saved,
+        None => false,
+    }
 }
 
 #[expect(
@@ -2309,8 +2333,64 @@ mod tests {
             SourceBatchResult::Ack,
             1,
             false,
+            Some(ErrorCause::Batch)
+        ));
+        assert!(should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
+            Some(ErrorCause::State)
+        ));
+    }
+
+    #[test]
+    fn given_no_recorded_error_when_nonempty_batch_is_acked_should_skip_recovery() {
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
             None
         ));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            true,
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_healthy_source_when_nonempty_batch_is_acked_should_not_lock_manager() {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        let _details_guard = source.lock().await;
+        let mut forwarder = SourceForwarder {
+            plugin_id,
+            plugin_key,
+            verbose: false,
+            benchmark: false,
+            producer,
+            transforms: vec![],
+            state_storage,
+            batch_result_callback: ignore_batch_result,
+            context,
+            labels: Arc::new(SourceLabels::new("healthy")),
+            error_cause: None,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forwarder.report_result(1, SourceBatchResult::Ack, 1, false),
+        )
+        .await
+        .expect("an ACK with no error to clear must not take the manager lock");
     }
 
     #[test]

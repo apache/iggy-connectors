@@ -422,16 +422,31 @@ async fn serve_until_shutdown(
 
 async fn stop_connectors(context: &context::RuntimeContext) {
     context.begin_shutdown();
-    let source_keys: Vec<String> = context
-        .sources
-        .get_all()
-        .await
-        .into_iter()
-        .map(|s| s.key)
-        .collect();
-    // A stop waits for the batch that its source forwards, so the sources stop together as the
-    // sinks do below.
-    let _: Vec<()> = join_all(source_keys.iter().map(|key| async move {
+    let (source_keys, sink_keys) = tokio::join!(
+        async {
+            context
+                .sources
+                .get_all()
+                .await
+                .into_iter()
+                .map(|s| s.key)
+                .collect::<Vec<_>>()
+        },
+        async {
+            context
+                .sinks
+                .get_all()
+                .await
+                .into_iter()
+                .map(|s| s.key)
+                .collect::<Vec<_>>()
+        },
+    );
+
+    // Every source and sink waits for its in-flight work, so both groups stop together: a slow
+    // source send or state save must not hold up the sinks, and a slow sink call must not hold
+    // up the sources or the other sinks.
+    let stop_sources = join_all(source_keys.iter().map(|key| async move {
         if let Err(err) = context
             .sources
             .stop_connector_with_guard(key, &context.metrics)
@@ -439,19 +454,8 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         {
             error!("Failed to stop source connector: {key}. {err}");
         }
-    }))
-    .await;
-
-    let sink_keys: Vec<String> = context
-        .sinks
-        .get_all()
-        .await
-        .into_iter()
-        .map(|s| s.key)
-        .collect();
-    // A stop waits for the plugin call that its sink is in, so the sinks stop together: one
-    // sink in a long call would otherwise keep every sink after it consuming.
-    let _: Vec<()> = join_all(sink_keys.iter().map(|key| async move {
+    }));
+    let stop_sinks = join_all(sink_keys.iter().map(|key| async move {
         if let Err(err) = context
             .sinks
             .stop_connector_with_guard(key, &context.metrics)
@@ -459,8 +463,8 @@ async fn stop_connectors(context: &context::RuntimeContext) {
         {
             error!("Failed to stop sink connector: {key}. {err}");
         }
-    }))
-    .await;
+    }));
+    let _: (Vec<()>, Vec<()>) = tokio::join!(stop_sources, stop_sinks);
 }
 
 /// Keys loaded from a provider are not held to `ConnectorKey`, so existing
@@ -732,9 +736,17 @@ impl FailedPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::test_support::test_context;
+    use crate::manager::{
+        sink::{SinkDetails, SinkInfo},
+        source::{SourceDetails, SourceInfo},
+    };
     use clap::CommandFactory;
+    use iggy_connector_sdk::api::ConnectorStatus;
     use std::fs;
+    use std::time::Duration;
     use tempfile::TempDir;
+    use tokio::sync::{Mutex, oneshot, watch};
 
     #[test]
     fn path_with_known_extension_is_preserved() {
@@ -828,5 +840,80 @@ mod tests {
 
         let help = Args::command().render_long_help().to_string();
         assert!(help.contains("0-255 for stream fields"));
+    }
+
+    #[tokio::test]
+    async fn given_slow_source_and_running_sink_when_stopping_connectors_should_stop_both_together()
+    {
+        let dir = TempDir::new().expect("temp dir");
+        let (sink_stopping_tx, sink_stopping_rx) = oneshot::channel();
+        let (sink_shutdown_tx, mut sink_shutdown_rx) = watch::channel(());
+
+        let source_task = tokio::spawn(async move {
+            let _ = sink_stopping_rx.await;
+        });
+        let sink_task = tokio::spawn(async move {
+            let _ = sink_shutdown_rx.changed().await;
+            let _ = sink_stopping_tx.send(());
+            Ok(())
+        });
+
+        let source = SourceDetails {
+            info: SourceInfo {
+                id: 1,
+                key: "slow_source".to_string(),
+                name: "slow source".to_string(),
+                path: "/path/to/source".to_string(),
+                version: "1.0.0".to_string(),
+                enabled: true,
+                status: ConnectorStatus::Running,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            config: SourceConfig {
+                key: "slow_source".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            handler_tasks: vec![source_task],
+            container: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        };
+        let mut sink = SinkDetails::new(
+            SinkInfo {
+                id: 2,
+                key: "running_sink".to_string(),
+                name: "running sink".to_string(),
+                path: "/path/to/sink".to_string(),
+                version: "1.0.0".to_string(),
+                enabled: true,
+                status: ConnectorStatus::Running,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            SinkConfig {
+                key: "running_sink".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+        );
+        sink.shutdown_tx = Some(sink_shutdown_tx);
+        sink.task_handles = vec![sink_task];
+
+        let context = test_context(vec![sink], vec![source], dir.path()).await;
+
+        tokio::time::timeout(Duration::from_secs(2), stop_connectors(&context))
+            .await
+            .expect("sources and sinks must stop concurrently without waiting on each other");
+
+        assert_eq!(
+            context.sources.get_all().await[0].status,
+            ConnectorStatus::Stopped
+        );
+        assert_eq!(
+            context.sinks.get_all().await[0].status,
+            ConnectorStatus::Stopped
+        );
     }
 }

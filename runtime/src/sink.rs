@@ -72,10 +72,6 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 ///
 /// Only system-level errors that prevent any connector from running are
 /// propagated as `Err`.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
@@ -150,7 +146,7 @@ pub async fn init(
                 })
             }
         };
-        let plugin = initialize_plugin(
+        let Some(plugin) = initialize_plugin(
             connector,
             plugin_id,
             &key,
@@ -159,7 +155,10 @@ pub async fn init(
             iggy_clients,
             shutdown,
         )
-        .await;
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
@@ -191,7 +190,7 @@ async fn initialize_plugin(
     config: &SinkConfig,
     iggy_clients: &IggyClients,
     shutdown: &ShutdownSignal,
-) -> SinkConnectorPlugin {
+) -> Option<SinkConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = open_sink(
@@ -221,36 +220,40 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Failed to initialize sink container with name: {name} ({key}). {error}");
-        return plugin;
+        return Some(plugin);
     }
 
-    let enabled = enable_delivery(
+    let delivery = match enable_delivery(
         connector.container.clone(),
         plugin_id,
         key,
         &config.delivery,
     )
-    .await;
-    let setup = async {
-        // A delivery refusal names its own cause, so it is not reported as a consumer failure.
-        let delivery = enabled.map_err(|error| error.to_string())?;
-        let consumers_failed =
-            |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
-        let mut connect_shutdown = shutdown.clone();
-        let client = iggy_clients
-            .connect_sink_client(connect_shutdown.requested())
-            .await
-            .map_err(consumers_failed)?;
-        match setup_sink_consumers(key, config, &client).await {
-            Ok(consumers) => Ok((client, consumers, delivery)),
-            Err(error) => {
-                release_sink_client(client, plugin_id).await;
-                Err(consumers_failed(error))
-            }
+    .await
+    {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            let message = error.to_string();
+            error!("Sink: {name} ({key}) - {message}");
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            plugin.error = Some(message);
+            return Some(plugin);
         }
     };
-    match setup.await {
-        Ok((client, consumers, delivery)) => {
+
+    let mut connect_shutdown = shutdown.clone();
+    let setup_outcome = connect_and_setup_until_shutdown(
+        shutdown,
+        iggy_clients.connect_sink_client(connect_shutdown.requested()),
+        |client| async move { setup_sink_consumers(key, config, &client).await },
+        |client| release_sink_client(client, plugin_id),
+    )
+    .await;
+
+    match setup_outcome {
+        SetupOutcome::Ready(client, consumers) => {
             plugin.client = Some(client);
             plugin.delivery = delivery;
             for (consumer, decoder, batch_size, transforms) in consumers {
@@ -264,16 +267,80 @@ async fn initialize_plugin(
             info!(
                 "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(message) => {
+        SetupOutcome::Failed(error) => {
+            let message = format!("Failed to set up sink consumers: {error}");
             error!("Sink: {name} ({key}) - {message}");
             PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
                 .close()
                 .await;
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        SetupOutcome::Shutdown => {
+            info!(
+                "Shutting down during setup of sink: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            None
         }
     }
-    plugin
+}
+
+enum SetupOutcome<C, T> {
+    Ready(C, T),
+    Failed(RuntimeError),
+    Shutdown,
+}
+
+async fn connect_and_setup_until_shutdown<
+    C,
+    T,
+    ConnectFut,
+    SetupFn,
+    SetupFut,
+    ReleaseFn,
+    ReleaseFut,
+>(
+    shutdown: &ShutdownSignal,
+    connect: ConnectFut,
+    setup: SetupFn,
+    release: ReleaseFn,
+) -> SetupOutcome<C, T>
+where
+    C: Clone,
+    ConnectFut: Future<Output = Result<C, RuntimeError>>,
+    SetupFn: FnOnce(C) -> SetupFut,
+    SetupFut: Future<Output = Result<T, RuntimeError>>,
+    ReleaseFn: FnOnce(C) -> ReleaseFut,
+    ReleaseFut: Future<Output = ()>,
+{
+    let mut shutdown_rx = shutdown.clone();
+    let client = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return SetupOutcome::Shutdown,
+        connected = connect => match connected {
+            Ok(client) => client,
+            Err(error) => return SetupOutcome::Failed(error),
+        },
+    };
+    tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => {
+            release(client).await;
+            SetupOutcome::Shutdown
+        }
+        configured = setup(client.clone()) => match configured {
+            Ok(consumers) => SetupOutcome::Ready(client, consumers),
+            Err(error) => {
+                release(client).await;
+                SetupOutcome::Failed(error)
+            }
+        },
+    }
 }
 
 /// Starts the consume tasks of every sink that started and marks it as Running.
@@ -3302,5 +3369,62 @@ mod tests {
             ),
             Err(RuntimeError::InvalidConfiguration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_connect_when_shutdown_requested_should_abort_setup_promptly() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let setup_task = tokio::spawn(async move {
+            connect_and_setup_until_shutdown(
+                &shutdown,
+                std::future::pending::<Result<u32, RuntimeError>>(),
+                |_| async { Ok::<(), RuntimeError>(()) },
+                |_| async {},
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt a hanging sink client connect")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_consumer_setup_when_shutdown_requested_should_release_client() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setup_task = {
+            let released = Arc::clone(&released);
+            tokio::spawn(async move {
+                connect_and_setup_until_shutdown(
+                    &shutdown,
+                    async { Ok::<u32, RuntimeError>(42) },
+                    |_| std::future::pending::<Result<(), RuntimeError>>(),
+                    move |client| async move {
+                        assert_eq!(client, 42);
+                        released.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt hanging consumer setup")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+        assert!(
+            released.load(Ordering::SeqCst),
+            "connected sink client must be released when shutdown interrupts setup"
+        );
     }
 }

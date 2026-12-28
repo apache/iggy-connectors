@@ -28,6 +28,7 @@
 )]
 
 mod benchmark;
+mod config_versions;
 mod connector_enabled;
 mod error_isolation;
 mod http_state;

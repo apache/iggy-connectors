@@ -285,8 +285,10 @@ impl SinkManager {
     /// Records the configuration of a connector that a restart leaves stopped, because the
     /// configuration disables it.
     async fn keep_disabled(&self, key: &str, config: SinkConfig) {
-        if let Some(details) = self.sinks.get(key).map(|entry| entry.value().clone()) {
+        if let Some(details) = self.get(key) {
             let mut details = details.lock().await;
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config;
             details.info.enabled = false;
         }
@@ -318,6 +320,7 @@ impl SinkManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_sink_config(key, None)
             .await
@@ -536,6 +539,7 @@ mod tests {
         ConnectorKey, CreateSinkConfig, SinkConfig, StreamConsumerConfig, TransformsConfig,
     };
     use crate::context::test_support::test_context;
+    use crate::manager::block_in_place_if_multi_thread;
     use iggy::prelude::IggyError;
     use iggy_connector_sdk::Schema;
     use iggy_connector_sdk::transforms::TransformType;
@@ -1279,5 +1283,110 @@ mod tests {
         let info = context.sinks.get_all().await.remove(0);
         assert_eq!(info.status, ConnectorStatus::Stopped);
         assert!(!info.enabled);
+    }
+
+    #[tokio::test]
+    async fn given_restart_disabling_sink_when_kept_disabled_should_update_name_and_format() {
+        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
+        let updated = SinkConfig {
+            key: "es".to_owned(),
+            enabled: false,
+            version: 2,
+            name: "Renamed Disabled Sink".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Yaml),
+            ..Default::default()
+        };
+
+        manager.keep_disabled("es", updated).await;
+
+        let details = manager.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert!(!details.info.enabled);
+        assert_eq!(details.info.name, "Renamed Disabled Sink");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Yaml));
+    }
+
+    #[tokio::test]
+    async fn given_sink_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
+     {
+        let dir = TempDir::new().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("sink_bad_0.toml"),
+            r#"
+type = "sink"
+key = "bad"
+enabled = true
+version = 0
+name = "Bad Sink"
+path = "unused"
+
+[[streams]]
+stream = "events"
+topics = ["orders"]
+schema = "json"
+"#,
+        )
+        .expect("write sink config");
+
+        let mut details = create_test_sink_details("bad", 1);
+        details.container = None;
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
+        let context = test_context(vec![details], vec![], dir.path()).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "bad",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
+        let details = context.sinks.get("bad").expect("sink must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert_eq!(
+            details
+                .info
+                .last_error
+                .as_ref()
+                .map(|err| err.message.as_str()),
+            Some("incompatible interface version")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn given_single_worker_runtime_when_plugin_call_blocks_should_keep_worker_responsive() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let blocking_task = tokio::spawn(async move {
+            block_in_place_if_multi_thread(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_millis(1500));
+            });
+        });
+
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("wait task should finish")
+            .expect("blocking call should start");
+
+        let wait_started = std::time::Instant::now();
+        let peer_ran = tokio::spawn(async { true })
+            .await
+            .expect("peer task should finish");
+        assert!(peer_ran);
+        assert!(
+            wait_started.elapsed() < Duration::from_millis(500),
+            "single worker must stay free while a synchronous plugin call blocks, waited {:?}",
+            wait_started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        blocking_task.await.expect("blocking task should finish");
     }
 }

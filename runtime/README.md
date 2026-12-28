@@ -297,7 +297,7 @@ SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime 
 
 During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
 
-A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+Any SIGINT during the shutdown (whether shutdown began from SIGINT or SIGTERM) ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
 
 A sink stops at a shutdown or a restart only once the plugin call of each of its
 consume tasks has returned and each consumer has shut down, and only then is its
@@ -448,14 +448,15 @@ key_file = "certs/iggy_key.pem"
 > masks the `api-key` in its own logs and redacts the state-store headers when
 > it serializes them, but no such path exists for plugin configuration.
 >
-> The exposure is not limited to disclosure. Publishing a configuration with
-> `POST /{sinks,sources}/{key}/configs` and then calling `POST .../restart` is
-> enough to repoint a connector at a destination of the caller's choosing,
-> because `restart` re-reads the stored configuration and starts the connector
-> from it - on the local provider that is whatever version was published last,
-> with no activation step in between. The runtime then forwards the operator's
-> topic data using its own Iggy credentials. `PUT .../configs/active` and
-> `DELETE .../configs` sit behind the same key.
+> The exposure is not limited to disclosure. A caller can repoint a connector
+> at a destination of its choosing. It publishes a configuration with
+> `POST /{sinks,sources}/{key}/configs`, activates it with
+> `PUT .../configs/active` and calls `POST .../restart`, which re-reads the
+> stored configuration and starts the active version. On the local provider,
+> a connector that has no selected version runs its highest version, so there
+> the activation step is not needed. The runtime then forwards the
+> operator's topic data using its own Iggy credentials. `DELETE .../configs`
+> sits behind the same key.
 >
 > A rewritten plugin `path` is not loaded by the restart. `start_connector`
 > reuses the container `dlopen`ed at boot and only re-runs the plugin's init
@@ -525,7 +526,7 @@ Currently, it does expose the following endpoints:
 - `GET /sinks/{key}/configs/active`: active configuration details.
 - `PUT /sinks/{key}/configs/active`: activate a specific configuration version for the sink.
 - `GET /sinks/{key}/configs/plugin`: sink plugin config, including the optional `format` query parameter to specify the config format.
-- `POST /sinks/{key}/restart`: stop the sink and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
+- `POST /sinks/{key}/restart`: stop the sink and start it again from its active configuration version.
 - `GET /sinks/{key}/transforms`: sink transforms to be applied to the fields.
 - `GET /sources`: list of sources.
 - `GET /sources/{key}`: source details.
@@ -536,11 +537,13 @@ Currently, it does expose the following endpoints:
 - `GET /sources/{key}/configs/active`: active configuration details.
 - `PUT /sources/{key}/configs/active`: activate a specific configuration version for the source.
 - `GET /sources/{key}/configs/plugin`: source plugin config, including the optional `format` query parameter to specify the config format.
-- `POST /sources/{key}/restart`: stop the source and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
+- `POST /sources/{key}/restart`: stop the source and start it again from its active configuration version.
 - `GET /sources/{key}/transforms`: source transforms to be applied to the fields.
 
 If the connector exists but the requested configuration version does not, the API returns
 `404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
+If a restart finds no active configuration, the API returns `404 Not Found` with
+`sink_not_found` or `source_not_found`, and the connector keeps running.
 
 A restart applies the `enabled` field of the configuration it starts from. With
 `enabled = false` the connector stops and stays stopped, and `GET /sinks/{key}` or

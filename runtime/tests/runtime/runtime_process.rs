@@ -28,6 +28,7 @@ use integration::harness::TestHarness;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const API_STARTED: &str = "Started iggy-connectors HTTP API on: ";
@@ -39,6 +40,7 @@ pub struct RuntimeProcess {
     child: Child,
     pub http_url: String,
     logs: Arc<Mutex<String>>,
+    log_tasks: Vec<JoinHandle<()>>,
     _state_dir: TempDir,
 }
 
@@ -66,24 +68,26 @@ impl RuntimeProcess {
         let logs = Arc::new(Mutex::new(String::new()));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let mut log_tasks = Vec::with_capacity(2);
         for output in [
             Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
             Box::new(stderr),
         ] {
             let logs = logs.clone();
-            tokio::spawn(async move {
+            log_tasks.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(output).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let mut logs = logs.lock().unwrap();
                     logs.push_str(&line);
                     logs.push('\n');
                 }
-            });
+            }));
         }
         Self {
             child,
             http_url: format!("http://{address}"),
             logs,
+            log_tasks,
             _state_dir: state_dir,
         }
     }
@@ -123,8 +127,12 @@ impl RuntimeProcess {
                 panic!("the runtime should exit within {budget:?}: {}", self.logs())
             })
             .expect("wait for the runtime");
-        // The readers may still hold the last lines.
-        sleep(LOG_POLL_INTERVAL).await;
+        for task in self.log_tasks.drain(..) {
+            timeout(LOG_BUDGET, task)
+                .await
+                .expect("log reader should finish after the runtime exits")
+                .expect("log reader should not panic");
+        }
         status
     }
 }

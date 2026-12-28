@@ -21,7 +21,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-/// The exit code after a second SIGINT, as a shell reports a process that SIGINT ended.
+/// The exit code after SIGINT arrives during shutdown, as a shell reports a process ended by SIGINT.
 const FORCED_EXIT_CODE: i32 = 130;
 
 /// Whether SIGINT or SIGTERM asked the runtime to shut down.
@@ -36,9 +36,9 @@ pub struct ShutdownSignal {
 impl ShutdownSignal {
     /// Installs the handlers of the signals and listens for them in a task of its own.
     ///
-    /// After the first signal a second SIGINT ends the process at once, for a shutdown that
-    /// hangs. A second SIGTERM is only logged, because an orchestrator sends SIGKILL itself once
-    /// its grace period ends, and a repeated SIGTERM must not cut a shutdown short that is still
+    /// Once shutdown is underway, any SIGINT ends the process at once, for a shutdown that hangs.
+    /// A repeated SIGTERM is only logged, because an orchestrator sends SIGKILL itself once its
+    /// grace period ends, and a repeated SIGTERM must not cut a shutdown short that is still
     /// within it.
     pub fn listen() -> Result<Self, RuntimeError> {
         let (sender, requested) = watch::channel(false);
@@ -53,6 +53,12 @@ impl ShutdownSignal {
         #[cfg(not(unix))]
         drop(tokio::spawn(listen_for_ctrl_c(sender)));
         Ok(Self { requested })
+    }
+
+    #[cfg(test)]
+    pub fn channel() -> (watch::Sender<bool>, Self) {
+        let (sender, requested) = watch::channel(false);
+        (sender, Self { requested })
     }
 
     pub fn is_requested(&self) -> bool {

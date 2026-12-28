@@ -102,7 +102,7 @@ helm install iggy-connectors ./helm/charts/iggy-connectors -f helm/charts/iggy-c
 
 ## Upgrade or remove the runtime
 
-The chart uses a StatefulSet with one replica. During a normal update, Kubernetes waits for the old Pod to terminate before starting its replacement. Allow for downtime. If you installed an earlier development chart that used a Deployment, scale that Deployment to zero and wait for its Pod to terminate before upgrading.
+The chart uses a StatefulSet with one replica. During a normal update, Kubernetes waits for the old Pod to terminate before starting its replacement. Allow for downtime. The Pod uses `terminationGracePeriodSeconds` (120 seconds by default) to drain connectors before Kubernetes sends SIGKILL. See [Shutdown](/docs/connectors/runtime#shutdown) on the runtime page to size it for your sources and sinks. If you installed an earlier development chart that used a Deployment, scale that Deployment to zero and wait for its Pod to terminate before upgrading.
 
 Keep the same claim and connector keys on upgrade. Changing either can start a source without its previous checkpoint. [Get the target chart](#get-the-chart-and-its-examples) in a separate directory and use your original values file. This example upgrades the release that uses external Secrets.
 

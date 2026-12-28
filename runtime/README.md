@@ -260,7 +260,11 @@ before a send names the state storage in `last_error`, as nothing was sent.
   save was stored or can never be stored. A load that fails ends the restart
   before the plugin opens: `POST /sources/{key}/restart` answers
   `500 Internal Server Error` with `connector_start_failed` and the source is
-  listed as `error`. Restart it again once the save settled.
+  listed as `error`. Restart it again once the save settled. If the state server
+  always refuses the pending save, for example with `413`, every connector
+  restart fails and the save never settles. Fix the refusal on the server before
+  retrying the restart, or restart the runtime process, which discards every
+  pending save.
 - After the runtime repeats a pending save before a batch and the server confirms it, a save of the same bytes after that batch is that same save, and the runtime sends no second write for it. A later batch writes again.
 - Durability is the server's durability. The runtime guarantees only that the checkpoint is not advanced (the batch is not Acked) unless the server confirmed the write.
 

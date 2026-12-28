@@ -166,6 +166,14 @@ impl ProtoConvert {
             let Some(value) = fields.get(field.name()) else {
                 continue;
             };
+            if ProtoStreamEncoder::holds_packed_text(value, field) {
+                error!(
+                    "Failed to encode field {}: text in a repeated field of type {:?}",
+                    field.name(),
+                    field.r#type()
+                );
+                continue;
+            }
             match Self::encode_field(&mut buffer, field, value) {
                 Ok(()) => {}
                 // A number that an integer, enum or float field cannot hold, or text that an
@@ -191,10 +199,6 @@ impl ProtoConvert {
         const WIRE_FIXED64: u64 = 1;
         const WIRE_LENGTH_DELIMITED: u64 = 2;
         const WIRE_FIXED32: u64 = 5;
-
-        if ProtoStreamEncoder::holds_packed_text(value, field) {
-            return Err(Error::InvalidJsonPayload);
-        }
 
         // Validate before the tag so a skipped field leaves no partial bytes.
         let tag = i64::from(field.number()).cast_unsigned() << 3;
@@ -960,6 +964,31 @@ mod tests {
             let mut wire = Vec::new();
             prost::encoding::float::encode(1, &single, &mut wire);
             assert_eq!(bytes, wire, "{number}");
+        }
+    }
+
+    // A float field never sees these numbers, because the parser refuses them first.
+    #[test]
+    fn given_text_with_a_number_the_parser_refuses_when_converting_should_pass_it_on() {
+        let floats = floats_converter();
+        let converter = ProtoConvert::new(ProtoConvertConfig {
+            source_format: Schema::Text,
+            ..floats.config
+        });
+
+        for text in [r#"{"single":18446744073709551616}"#, r#"{"single":1e400}"#] {
+            let output = converter
+                .transform(
+                    &create_test_metadata(),
+                    create_test_message(Payload::Text(text.to_owned())),
+                )
+                .expect("text that is not JSON is not an error")
+                .expect("the message is kept");
+
+            let Payload::Proto(passed_on) = output.payload else {
+                panic!("the parser read {text} as JSON");
+            };
+            assert_eq!(passed_on, text);
         }
     }
 

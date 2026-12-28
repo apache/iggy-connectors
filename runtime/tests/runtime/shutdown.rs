@@ -79,7 +79,10 @@ async fn given_stopped_source_when_restarted_during_shutdown_should_refuse_the_r
     runtime.wait_for_log(SINK_CLOSING).await;
 
     let response = Client::new()
-        .post(format!("{}/sources/{SOURCE_KEY}/restart", runtime.http_url))
+        .post(format!(
+            "{}/sources/{SOURCE_KEY}/restart",
+            runtime.http_url().await
+        ))
         .send()
         .await
         .expect("restart request should complete");

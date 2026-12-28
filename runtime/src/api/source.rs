@@ -24,7 +24,7 @@ use super::{
 use crate::api::models::SourceConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSourceConfig};
 use crate::manager::run_detached;
-use crate::source::{StreamEncoders, check_source_settings};
+use crate::source::{SourceSettings, check_source_settings};
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -173,7 +173,7 @@ async fn create_source_config(
 ) -> Result<Json<SourceConfigResponse>, ApiError> {
     // A disabled configuration does not start, so it is checked once it enables the source.
     if config.enabled {
-        let _: StreamEncoders =
+        let _: SourceSettings =
             check_source_settings(&config.streams, config.transforms.as_ref()).await?;
     }
     let created_config = context

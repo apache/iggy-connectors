@@ -249,8 +249,8 @@ async fn initialize_plugin(
         shutdown,
         iggy_clients.connect_sink_client(connect_shutdown.requested()),
         |client| async move {
-            let decoders = stream_decoders(&config.streams).await?;
-            setup_sink_consumers(key, config, decoders, &client).await
+            let settings = load_sink_settings(&config.streams, config.transforms.as_ref()).await?;
+            setup_sink_consumers(key, config, settings, &client).await
         },
         |client| release_sink_client(client, plugin_id),
     )
@@ -1076,22 +1076,42 @@ pub async fn enable_delivery(
 
 /// Checks what of the streams, transforms, schemas, and delivery settings of a sink needs no
 /// connection, so that a restart can refuse a configuration that cannot start before it stops
-/// the running instance. Returns the decoders of the streams, which the restart starts with.
+/// the running instance. Returns the stream decoders and transforms, which the restart starts with.
 pub async fn check_sink_settings(
     key: &str,
     streams: &[StreamConsumerConfig],
     transforms: Option<&TransformsConfig>,
     delivery: &SinkDeliveryConfig,
-) -> Result<StreamDecoders, RuntimeError> {
-    if let Some(transforms_config) = transforms {
-        let _: Vec<Arc<dyn Transform>> = load_sink_transforms(transforms_config)?;
-    }
+) -> Result<SinkSettings, RuntimeError> {
+    let transforms = load_sink_transforms(transforms).await?;
     check_sink_streams(key, streams, delivery)?;
-    stream_decoders(streams).await
+    let decoders = stream_decoders(streams).await?;
+    Ok(SinkSettings {
+        decoders,
+        transforms,
+    })
+}
+
+async fn load_sink_settings(
+    streams: &[StreamConsumerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<SinkSettings, RuntimeError> {
+    let decoders = stream_decoders(streams).await?;
+    let transforms = load_sink_transforms(transforms).await?;
+    Ok(SinkSettings {
+        decoders,
+        transforms,
+    })
 }
 
 /// The decoder of each stream of a sink, in the order of its streams.
 pub type StreamDecoders = Vec<Arc<dyn StreamDecoder>>;
+
+/// The validated decoders and transforms built before a sink starts.
+pub struct SinkSettings {
+    pub decoders: StreamDecoders,
+    pub transforms: Vec<Arc<dyn Transform>>,
+}
 
 /// Builds the decoder of each of `streams` on the blocking pool, since an Avro decoder reads
 /// its schema file and a slow file would hold the worker, and with it the HTTP API.
@@ -1160,10 +1180,13 @@ fn check_sink_streams(
     sink_delivery::check_options(delivery)
 }
 
-fn load_sink_transforms(
-    transforms_config: &TransformsConfig,
+async fn load_sink_transforms(
+    transforms_config: Option<&TransformsConfig>,
 ) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
-    transform::load(transforms_config).map_err(|error| {
+    let Some(transforms_config) = transforms_config else {
+        return Ok(Vec::new());
+    };
+    transform::load(transforms_config).await.map_err(|error| {
         RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
     })
 }
@@ -1227,12 +1250,12 @@ pub fn init_sink(
     }
 }
 
-/// Sets up a consumer for each topic of each stream, which decodes with the decoder of its
-/// stream in `decoders`.
+/// Sets up a consumer for each topic of each stream, which decodes and transforms with the
+/// validated `settings`.
 pub async fn setup_sink_consumers(
     key: &str,
     config: &SinkConfig,
-    decoders: StreamDecoders,
+    settings: SinkSettings,
     iggy_client: &IggyClient,
 ) -> Result<
     Vec<(
@@ -1243,15 +1266,13 @@ pub async fn setup_sink_consumers(
     )>,
     RuntimeError,
 > {
-    let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = load_sink_transforms(transforms_config)?;
-        for t in &loaded {
-            info!("Loaded transform: {:?} for sink: {key}", t.r#type());
-        }
-        loaded
-    } else {
-        vec![]
-    };
+    let SinkSettings {
+        decoders,
+        transforms,
+    } = settings;
+    for t in &transforms {
+        info!("Loaded transform: {:?} for sink: {key}", t.r#type());
+    }
 
     check_sink_streams(key, &config.streams, &config.delivery)?;
     let mut consumers = Vec::new();
@@ -3577,11 +3598,82 @@ mod tests {
             "the worker should stay free while the schema file blocks, waited {waited:?}"
         );
         writer.join().expect("the schema writer should finish");
-        let decoders = check
+        let settings = check
             .await
             .expect("the check should finish")
             .expect("the schema is valid");
-        assert_eq!(decoders.len(), 1);
+        assert_eq!(settings.decoders.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_a_proto_convert_schema_file_that_blocks_when_checking_sink_settings_should_leave_the_worker_free()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.proto");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            ..StreamConsumerConfig::default()
+        };
+        let transforms = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::ProtoConvert,
+                serde_json::json!({
+                    "enabled": true,
+                    "source_format": "json",
+                    "target_format": "proto",
+                    "schema_path": schema_path,
+                    "include_paths": [directory.path()],
+                    "message_type": "Event",
+                    "preserve_unknown_fields": false,
+                    "conversion_options": {
+                        "validate_messages": true,
+                        "pretty_json": false,
+                        "include_metadata": false,
+                        "type_url_prefix": "type.googleapis.com",
+                        "strict_mode": false
+                    }
+                }),
+            )]),
+        };
+        let check = tokio::spawn(async move {
+            check_sink_settings(
+                "es",
+                &[stream],
+                Some(&transforms),
+                &SinkDeliveryConfig::default(),
+            )
+            .await
+        });
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(
+                &schema_path,
+                "syntax = \"proto3\";\nmessage Event { string id = 1; }\n",
+            )
+            .expect("the proto schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while proto_convert compiles its schema file, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let settings = check
+            .await
+            .expect("the check should finish")
+            .expect("the proto transform should load");
+        assert_eq!(settings.transforms.len(), 1);
     }
 
     #[tokio::test]

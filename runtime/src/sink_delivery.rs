@@ -502,11 +502,10 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 
     /// Flushes every partition with accepted messages, then stores what the flush proved.
+    /// Stops at the first failed call so a slow destination does not block the topic for one
+    /// timeout per partition.
     async fn flush(&mut self) -> Result<(), RuntimeError> {
         self.flush_due = None;
-        let mut resume = Vec::new();
-        let mut attempts = 0;
-        let mut failure = None;
         let calls = self.flush_calls();
         for partitions in calls.iter() {
             let status = self.call_flush(partitions).await;
@@ -517,6 +516,8 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             self.task
                 .metrics
                 .inc_errors_with_labels(&self.task.labels.counter);
+            let mut resume = Vec::with_capacity(partitions.len());
+            let mut attempts = 0;
             for &FlushPartition {
                 partition_id,
                 offset,
@@ -531,11 +532,6 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                     resume.push((partition_id, first));
                 }
             }
-            if failure != Some(SinkCallStatus::PermanentFailure) {
-                failure = Some(status);
-            }
-        }
-        if let Some(status) = failure {
             let starts: Vec<(u32, u64)> = resume
                 .iter()
                 .map(|&(partition_id, first)| (partition_id, first.offset()))
@@ -544,18 +540,47 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 "The sink failed to flush the messages from offsets: {starts:?} (partition, offset) with status: {}",
                 status.code()
             );
-            return self.recover(status, reason, resume, attempts).await;
+            let result = self.recover(status, reason, resume, attempts).await;
+            if result.is_ok() && !self.stopping {
+                self.schedule_unflushed_flush();
+            }
+            return result;
         }
         self.store();
         Ok(())
     }
 
+    /// Arms the flush timer for partitions that still hold unflushed messages after a flush
+    /// stopped early on another partition's transient failure.
+    fn schedule_unflushed_flush(&mut self) {
+        let mut any_unflushed = false;
+        let mut any_full = false;
+        for progress in self.partitions.values() {
+            if progress.last_unflushed.is_some() {
+                any_unflushed = true;
+                if progress.unflushed_messages >= self.delivery.options.flush_max_messages {
+                    any_full = true;
+                }
+            }
+        }
+        if !any_unflushed {
+            return;
+        }
+        match self.delivery.options.flush_interval {
+            Some(interval) if !any_full => self.flush_by(deadline_after(interval)),
+            _ => self.flush_by(Instant::now()),
+        }
+    }
+
     /// The partitions with accepted messages, as the flush calls that cover them. A failed call
     /// fails every partition it lists, so a partition whose delivery failed since its last
     /// flush goes in a call of its own until a flush proves it, and a destination that keeps
-    /// refusing it does not hold the other partitions back.
+    /// refusing it does not hold the other partitions back. Partitions flushing alone run with
+    /// the fewest failures first so a persistently failing partition does not starve healthy
+    /// ones when a flush stops at the first failure.
     fn flush_calls(&self) -> FlushCalls {
         let mut calls = FlushCalls::default();
+        let mut alone = Vec::new();
         for (&partition_id, progress) in &self.partitions {
             let Some(last) = progress.last_unflushed else {
                 continue;
@@ -564,12 +589,14 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 partition_id,
                 offset: last.offset(),
             };
-            if self.retries.contains_key(&partition_id) {
-                calls.alone.push(partition);
+            if let Some(retry) = self.retries.get(&partition_id) {
+                alone.push((retry.attempts, partition));
             } else {
                 calls.joint.push(partition);
             }
         }
+        alone.sort_unstable_by_key(|&(attempts, partition)| (attempts, partition.partition_id));
+        calls.alone = alone.into_iter().map(|(_, partition)| partition).collect();
         calls
     }
 
@@ -1006,14 +1033,12 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             return Ok(());
         }
         for (partition_id, first) in resume {
-            // The history of the first message, so that a partition recreated meanwhile is
-            // refused instead of read from the same offset in its new history.
-            let start = PollingStrategy::continuation(
-                partition_id,
-                PollingKind::Offset,
-                first.offset(),
-                first.context(),
-            );
+            // Next under the history of the first message: within the same assignment it
+            // resumes right after the last stored offset, if the partition left and returned
+            // during the backoff it resumes after what the other member stored, and a
+            // partition recreated meanwhile is still refused.
+            let start =
+                PollingStrategy::continuation(partition_id, PollingKind::Next, 0, first.context());
             self.rewind(partition_id, start).await?;
         }
         Ok(())
@@ -1142,16 +1167,20 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 );
                 Err(self.stop(vec![partition_id], reason).await)
             }
-            Some(StoppedRead::Unreadable(partition_id)) => Err(self
-                .stop(vec![partition_id], unreadable_reason(&error))
-                .await),
+            Some(StoppedRead::Unreadable(partition_id)) => {
+                let _: bool = self.settle(partition_id).await?;
+                Err(self
+                    .stop(vec![partition_id], unreadable_reason(&error))
+                    .await)
+            }
             None => Ok(()),
         }
     }
 
-    /// Hands the messages of `partition_id` read before a skip to the plugin, flushes them and
-    /// stores their offset, since the seek of the skip makes their checkpoints stale. `false`
-    /// when a retry took over, which reads the skipped message again, or a shutdown did.
+    /// Hands the messages of `partition_id` read before a skip or an unreadable tiered read to
+    /// the plugin, flushes them and stores their offset, since a seek or stop leaves their
+    /// checkpoints behind. `false` when a retry took over, which reads the message again, or a
+    /// shutdown did.
     async fn settle(&mut self, partition_id: u32) -> Result<bool, RuntimeError> {
         let rewinds = self.rewinds;
         if self
@@ -1882,9 +1911,10 @@ mod tests {
         }
     }
 
-    /// Where a retry reads `partition_id` again from `offset`, under the history of the log.
-    fn resume_at(partition_id: u32, offset: u64, context: PartitionContext) -> PollingStrategy {
-        PollingStrategy::continuation(partition_id, PollingKind::Offset, offset, context)
+    /// Where a retry reads `partition_id` again after the stored offset, under the history of
+    /// the log.
+    fn resume_at(partition_id: u32, context: PartitionContext) -> PollingStrategy {
+        PollingStrategy::continuation(partition_id, PollingKind::Next, 0, context)
     }
 
     /// A plugin id with the given scripted statuses.
@@ -2040,7 +2070,7 @@ mod tests {
 
         assert_eq!(
             log.seeks,
-            vec![(0, resume_at(0, 0, PartitionContext::default()))]
+            vec![(0, resume_at(0, PartitionContext::default()))]
         );
         assert_eq!(
             consumed(plugin_id),
@@ -2088,7 +2118,7 @@ mod tests {
 
         assert_eq!(
             log.seeks,
-            vec![(0, resume_at(0, 0, PartitionContext::default()))]
+            vec![(0, resume_at(0, PartitionContext::default()))]
         );
         assert_eq!(consumed(plugin_id).len(), 2);
         assert_eq!(flushed(plugin_id).len(), 2);
@@ -2428,7 +2458,7 @@ mod tests {
 
         assert_eq!(
             log.seeks,
-            vec![(1, resume_at(1, 0, PartitionContext::default()))]
+            vec![(1, resume_at(1, PartitionContext::default()))]
         );
         assert_eq!(
             log.commits(),
@@ -2451,7 +2481,7 @@ mod tests {
             .await
             .expect("the retry should deliver the batch");
 
-        assert_eq!(log.seeks, vec![(0, resume_at(0, 0, log.context))]);
+        assert_eq!(log.seeks, vec![(0, resume_at(0, log.context))]);
     }
 
     #[tokio::test]
@@ -2733,8 +2763,8 @@ mod tests {
         assert_eq!(
             log.seeks,
             vec![
-                (1, resume_at(1, 0, first_context)),
-                (1, resume_at(1, 5, returned)),
+                (1, resume_at(1, first_context)),
+                (1, resume_at(1, returned)),
             ],
             "the retry after the return starts at its first message"
         );
@@ -3640,6 +3670,187 @@ mod tests {
                 .messages
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn given_messages_before_a_failed_tiered_read_when_stopping_should_deliver_and_store_them()
+     {
+        for flush_interval in [None, Some(Duration::from_secs(3600))] {
+            let plugin_id = plugin(&[], &[]);
+            let mut log = FakeLog::json(&[(0, 5)]);
+            // Without a flush interval the batch waits for the head; with one the flush waits.
+            if flush_interval.is_none() {
+                log.head = Some(10);
+            }
+            log.scheduled_errors
+                .push_back((5, ReadError::new(Some(0), IggyError::TieredReadFailed)));
+            let delivery = delivery(DeliveryOptions {
+                flush_interval,
+                ..test_options()
+            });
+
+            let result = deliver_all(plugin_id, &mut log, delivery).await;
+
+            let (partitions, reason) = stopped(result);
+            assert_eq!(partitions, [0]);
+            assert!(reason.contains("tiered storage"), "{reason}");
+            assert_eq!(
+                consumed(plugin_id),
+                vec![(vec![0, 1, 2, 3, 4], 0)],
+                "readable messages held before TieredReadFailed must be delivered, flush_interval: {flush_interval:?}"
+            );
+            assert_eq!(
+                log.commits(),
+                vec![(0, 4)],
+                "readable messages delivered before TieredReadFailed must be stored, flush_interval: {flush_interval:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_held_batch_that_fails_transiently_before_a_tiered_read_when_settling_should_still_stop()
+     {
+        let plugin_id = plugin(&[1], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        log.head = Some(10);
+        log.scheduled_errors
+            .push_back((3, ReadError::new(Some(0), IggyError::TieredReadFailed)));
+
+        let result = deliver_all(plugin_id, &mut log, test_delivery()).await;
+
+        let (partitions, reason) = stopped(result);
+        assert_eq!(partitions, [0]);
+        assert!(reason.contains("tiered storage"), "{reason}");
+        assert_eq!(
+            consumed(plugin_id),
+            vec![(vec![0, 1, 2], 1)],
+            "a transient failure while settling must still stop the topic instead of looping"
+        );
+        assert_eq!(log.commits(), [] as [(u32, u64); 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partition_reassigned_during_retry_backoff_when_retry_seeks_should_resume_after_the_other_owner()
+     {
+        // Offsets 0 and 1 fail transiently. During the backoff, another member takes partition 1,
+        // stores offset 4, and the partition returns. Offsets 5 and 6 then fail once transiently.
+        let plugin_id = plugin(&[1, 1, 0], &[]);
+        let mut log = FakeLog::json(&[(1, 7)]);
+        let offsets = log.offsets();
+        let first_context = log.context_of(1);
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            retry_initial_backoff: Duration::from_secs(10),
+            retry_max_backoff: Duration::from_secs(10),
+            ..test_options()
+        });
+        let (_shutdown, shutdown_rx) = watch::channel(());
+        let other_member = tokio::spawn(async move {
+            sleep(Duration::from_secs(5)).await;
+            offsets
+                .commits
+                .lock()
+                .expect("the commits were poisoned")
+                .push((1, 4));
+        });
+
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+            .await
+            .expect("the retry should resume after what the other member stored");
+        other_member
+            .await
+            .expect("the other member task should finish");
+
+        assert_eq!(
+            log.seeks.first().copied(),
+            Some((1, resume_at(1, first_context))),
+            "recover must seek with PollingKind::Next and the same partition context"
+        );
+        assert_eq!(
+            consumed(plugin_id),
+            vec![(vec![0, 1], 1), (vec![5, 6], 1), (vec![5, 6], 0)],
+            "offsets already stored by the other member during backoff must not be replayed"
+        );
+        assert_eq!(log.commits(), vec![(1, 4), (1, 6)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_failed_joint_flush_when_destination_keeps_failing_transiently_should_stop_after_first_partition_failure()
+     {
+        let plugin_id = plugin(&[], &[]);
+        FLUSH_REFUSED.insert(plugin_id, vec![0, 1, 2]);
+        let mut log = FakeLog::json(&[(0, 2), (1, 2), (2, 3)]);
+        log.endless = true;
+        let delivery = delivery(DeliveryOptions {
+            retry_initial_backoff: Duration::from_secs(10),
+            retry_max_backoff: Duration::from_secs(10),
+            flush_interval: Some(Duration::from_secs(3600)),
+            flush_max_messages: 3,
+            ..test_options()
+        });
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let observer = tokio::spawn(async move {
+            // t=0: joint flush [0, 1, 2] fails -> 10s backoff.
+            // t=10s: replay + per-partition flush runs -> must stop after [0] fails -> 10s backoff.
+            sleep(Duration::from_secs(15)).await;
+            let seen: Vec<Vec<u32>> = FLUSHED.get(&plugin_id).map_or_default(|calls| {
+                calls
+                    .iter()
+                    .map(|call| call.iter().map(|p| p.partition_id).collect())
+                    .collect()
+            });
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            (seen, shutdown)
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            delivery,
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("shutdown should finish cleanly");
+        let (seen, _shutdown) = observer.await.expect("observer task should finish");
+
+        assert_eq!(
+            seen,
+            vec![vec![0, 1, 2], vec![0]],
+            "per-partition flush after a failed joint flush must stop after the first transient failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_joint_flush_that_fails_for_the_first_partition_when_flushed_again_should_still_store_the_healthy_partition()
+     {
+        let plugin_id = plugin(&[], &[]);
+        FLUSH_REFUSED.insert(plugin_id, vec![0]);
+        let mut log = FakeLog::json(&[(0, 2), (1, 3)]);
+        log.endless = true;
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(3),
+            flush_interval: Some(Duration::from_secs(3600)),
+            flush_max_messages: 3,
+            ..test_options()
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            deliver_all(plugin_id, &mut log, delivery),
+        )
+        .await
+        .expect("the delivery should flush partition 1 and stop partition 0");
+
+        assert_eq!(stopped_partitions(result), [0]);
+        assert_eq!(
+            log.commits(),
+            vec![(1, 2)],
+            "a persistently failing low-id partition must not starve healthy partitions"
         );
     }
 }

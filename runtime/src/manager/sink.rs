@@ -22,10 +22,11 @@ use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::sink::{self, ConsumeTask, StreamDecoders};
+use crate::sink::{self, ConsumeTask, SinkSettings};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use futures::future::join_all;
+use iggy::prelude::IggyClient;
 use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyDuration, PollOptions};
 use iggy_connector_sdk::api::{ConnectorError, ConnectorStatus};
 use std::collections::HashMap;
@@ -135,7 +136,7 @@ impl SinkManager {
             .get(key)
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
 
-        let (shutdown_tx, task_handles, instance, container, budget) = {
+        let (shutdown_tx, task_handles, budget) = {
             let mut details = details.lock().await;
             if details.info.status == ConnectorStatus::Running {
                 metrics.decrement_sinks_running();
@@ -144,8 +145,6 @@ impl SinkManager {
             (
                 details.shutdown_tx.take(),
                 std::mem::take(&mut details.task_handles),
-                details.instance.take(),
-                details.container.clone(),
                 close_budget(&details.config),
             )
         };
@@ -167,6 +166,15 @@ impl SinkManager {
             let _shutdown = tx.send(());
         }
         let failures = drain_consume_tasks(key, running, budget).await;
+
+        // Take `instance` only after the drain completes so dropping this future
+        // mid-drain (e.g. an HTTP client disconnect during restart) leaves the
+        // open plugin ID tracked for a later stop.
+        let (instance, container) = {
+            let mut details = details.lock().await;
+            (details.instance.take(), details.container.clone())
+        };
+
         if let (Some(plugin_id), Some(container)) = (instance, container) {
             close_instance(container, plugin_id, key).await;
         }
@@ -188,7 +196,7 @@ impl SinkManager {
         &self,
         key: &str,
         config: &SinkConfig,
-        decoders: StreamDecoders,
+        settings: SinkSettings,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
@@ -210,10 +218,11 @@ impl SinkManager {
 
         // Connected before the plugin starts, so a refused connection leaves no
         // plugin instance behind.
-        let client = context
-            .iggy_clients
-            .connect_sink_client(context.shutdown_requested())
-            .await?;
+        let client = connect_sink_client_until_shutdown(context).await?;
+        if context.is_shutting_down() {
+            sink::release_sink_client(client, plugin_id).await;
+            return Err(RuntimeError::ShuttingDown);
+        }
         if let Err(error) = sink::open_sink(
             container.clone(),
             config.plugin_config.clone().unwrap_or_default(),
@@ -246,14 +255,27 @@ impl SinkManager {
             }
         };
 
-        let consumers = match sink::setup_sink_consumers(key, config, decoders, &client).await {
-            Ok(consumers) => consumers,
-            Err(error) => {
+        let consumers = tokio::select! {
+            biased;
+            () = context.shutdown_requested() => {
                 sink::release_sink_client(client, plugin_id).await;
                 instance_guard.close().await;
-                return Err(error);
+                return Err(RuntimeError::ShuttingDown);
             }
+            consumers = sink::setup_sink_consumers(key, config, settings, &client) => match consumers {
+                Ok(consumers) => consumers,
+                Err(error) => {
+                    sink::release_sink_client(client, plugin_id).await;
+                    instance_guard.close().await;
+                    return Err(error);
+                }
+            },
         };
+        if context.is_shutting_down() {
+            sink::release_sink_client(client, plugin_id).await;
+            instance_guard.close().await;
+            return Err(RuntimeError::ShuttingDown);
+        }
 
         let callback = container.iggy_sink_consume;
         // Locked before the spawn, so no await sits between starting the tasks
@@ -324,41 +346,47 @@ impl SinkManager {
         }
 
         // Resolved before the stop, so a failed lookup leaves the connector running.
-        let config = config_provider
-            .get_sink_config(key, None)
-            .await
-            .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
-            .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
-        let decoders = if config.enabled {
-            let decoders = sink::check_sink_settings(
-                key,
-                &config.streams,
-                config.transforms.as_ref(),
-                &config.delivery,
-            )
-            .await?;
+        let config = tokio::select! {
+            biased;
+            () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
+            config = config_provider.get_sink_config(key, None) => config?
+                .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?,
+        };
+        let settings = if config.enabled {
+            let settings = tokio::select! {
+                biased;
+                () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
+                settings = sink::check_sink_settings(
+                    key,
+                    &config.streams,
+                    config.transforms.as_ref(),
+                    &config.delivery,
+                ) => settings?,
+            };
             // Without a plugin there is nothing to stop, and the status keeps the reason.
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-            Some(decoders)
+            Some(settings)
         } else {
             None
         };
 
         info!("Restarting sink connector: {key}");
-        self.stop_connector(key, metrics).await?;
-        let Some(decoders) = decoders else {
+        let stop_result = self.stop_connector(key, metrics).await;
+        let Some(settings) = settings else {
             self.keep_disabled(key, config).await;
+            stop_result?;
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         };
+        stop_result?;
         if context.is_shutting_down() {
             return Err(RuntimeError::ShuttingDown);
         }
 
         if let Err(error) = self
-            .start_connector(key, &config, decoders, metrics, context)
+            .start_connector(key, &config, settings, metrics, context)
             .await
         {
             if matches!(error, RuntimeError::ShuttingDown) {
@@ -514,6 +542,17 @@ impl fmt::Debug for SinkDetails {
     }
 }
 
+/// Connects a sink client while bounding the connect and racing against runtime shutdown,
+/// so an unreachable server cannot block shutdown on `restart_guard`.
+async fn connect_sink_client_until_shutdown(
+    context: &RuntimeContext,
+) -> Result<Arc<IggyClient>, RuntimeError> {
+    context
+        .iggy_clients
+        .connect_sink_client(context.shutdown_requested())
+        .await
+}
+
 /// The time after which a stop logs that it still waits for the consumers of `config`: a
 /// committing read, which the close cancels but a server that stopped answering ends only at
 /// its deadline, then the rewind of the offsets and the leave of the group, each within one
@@ -545,10 +584,16 @@ fn close_budget(config: &SinkConfig) -> Duration {
 )]
 mod tests {
     use super::*;
+    use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
     use crate::configs::connectors::{
         ConnectorKey, CreateSinkConfig, SinkConfig, StreamConsumerConfig, TransformsConfig,
     };
+    use crate::configs::runtime::ConnectorsRuntimeConfig;
     use crate::context::test_support::test_context;
+    use crate::manager::block_in_place_if_multi_thread;
+    use crate::manager::test_support::UnreachableConfigProvider;
+    use crate::state::StateStorageFactory;
+    use crate::stream::IggyClients;
     use iggy::prelude::IggyError;
     use iggy_connector_sdk::Schema;
     use iggy_connector_sdk::transforms::TransformType;
@@ -1364,6 +1409,229 @@ schema = "json"
                 .as_ref()
                 .map(|err| err.message.as_str()),
             Some("incompatible interface version")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn given_single_worker_runtime_when_plugin_call_blocks_should_keep_worker_responsive() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let blocking_task = tokio::spawn(async move {
+            block_in_place_if_multi_thread(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_millis(1500));
+            });
+        });
+
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("wait task should finish")
+            .expect("blocking call should start");
+
+        let wait_started = std::time::Instant::now();
+        let peer_ran = tokio::spawn(async { true })
+            .await
+            .expect("peer task should finish");
+        assert!(peer_ran);
+        assert!(
+            wait_started.elapsed() < Duration::from_millis(500),
+            "single worker must stay free while a synchronous plugin call blocks, waited {:?}",
+            wait_started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        blocking_task.await.expect("blocking task should finish");
+    }
+
+    #[tokio::test]
+    async fn given_a_consumer_shutdown_failure_when_restarted_with_disabled_config_should_record_disabled_and_return_error()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let failing_stop = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            Err(RuntimeError::SinkConsumerShutdownFailed {
+                key: "es".to_owned(),
+                stream: "test_stream".to_owned(),
+                topic: "test_topic".to_owned(),
+                error: Box::new(IggyError::Disconnected),
+            })
+        });
+        let mut details = create_test_sink_details("es", 1);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![failing_stop];
+        let context = test_context(vec![details], vec![], directory.path()).await;
+        context.metrics.increment_sinks_running();
+        let disabled = CreateSinkConfig {
+            name: "Disabled Sink".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Yaml),
+            ..sink_config(false, stream(&["test_topic"]))
+        };
+        publish_config(&context, "es", disabled).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "es",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        let error = result.expect_err("the stop failure should be returned");
+        assert_eq!(error.as_code(), "sink_stop_failed");
+        let details = context.sinks.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert!(
+            !details.info.enabled,
+            "stopped sink should be listed as disabled"
+        );
+        assert!(!details.config.enabled);
+        assert_eq!(details.info.name, "Disabled Sink");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Yaml));
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert!(details.info.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn given_an_unreachable_config_provider_when_restarting_sink_should_return_provider_error_unchanged()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![running_sink("es", 1, Duration::ZERO)],
+            vec![],
+            directory.path(),
+        )
+        .await;
+        context.metrics.increment_sinks_running();
+
+        let result = context
+            .sinks
+            .restart_connector("es", &UnreachableConfigProvider, &context.metrics, &context)
+            .await;
+
+        let error = result.expect_err("unreachable provider should fail the restart");
+        assert!(
+            matches!(error, RuntimeError::HttpRequestFailed(_)),
+            "provider error must not be wrapped as invalid_configuration, got: {error:?}"
+        );
+        assert_eq!(error.as_code(), "http_request_failed");
+        let details = context.sinks.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Running);
+        assert!(details.task_handles.iter().all(|task| !task.is_finished()));
+    }
+
+    #[tokio::test]
+    async fn given_stop_cancelled_during_drain_when_stopped_again_should_keep_instance_until_close()
+    {
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sinks_running();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let (draining_tx, draining_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            let _ = draining_tx.send(());
+            let _ = release_rx.await;
+            Ok(())
+        });
+        let mut details = create_test_sink_details("es", 42);
+        details.instance = Some(42);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![handle];
+        let manager = SinkManager::new(vec![details]);
+
+        tokio::select! {
+            _ = manager.stop_connector("es", &metrics) => {
+                panic!("stop_connector must wait for the drain while the task is running");
+            }
+            result = draining_rx => {
+                result.expect("task should receive the shutdown signal");
+            }
+        }
+
+        let sink = manager.get("es").expect("sink must exist");
+        assert_eq!(
+            sink.lock().await.instance,
+            Some(42),
+            "cancelling during the drain must leave the open instance tracked for a later stop"
+        );
+
+        let _ = release_tx.send(());
+        manager
+            .stop_connector("es", &metrics)
+            .await
+            .expect("subsequent stop should succeed");
+        let details = sink.lock().await;
+        assert_eq!(details.instance, None);
+        assert_eq!(details.info.status, ConnectorStatus::Stopped);
+        assert_eq!(metrics.get_sinks_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_unreachable_server_when_shutdown_begins_should_abort_sink_connect() {
+        struct NoopStateFactory;
+        impl StateStorageFactory for NoopStateFactory {
+            fn storage_for(
+                &self,
+                _connector_key: &str,
+            ) -> Result<crate::state::StateStorage, RuntimeError> {
+                Err(RuntimeError::InvalidConfiguration("unused".to_owned()))
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let unreachable_addr = listener.local_addr().expect("local addr");
+        drop(listener);
+
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        let mut iggy_config = ConnectorsRuntimeConfig::default().iggy;
+        iggy_config.address = unreachable_addr.to_string();
+        let metrics = Arc::new(Metrics::init());
+        let context = Arc::new(RuntimeContext {
+            sinks: SinkManager::new(vec![]),
+            sources: crate::manager::source::SourceManager::new(vec![]),
+            api_key: secrecy::SecretString::from(String::new()),
+            config_provider: Arc::new(
+                LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+                    .init()
+                    .await
+                    .expect("provider should init"),
+            ),
+            metrics,
+            start_time: iggy_common::IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: iggy_config,
+            }),
+            state_factory: Arc::new(NoopStateFactory),
+            shutting_down: watch::Sender::new(false),
+        });
+
+        let connect_task = {
+            let context = Arc::clone(&context);
+            tokio::spawn(async move { connect_sink_client_until_shutdown(&context).await })
+        };
+
+        // Give the default retry loop time to hit the refused port and start retrying.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !connect_task.is_finished(),
+            "default sink connect should keep retrying an unreachable server until shutdown"
+        );
+
+        context.begin_shutdown();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), connect_task)
+            .await
+            .expect("shutdown must interrupt an unreachable sink connect promptly")
+            .expect("connect task should not panic");
+        assert!(
+            matches!(result, Err(RuntimeError::ShuttingDown)),
+            "expected ShuttingDown after begin_shutdown, got {result:?}"
         );
     }
 }

@@ -33,7 +33,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 pub mod config;
-mod error;
+pub mod error;
 mod key;
 mod models;
 mod sink;
@@ -432,7 +432,7 @@ mod tests {
             state_factory: Arc::new(FileStateFactory::new(
                 directory.path().display().to_string(),
             )),
-            shutdown: watch::Sender::new(false),
+            shutting_down: watch::Sender::new(false),
         };
         (Arc::new(context), directory)
     }

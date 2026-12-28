@@ -21,9 +21,11 @@
 
 use std::time::Duration;
 
-use integration::harness::seeds;
+use integration::harness::{TestBinary, seeds};
 use integration::iggy_harness;
 use reqwest::{Client, StatusCode};
+use tempfile::TempDir;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::runtime_process::{API_STARTED, RuntimeProcess};
 
@@ -151,6 +153,99 @@ async fn given_hanging_shutdown_when_terminated_again_should_finish_the_shutdown
         "the repeated SIGTERM should be logged: {logs}"
     );
     assert_eq!(count_closes(&logs, SINK_CLOSED), 1, "{logs}");
+}
+
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_sink_restart_retrying_unreachable_server_when_terminated_should_shut_down_promptly(
+    harness: &mut TestHarness,
+) {
+    let config_dir = TempDir::new().expect("create config dir");
+    std::fs::write(
+        config_dir.path().join("sink_fast_0.toml"),
+        r#"
+type = "sink"
+key = "fast_sink"
+enabled = true
+version = 0
+name = "Fast sink"
+path = "libiggy_connector_test_plugin"
+
+[[streams]]
+stream = "test_stream"
+topics = ["test_topic"]
+schema = "json"
+batch_length = 100
+max_wait = "200ms"
+consumer_group = "fast_sink_connector"
+
+[plugin_config]
+"#,
+    )
+    .expect("write sink config");
+
+    let mut runtime = RuntimeProcess::start(
+        harness,
+        CONFIG_PATH,
+        &[(
+            "IGGY_CONNECTORS_CONNECTORS_CONFIG_DIR",
+            config_dir.path().as_os_str(),
+        )],
+    );
+    let http_url = runtime.http_url().await;
+
+    // Make Iggy unreachable so the sink restart's default client connect retries without a limit.
+    harness.server_mut().stop().expect("stop iggy server");
+
+    let restart = tokio::spawn({
+        let http_url = http_url.clone();
+        async move {
+            Client::new()
+                .post(format!("{http_url}/sinks/fast_sink/restart"))
+                .send()
+                .await
+        }
+    });
+
+    // Wait until stop_connector has closed the old sink and start_connector has entered connect.
+    let closed_marker = "Closed sink connector with ID: ";
+    runtime.wait_for_log(closed_marker).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let logs = runtime.logs();
+        let entered_connect = logs
+            .rsplit_once(closed_marker)
+            .is_some_and(|(_, after)| after.contains("for Iggy authentication"));
+        if entered_connect {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restart did not reach sink client connect in time: {logs}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    runtime.signal("TERM").await;
+
+    let response = timeout(Duration::from_secs(10), restart)
+        .await
+        .expect("shutdown should interrupt the sink restart connect promptly")
+        .expect("restart task should not panic")
+        .expect("restart request should receive a response");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let exit = runtime.wait_for_exit(Duration::from_secs(10)).await;
+    let logs = runtime.logs();
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "interrupted restart should report shutting_down, got: {body}"
+    );
+    assert!(body.contains("shutting_down"), "unexpected reply: {body}");
+    assert!(
+        exit.success(),
+        "the runtime should stop cleanly after interrupting the connect, got {exit:?}: {logs}"
+    );
 }
 
 /// Counts the close lines of the plugin whose lines start with `prefix`.

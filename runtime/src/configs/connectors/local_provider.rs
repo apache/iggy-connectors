@@ -674,10 +674,13 @@ fn active_versions_path_in(config_dir: &str) -> String {
 fn load_active_versions_strict(path: &Path) -> Result<ActiveConfigVersions, RuntimeError> {
     match std::fs::read(path) {
         Ok(data) => toml::from_slice(&data).map_err(|err| {
-            RuntimeError::InvalidConfiguration(format!(
-                "Failed to parse active versions file '{}': {}",
-                path.display(),
-                err.message()
+            RuntimeError::IoError(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "Failed to parse active versions file '{}': {}",
+                    path.display(),
+                    err.message()
+                ),
             ))
         }),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(ActiveConfigVersions::default()),
@@ -731,7 +734,10 @@ fn save_active_versions_blocking(
     sync_dir: &impl Fn(&Path) -> io::Result<()>,
 ) -> Result<(), RuntimeError> {
     let content = toml::to_string(versions).map_err(|err| {
-        RuntimeError::InvalidConfiguration(format!("Failed to serialize active versions: {err}"))
+        RuntimeError::IoError(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Failed to serialize active versions: {err}"),
+        ))
     })?;
     write_file_without_dir_sync(path, |file| file.write_all(content.as_bytes()))?;
     sync_parent_dir_with(path, sync_dir, "Saved")?;
@@ -1255,9 +1261,12 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::api::error::ApiError;
     use crate::configs::connectors::ConfigFormat;
 
     const VERSIONED_KEY: &str = "versioned";
@@ -2185,6 +2194,43 @@ streams = []
                 .join(format!("source_{VERSIONED_KEY}_1.toml"))
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn given_malformed_active_versions_when_mutating_should_map_to_internal_server_error() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        write_connector_versions(dir.path(), VERSIONED_KEY, &[0, 1]);
+        std::fs::write(dir.path().join(".active_versions.toml"), "malformed = [[\n")
+            .expect("Malformed file should be written");
+        let provider = init_provider(dir.path()).await;
+
+        let errors = [
+            provider
+                .set_active_sink_version(VERSIONED_KEY, 0)
+                .await
+                .expect_err("PUT active sink version should fail"),
+            provider
+                .set_active_source_version(VERSIONED_KEY, 0)
+                .await
+                .expect_err("PUT active source version should fail"),
+            provider
+                .delete_sink_config(VERSIONED_KEY, Some(1))
+                .await
+                .expect_err("DELETE sink config should fail"),
+            provider
+                .delete_source_config(VERSIONED_KEY, Some(1))
+                .await
+                .expect_err("DELETE source config should fail"),
+        ];
+
+        for error in errors {
+            let response = ApiError::from(error).into_response();
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "corrupt .active_versions.toml is a server fault and must map to 500"
+            );
+        }
     }
 
     #[tokio::test]

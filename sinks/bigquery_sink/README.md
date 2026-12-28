@@ -168,10 +168,10 @@ Every dropped row is logged at `warn` with its stream, topic, partition and offs
 
 ### Delivery semantics
 
-The connector runtime commits consumer group offsets when messages are polled, before `consume()` runs. If `consume()` returns an error, that batch is not redelivered and the affected consumer task stops until an operator restarts the connector. As a result:
+The connector runtime commits consumer group offsets when messages are polled, before `consume()` runs. If `consume()` returns an error, the runtime logs it, increments `iggy_connector_errors_total`, and continues consuming without redelivering that batch. As a result:
 
 - Rows in a request that hits a permanent error are lost. Requests split from the same polled batch are attempted independently, so earlier or later chunks may still be written.
-- When the retry budget is exhausted after an ambiguous transport failure, the connector cannot know whether that request was written. Its rows may be absent or duplicated and are counted as unconfirmed. The runtime increments `iggy_connector_errors_total`, marks the connector as errored and stops the affected consumer task.
+- When the retry budget is exhausted after an ambiguous transport failure, the connector cannot know whether that request was written. Its rows may be absent or duplicated and are counted as unconfirmed. The runtime logs the error, increments `iggy_connector_errors_total`, and continues to the next batch.
 - A process crash between the offset commit and a successful append also loses that batch.
 - The `_default` stream has no append offsets. When an append result is lost and the request is retried, rows can be written twice. Deduplicate downstream on `iggy_stream`, `iggy_topic`, `iggy_partition_id` and `iggy_offset`, for example:
 

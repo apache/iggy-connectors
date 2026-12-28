@@ -1194,7 +1194,10 @@ mod tests {
 
         let status = container.complete_batch(1, SourceBatchResult::Ack as u8);
 
-        assert_eq!(status, -1, "a panicking result hook must fail the call");
+        assert_eq!(
+            status, BATCH_RESULT_STOPS_SOURCE,
+            "a panicking result hook must stop the source"
+        );
         get_runtime().block_on(async {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while PAYLOAD_PANIC_STOP_COUNT.load(Ordering::SeqCst) == 0 {

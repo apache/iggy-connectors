@@ -31,6 +31,7 @@ use iggy::prelude::{
     Checkpoint, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollingKind,
     PollingStrategy, ReadError, ReceivedMessage,
 };
+use iggy_common::{BINARY_OPERATION_TIMEOUT, with_binary_deadline};
 use iggy_connector_sdk::retry::retry_backoff;
 use iggy_connector_sdk::sink::{DELIVERY_CONTRACT_VERSION, FlushCallback, SinkCallStatus};
 use iggy_connector_sdk::{FlushPartition, TopicMetadata};
@@ -41,7 +42,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
-use tokio::time::{Instant, Sleep, sleep, sleep_until};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout_at};
 use tracing::{error, info, warn};
 
 /// The at-least-once settings of a sink whose plugin accepted the delivery contract.
@@ -282,7 +283,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                         continue;
                     }
                     Event::Stored(outcome) => {
-                        self.stored(outcome);
+                        self.stored(outcome).await?;
                         continue;
                     }
                     Event::ReadError(error) => {
@@ -342,7 +343,14 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let offset = message.message.header.offset;
         let current_offset = message.current_offset;
         let checkpoint = message.checkpoint();
-        self.renew(message.partition_id, self.messages.generation(&checkpoint));
+        let generation = self.messages.generation(&checkpoint);
+        let same_generation = self
+            .batch
+            .as_ref()
+            .is_some_and(|batch| self.messages.generation(&batch.last) == generation);
+        if !same_generation {
+            self.renew(message.partition_id, generation);
+        }
         let capacity = self.task.batch_size;
         let batch = self.batch.get_or_insert_with(|| Batch {
             partition_id: message.partition_id,
@@ -367,7 +375,8 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             return;
         };
         let progress = self.partitions.entry(partition_id).or_default();
-        let Some(known) = progress.generation.replace(generation) else {
+        let Some(known) = progress.generation else {
+            progress.generation = Some(generation);
             return;
         };
         if known == generation {
@@ -563,6 +572,9 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// Starts storing the offsets that flushes proved, leaving out a partition whose last store
     /// failed until its backoff is over. A store in flight starts the next one when it ends.
     fn store(&mut self) {
+        if self.storing.is_some() {
+            return;
+        }
         let now = Instant::now();
         let checkpoints: Vec<Checkpoint> = self
             .partitions
@@ -581,69 +593,156 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         self.storing = Some(tokio::spawn(async move {
             let mut outcome = Vec::with_capacity(checkpoints.len());
             for checkpoint in checkpoints {
-                outcome.push((checkpoint, offsets.store(checkpoint).await));
+                // Bound each commit, including owner discovery after a not-owned refusal, because
+                // reader close waits for delivery to finish first.
+                let deadline = deadline_after(BINARY_OPERATION_TIMEOUT);
+                let result = with_binary_deadline(deadline, offsets.store(checkpoint)).await;
+                outcome.push((checkpoint, result));
             }
             outcome
         }));
     }
 
-    /// Records what a store did. A failed store of a partition goes again after a backoff that
-    /// grows with each failure in a row, since storing a later offset covers it as well.
-    fn stored(&mut self, outcome: Result<StoreOutcome, JoinError>) {
+    /// Records what a store did, then starts the next due store or arms the backoff timer.
+    /// A lasting refusal stops the delivery.
+    async fn stored(
+        &mut self,
+        outcome: Result<StoreOutcome, JoinError>,
+    ) -> Result<(), RuntimeError> {
+        if let Some((partitions, reason)) = self.record_stored(outcome, true) {
+            return Err(self.stop(partitions, reason).await);
+        }
+        self.store();
+        self.arm_store_timer();
+        Ok(())
+    }
+
+    /// Records the result of a completed store without starting another. Returns the stopped
+    /// partitions and reason when a lasting refusal occurred.
+    fn record_stored(
+        &mut self,
+        outcome: Result<StoreOutcome, JoinError>,
+        retrying: bool,
+    ) -> Option<(Vec<u32>, String)> {
         let plugin_id = self.task.plugin_id;
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                error!(
-                    "Failed to store offsets for sink connector with ID: {plugin_id}, which is retried. {error}"
-                );
-                let failed: Vec<u32> = self
-                    .partitions
-                    .iter()
-                    .filter(|(_, progress)| progress.unstored.is_some())
-                    .map(|(&partition_id, _)| partition_id)
-                    .collect();
-                for partition_id in failed {
-                    self.store_failed(partition_id);
+                if retrying {
+                    error!(
+                        "Failed to store offsets for sink connector with ID: {plugin_id}, which is retried. {error}"
+                    );
+                } else {
+                    error!(
+                        "Failed to store offsets for sink connector with ID: {plugin_id} before stopping. {error}"
+                    );
                 }
-                self.arm_store_timer();
-                return;
-            }
-        };
-        for (checkpoint, result) in outcome {
-            let partition_id = checkpoint.partition_id();
-            match result {
-                Ok(()) => {
-                    if let Some(progress) = self.partitions.get_mut(&partition_id) {
-                        progress.store_failures = 0;
-                        progress.store_due = None;
-                        if progress.unstored == Some(checkpoint) {
-                            progress.unstored = None;
-                        }
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                if retrying {
+                    let failed: Vec<u32> = self
+                        .partitions
+                        .iter()
+                        .filter(|(_, progress)| progress.unstored.is_some())
+                        .map(|(&partition_id, _)| partition_id)
+                        .collect();
+                    for partition_id in failed {
+                        self.store_failed(partition_id);
                     }
                 }
-                Err(error) if store_refused_for_good(&error) => {
-                    warn!(
-                        "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which no longer stores offsets of this partition. Its next reader delivers again from the stored offset. {error}",
-                        checkpoint.offset()
-                    );
-                    if let Some(progress) = self.partitions.get_mut(&partition_id)
-                        && progress.unstored == Some(checkpoint)
-                    {
+                return None;
+            }
+        };
+        let mut refused_partitions = Vec::new();
+        let mut refused_reason = None;
+        for (checkpoint, result) in outcome {
+            if let Some((partition_id, reason)) =
+                self.apply_store_result(checkpoint, result, retrying)
+            {
+                if !refused_partitions.contains(&partition_id) {
+                    refused_partitions.push(partition_id);
+                }
+                let _: &mut _ = refused_reason.get_or_insert(reason);
+            }
+        }
+        refused_reason.map(|reason| (refused_partitions, reason))
+    }
+
+    /// Applies one checkpoint's store result and counts failed stores. Returns the partition and
+    /// reason when the error is a lasting refusal that stops the delivery.
+    fn apply_store_result(
+        &mut self,
+        checkpoint: Checkpoint,
+        result: Result<(), IggyError>,
+        retrying: bool,
+    ) -> Option<(u32, String)> {
+        let plugin_id = self.task.plugin_id;
+        let partition_id = checkpoint.partition_id();
+        match result {
+            Ok(()) => {
+                if let Some(progress) = self.partitions.get_mut(&partition_id) {
+                    progress.store_failures = 0;
+                    progress.store_due = None;
+                    if progress.unstored == Some(checkpoint) {
                         progress.unstored = None;
                     }
                 }
-                Err(error) => {
+                None
+            }
+            Err(error) if store_stops_delivery(&error) => {
+                error!(
+                    "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, stopping delivery. {error}",
+                    checkpoint.offset()
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                if let Some(progress) = self.partitions.get_mut(&partition_id)
+                    && progress.unstored == Some(checkpoint)
+                {
+                    progress.unstored = None;
+                }
+                let reason = format!(
+                    "Failed to store offset: {} of partition: {partition_id}: {error}",
+                    checkpoint.offset()
+                );
+                Some((partition_id, reason))
+            }
+            Err(error) if store_stale(&error) => {
+                warn!(
+                    "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which no longer stores offsets of this partition. Its next reader delivers again from the stored offset. {error}",
+                    checkpoint.offset()
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                if let Some(progress) = self.partitions.get_mut(&partition_id)
+                    && progress.unstored == Some(checkpoint)
+                {
+                    progress.unstored = None;
+                }
+                None
+            }
+            Err(error) => {
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                if retrying {
                     warn!(
                         "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which is retried. {error}",
                         checkpoint.offset()
                     );
                     self.store_failed(partition_id);
+                } else {
+                    warn!(
+                        "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id} before stopping. The next start delivers again from the stored offsets. {error}",
+                        checkpoint.offset()
+                    );
                 }
+                None
             }
         }
-        self.store();
-        self.arm_store_timer();
     }
 
     fn store_failed(&mut self, partition_id: u32) {
@@ -660,50 +759,109 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 
     /// Makes the store timer run out when the first backoff of a failed store is over. A store
-    /// in flight arms it again when it ends.
+    /// in flight arms it again when it ends. Deadlines that passed between `store` and here stay
+    /// armed so an idle partition still runs its retry.
     fn arm_store_timer(&mut self) {
-        let now = Instant::now();
-        let first_due = self
+        if self.storing.is_some() {
+            self.store_due = None;
+            return;
+        }
+        self.store_due = self
             .partitions
             .values()
             .filter(|progress| progress.unstored.is_some())
             .filter_map(|progress| progress.store_due)
-            .filter(|&due| due > now)
             .min();
-        self.store_due = first_due.filter(|_| self.storing.is_none());
         if let Some(due) = self.store_due {
             self.store_timer.as_mut().reset(due);
         }
     }
 
-    /// Waits until no store is in flight.
-    async fn wait_for_store(&mut self) {
-        while let Some(storing) = self.storing.take() {
-            let outcome = storing.await;
-            self.stored(outcome);
+    /// Waits for the single store in flight without starting another. Returns `false` when a
+    /// shutdown arrives first.
+    async fn wait_for_in_flight_store(&mut self) -> Result<bool, RuntimeError> {
+        if self.storing.is_none() {
+            return Ok(true);
         }
+        let outcome = tokio::select! {
+            outcome = store_finished(&mut self.storing) => outcome,
+            _ = self.shutdown_rx.changed() => {
+                self.stopping = true;
+                return Ok(false);
+            }
+        };
+        if let Some((partitions, reason)) = self.record_stored(outcome, true) {
+            return Err(self.stop(partitions, reason).await);
+        }
+        Ok(true)
     }
 
-    /// Waits for the stores in flight, then stores every proven offset once more, also one
-    /// whose backoff is not over, so that a stop leaves no proven offset unsent.
+    /// Waits for any store in flight, then tries every remaining proven offset once, including
+    /// one whose backoff is not over. Every final store shares one deadline and never retries, so
+    /// a stop finishes promptly even while Iggy is unreachable.
     async fn store_now(&mut self) {
-        self.wait_for_store().await;
+        let deadline = deadline_after(BINARY_OPERATION_TIMEOUT);
+        if let Some(mut storing) = self.storing.take() {
+            match timeout_at(deadline, &mut storing).await {
+                Ok(outcome) => {
+                    let _ = self.record_stored(outcome, false);
+                }
+                Err(_) => {
+                    storing.abort();
+                    let _cancelled = storing.await;
+                    warn!(
+                        "Timed out waiting for the in-flight offset store of sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
+                        self.task.plugin_id
+                    );
+                    self.task
+                        .metrics
+                        .inc_errors_with_labels(&self.task.labels.counter);
+                    return;
+                }
+            }
+        }
         let checkpoints: Vec<Checkpoint> = self
             .partitions
             .values()
             .filter_map(|progress| progress.unstored)
             .collect();
-        self.spawn_store(checkpoints);
-        self.wait_for_store().await;
+        for checkpoint in checkpoints {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let result = match timeout_at(
+                deadline,
+                with_binary_deadline(deadline, self.offsets.store(checkpoint)),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(
+                        "Timed out storing offset: {} of partition: {} for sink connector with ID: {} before stopping. The next start delivers again from the stored offsets.",
+                        checkpoint.offset(),
+                        checkpoint.partition_id(),
+                        self.task.plugin_id
+                    );
+                    self.task
+                        .metrics
+                        .inc_errors_with_labels(&self.task.labels.counter);
+                    break;
+                }
+            };
+            let _: Option<_> = self.apply_store_result(checkpoint, result, false);
+        }
     }
 
     /// Stores the proven offsets of `partitions` before a seek, which starts a new generation
     /// of their reads that can no longer store them. A failed store goes again after its
-    /// backoff, until it succeeds. `false` when a shutdown arrived meanwhile, which leaves the
-    /// seek to the next start.
-    async fn store_before_seek(&mut self, partitions: &[u32]) -> bool {
+    /// backoff, until it succeeds or hits a lasting refusal. `Ok(false)` when a shutdown arrived
+    /// meanwhile, which leaves the seek to the next start.
+    async fn store_before_seek(&mut self, partitions: &[u32]) -> Result<bool, RuntimeError> {
         loop {
-            self.wait_for_store().await;
+            if !self.wait_for_in_flight_store().await? {
+                return Ok(false);
+            }
             let pending: Vec<Option<Instant>> = partitions
                 .iter()
                 .filter_map(|partition_id| self.partitions.get(partition_id))
@@ -711,16 +869,20 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 .map(|progress| progress.store_due)
                 .collect();
             if pending.is_empty() {
-                return true;
+                self.arm_store_timer();
+                return Ok(true);
             }
-            if let Some(due) = pending.into_iter().flatten().min()
+            if let Some(due) = pending
+                .into_iter()
+                .map(|due| due.unwrap_or_else(Instant::now))
+                .min()
                 && due > Instant::now()
             {
                 tokio::select! {
                     () = sleep_until(due) => {}
                     _ = self.shutdown_rx.changed() => {
                         self.stopping = true;
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -794,7 +956,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 return Ok(());
             }
         }
-        if !self.store_before_seek(&partitions).await {
+        if !self.store_before_seek(&partitions).await? {
             return Ok(());
         }
         for (partition_id, first) in resume {
@@ -896,7 +1058,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let TopicMetadata { stream, topic } = &task.topic_metadata;
         match stopped_read(self.messages, &error, plugin_id, &task.topic_metadata).await {
             Some(StoppedRead::Abandoned(partition_id) | StoppedRead::Refused(partition_id)) => {
-                if !self.store_before_seek(&[partition_id]).await {
+                if !self.store_before_seek(&[partition_id]).await? {
                     return Ok(());
                 }
                 self.rewind(partition_id, PollingStrategy::next()).await
@@ -964,7 +1126,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         if self.rewinds != rewinds || self.stopping {
             return Ok(false);
         }
-        Ok(self.store_before_seek(&[partition_id]).await)
+        self.store_before_seek(&[partition_id]).await
     }
 
     /// Flushes once before stopping, without retrying, and stores every proven offset. What
@@ -1021,15 +1183,15 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 }
 
-/// A store refusal that no retry changes: the partition left this member, or its history or
-/// the checkpoint is no longer valid. A later reader of the partition delivers again from the
-/// stored offset.
-const fn store_refused_for_good(error: &IggyError) -> bool {
+/// A store refusal whose checkpoint can no longer be stored: its history, group, or resource
+/// is gone. `ConsumerGroupPartitionNotOwned` is excluded because a store after a session loss
+/// can arrive before the client rejoins the group and keeps the partition in the same
+/// generation, so it is retried until the rejoin succeeds or the generation changes.
+const fn store_stale(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidCommand
             | IggyError::HistoryUnavailable
-            | IggyError::ConsumerGroupPartitionNotOwned(..)
             | IggyError::ConsumerGroupMemberNotFound(..)
             | IggyError::ConsumerGroupIdNotFound(..)
             | IggyError::ConsumerGroupNameNotFound(..)
@@ -1038,6 +1200,31 @@ const fn store_refused_for_good(error: &IggyError) -> bool {
             | IggyError::StreamNameNotFound(..)
             | IggyError::TopicIdNotFound(..)
             | IggyError::TopicNameNotFound(..)
+    )
+}
+
+/// A lasting store refusal that no retry clears while this member owns the partition, so the
+/// delivery stops with an error instead of pausing the topic indefinitely.
+const fn store_stops_delivery(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::TooManyConsumerOffsets
+            | IggyError::Unauthorized
+            | IggyError::FeatureUnavailable
+            | IggyError::InvalidOffset(..)
+            | IggyError::InvalidCredentials
+            | IggyError::InvalidConfiguration
+            | IggyError::InvalidFormat
+            | IggyError::InvalidIdentifier
+            | IggyError::InvalidConsumerGroupId
+            | IggyError::InvalidConsumerGroupName
+            | IggyError::NotResolvedConsumer(..)
+            | IggyError::ShadowStreamReadOnly
+            | IggyError::UnsupportedCriticalOption(..)
+            | IggyError::ReplyNeedsNewerProtocol
+            | IggyError::EpochRoutesRequired
+            | IggyError::RequestIdExhausted
+            | IggyError::ClientShutdown
     )
 }
 
@@ -1061,16 +1248,17 @@ async fn store_finished(
 mod tests {
     use super::*;
     use crate::configs::connectors::SinkDeliveryConfig;
-    use crate::metrics::{Metrics, SinkLabels};
+    use crate::metrics::{ConnectorType, Metrics, SinkLabels};
     use crate::sink::serialize_topic_metadata;
     use dashmap::DashMap;
     use futures::Stream;
     use iggy::prelude::{IggyMessageHeader, PartitionContext};
+    use iggy_common::binary_deadline_in_force;
     use iggy_connector_sdk::transforms::{Transform, TransformType};
     use iggy_connector_sdk::{DecodedMessage, Error, RawMessages, Schema};
     use std::collections::VecDeque;
     use std::future::Future;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::task::{Context, Poll};
 
@@ -1190,9 +1378,18 @@ mod tests {
         partition_failures: Arc<Mutex<BTreeMap<u32, VecDeque<IggyError>>>>,
         /// Each store with when it was sent.
         attempts: Arc<Mutex<Vec<(u32, Instant)>>>,
+        /// The binary operation deadline in force when each store ran.
+        deadlines: Arc<Mutex<Vec<Option<Instant>>>>,
         /// The owner generation of the current reads of each partition. As the client does, a
         /// store of a checkpoint of an older one succeeds without storing.
         current: Arc<Mutex<BTreeMap<u32, u64>>>,
+        /// When set, every store without a scripted failure sleeps until its deadline (or
+        /// `BINARY_OPERATION_TIMEOUT` when none is set) and fails with `TransientNotCommitted`,
+        /// standing in for an unreachable server.
+        hang: Arc<AtomicBool>,
+        /// Partitions whose generation advances right after their first failed store, standing in
+        /// for a rebalance that moves the partition away while a store retries.
+        advance_after_failure: Arc<Mutex<Vec<u32>>>,
     }
 
     impl SinkOffsets for FakeOffsets {
@@ -1200,42 +1397,72 @@ mod tests {
             &self,
             checkpoint: Checkpoint,
         ) -> impl Future<Output = Result<(), IggyError>> + Send {
-            let partition_id = checkpoint.partition_id();
-            self.attempts
-                .lock()
-                .expect("the attempts were poisoned")
-                .push((partition_id, Instant::now()));
-            let failure = self
-                .partition_failures
-                .lock()
-                .expect("the failures were poisoned")
-                .get_mut(&partition_id)
-                .and_then(VecDeque::pop_front)
-                .or_else(|| {
-                    self.failures
-                        .lock()
-                        .expect("the failures were poisoned")
-                        .pop_front()
-                });
-            let stale = self
-                .current
-                .lock()
-                .expect("the generations were poisoned")
-                .get(&partition_id)
-                .is_some_and(|&current| checkpoint.context().owner_generation < current);
-            let result = failure.map_or_else(
-                || {
-                    if !stale {
-                        self.commits
+            let offsets = self.clone();
+            async move {
+                let partition_id = checkpoint.partition_id();
+                let deadline = binary_deadline_in_force();
+                offsets
+                    .deadlines
+                    .lock()
+                    .expect("the deadlines were poisoned")
+                    .push(deadline);
+                offsets
+                    .attempts
+                    .lock()
+                    .expect("the attempts were poisoned")
+                    .push((partition_id, Instant::now()));
+                let stale = offsets
+                    .current
+                    .lock()
+                    .expect("the generations were poisoned")
+                    .get(&partition_id)
+                    .is_some_and(|&current| checkpoint.context().owner_generation < current);
+                if stale {
+                    return Ok(());
+                }
+                let failure = offsets
+                    .partition_failures
+                    .lock()
+                    .expect("the failures were poisoned")
+                    .get_mut(&partition_id)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| {
+                        offsets
+                            .failures
                             .lock()
-                            .expect("the commits were poisoned")
-                            .push((partition_id, checkpoint.offset()));
+                            .expect("the failures were poisoned")
+                            .pop_front()
+                    });
+                if let Some(error) = failure {
+                    let mut advancing = offsets
+                        .advance_after_failure
+                        .lock()
+                        .expect("the advancing partitions were poisoned");
+                    if let Some(pos) = advancing.iter().position(|&p| p == partition_id) {
+                        advancing.remove(pos);
+                        drop(advancing);
+                        let mut current = offsets
+                            .current
+                            .lock()
+                            .expect("the generations were poisoned");
+                        let next = checkpoint.context().owner_generation + 1;
+                        current.insert(partition_id, next);
                     }
-                    Ok(())
-                },
-                Err,
-            );
-            std::future::ready(result)
+                    return Err(error);
+                }
+                if offsets.hang.load(Ordering::SeqCst) {
+                    let until =
+                        deadline.unwrap_or_else(|| Instant::now() + BINARY_OPERATION_TIMEOUT);
+                    sleep_until(until).await;
+                    return Err(IggyError::TransientNotCommitted);
+                }
+                offsets
+                    .commits
+                    .lock()
+                    .expect("the commits were poisoned")
+                    .push((partition_id, checkpoint.offset()));
+                Ok(())
+            }
         }
     }
 
@@ -1588,10 +1815,31 @@ mod tests {
         batch_size: u32,
         shutdown_rx: watch::Receiver<()>,
     ) -> Result<(), RuntimeError> {
+        deliver_with_metrics(
+            plugin_id,
+            log,
+            delivery,
+            transforms,
+            batch_size,
+            shutdown_rx,
+        )
+        .await
+        .0
+    }
+
+    async fn deliver_with_metrics(
+        plugin_id: u32,
+        log: &mut FakeLog,
+        delivery: Delivery,
+        transforms: Vec<Arc<dyn Transform>>,
+        batch_size: u32,
+        shutdown_rx: watch::Receiver<()>,
+    ) -> (Result<(), RuntimeError>, Arc<Metrics>) {
         let topic_metadata = TopicMetadata {
             stream: "test_stream".to_owned(),
             topic: "test_topic".to_owned(),
         };
+        let metrics = Arc::new(Metrics::init());
         let task = SinkTask {
             plugin_id,
             plugin_key: "test_sink".to_owned(),
@@ -1604,10 +1852,11 @@ mod tests {
             topic_metadata,
             verbose: false,
             benchmark: false,
-            metrics: Arc::new(Metrics::init()),
+            metrics: metrics.clone(),
             labels: Arc::new(SinkLabels::new("test_sink")),
         };
-        deliver_messages(&task, delivery, log, shutdown_rx).await
+        let result = deliver_messages(&task, delivery, log, shutdown_rx).await;
+        (result, metrics)
     }
 
     /// Runs the delivery until the log is read, with no shutdown.
@@ -2711,5 +2960,457 @@ mod tests {
                 "{invalid:?} must be refused"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn given_a_store_when_committed_should_enforce_the_client_deadline() {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 2)]);
+
+        deliver_all(plugin_id, &mut log, test_delivery())
+            .await
+            .expect("the delivery should succeed");
+
+        let deadlines = log
+            .offsets
+            .deadlines
+            .lock()
+            .expect("the deadlines were poisoned")
+            .clone();
+        assert_eq!(deadlines.len(), 1);
+        assert!(
+            deadlines[0].is_some(),
+            "every offset commit must run under a binary operation deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_hung_stores_of_two_partitions_when_stopping_should_finish_within_one_deadline_without_retrying()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 1), (1, 1)]);
+        log.endless = true;
+        // Partition 0 fails immediately so its 1 s backoff becomes due while partition 1 hangs.
+        log.fail_stores_of(0, [IggyError::TransientNotCommitted]);
+        log.offsets.hang.store(true, Ordering::SeqCst);
+        let delivery = delivery(DeliveryOptions {
+            retry_initial_backoff: Duration::from_secs(1),
+            retry_max_backoff: Duration::from_secs(30),
+            ..test_options()
+        });
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            // Let partition 0 fail its first store and partition 1 enter its 30 s hung store.
+            sleep(Duration::from_secs(2)).await;
+            let stopped_at = Instant::now();
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            (stopped_at, shutdown)
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            deliver(plugin_id, &mut log, delivery, Vec::new(), 1, shutdown_rx),
+        )
+        .await
+        .expect("shutdown with hung stores must not loop across partitions");
+        result.expect("shutdown should finish cleanly");
+        let (stopped_at, _shutdown) = stop.await.expect("the stop task should finish");
+        let drain_elapsed = Instant::now().saturating_duration_since(stopped_at);
+        assert!(
+            drain_elapsed <= BINARY_OPERATION_TIMEOUT + Duration::from_secs(1),
+            "final stores should finish within one shared deadline, took {drain_elapsed:?}"
+        );
+        assert_eq!(
+            log.store_attempts(1).len(),
+            1,
+            "partition 1 should not be retried once the shared shutdown deadline is spent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_two_unflushed_partitions_when_stopping_with_hung_server_should_share_one_final_store_deadline()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 1), (1, 1)]);
+        log.offsets.hang.store(true, Ordering::SeqCst);
+        let delivery = delivery(DeliveryOptions {
+            flush_interval: Some(Duration::from_secs(3600)),
+            retry_initial_backoff: Duration::from_secs(1),
+            retry_max_backoff: Duration::from_secs(30),
+            ..test_options()
+        });
+        let started = Instant::now();
+
+        deliver_all(plugin_id, &mut log, delivery)
+            .await
+            .expect("shutdown should finish cleanly");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= BINARY_OPERATION_TIMEOUT + Duration::from_secs(1),
+            "both final stores should share one deadline instead of taking 60 s, took {elapsed:?}"
+        );
+        assert_eq!(log.store_attempts(0).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_not_owned_store_before_rejoin_when_retrying_should_store_the_offset() {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        log.endless = true;
+        log.fail_stores([IggyError::ConsumerGroupPartitionNotOwned(1, 0)]);
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            shutdown
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("the retry after rejoin should store the offset");
+        let _shutdown = stop.await.expect("the stop task should finish");
+
+        assert_eq!(
+            log.commits(),
+            vec![(0, 2)],
+            "ConsumerGroupPartitionNotOwned must be retried so the flushed offset of an idle partition is not lost"
+        );
+        assert_eq!(log.store_attempts(0).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn given_not_owned_store_when_partition_generation_changes_should_stop_retrying_without_storing()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        log.endless = true;
+        log.fail_stores([IggyError::ConsumerGroupPartitionNotOwned(1, 0)]);
+        log.offsets
+            .advance_after_failure
+            .lock()
+            .expect("the advancing partitions were poisoned")
+            .push(0);
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            shutdown
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("a generation change should end the store retries cleanly");
+        let _shutdown = stop.await.expect("the stop task should finish");
+
+        assert!(
+            log.commits().is_empty(),
+            "a stale generation must not store its offset"
+        );
+        assert_eq!(log.store_attempts(0).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn given_a_lasting_store_refusal_when_retrying_before_a_seek_should_stop_delivery_and_count_error()
+     {
+        // Offsets 0 and 1 flush and their store fails transiently once, then with a lasting
+        // refusal while offsets 2 and 3 retry transiently and enter `store_before_seek`.
+        let plugin_id = plugin(&[0, 1, 0], &[]);
+        let mut log = FakeLog::json(&[(0, 4)]);
+        log.fail_stores([
+            IggyError::TransientNotCommitted,
+            IggyError::TooManyConsumerOffsets,
+        ]);
+        let (_shutdown, shutdown_rx) = watch::channel(());
+
+        let (result, metrics) = tokio::time::timeout(
+            Duration::from_secs(5),
+            deliver_with_metrics(
+                plugin_id,
+                &mut log,
+                test_delivery(),
+                Vec::new(),
+                2,
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("a lasting store refusal must stop delivery instead of looping forever");
+
+        let (partitions, reason) = stopped(result);
+        assert_eq!(partitions, [0]);
+        assert!(
+            reason.contains("Consumer offset limit reached"),
+            "unexpected stop reason: {reason}"
+        );
+        assert!(
+            metrics.get_errors("test_sink", ConnectorType::Sink) >= 2,
+            "failed stores must increment the errors metric, got: {}",
+            metrics.get_errors("test_sink", ConnectorType::Sink)
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_lasting_store_refusal_after_flush_should_stop_delivery_and_count_error() {
+        for refusal in [IggyError::TooManyConsumerOffsets, IggyError::Unauthorized] {
+            let plugin_id = plugin(&[], &[]);
+            let mut log = FakeLog::json(&[(0, 3)]);
+            log.endless = true;
+            log.fail_stores([refusal.clone()]);
+            let (_shutdown, shutdown_rx) = watch::channel(());
+
+            let (result, metrics) = tokio::time::timeout(
+                Duration::from_secs(5),
+                deliver_with_metrics(
+                    plugin_id,
+                    &mut log,
+                    test_delivery(),
+                    Vec::new(),
+                    BATCH_SIZE,
+                    shutdown_rx,
+                ),
+            )
+            .await
+            .expect("a lasting store refusal after flush must stop delivery");
+
+            let (partitions, reason) = stopped(result);
+            assert_eq!(partitions, [0], "{refusal:?}");
+            assert!(
+                reason.contains(&refusal.to_string()),
+                "unexpected stop reason for {refusal:?}: {reason}"
+            );
+            assert_eq!(
+                metrics.get_errors("test_sink", ConnectorType::Sink),
+                1,
+                "failed store must be counted once for {refusal:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_transient_store_failure_when_retried_should_count_each_failed_store() {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 3)]);
+        log.endless = true;
+        log.fail_stores([
+            IggyError::TransientNotCommitted,
+            IggyError::TransientNotCommitted,
+        ]);
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            shutdown
+        });
+
+        let (result, metrics) = deliver_with_metrics(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await;
+        result.expect("the delivery should succeed after transient store retries");
+        let _shutdown = stop.await.expect("the stop task should finish");
+
+        assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 2);
+        assert_eq!(log.commits(), vec![(0, 2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_store_retry_due_at_or_before_now_when_arming_timer_should_still_arm_it() {
+        let plugin_id = plugin(&[], &[]);
+        let topic_metadata = TopicMetadata {
+            stream: "test_stream".to_owned(),
+            topic: "test_topic".to_owned(),
+        };
+        let task = SinkTask {
+            plugin_id,
+            plugin_key: "test_sink".to_owned(),
+            consume: scripted_consume,
+            decoder: Schema::Json.decoder(),
+            batch_size: BATCH_SIZE as usize,
+            transforms: Vec::new(),
+            topic_meta: serialize_topic_metadata(plugin_id, &topic_metadata)
+                .expect("the topic metadata should serialize"),
+            topic_metadata,
+            verbose: false,
+            benchmark: false,
+            metrics: Arc::new(Metrics::init()),
+            labels: Arc::new(SinkLabels::new("test_sink")),
+        };
+        let mut log = FakeLog::json(&[(0, 0)]);
+        log.endless = true;
+        let offsets = log.offsets();
+        let (_shutdown, shutdown_rx) = watch::channel(());
+        let mut deliverer = Deliverer {
+            task: &task,
+            delivery: test_delivery(),
+            messages: &mut log,
+            offsets,
+            shutdown_rx,
+            batch: None,
+            next: None,
+            partitions: BTreeMap::from([(
+                0,
+                PartitionProgress {
+                    unstored: Some(Checkpoint::new(0, 0, PartitionContext::default())),
+                    store_due: Some(Instant::now()),
+                    ..PartitionProgress::default()
+                },
+            )]),
+            retries: BTreeMap::new(),
+            rewinds: 0,
+            flush_due: None,
+            flush_timer: Box::pin(sleep_until(Instant::now())),
+            store_due: None,
+            store_timer: Box::pin(sleep_until(Instant::now())),
+            storing: None,
+            stopping: false,
+        };
+
+        deliverer.arm_store_timer();
+
+        assert!(
+            deliverer.store_due.is_some(),
+            "a due retry must stay armed when no store is active"
+        );
+        let event = tokio::time::timeout(Duration::from_millis(10), deliverer.next_event())
+            .await
+            .expect("an already-due store retry must wake immediately");
+        assert!(matches!(event, Event::StoreDue));
+    }
+
+    #[tokio::test]
+    async fn given_messages_in_the_same_batch_and_generation_when_added_should_skip_partition_lookup()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let topic_metadata = TopicMetadata {
+            stream: "test_stream".to_owned(),
+            topic: "test_topic".to_owned(),
+        };
+        let task = SinkTask {
+            plugin_id,
+            plugin_key: "test_sink".to_owned(),
+            consume: scripted_consume,
+            decoder: Schema::Json.decoder(),
+            batch_size: BATCH_SIZE as usize,
+            transforms: Vec::new(),
+            topic_meta: serialize_topic_metadata(plugin_id, &topic_metadata)
+                .expect("the topic metadata should serialize"),
+            topic_metadata,
+            verbose: false,
+            benchmark: false,
+            metrics: Arc::new(Metrics::init()),
+            labels: Arc::new(SinkLabels::new("test_sink")),
+        };
+        let mut log = FakeLog::json(&[(0, 3)]);
+        let offsets = log.offsets();
+        let (_shutdown, shutdown_rx) = watch::channel(());
+        let mut deliverer = Deliverer {
+            task: &task,
+            delivery: test_delivery(),
+            messages: &mut log,
+            offsets,
+            shutdown_rx,
+            batch: None,
+            next: None,
+            partitions: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            rewinds: 0,
+            flush_due: None,
+            flush_timer: Box::pin(sleep_until(Instant::now())),
+            store_due: None,
+            store_timer: Box::pin(sleep_until(Instant::now())),
+            storing: None,
+            stopping: false,
+        };
+        let gen1 = PartitionContext {
+            owner_generation: 1,
+            ..PartitionContext::default()
+        };
+        let gen2 = PartitionContext {
+            owner_generation: 2,
+            ..PartitionContext::default()
+        };
+
+        deliverer.add(ReceivedMessage::new(
+            message(0, br#"{"id":1}"#),
+            10,
+            0,
+            gen1,
+        ));
+        assert_eq!(deliverer.partitions[&0].generation, Some(1));
+        // Clear the entry to observe whether a same-generation message in the same batch re-inserts it.
+        deliverer.partitions.remove(&0);
+
+        deliverer.add(ReceivedMessage::new(
+            message(1, br#"{"id":2}"#),
+            10,
+            0,
+            gen1,
+        ));
+        assert!(
+            !deliverer.partitions.contains_key(&0),
+            "same-batch same-generation message should compare against batch.last instead of looking up the partition"
+        );
+        assert_eq!(
+            deliverer
+                .batch
+                .as_ref()
+                .expect("batch should hold both messages")
+                .messages
+                .len(),
+            2
+        );
+
+        // A generation change mid-batch must still call `renew` and reset the batch.
+        deliverer.partitions.insert(
+            0,
+            PartitionProgress {
+                generation: Some(1),
+                ..PartitionProgress::default()
+            },
+        );
+        deliverer.add(ReceivedMessage::new(
+            message(5, br#"{"id":3}"#),
+            10,
+            0,
+            gen2,
+        ));
+        assert_eq!(deliverer.partitions[&0].generation, Some(2));
+        assert_eq!(
+            deliverer
+                .batch
+                .as_ref()
+                .expect("batch should restart for the new generation")
+                .messages
+                .len(),
+            1
+        );
     }
 }

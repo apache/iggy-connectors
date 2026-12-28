@@ -345,15 +345,10 @@ pub fn spawn_consume_tasks(
         );
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    if consumers.is_empty() {
-        // Without a task, nothing else shuts the client down.
-        drop(tokio::spawn(release_sink_client(client, plugin_id)));
-        return (shutdown_tx, Vec::new());
-    }
     // Each task gets its own reference and none stays here, so the task that
     // ends last finds the client unshared.
     let clients = vec![client; consumers.len()];
-    let mut task_handles = Vec::new();
+    let mut task_handles = Vec::with_capacity(consumers.len());
     let labels = Arc::new(SinkLabels::new(plugin_key));
     let at_most_once = delivery.is_none();
     for ((mut consumer, decoder, batch_size, transforms), task_client) in
@@ -494,7 +489,10 @@ pub trait SinkOffsets: Clone + Sync + Send + 'static {
 
 impl SinkOffsets for IggyConsumerState {
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send {
-        self.commit(checkpoint)
+        iggy_common::with_binary_deadline(
+            iggy_common::binary_operation_deadline(),
+            self.commit(checkpoint),
+        )
     }
 }
 

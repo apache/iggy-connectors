@@ -201,14 +201,16 @@ const NO_PLUGIN_ID: u32 = 0;
 
 /// The sinks that the startup skips because they are disabled, stopped and without a plugin, so
 /// that the API shows them and their configurations.
-fn map_disabled_sinks(sinks_config: &HashMap<String, SinkConfig>) -> Vec<SinkDetails> {
+fn map_disabled_sinks(
+    sinks_config: &HashMap<String, SinkConfig>,
+) -> impl Iterator<Item = SinkDetails> {
     sinks_config
-        .values()
-        .filter(|config| !config.enabled)
-        .map(|config| SinkDetails {
+        .iter()
+        .filter(|(_, config)| !config.enabled)
+        .map(|(key, config)| SinkDetails {
             info: SinkInfo {
                 id: NO_PLUGIN_ID,
-                key: config.key.clone(),
+                key: key.clone(),
                 name: config.name.clone(),
                 path: config.path.clone(),
                 version: UNKNOWN_PLUGIN_VERSION.to_owned(),
@@ -223,18 +225,19 @@ fn map_disabled_sinks(sinks_config: &HashMap<String, SinkConfig>) -> Vec<SinkDet
             container: None,
             restart_guard: Arc::new(Mutex::new(())),
         })
-        .collect()
 }
 
 /// The sources that the startup skips because they are disabled, like [`map_disabled_sinks`].
-fn map_disabled_sources(sources_config: &HashMap<String, SourceConfig>) -> Vec<SourceDetails> {
+fn map_disabled_sources(
+    sources_config: &HashMap<String, SourceConfig>,
+) -> impl Iterator<Item = SourceDetails> {
     sources_config
-        .values()
-        .filter(|config| !config.enabled)
-        .map(|config| SourceDetails {
+        .iter()
+        .filter(|(_, config)| !config.enabled)
+        .map(|(key, config)| SourceDetails {
             info: SourceInfo {
                 id: NO_PLUGIN_ID,
-                key: config.key.clone(),
+                key: key.clone(),
                 name: config.name.clone(),
                 path: config.path.clone(),
                 version: UNKNOWN_PLUGIN_VERSION.to_owned(),
@@ -248,7 +251,6 @@ fn map_disabled_sources(sources_config: &HashMap<String, SourceConfig>) -> Vec<S
             container: None,
             restart_guard: Arc::new(Mutex::new(())),
         })
-        .collect()
 }
 
 fn map_failed_sinks(
@@ -312,4 +314,116 @@ fn map_failed_sources(
         });
     }
     sources
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn given_disabled_connector_with_colliding_inner_key_when_mapped_should_use_outer_map_key()
+     {
+        let mut sinks_config = HashMap::new();
+        let _: Option<_> = sinks_config.insert(
+            "live".to_owned(),
+            SinkConfig {
+                key: "live".to_owned(),
+                enabled: true,
+                name: "Live Sink".to_owned(),
+                ..Default::default()
+            },
+        );
+        let _: Option<_> = sinks_config.insert(
+            "disabled_alias".to_owned(),
+            SinkConfig {
+                key: "live".to_owned(),
+                enabled: false,
+                name: "Disabled Sink".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let mut sources_config = HashMap::new();
+        let _: Option<_> = sources_config.insert(
+            "live".to_owned(),
+            SourceConfig {
+                key: "live".to_owned(),
+                enabled: true,
+                name: "Live Source".to_owned(),
+                ..Default::default()
+            },
+        );
+        let _: Option<_> = sources_config.insert(
+            "disabled_alias".to_owned(),
+            SourceConfig {
+                key: "live".to_owned(),
+                enabled: false,
+                name: "Disabled Source".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let mut sink_details = vec![SinkDetails {
+            info: SinkInfo {
+                id: 7,
+                key: "live".to_owned(),
+                name: "Live Sink".to_owned(),
+                path: "/live".to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                status: ConnectorStatus::Starting,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            config: sinks_config["live"].clone(),
+            shutdown_tx: None,
+            task_handles: vec![],
+            container: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        }];
+        sink_details.extend(map_disabled_sinks(&sinks_config));
+        let sink_manager = SinkManager::new(sink_details);
+
+        let live_sink = sink_manager
+            .get("live")
+            .expect("live sink must remain registered");
+        assert_eq!(live_sink.lock().await.info.id, 7);
+        assert!(live_sink.lock().await.info.enabled);
+        let disabled_sink = sink_manager
+            .get("disabled_alias")
+            .expect("disabled sink must use its outer map key");
+        assert_eq!(disabled_sink.lock().await.info.id, NO_PLUGIN_ID);
+        assert!(!disabled_sink.lock().await.info.enabled);
+
+        let mut source_details = vec![SourceDetails {
+            info: SourceInfo {
+                id: 9,
+                key: "live".to_owned(),
+                name: "Live Source".to_owned(),
+                path: "/live".to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                status: ConnectorStatus::Starting,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            config: sources_config["live"].clone(),
+            handler_tasks: vec![],
+            container: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        }];
+        source_details.extend(map_disabled_sources(&sources_config));
+        let source_manager = SourceManager::new(source_details);
+
+        let live_source = source_manager
+            .get("live")
+            .expect("live source must remain registered");
+        assert_eq!(live_source.lock().await.info.id, 9);
+        assert!(live_source.lock().await.info.enabled);
+        let disabled_source = source_manager
+            .get("disabled_alias")
+            .expect("disabled source must use its outer map key");
+        assert_eq!(disabled_source.lock().await.info.id, NO_PLUGIN_ID);
+        assert!(!disabled_source.lock().await.info.enabled);
+    }
 }

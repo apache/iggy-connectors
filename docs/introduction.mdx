@@ -175,7 +175,7 @@ When implementing `Sink`, make sure to use the `sink_connector!` macro to expose
 
 ## Source
 
-Sources produce messages to an Iggy stream and topic. Configure one `[[streams]]` entry per source instance: the runtime currently retains only the last configured producer. For example, the Random source connector generates random messages that are then sent to the configured stream and topic.
+Sources produce messages to an Iggy stream and topic. Configure exactly one `[[streams]]` entry per source instance. A source with more than one entry fails to start with an error. For example, the Random source connector generates random messages that are then sent to the configured stream and topic.
 
 Please refer to the **[Source documentation](/docs/connectors/sources/source)** for the details about the configuration and the sample implementation.
 

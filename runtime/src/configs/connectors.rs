@@ -378,6 +378,10 @@ pub struct StreamProducerConfig {
     pub linger_time: Option<String>,
     /// The partition every message goes to. An exactly-once source uses 0 when it is unset.
     pub partition_id: Option<u32>,
+    /// A message header whose value is the partition key. Messages with the same value go to the
+    /// same partition. Messages without the header use the default partitioning. Cannot be
+    /// combined with `partition_id` or `exactly_once`.
+    pub partition_key_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -569,7 +573,7 @@ impl std::fmt::Display for StreamProducerConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ stream: {}, topic: {}, schema: {:?}, avro_schema_json: {:?}, avro_schema_path: {:?}, batch_length: {:?}, linger_time: {:?}, partition_id: {:?} }}",
+            "{{ stream: {}, topic: {}, schema: {:?}, avro_schema_json: {:?}, avro_schema_path: {:?}, batch_length: {:?}, linger_time: {:?}, partition_id: {:?}, partition_key_header: {:?} }}",
             self.stream,
             self.topic,
             self.schema,
@@ -577,7 +581,8 @@ impl std::fmt::Display for StreamProducerConfig {
             self.avro_schema_path,
             self.batch_length,
             self.linger_time,
-            self.partition_id
+            self.partition_id,
+            self.partition_key_header
         )
     }
 }

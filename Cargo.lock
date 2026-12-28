@@ -6626,6 +6626,7 @@ dependencies = [
  "dashmap",
  "dtor 1.0.8",
  "humantime",
+ "iggy_common",
  "iggy_connector_sdk",
  "iggy_connector_testing",
  "integration",

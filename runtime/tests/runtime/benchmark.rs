@@ -525,7 +525,7 @@ async fn given_benchmark_flag_off_when_metrics_scraped_should_still_expose_histo
     }
 }
 
-async fn scrape_metrics(harness: &TestHarness) -> String {
+pub async fn scrape_metrics(harness: &TestHarness) -> String {
     let url = format!(
         "{}/metrics",
         harness
@@ -545,7 +545,7 @@ async fn scrape_metrics(harness: &TestHarness) -> String {
         .unwrap_or_else(|e| panic!("failed to read /metrics body: {e}"))
 }
 
-fn parse_metric_value(body: &str, metric: &str, labels: &[(&str, &str)]) -> Option<u64> {
+pub fn parse_metric_value(body: &str, metric: &str, labels: &[(&str, &str)]) -> Option<u64> {
     body.lines()
         .filter(|line| line.starts_with(metric))
         .find_map(|line| {

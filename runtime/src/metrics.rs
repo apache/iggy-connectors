@@ -167,6 +167,7 @@ pub struct Metrics {
     messages_consumed: Family<ConnectorLabels, Counter>,
     messages_processed: Family<ConnectorLabels, Counter>,
     messages_filtered: Family<ConnectorLabels, Counter>,
+    messages_without_partition_key: Family<ConnectorLabels, Counter>,
     errors: Family<ConnectorLabels, Counter>,
     sink_runs: Family<ConnectorLabels, Counter>,
     stage_duration_seconds: Family<StageLabels, Histogram, fn() -> Histogram>,
@@ -185,6 +186,7 @@ impl Metrics {
         let messages_consumed = Family::<ConnectorLabels, Counter>::default();
         let messages_processed = Family::<ConnectorLabels, Counter>::default();
         let messages_filtered = Family::<ConnectorLabels, Counter>::default();
+        let messages_without_partition_key = Family::<ConnectorLabels, Counter>::default();
         let errors = Family::<ConnectorLabels, Counter>::default();
         let sink_runs = Family::<ConnectorLabels, Counter>::default();
         let stage_duration_seconds: Family<StageLabels, Histogram, fn() -> Histogram> =
@@ -238,6 +240,11 @@ impl Metrics {
             messages_filtered.clone(),
         );
         registry.register(
+            "iggy_connector_messages_without_partition_key",
+            "Source messages without the partition_key_header of their stream, sent with balanced partitioning",
+            messages_without_partition_key.clone(),
+        );
+        registry.register(
             "iggy_connector_errors",
             "Errors encountered",
             errors.clone(),
@@ -266,6 +273,7 @@ impl Metrics {
             messages_consumed,
             messages_processed,
             messages_filtered,
+            messages_without_partition_key,
             errors,
             sink_runs,
             stage_duration_seconds,
@@ -432,6 +440,19 @@ impl Metrics {
         let _: u64 = self.messages_filtered.get_or_create(labels).inc_by(count);
     }
 
+    /// Counts the sent messages of a source batch without the `partition_key_header` of their
+    /// stream. Creates the series also for 0, so a keyed source shows it from its first sent batch.
+    pub fn inc_messages_without_partition_key_with_labels(
+        &self,
+        labels: &ConnectorLabels,
+        count: u64,
+    ) {
+        let _: u64 = self
+            .messages_without_partition_key
+            .get_or_create(labels)
+            .inc_by(count);
+    }
+
     pub fn inc_errors_with_labels(&self, labels: &ConnectorLabels) {
         let _: u64 = self.errors.get_or_create(labels).inc();
     }
@@ -508,6 +529,16 @@ impl Metrics {
             .get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn get_messages_without_partition_key(&self, key: &str) -> u64 {
+        self.messages_without_partition_key
+            .get_or_create(&ConnectorLabels {
+                connector_key: key.to_owned(),
+                connector_type: ConnectorType::Source,
+            })
+            .get()
+    }
+
     pub fn get_messages_filtered(&self, key: &str, connector_type: ConnectorType) -> u64 {
         self.messages_filtered
             .get_or_create(&ConnectorLabels {
@@ -549,7 +580,7 @@ mod tests {
     /// Every series the registry renders once each family holds a sample.
     /// Counters carry exactly one `_total`, gauges and histogram buckets carry
     /// the suffixes the `OpenMetrics` encoder gives them.
-    const RENDERED_SERIES_NAMES: [&str; 14] = [
+    const RENDERED_SERIES_NAMES: [&str; 15] = [
         "iggy_connectors_sources_total",
         "iggy_connectors_sources_running",
         "iggy_connectors_sinks_total",
@@ -559,6 +590,7 @@ mod tests {
         "iggy_connector_messages_consumed_total",
         "iggy_connector_messages_processed_total",
         "iggy_connector_messages_filtered_total",
+        "iggy_connector_messages_without_partition_key_total",
         "iggy_connector_errors_total",
         "iggy_connector_sink_runs_total",
         "iggy_connector_stage_duration_seconds_sum",
@@ -580,6 +612,13 @@ mod tests {
         metrics.increment_messages_consumed("k", 1);
         metrics.increment_messages_processed("k", 1);
         metrics.increment_messages_filtered("k", ConnectorType::Sink, 1);
+        metrics.inc_messages_without_partition_key_with_labels(
+            &ConnectorLabels {
+                connector_key: "k".to_owned(),
+                connector_type: ConnectorType::Source,
+            },
+            0,
+        );
         metrics.increment_errors("k", ConnectorType::Sink);
         metrics.inc_sink_runs_with_labels(
             &ConnectorLabels {

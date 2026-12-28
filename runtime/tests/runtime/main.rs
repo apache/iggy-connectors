@@ -33,5 +33,6 @@ mod error_isolation;
 mod http_state;
 mod schema_tagging;
 mod sink_clients;
+mod source_partition_key;
 
 integration::install_log_capture!();

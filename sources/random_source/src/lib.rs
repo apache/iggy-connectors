@@ -18,6 +18,7 @@
 //! Produces random JSON records in batches and checkpoints the acknowledged count.
 
 use async_trait::async_trait;
+use iggy_common::{HeaderKey, HeaderValue};
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     source::SourceBatchResult, source_connector,
@@ -27,6 +28,8 @@ use rand::{
     distr::{Alphanumeric, Uniform},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::{sync::Mutex, time::sleep};
 use tracing::{error, info};
@@ -37,6 +40,7 @@ source_connector!(RandomSource);
 const CONNECTOR_NAME: &str = "Random source";
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_KEY_COUNT: u32 = 16;
 
 /// Resumes generation from the last acknowledged batch after a restart.
 #[derive(Debug)]
@@ -46,6 +50,10 @@ pub struct RandomSource {
     interval: Duration,
     messages_range: (u32, u32),
     payload_size: u32,
+    key_header: Option<String>,
+    key_count: Option<u32>,
+    /// The parsed `key_header` and `key_count`, set by `open`.
+    keys: Option<Keys>,
     state: Mutex<State>,
     pending_state: Mutex<Option<State>>,
 }
@@ -57,6 +65,32 @@ pub struct RandomSourceConfig {
     max_count: Option<usize>,
     messages_range: Option<(u32, u32)>,
     payload_size: Option<u32>,
+    /// A header that carries the key `key-<n % key_count>` of message `n`.
+    key_header: Option<String>,
+    /// The number of distinct keys in `key_header`.
+    key_count: Option<u32>,
+}
+
+/// Puts `key-<n % count>` in `header` of message `n`.
+#[derive(Debug)]
+struct Keys {
+    header: HeaderKey,
+    count: NonZeroUsize,
+}
+
+impl Keys {
+    fn parse(header: Option<&str>, count: Option<u32>) -> Result<Option<Self>, Error> {
+        let Some(header) = header else {
+            return Ok(None);
+        };
+        let header = HeaderKey::try_from(header)
+            .map_err(|error| Error::InvalidConfigValue(format!("key_header: {error}")))?;
+        let count = usize::try_from(count.unwrap_or(DEFAULT_KEY_COUNT))
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| Error::InvalidConfigValue("key_count must be at least 1".to_owned()))?;
+        Ok(Some(Self { header, count }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +123,9 @@ impl RandomSource {
             interval,
             messages_range: config.messages_range.unwrap_or((10, 50)),
             payload_size: config.payload_size.unwrap_or(100),
+            key_header: config.key_header,
+            key_count: config.key_count,
+            keys: None,
             state: Mutex::new(restored_state.unwrap_or(State {
                 messages_produced: 0,
             })),
@@ -100,7 +137,22 @@ impl RandomSource {
         ConnectorState::serialize(state, CONNECTOR_NAME, self.id)
     }
 
-    fn generate_messages(&self, remaining: Option<usize>) -> Result<Vec<ProducedMessage>, Error> {
+    /// The key header of the message with the absolute index `index`, `None` without a
+    /// configured `key_header`.
+    fn key_headers(&self, index: usize) -> Result<Option<BTreeMap<HeaderKey, HeaderValue>>, Error> {
+        let Some(keys) = &self.keys else {
+            return Ok(None);
+        };
+        let value = HeaderValue::try_from(format!("key-{}", index % keys.count).as_str())
+            .map_err(|error| Error::InvalidConfigValue(format!("key_header value: {error}")))?;
+        Ok(Some(BTreeMap::from([(keys.header.clone(), value)])))
+    }
+
+    fn generate_messages(
+        &self,
+        produced: usize,
+        remaining: Option<usize>,
+    ) -> Result<Vec<ProducedMessage>, Error> {
         let mut messages = Vec::new();
         let mut rng = rand::rng();
         let distribution = Uniform::new(self.messages_range.0, self.messages_range.1)
@@ -108,7 +160,7 @@ impl RandomSource {
         let messages_count = rng.sample(distribution) as usize;
         let messages_count =
             remaining.map_or(messages_count, |remaining| messages_count.min(remaining));
-        for _ in 0..messages_count {
+        for offset in 0..messages_count {
             let record = Record {
                 id: Uuid::new_v4(),
                 title: "Hello".to_string(),
@@ -125,7 +177,7 @@ impl RandomSource {
 
             let message = ProducedMessage {
                 id: None,
-                headers: None,
+                headers: self.key_headers(produced.wrapping_add(offset))?,
                 checksum: None,
                 timestamp: None,
                 origin_timestamp: None,
@@ -148,8 +200,10 @@ impl RandomSource {
 #[async_trait]
 impl Source for RandomSource {
     async fn open(&mut self) -> Result<(), iggy_connector_sdk::Error> {
+        self.keys = Keys::parse(self.key_header.as_deref(), self.key_count)?;
+        let keys = &self.keys;
         info!(
-            "Opened random source connector with ID: {}. Interval: {:#?}, max offset: {:#?}, messages range: {} - {}, payload size: {}",
+            "Opened random source connector with ID: {}. Interval: {:#?}, max offset: {:#?}, messages range: {} - {}, payload size: {}, keys: {keys:?}",
             self.id,
             self.interval,
             self.max_count,
@@ -180,9 +234,9 @@ impl Source for RandomSource {
         let remaining = self
             .max_count
             .map(|max_count| max_count.saturating_sub(messages_produced));
-        let messages = self.generate_messages(remaining)?;
+        let messages = self.generate_messages(messages_produced, remaining)?;
         let candidate_state = State {
-            messages_produced: messages_produced + messages.len(),
+            messages_produced: messages_produced.saturating_add(messages.len()),
         };
         let persisted_state = self.serialize_state(&candidate_state).ok_or_else(|| {
             Error::Serialization("failed to serialize random source state".to_string())
@@ -241,7 +295,64 @@ mod tests {
             max_count: Some(100),
             messages_range: Some((5, 10)),
             payload_size: Some(50),
+            key_header: None,
+            key_count: None,
         }
+    }
+
+    #[tokio::test]
+    async fn given_invalid_key_config_when_opening_should_fail_at_start() {
+        for (key_header, key_count) in [("", None), ("host", Some(0))] {
+            let mut config = test_config();
+            config.key_header = Some(key_header.to_owned());
+            config.key_count = key_count;
+            let mut source = RandomSource::new(1, config, None);
+
+            let result = source.open().await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidConfigValue(_))),
+                "{key_header:?}, {key_count:?}: {result:?}"
+            );
+        }
+        // Without a key header the key count is not used.
+        let mut config = test_config();
+        config.key_count = Some(0);
+        assert!(RandomSource::new(1, config, None).open().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn given_key_header_when_polling_should_cycle_the_keys() {
+        let mut config = test_config();
+        config.key_header = Some("host".to_owned());
+        config.key_count = Some(3);
+        config.messages_range = Some((7, 8));
+        let mut source = RandomSource::new(1, config, None);
+        source.open().await.expect("open should succeed");
+        let name = HeaderKey::try_from("host").expect("header key");
+
+        let produced = source.poll().await.expect("poll should succeed");
+        let keys: Vec<String> = produced
+            .messages
+            .iter()
+            .map(|message| {
+                let headers = message.headers.as_ref().expect("message should be keyed");
+                String::from_utf8(headers[&name].as_bytes().to_vec()).expect("utf-8 header value")
+            })
+            .collect();
+
+        assert_eq!(
+            keys,
+            [
+                "key-0", "key-1", "key-2", "key-0", "key-1", "key-2", "key-0"
+            ]
+        );
+
+        let mut unkeyed = RandomSource::new(1, test_config(), None);
+        unkeyed.open().await.expect("open should succeed");
+        let messages = unkeyed.poll().await.expect("poll should succeed").messages;
+        assert!(!messages.is_empty());
+        assert!(messages.iter().all(|message| message.headers.is_none()));
     }
 
     #[tokio::test]

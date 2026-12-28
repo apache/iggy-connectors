@@ -215,6 +215,34 @@ This contract lets a deployment back the endpoint with a replicated store and re
 
 The runtime does not delete remote state. Disabling, removing, or restarting a source preserves its checkpoint. Deletion is an explicit administrative action on the backing store because automatic deletion would make a connector lifecycle operation silently rewind the source.
 
+## Keyed source partitioning
+
+By default a source producer uses balanced partitioning, so the messages of one entity spread over all partitions of the topic. Set `partition_key_header` on the source's `[[streams]]` entry to keep them together:
+
+```toml
+[[streams]]
+stream = "telemetry"
+topic = "hosts"
+schema = "json"
+partition_key_header = "host" # the header whose value is the partition key
+```
+
+The plugin sets that header on each message, with a string header key. The runtime reads it after the transforms. Use a header that the source sets from trusted data: whoever controls its value controls the partition of the message. The Elasticsearch, Fluss, InfluxDB and PostgreSQL sources of this repository set no headers, so the option does not route their messages.
+
+The key is the raw bytes of the header value, so a message goes where `Partitioning::messages_key(value.as_bytes())` would send it. For a typed header that is its encoded value: a `Uint64` header hashes its 8 bytes, not its decimal text, so it does not match `Partitioning::messages_key_str` of that text.
+
+The runtime places each key in the partition that Iggy picks for messages-key partitioning: a hash of the key modulo the partition count of the topic, with 0-based partition ids. It then splits each batch by partition and makes one send per partition, plus one for the messages without the key. A send of more than `batch_length` messages takes several requests, one after another.
+
+The runtime reads the partition count from the topic details with the first keyed batch after the source starts, and reads it again every 60 seconds and after a send finds its partition, topic or stream missing.
+
+- A message without the header goes with the default balanced partitioning, as without the option. The counter `iggy_connector_messages_without_partition_key_total` counts these messages once they are sent, and the runtime logs a warning, at most every 5 minutes, when a whole sent batch has no key.
+- Messages of one key, and the keyed messages of one partition, keep their order. There is no order between partitions, or between keyed and unkeyed messages.
+- The runtime sends up to 16 partitions of a batch at the same time. A batch of more partitions waits out `linger_time` more than once, so keep `linger_time` small on a topic with many partitions.
+- Delivery stays at-least-once. If the send to one partition fails, the runtime NACKs the whole batch, and the replay sends the partitions that already landed again.
+- Create the topic with the partition count you need before the source starts. A topic that the runtime creates has one partition, where every key lands in partition 0.
+- When the partition count changes, keys move, so the messages of one key can split across two partitions. For up to 60 seconds the runtime can still use the old count. If it cannot read the topic within 5 seconds then, it keeps the old count, logs a warning, and tries again after 5 seconds, until a read succeeds. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again.
+- `partition_key_header` cannot be combined with `partition_id`, which sends every message to one partition, or with `exactly_once`. The source fails to start with a configuration error.
+
 ## Exactly-once sources
 
 If a source sets `exactly_once = true`, the runtime writes each batch of the source once. This holds after a lost reply, a NACK, or a crash of the runtime. Each batch goes to one partition as a batch of an idempotent producer. The [README of the Iggy Rust client SDK](https://github.com/apache/iggy/blob/master/core/sdk/README.md#idempotent-producers) describes idempotent producers.
@@ -241,7 +269,7 @@ After a NACK or a restart, the plugin produces a batch again from its saved stat
 
 These limits apply:
 
-- All batches go to one partition. Balanced and messages-key partitioning are not available.
+- All batches go to one partition. Balanced and messages-key partitioning are not available, so `partition_key_header` fails the start of the source.
 - Each batch of the plugin goes to Iggy in one request. `batch_length` and `linger_time` do not apply.
 - The plugin must produce the same messages from the same state. The partition keeps the first copy.
 - If the plugin produces another message count, the partition refuses the batch as out of order, and the runtime moves to a new epoch and logs a warning. The unsaved batch can then land twice.
@@ -557,6 +585,7 @@ The runtime exposes Prometheus-compatible metrics via the `/metrics` endpoint wh
 - `iggy_connector_messages_consumed_total`: Messages consumed from Iggy (sink)
 - `iggy_connector_messages_processed_total`: Messages processed and sent to sink plugin
 - `iggy_connector_messages_filtered_total`: Messages intentionally dropped by transforms returning `Ok(None)`
+- `iggy_connector_messages_without_partition_key_total`: Messages sent to Iggy without the `partition_key_header` of their stream, with balanced partitioning (source)
 - `iggy_connector_errors_total`: Errors encountered
 - `iggy_connector_sink_runs_total`: FFI `consume()` calls made for sink batches. A batch is split into one call per contiguous payload variant, so this counter over `iggy_connector_stage_duration_seconds_count{stage="total"}` is the average number of runs per batch, and it equals that count when no batch splits
 

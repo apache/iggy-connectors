@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod partition_key;
+
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use flume::{Receiver, Sender};
@@ -43,6 +45,10 @@ use std::{
 };
 use tracing::{debug, error, info, trace, warn};
 
+use self::partition_key::{
+    KeyedBatch, PartitionCount, UNKEYED_WARNING_INTERVAL, UnkeyedWarning, partition_key_hash,
+    send_keyed, validate_partition_key_header,
+};
 use crate::benchmark;
 use crate::configs::connectors::SourceConfig;
 use crate::context::RuntimeContext;
@@ -415,7 +421,9 @@ pub async fn setup_source_producer(
     let mut last_producer = None;
     let mut last_encoder = None;
     let mut last_target = None;
+    let mut last_partition_key_header = None;
     for stream in &config.streams {
+        let partition_key_header = validate_partition_key_header(config.exactly_once, stream)?;
         let linger_time = IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms"))
             .map_err(|error| {
                 RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
@@ -470,6 +478,7 @@ pub async fn setup_source_producer(
         };
         last_encoder = Some(encoder);
         last_producer = Some(producer);
+        last_partition_key_header = partition_key_header;
     }
 
     let producer = last_producer.ok_or_else(|| {
@@ -484,6 +493,7 @@ pub async fn setup_source_producer(
             encoder,
             producer,
             exactly_once: last_target.map(|target| ExactlyOnce::new(key, target, stored)),
+            partition_key_header: last_partition_key_header,
         },
         transforms,
     ))
@@ -553,6 +563,9 @@ struct SourceForwarder {
     batch_result_callback: BatchResultCallback,
     context: Arc<RuntimeContext>,
     labels: Arc<SourceLabels>,
+    /// Places the keys of a stream with a `partition_key_header`.
+    partition_count: PartitionCount,
+    unkeyed_warning: UnkeyedWarning,
 }
 
 impl SourceForwarder {
@@ -668,7 +681,7 @@ impl SourceForwarder {
         let prepare_start = Instant::now();
         let processed = process_messages(
             plugin_id,
-            &self.producer.encoder,
+            &self.producer,
             topic_metadata,
             messages,
             &self.transforms,
@@ -691,6 +704,30 @@ impl SourceForwarder {
                 count,
             )
             .await;
+        // Counted only after a successful send, so a batch that Iggy rejects adds nothing.
+        if sent_count > 0
+            && let Some(header) = self.producer.partition_key_header.as_ref()
+        {
+            self.context
+                .metrics
+                .inc_messages_without_partition_key_with_labels(
+                    &self.labels.counter,
+                    processed.without_key,
+                );
+            if self
+                .unkeyed_warning
+                .due(sent_count, processed.without_key, Instant::now())
+            {
+                warn!(
+                    "Source connector with ID: {plugin_id} sent a batch of {sent_count} messages \
+                     without the partition key header {:?}, so they went with balanced \
+                     partitioning. Check that the plugin sets the header. This warning repeats \
+                     at most every {}s.",
+                    header.to_string_value(),
+                    UNKEYED_WARNING_INTERVAL.as_secs()
+                );
+            }
+        }
         self.report_result(batch_id, batch_result, sent_count).await;
         let total_elapsed = total_start.elapsed();
         self.context
@@ -763,7 +800,7 @@ impl SourceForwarder {
     async fn deliver(
         &mut self,
         batch_id: u64,
-        outgoing: Vec<IggyMessage>,
+        outgoing: Outgoing,
         processing_errors: u64,
         state: Option<ConnectorState>,
         count: usize,
@@ -783,18 +820,30 @@ impl SourceForwarder {
         let send_result = if state_unavailable {
             Err(IggyError::Error)
         } else if processing_errors == 0 {
-            match self.producer.exactly_once.as_mut() {
-                Some(exactly_once) => {
-                    let mut messages = outgoing;
+            // Keyed messages only come from a stream with a `partition_key_header`, which
+            // `exactly_once` rejects at setup.
+            match (outgoing, self.producer.exactly_once.as_mut()) {
+                (Outgoing::Keyed(batch), _) => {
+                    send_keyed(
+                        &self.producer.producer,
+                        &mut self.partition_count,
+                        &context.iggy_clients.producer,
+                        plugin_id,
+                        batch,
+                    )
+                    .await
+                }
+                (Outgoing::Plain(mut messages), Some(exactly_once)) => {
                     exactly_once
                         .send(&context.iggy_clients.producer, state_storage, &mut messages)
                         .await
                 }
-                None => {
+                (Outgoing::Plain(outgoing), None) => {
                     send_with_failed_tail_retries(
                         outgoing,
                         plugin_id,
                         &context.iggy_clients.producer,
+                        |_| false,
                         |messages| self.producer.producer.send(messages),
                         |op| {
                             context
@@ -809,11 +858,7 @@ impl SourceForwarder {
         } else {
             Err(IggyError::Error)
         };
-        let sent_count = if send_result.is_ok() {
-            prepared_count
-        } else {
-            0
-        };
+        let sent_count = send_result.as_ref().map_or(0, |()| prepared_count);
         let iggy_send_elapsed = iggy_send_start.elapsed();
         context
             .metrics
@@ -1026,6 +1071,8 @@ pub fn spawn_source_handler(
             batch_result_callback,
             context,
             labels,
+            partition_count: PartitionCount::default(),
+            unkeyed_warning: UnkeyedWarning::default(),
         }
         .run(receiver, stop_receiver)
         .await;
@@ -1100,21 +1147,47 @@ pub fn handle(
     handles
 }
 
+#[derive(Debug)]
+enum Outgoing {
+    /// A stream without a `partition_key_header`.
+    Plain(Vec<IggyMessage>),
+    /// A stream with a `partition_key_header`.
+    Keyed(KeyedBatch),
+}
+
+impl Outgoing {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Plain(messages) => messages.len(),
+            Self::Keyed(batch) => batch.len(),
+        }
+    }
+}
+
 struct ProcessedMessages {
-    messages: Vec<IggyMessage>,
+    messages: Outgoing,
     error_count: u64,
+    /// Messages of a stream with a `partition_key_header` that do not carry that header.
+    without_key: u64,
 }
 
 fn process_messages(
     id: u32,
-    encoder: &Arc<dyn StreamEncoder>,
+    producer: &SourceConnectorProducer,
     topic_metadata: &TopicMetadata,
     messages: Vec<DecodedMessage>,
     transforms: &Vec<Arc<dyn Transform>>,
     metrics: &Arc<crate::metrics::Metrics>,
     labels: &SourceLabels,
 ) -> ProcessedMessages {
-    let mut iggy_messages = Vec::with_capacity(messages.len());
+    let encoder = &producer.encoder;
+    let partition_key_header = producer.partition_key_header.as_ref();
+    let mut outgoing = if partition_key_header.is_some() {
+        Outgoing::Keyed(Vec::with_capacity(messages.len()))
+    } else {
+        Outgoing::Plain(Vec::with_capacity(messages.len()))
+    };
+    let mut without_key = 0u64;
     // Accumulate per-message drops, flush once after the loop - one Family
     // lookup instead of one per message under filter/error storms.
     let mut error_count = 0u64;
@@ -1161,6 +1234,9 @@ fn process_messages(
             continue;
         };
 
+        // The key is read after the transforms, from the headers the message is sent with.
+        let key_hash = partition_key_header
+            .and_then(|header| partition_key_hash(message.headers.as_ref(), header));
         let Ok(iggy_message) = build_iggy_message(payload, message.id, message.headers) else {
             error!(
                 "Failed to build Iggy message for source connector with ID: {id}, stream: {}, topic: {}",
@@ -1170,16 +1246,33 @@ fn process_messages(
             continue;
         };
 
-        iggy_messages.push(iggy_message);
+        match &mut outgoing {
+            Outgoing::Plain(plain) => plain.push(iggy_message),
+            Outgoing::Keyed(batch) => {
+                without_key += u64::from(key_hash.is_none());
+                batch.push((iggy_message, key_hash));
+            }
+        }
     }
     metrics.inc_errors_by_with_labels(&labels.counter, error_count);
     if filtered_count > 0 {
         metrics.inc_messages_filtered_with_labels(&labels.counter, filtered_count);
     }
     ProcessedMessages {
-        messages: iggy_messages,
+        messages: outgoing,
         error_count,
+        without_key,
     }
+}
+
+/// Whether a request failed because the client has no connection. A request never connects.
+const fn is_disconnected(error: &IggyError) -> bool {
+    matches!(error, IggyError::NotConnected | IggyError::Disconnected)
+}
+
+/// Whether `connect` succeeds within the operation timeout.
+async fn connects_in_time(connect: impl Future<Output = Result<(), IggyError>>) -> bool {
+    matches!(timeout(BINARY_OPERATION_TIMEOUT, connect).await, Ok(Ok(())))
 }
 
 /// Sends `messages`, then resends only the failed tail of a partial failure, at most
@@ -1190,14 +1283,19 @@ fn process_messages(
 /// twice, and so does an uncertain chunk that committed: delivery is at-least-once. At the retry
 /// limit the uncertain chunk is not resolved first, because its outcome would not change the
 /// NACK. The producer resolves it before its next send to that partition.
-async fn send_with_failed_tail_retries<S, SendFut, T, R, ResolveFut>(
+///
+/// `give_up` gets the cause of a partial failure and stops the retries when it returns true. It
+/// is asked again right before each resend. A tail that is proved stored is still a success.
+async fn send_with_failed_tail_retries<G, S, SendFut, T, R, ResolveFut>(
     mut messages: Vec<IggyMessage>,
     plugin_id: u32,
     client: &IggyClient,
+    give_up: G,
     mut send: S,
     mut resolve: R,
 ) -> Result<(), IggyError>
 where
+    G: Fn(&IggyError) -> bool,
     S: FnMut(Vec<IggyMessage>) -> SendFut,
     SendFut: Future<Output = Result<T, IggyError>>,
     R: FnMut(u64) -> ResolveFut,
@@ -1225,11 +1323,8 @@ where
                 // submitted binary chunk returns OperationUncertain instead.
                 if retry >= MAX_FAILED_TAIL_RETRIES
                     || failed.is_empty()
-                    || (matches!(*cause, IggyError::NotConnected | IggyError::Disconnected)
-                        && !matches!(
-                            timeout(BINARY_OPERATION_TIMEOUT, client.connect()).await,
-                            Ok(Ok(()))
-                        ))
+                    || give_up(&cause)
+                    || (is_disconnected(&cause) && !connects_in_time(client.connect()).await)
                 {
                     return Err(IggyError::ProducerSendFailed {
                         cause,
@@ -1270,6 +1365,17 @@ where
                     if matches!(resolve(op).await, Err(IggyError::OperationUncertain(_))) {
                         return Err(IggyError::LaneBlocked(op));
                     }
+                }
+                // Another partition group can fail during the connect or the resolve above.
+                if give_up(&cause) {
+                    return Err(IggyError::ProducerSendFailed {
+                        cause,
+                        failed: Arc::new(messages),
+                        uncertain: 0,
+                        committed,
+                        stream_name,
+                        topic_name,
+                    });
                 }
                 retry += 1;
             }
@@ -1363,7 +1469,7 @@ mod tests {
     use crate::metrics::Metrics;
     use crate::state::FileStateFactory;
     use crate::stream::IggyClients;
-    use iggy_common::IggyTimestamp;
+    use iggy_common::{IggyTimestamp, calculate_32};
     use iggy_connector_sdk::source::SendCallback;
     use secrecy::SecretString;
     use std::cell::Cell;
@@ -1426,6 +1532,7 @@ mod tests {
                 .expect("producer builder should initialize")
                 .build(),
             exactly_once: None,
+            partition_key_header: None,
         };
         let context = Arc::new(RuntimeContext {
             sinks: SinkManager::new(vec![]),
@@ -1519,14 +1626,14 @@ mod tests {
         TEST_PLUGIN_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn test_message(marker: u8) -> IggyMessage {
+    pub(super) fn test_message(marker: u8) -> IggyMessage {
         IggyMessage::builder()
             .payload(vec![marker].into())
             .build()
             .expect("test message should be valid")
     }
 
-    fn failed_send(messages: Vec<IggyMessage>) -> IggyError {
+    pub(super) fn failed_send(messages: Vec<IggyMessage>) -> IggyError {
         IggyError::ProducerSendFailed {
             cause: Box::new(IggyError::Error),
             failed: Arc::new(messages),
@@ -1535,6 +1642,14 @@ mod tests {
             stream_name: "test-stream".into(),
             topic_name: "test-topic".into(),
         }
+    }
+
+    pub(super) fn failed_send_with(cause: IggyError, messages: Vec<IggyMessage>) -> IggyError {
+        let mut failure = failed_send(messages);
+        if let IggyError::ProducerSendFailed { cause: kept, .. } = &mut failure {
+            **kept = cause;
+        }
+        failure
     }
 
     /// A send whose first `chunk_length` messages were operation `op` and may
@@ -1552,18 +1667,14 @@ mod tests {
     }
 
     fn blocked_send(op: u64, messages: Vec<IggyMessage>) -> IggyError {
-        let mut failure = failed_send(messages);
-        if let IggyError::ProducerSendFailed { cause, .. } = &mut failure {
-            **cause = IggyError::LaneBlocked(op);
-        }
-        failure
+        failed_send_with(IggyError::LaneBlocked(op), messages)
     }
 
-    fn no_resolve(op: u64) -> Ready<Result<(), IggyError>> {
+    pub(super) fn no_resolve(op: u64) -> Ready<Result<(), IggyError>> {
         panic!("operation {op} must not be resolved");
     }
 
-    fn markers(messages: &[IggyMessage]) -> Vec<u8> {
+    pub(super) fn markers(messages: &[IggyMessage]) -> Vec<u8> {
         messages.iter().map(|message| message.payload[0]).collect()
     }
 
@@ -1752,6 +1863,8 @@ mod tests {
                 batch_result_callback: ignore_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
+                partition_count: PartitionCount::default(),
+                unkeyed_warning: UnkeyedWarning::default(),
             }
             .run(receiver, stop_receiver),
         );
@@ -1843,6 +1956,8 @@ mod tests {
                 batch_result_callback: record_drained_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
+                partition_count: PartitionCount::default(),
+                unkeyed_warning: UnkeyedWarning::default(),
             }
             .run(receiver, stop_receiver),
         )
@@ -1972,6 +2087,7 @@ mod tests {
                 vec![test_message(1), test_message(2), test_message(3)],
                 31,
                 &IggyClient::default(),
+                |_| false,
                 |messages| {
                     attempts.push(
                         messages
@@ -2005,6 +2121,7 @@ mod tests {
                 vec![test_message(1)],
                 37,
                 &IggyClient::default(),
+                |_| false,
                 |_| {
                     attempts += 1;
                     ready(responses.pop_front().expect("send response should exist"))
@@ -2038,6 +2155,7 @@ mod tests {
                 vec![test_message(1), test_message(2)],
                 41,
                 &IggyClient::default(),
+                |_| false,
                 |_| {
                     attempts += 1;
                     ready(response.take().expect("send response should exist"))
@@ -2071,6 +2189,7 @@ mod tests {
                     vec![test_message(1), test_message(2), test_message(3)],
                     43,
                     &client,
+                    |_| false,
                     |_| {
                         attempts += 1;
                         ready(responses.pop_front().expect("send response should exist"))
@@ -2121,6 +2240,7 @@ mod tests {
                     vec![test_message(1), test_message(2), test_message(3)],
                     47,
                     &IggyClient::default(),
+                    |_| false,
                     |messages| {
                         attempts.push(markers(&messages));
                         ready(if resolved.get() {
@@ -2153,6 +2273,7 @@ mod tests {
                 vec![test_message(1), test_message(2), test_message(3)],
                 47,
                 &IggyClient::default(),
+                |_| false,
                 |messages| {
                     attempts.push(markers(&messages));
                     ready(Err::<(), _>(blocked_send(7, messages)))
@@ -2193,6 +2314,7 @@ mod tests {
                 ],
                 47,
                 &IggyClient::default(),
+                |_| false,
                 |messages| {
                     attempts.push(markers(&messages));
                     ready(responses.pop_front().expect("send response should exist"))
@@ -2222,6 +2344,7 @@ mod tests {
                 vec![test_message(1), test_message(2), test_message(3)],
                 53,
                 &IggyClient::default(),
+                |_| false,
                 |messages| {
                     attempts.push(markers(&messages));
                     ready(responses.pop_front().expect("send response should exist"))
@@ -2247,6 +2370,7 @@ mod tests {
                 vec![test_message(1), test_message(2), test_message(3)],
                 59,
                 &IggyClient::default(),
+                |_| false,
                 |messages| {
                     attempts.push(markers(&messages));
                     ready(responses.pop_front().expect("send response should exist"))
@@ -2258,5 +2382,204 @@ mod tests {
             assert_eq!(result, Ok(()));
             assert_eq!(attempts, [vec![1, 2, 3]]);
         });
+    }
+
+    #[test]
+    fn given_batch_doomed_while_resolving_when_retrying_should_not_send_the_rest() {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        runtime.block_on(async {
+            let batch = || vec![test_message(1), test_message(2)];
+            // The messages that stay unsent: after a proved chunk of 1, after a proved chunk
+            // of both, and behind the chunk of an earlier batch.
+            for (failure, unsent) in [
+                (uncertain_send(7, 1, batch()), vec![2]),
+                (uncertain_send(7, 2, batch()), vec![]),
+                (blocked_send(7, batch()), vec![1, 2]),
+            ] {
+                let doomed = Cell::new(false);
+                let mut responses = VecDeque::from([Err(failure), Ok(())]);
+                let mut attempts = 0;
+
+                let result = send_with_failed_tail_retries(
+                    batch(),
+                    71,
+                    &IggyClient::default(),
+                    |_| doomed.get(),
+                    |_| {
+                        attempts += 1;
+                        ready(responses.pop_front().expect("send response should exist"))
+                    },
+                    |_| {
+                        doomed.set(true);
+                        ready(Ok(()))
+                    },
+                )
+                .await;
+
+                match result {
+                    // Every message is proved to be stored.
+                    Ok(()) => assert!(unsent.is_empty(), "{unsent:?}"),
+                    Err(IggyError::ProducerSendFailed { failed, .. }) => {
+                        assert_eq!(markers(&failed), unsent);
+                    }
+                    Err(error) => panic!("expected a producer failure, got {error:?}"),
+                }
+                assert_eq!(attempts, 1, "{unsent:?}");
+            }
+        });
+    }
+
+    pub(super) fn header_key(name: &str) -> HeaderKey {
+        HeaderKey::try_from(name).expect("header key should be valid")
+    }
+
+    pub(super) fn single_header(name: &str, value: &str) -> BTreeMap<HeaderKey, HeaderValue> {
+        BTreeMap::from([(
+            header_key(name),
+            HeaderValue::try_from(value).expect("header value should be valid"),
+        )])
+    }
+
+    fn keyed_markers(messages: &Outgoing) -> Vec<(u8, Option<u32>)> {
+        match messages {
+            Outgoing::Keyed(batch) => batch
+                .iter()
+                .map(|(message, key_hash)| (markers(std::slice::from_ref(message))[0], *key_hash))
+                .collect(),
+            Outgoing::Plain(messages) => panic!("expected keyed messages, got {messages:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn given_partition_key_header_when_processing_should_hash_and_count_each_key() {
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let mut producer = test_source_runtime(next_plugin_id(), "keyed", directory.path())
+            .await
+            .2;
+        let decoded =
+            |marker: u8, headers: Option<BTreeMap<HeaderKey, HeaderValue>>| DecodedMessage {
+                id: None,
+                offset: None,
+                headers,
+                checksum: None,
+                timestamp: None,
+                origin_timestamp: None,
+                payload: iggy_connector_sdk::Payload::Raw(vec![marker]),
+            };
+        let batch = || {
+            vec![
+                decoded(1, Some(single_header("pk", "a"))),
+                decoded(2, None),
+                decoded(3, Some(single_header("pk", "b"))),
+                decoded(4, Some(single_header("other", "c"))),
+            ]
+        };
+        let topic_metadata = TopicMetadata {
+            stream: "stream".to_owned(),
+            topic: "topic".to_owned(),
+        };
+        let metrics = Arc::new(Metrics::init());
+        let labels = SourceLabels::new("keyed");
+
+        let unkeyed = process_messages(
+            1,
+            &producer,
+            &topic_metadata,
+            batch(),
+            &vec![],
+            &metrics,
+            &labels,
+        );
+        producer.partition_key_header = Some(header_key("pk"));
+        let keyed = process_messages(
+            1,
+            &producer,
+            &topic_metadata,
+            batch(),
+            &vec![],
+            &metrics,
+            &labels,
+        );
+
+        match &unkeyed.messages {
+            Outgoing::Plain(messages) => assert_eq!(markers(messages), vec![1, 2, 3, 4]),
+            Outgoing::Keyed(batch) => panic!("expected plain messages, got {batch:?}"),
+        }
+        assert_eq!(unkeyed.without_key, 0);
+        assert_eq!(
+            keyed_markers(&keyed.messages),
+            vec![
+                (1, Some(calculate_32(b"a"))),
+                (2, None),
+                (3, Some(calculate_32(b"b"))),
+                (4, None),
+            ]
+        );
+        assert_eq!(keyed.without_key, 2);
+    }
+
+    #[tokio::test]
+    async fn given_rejected_keyed_batch_when_forwarding_should_not_count_its_messages_as_sent() {
+        let plugin_id = next_plugin_id();
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, mut producer) =
+            test_source_runtime(plugin_id, "keyed", directory.path()).await;
+        producer.encoder = Schema::Json.encoder();
+        producer.partition_key_header = Some(header_key("pk"));
+        let topic_metadata = TopicMetadata {
+            stream: "stream".to_owned(),
+            topic: "topic".to_owned(),
+        };
+        let message = |payload: &[u8]| iggy_connector_sdk::ProducedMessage {
+            id: None,
+            checksum: None,
+            timestamp: None,
+            origin_timestamp: None,
+            headers: None,
+            payload: payload.to_vec(),
+        };
+        let mut forwarder = SourceForwarder {
+            plugin_id,
+            plugin_key: "keyed".to_owned(),
+            verbose: false,
+            benchmark: false,
+            producer,
+            transforms: vec![],
+            state_storage,
+            batch_result_callback: ignore_batch_result,
+            context: Arc::clone(&context),
+            labels: Arc::new(SourceLabels::new("keyed")),
+            partition_count: PartitionCount::default(),
+            unkeyed_warning: UnkeyedWarning::default(),
+        };
+
+        // The payload that does not decode rejects the batch before the send.
+        forwarder
+            .forward(
+                ProducedBatch {
+                    id: 1,
+                    messages: ProducedMessages {
+                        schema: Schema::Json,
+                        messages: vec![message(b"1"), message(b"{")],
+                        state: None,
+                    },
+                },
+                &topic_metadata,
+                &mut 1,
+            )
+            .await;
+
+        assert_eq!(
+            context.metrics.get_messages_without_partition_key("keyed"),
+            0
+        );
+        // The rejected batch did not use up the warning of the interval either.
+        assert!(forwarder.unkeyed_warning.due(1, 1, Instant::now()));
+    }
+
+    pub(super) fn missing_partition(messages: Vec<IggyMessage>, id: u32) -> IggyError {
+        let id = usize::try_from(id).expect("partition id fits");
+        let cause = IggyError::PartitionNotFound(id, Identifier::default(), Identifier::default());
+        failed_send_with(cause, messages)
     }
 }

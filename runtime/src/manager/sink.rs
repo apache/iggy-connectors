@@ -20,6 +20,7 @@ use crate::SinkApi;
 use crate::configs::connectors::{ConfigFormat, ConnectorsConfigProvider, SinkConfig};
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
+use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::sink;
@@ -146,7 +147,8 @@ impl SinkManager {
 
         if let Some(container) = &container {
             info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
-            let close_result = (container.iggy_sink_close)(plugin_id);
+            let close_result =
+                block_in_place_if_multi_thread(|| (container.iggy_sink_close)(plugin_id));
             if close_result == 0 {
                 info!("Closed sink connector with ID: {plugin_id} for plugin: {key}");
             } else {
@@ -195,12 +197,15 @@ impl SinkManager {
         // Connected before the plugin starts, so a refused connection leaves no
         // plugin instance behind.
         let client = context.iggy_clients.connect_sink_client().await?;
-        if let Err(error) = sink::init_sink(
-            &container,
-            &config.plugin_config.clone().unwrap_or_default(),
-            config.delivery.guarantee,
-            plugin_id,
-        ) {
+        let plugin_config = config.plugin_config.clone().unwrap_or_default();
+        if let Err(error) = block_in_place_if_multi_thread(|| {
+            sink::init_sink(
+                &container,
+                &plugin_config,
+                config.delivery.guarantee,
+                plugin_id,
+            )
+        }) {
             sink::release_sink_client(client, plugin_id).await;
             return Err(error);
         }
@@ -209,7 +214,9 @@ impl SinkManager {
         // carries why that window strands the instance.
         let instance_guard = PluginInstanceGuard::for_sink(container.clone(), plugin_id, key);
 
-        let delivery = match sink_delivery::enable(&container, plugin_id, key, &config.delivery) {
+        let delivery = match block_in_place_if_multi_thread(|| {
+            sink_delivery::enable(&container, plugin_id, key, &config.delivery)
+        }) {
             Ok(delivery) => delivery,
             Err(error) => {
                 sink::release_sink_client(client, plugin_id).await;
@@ -258,8 +265,10 @@ impl SinkManager {
     /// Records the configuration of a connector that a restart leaves stopped, because the
     /// configuration disables it.
     async fn keep_disabled(&self, key: &str, config: SinkConfig) {
-        if let Some(details) = self.sinks.get(key).map(|entry| entry.value().clone()) {
+        if let Some(details) = self.get(key) {
             let mut details = details.lock().await;
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config;
             details.info.enabled = false;
         }
@@ -274,9 +283,7 @@ impl SinkManager {
     ) -> Result<(), RuntimeError> {
         let guard = {
             let details = self
-                .sinks
                 .get(key)
-                .map(|e| e.value().clone())
                 .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
             let details = details.lock().await;
             details.restart_guard.clone()
@@ -301,6 +308,17 @@ impl SinkManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        if config.enabled {
+            let has_container = {
+                let details = self
+                    .get(key)
+                    .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+                details.lock().await.container.is_some()
+            };
+            if !has_container {
+                return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+            }
+        }
         self.stop_connector(key, metrics).await?;
         if !config.enabled {
             self.keep_disabled(key, config).await;
@@ -400,7 +418,12 @@ fn close_budget(config: &SinkConfig) -> Duration {
 )]
 mod tests {
     use super::*;
+    use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
     use crate::configs::connectors::{SinkConfig, StreamConsumerConfig};
+    use crate::configs::runtime::ConnectorsRuntimeConfig;
+    use crate::state::StateStorageFactory;
+    use crate::stream::IggyClients;
+    use iggy::prelude::IggyClient;
     use std::sync::atomic::AtomicBool;
 
     fn create_test_sink_info(key: &str, id: u32) -> SinkInfo {
@@ -735,5 +758,135 @@ mod tests {
             1,
             "stopping an errored connector must not decrement again"
         );
+    }
+
+    #[tokio::test]
+    async fn given_restart_disabling_sink_when_kept_disabled_should_update_name_and_format() {
+        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
+        let updated = SinkConfig {
+            key: "es".to_owned(),
+            enabled: false,
+            version: 2,
+            name: "Renamed Disabled Sink".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Yaml),
+            ..Default::default()
+        };
+
+        manager.keep_disabled("es", updated).await;
+
+        let details = manager.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert!(!details.info.enabled);
+        assert_eq!(details.info.name, "Renamed Disabled Sink");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Yaml));
+    }
+
+    #[tokio::test]
+    async fn given_sink_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
+     {
+        struct NoopStateFactory;
+        impl StateStorageFactory for NoopStateFactory {
+            fn storage_for(
+                &self,
+                _connector_key: &str,
+            ) -> Result<crate::state::StateStorage, RuntimeError> {
+                Err(RuntimeError::InvalidConfiguration("unused".to_owned()))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("sink_bad_0.toml"),
+            r#"
+type = "sink"
+key = "bad"
+enabled = true
+version = 0
+name = "Bad Sink"
+path = "unused"
+streams = []
+"#,
+        )
+        .expect("write sink config");
+        let provider = LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+            .init()
+            .await
+            .expect("provider should init");
+
+        let mut details = create_test_sink_details("bad", 1);
+        details.container = None;
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
+        let manager = SinkManager::new(vec![details]);
+
+        let metrics = Arc::new(Metrics::init());
+        let context = Arc::new(RuntimeContext {
+            sinks: SinkManager::new(vec![]),
+            sources: crate::manager::source::SourceManager::new(vec![]),
+            api_key: secrecy::SecretString::from(String::new()),
+            config_provider: Arc::new(
+                LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+                    .init()
+                    .await
+                    .expect("provider should init"),
+            ),
+            metrics: Arc::clone(&metrics),
+            start_time: iggy_common::IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: ConnectorsRuntimeConfig::default().iggy,
+            }),
+            state_factory: Arc::new(NoopStateFactory),
+            shutting_down: AtomicBool::new(false),
+        });
+
+        let result = manager
+            .restart_connector("bad", &provider, &metrics, &context)
+            .await;
+
+        assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
+        let details = manager.get("bad").expect("sink must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert_eq!(
+            details
+                .info
+                .last_error
+                .as_ref()
+                .map(|err| err.message.as_str()),
+            Some("incompatible interface version")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn given_single_worker_runtime_when_plugin_call_blocks_should_keep_worker_responsive() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let blocking_task = tokio::spawn(async move {
+            block_in_place_if_multi_thread(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_millis(1500));
+            });
+        });
+
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("wait task should finish")
+            .expect("blocking call should start");
+
+        let wait_started = std::time::Instant::now();
+        let peer_ran = tokio::spawn(async { true })
+            .await
+            .expect("peer task should finish");
+        assert!(peer_ran);
+        assert!(
+            wait_started.elapsed() < Duration::from_millis(500),
+            "single worker must stay free while a synchronous plugin call blocks, waited {:?}",
+            wait_started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        blocking_task.await.expect("blocking task should finish");
     }
 }

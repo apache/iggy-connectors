@@ -20,6 +20,7 @@ use crate::SourceApi;
 use crate::configs::connectors::{ConfigFormat, ConnectorsConfigProvider, SourceConfig};
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
+use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::source;
@@ -191,7 +192,8 @@ impl SourceManager {
         // treats callback failures during Stopping as expected shutdown.
         if let Some(container) = &container {
             info!("Closing source connector with ID: {plugin_id} for plugin: {key}");
-            let close_result = (container.iggy_source_close)(plugin_id);
+            let close_result =
+                block_in_place_if_multi_thread(|| (container.iggy_source_close)(plugin_id));
             if close_result == 0 {
                 info!("Closed source connector with ID: {plugin_id} for plugin: {key}");
             } else {
@@ -269,12 +271,15 @@ impl SourceManager {
         let stored = crate::exactly_once::StoredState::split(state)
             .map_err(RuntimeError::ConnectorSdkError)?;
 
-        source::init_source(
-            &container,
-            &config.plugin_config.clone().unwrap_or_default(),
-            plugin_id,
-            stored.plugin.as_ref(),
-        )?;
+        let plugin_config = config.plugin_config.clone().unwrap_or_default();
+        block_in_place_if_multi_thread(|| {
+            source::init_source(
+                &container,
+                &plugin_config,
+                plugin_id,
+                stored.plugin.as_ref(),
+            )
+        })?;
         info!("Source connector with ID: {plugin_id} for plugin: {key} initialized successfully.");
         // Armed from here until the id is recorded below. `PluginInstanceGuard`
         // carries why that window strands the instance.
@@ -342,8 +347,10 @@ impl SourceManager {
     /// Records the configuration of a connector that a restart leaves stopped, because the
     /// configuration disables it.
     async fn keep_disabled(&self, key: &str, config: SourceConfig) {
-        if let Some(details) = self.sources.get(key).map(|entry| entry.value().clone()) {
+        if let Some(details) = self.get(key) {
             let mut details = details.lock().await;
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config;
             details.info.enabled = false;
         }
@@ -359,9 +366,7 @@ impl SourceManager {
     ) -> Result<(), RuntimeError> {
         let guard = {
             let details = self
-                .sources
                 .get(key)
-                .map(|e| e.value().clone())
                 .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
             let details = details.lock().await;
             details.restart_guard.clone()
@@ -386,6 +391,17 @@ impl SourceManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        if config.enabled {
+            let has_container = {
+                let details = self
+                    .get(key)
+                    .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+                details.lock().await.container.is_some()
+            };
+            if !has_container {
+                return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+            }
+        }
         self.stop_connector(key, metrics).await?;
         if !config.enabled {
             self.keep_disabled(key, config).await;
@@ -477,6 +493,11 @@ impl fmt::Debug for SourceDetails {
 mod tests {
     use super::*;
     use crate::configs::connectors::SourceConfig;
+    use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
+    use crate::configs::runtime::ConnectorsRuntimeConfig;
+    use crate::state::StateStorageFactory;
+    use crate::stream::IggyClients;
+    use std::sync::atomic::AtomicBool;
 
     fn create_test_source_info(key: &str, id: u32) -> SourceInfo {
         SourceInfo {
@@ -978,6 +999,105 @@ mod tests {
             metrics.get_sources_running(),
             1,
             "stopping an errored connector must not decrement again"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_restart_disabling_source_when_kept_disabled_should_update_name_and_format() {
+        let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
+        let updated = SourceConfig {
+            key: "pg".to_owned(),
+            enabled: false,
+            version: 2,
+            name: "Renamed Disabled Source".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Toml),
+            ..Default::default()
+        };
+
+        manager.keep_disabled("pg", updated).await;
+
+        let details = manager.get("pg").expect("source must exist");
+        let details = details.lock().await;
+        assert!(!details.info.enabled);
+        assert_eq!(details.info.name, "Renamed Disabled Source");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Toml));
+    }
+
+    #[tokio::test]
+    async fn given_source_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
+     {
+        struct NoopStateFactory;
+        impl StateStorageFactory for NoopStateFactory {
+            fn storage_for(
+                &self,
+                _connector_key: &str,
+            ) -> Result<crate::state::StateStorage, RuntimeError> {
+                Err(RuntimeError::InvalidConfiguration("unused".to_owned()))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("source_bad_0.toml"),
+            r#"
+type = "source"
+key = "bad"
+enabled = true
+version = 0
+name = "Bad Source"
+path = "unused"
+streams = []
+"#,
+        )
+        .expect("write source config");
+        let provider = LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+            .init()
+            .await
+            .expect("provider should init");
+
+        let mut details = create_test_source_details("bad", 1);
+        details.container = None;
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
+        let manager = SourceManager::new(vec![details]);
+
+        let metrics = Arc::new(Metrics::init());
+        let client = IggyClient::default();
+        let context = Arc::new(RuntimeContext {
+            sinks: crate::manager::sink::SinkManager::new(vec![]),
+            sources: SourceManager::new(vec![]),
+            api_key: secrecy::SecretString::from(String::new()),
+            config_provider: Arc::new(
+                LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+                    .init()
+                    .await
+                    .expect("provider should init"),
+            ),
+            metrics: Arc::clone(&metrics),
+            start_time: iggy_common::IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: ConnectorsRuntimeConfig::default().iggy,
+            }),
+            state_factory: Arc::new(NoopStateFactory),
+            shutting_down: AtomicBool::new(false),
+        });
+
+        let result = manager
+            .restart_connector("bad", &provider, &client, &metrics, &context)
+            .await;
+
+        assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
+        let details = manager.get("bad").expect("source must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert_eq!(
+            details
+                .info
+                .last_error
+                .as_ref()
+                .map(|err| err.message.as_str()),
+            Some("incompatible interface version")
         );
     }
 }

@@ -17,3 +17,17 @@
 
 pub mod sink;
 pub mod source;
+
+/// Runs a synchronous plugin FFI call off the Tokio scheduler worker when on a
+/// multi-threaded runtime so a stalled plugin call cannot starve signal handling
+/// when `TOKIO_WORKER_THREADS=1`.
+pub fn block_in_place_if_multi_thread<R>(f: impl FnOnce() -> R) -> R {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}

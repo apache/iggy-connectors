@@ -251,6 +251,8 @@ impl SinkManager {
                 metrics,
                 context,
             );
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config.clone();
             details.info.enabled = true;
             details.record_running(plugin_id, shutdown_tx, task_handles, metrics);

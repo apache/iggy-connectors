@@ -332,6 +332,8 @@ impl SourceManager {
             );
             details.info.id = plugin_id;
             details.instance = Some(plugin_id);
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config.clone();
             details.info.enabled = true;
             // In the same hold as the id record, not after it. Released first,

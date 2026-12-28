@@ -107,6 +107,47 @@ async fn given_connectors_disabled_at_startup_when_requested_should_show_them_st
     }
 }
 
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_connectors_disabled_by_a_restart_when_enabled_again_should_report_the_new_name_and_format(
+    harness: &TestHarness,
+) {
+    const ENABLED_NAME: &str = "Enabled JSON connector";
+    let (runtime, _config_dir) = start_runtime(harness).await;
+    let api = Api::new(&runtime).await;
+
+    for (kind, key) in [("sinks", ENABLED_SINK_KEY), ("sources", ENABLED_SOURCE_KEY)] {
+        api.publish_active_config_with(kind, key, |config| {
+            config["enabled"] = Value::Bool(false);
+            config["name"] = Value::from("Disabled YAML connector");
+            config["plugin_config_format"] = Value::from("yaml");
+        })
+        .await;
+        let (status, body) = api.restart(kind, key).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}/{key}: {body}");
+
+        api.publish_active_config_with(kind, key, |config| {
+            config["enabled"] = Value::Bool(true);
+            config["name"] = Value::from(ENABLED_NAME);
+            config["plugin_config_format"] = Value::from("json");
+        })
+        .await;
+        let (status, body) = api.restart(kind, key).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{kind}/{key}: {body}");
+
+        let connector = api.connector(kind, key).await;
+        assert_eq!(
+            connector["status"],
+            ConnectorStatus::Running.to_string(),
+            "{kind}/{key}: {connector}"
+        );
+        assert_eq!(connector["name"], ENABLED_NAME, "{kind}/{key}: {connector}");
+        assert_eq!(
+            connector["plugin_config_format"], "json",
+            "{kind}/{key}: {connector}"
+        );
+    }
+}
+
 /// Starts the runtime on a copy of the configuration directory, which it returns with it.
 async fn start_runtime(harness: &TestHarness) -> (RuntimeProcess, TempDir) {
     let config_dir = TempDir::new().expect("create the configuration directory");
@@ -174,6 +215,20 @@ impl Api {
     /// Publishes the active configuration again with `enabled` set and selects it, so a restart
     /// reads it whether it starts from the newest or from the active version.
     async fn publish_active_config(&self, kind: &str, key: &str, enabled: bool) {
+        self.publish_active_config_with(kind, key, |config| {
+            config["enabled"] = Value::Bool(enabled);
+        })
+        .await;
+    }
+
+    /// Publishes the active configuration again with `edit` applied and selects it, like
+    /// [`Api::publish_active_config`].
+    async fn publish_active_config_with(
+        &self,
+        kind: &str,
+        key: &str,
+        edit: impl FnOnce(&mut Value),
+    ) {
         let active: Value = self
             .client
             .get(format!("{}/{kind}/{key}/configs/active", self.url))
@@ -184,7 +239,7 @@ impl Api {
             .await
             .expect("active config");
         let mut config = active;
-        config["enabled"] = Value::Bool(enabled);
+        edit(&mut config);
         let response = self
             .client
             .post(format!("{}/{kind}/{key}/configs", self.url))

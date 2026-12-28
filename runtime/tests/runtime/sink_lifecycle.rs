@@ -36,6 +36,7 @@ const SINK_KEY: &str = "faulty_lifecycle";
 const SOURCE_KEY: &str = "random_lifecycle";
 const SINK_OPENED: &str = "Opened faulty sink connector with ID: ";
 const SINK_CLOSED: &str = "is closed.";
+const RESTART_BEGAN: &str = "Restarting sink connector: faulty_lifecycle";
 /// Well under the 3 s that the sink takes to close and to open, so a request that waits for
 /// either one fails.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -55,6 +56,19 @@ async fn given_one_worker_when_a_restart_closes_and_opens_a_slow_sink_should_kee
         let url = format!("{}/sinks/{SINK_KEY}/restart", api.url);
         async move { client.post(url).send().await }
     });
+    runtime.wait_for_log(RESTART_BEGAN).await;
+    let (overlap_status, overlap_body) = api.restart("sinks", SINK_KEY).await;
+    assert_eq!(
+        overlap_status,
+        StatusCode::CONFLICT,
+        "a restart that overlaps a running one should be refused: {overlap_body}"
+    );
+    let overlap: Value = serde_json::from_str(&overlap_body).expect("error response JSON");
+    assert_eq!(overlap["code"], "restart_in_progress", "{overlap_body}");
+    assert!(
+        !restart.is_finished(),
+        "the slow restart should still run when the overlapping one is refused"
+    );
     while !restart.is_finished() {
         let started = Instant::now();
         let health = api

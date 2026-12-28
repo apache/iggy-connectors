@@ -363,6 +363,9 @@ impl SourceManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        // Rejected before the stop, so a config the runtime would refuse
+        // leaves the running connector untouched.
+        source::ensure_single_stream(key, config.streams.len())?;
         self.stop_connector(key, metrics).await?;
 
         self.start_connector(key, &config, iggy_client, metrics, context)
@@ -449,6 +452,13 @@ impl fmt::Debug for SourceDetails {
 mod tests {
     use super::*;
     use crate::configs::connectors::SourceConfig;
+    use crate::configs::connectors::create_connectors_config_provider;
+    use crate::configs::runtime::{ConnectorsConfig, IggyConfig, LocalConnectorsConfig};
+    use crate::manager::sink::SinkManager;
+    use crate::state::FileStateFactory;
+    use crate::stream::IggyClients;
+    use iggy_common::IggyTimestamp;
+    use secrecy::SecretString;
 
     fn create_test_source_info(key: &str, id: u32) -> SourceInfo {
         SourceInfo {
@@ -951,5 +961,73 @@ mod tests {
             1,
             "stopping an errored connector must not decrement again"
         );
+    }
+    #[tokio::test]
+    async fn given_a_restart_to_two_streams_should_keep_the_source_running() {
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        std::fs::write(
+            directory.path().join("source_pg_0.toml"),
+            r#"
+type = "source"
+key = "pg"
+enabled = true
+version = 0
+name = "pg v0"
+path = "unused"
+
+[[streams]]
+stream = "first"
+topic = "events"
+schema = "raw"
+
+[[streams]]
+stream = "second"
+topic = "events"
+schema = "raw"
+"#,
+        )
+        .expect("connector config should be written");
+        let config_provider =
+            create_connectors_config_provider(&ConnectorsConfig::Local(LocalConnectorsConfig {
+                config_dir: directory.path().display().to_string(),
+            }))
+            .await
+            .expect("local config provider should initialize");
+        let state_factory = Arc::new(FileStateFactory::new(
+            directory.path().display().to_string(),
+        ));
+        let context = Arc::new(RuntimeContext {
+            sinks: SinkManager::new(vec![]),
+            sources: SourceManager::new(vec![create_test_source_details("pg", 1)]),
+            api_key: SecretString::from("test".to_string()),
+            config_provider: Arc::from(config_provider),
+            metrics: Arc::new(Metrics::init()),
+            start_time: IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: IggyConfig::default(),
+            }),
+            state_factory,
+        });
+
+        let result = context
+            .sources
+            .restart_connector(
+                "pg",
+                context.config_provider.as_ref(),
+                &IggyClient::default(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(RuntimeError::InvalidConfiguration(message)) if message.contains("only one")
+        ));
+        let source = context.sources.get("pg").expect("source should exist");
+        let details = source.lock().await;
+        assert!(matches!(details.info.status, ConnectorStatus::Running));
+        assert!(details.info.last_error.is_none());
     }
 }

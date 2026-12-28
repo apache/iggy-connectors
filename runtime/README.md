@@ -227,7 +227,7 @@ schema = "json"
 partition_key_header = "host" # the header whose value is the partition key
 ```
 
-The plugin sets that header on each message, with a string header key. The runtime reads it after the transforms. Use a header that the source sets from trusted data: whoever controls its value controls the partition of the message.
+The plugin sets that header on each message, with a string header key. The runtime reads it after the transforms. Use a header that the source sets from trusted data: whoever controls its value controls the partition of the message. The Elasticsearch, Fluss, InfluxDB and PostgreSQL sources of this repository set no headers, so the option does not route their messages.
 
 The key is the raw bytes of the header value, so a message goes where `Partitioning::messages_key(value.as_bytes())` would send it. For a typed header that is its encoded value: a `Uint64` header hashes its 8 bytes, not its decimal text, so it does not match `Partitioning::messages_key_str` of that text.
 
@@ -240,7 +240,7 @@ The runtime reads the partition count from the topic details with the first keye
 - The runtime sends up to 16 partitions of a batch at the same time. A batch of more partitions waits out `linger_time` more than once, so keep `linger_time` small on a topic with many partitions.
 - Delivery stays at-least-once. If the send to one partition fails, the runtime NACKs the whole batch, and the replay sends the partitions that already landed again.
 - Create the topic with the partition count you need before the source starts. A topic that the runtime creates has one partition, where every key lands in partition 0.
-- When the partition count changes, keys move, so the messages of one key can split across two partitions. For up to 60 seconds the runtime can still use the old count. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again.
+- When the partition count changes, keys move, so the messages of one key can split across two partitions. For up to 60 seconds the runtime can still use the old count. If it cannot read the topic then, it keeps the old count, logs a warning, and tries again after 5 seconds, until a read succeeds. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again.
 - `partition_key_header` cannot be combined with `partition_id`, which sends every message to one partition, or with `exactly_once`. The source fails to start with a configuration error.
 
 ## Exactly-once sources

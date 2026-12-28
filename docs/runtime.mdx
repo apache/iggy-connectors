@@ -294,7 +294,7 @@ By default the runtime selects `CommitPolicy::OnRead`. Offsets can advance befor
 
 ## Keyed source partitioning
 
-`partition_key_header` on a source's `[[streams]]` entry names a message header whose value is the partition key. The key is the raw bytes of the header value, as `Partitioning::messages_key(value.as_bytes())` would carry it, so a `Uint64` header hashes its 8 bytes, not its decimal text. The runtime places each key in the partition that Iggy picks for messages-key partitioning, a hash of the key modulo the partition count, and makes one send per partition of a batch, so equal values land in the same partition. The runtime reads the count from the topic details and reads it again every 60 seconds, so for up to 60 seconds after a change the placement can differ from a messages-key send of another client. Without the option, and for a message without the header, the producer uses balanced partitioning. `iggy_connector_messages_without_partition_key_total` counts only the messages of a stream with `partition_key_header` that lack the header, once they are sent.
+`partition_key_header` on a source's `[[streams]]` entry names a message header whose value is the partition key. The key is the raw bytes of the header value, as `Partitioning::messages_key(value.as_bytes())` would carry it, so a `Uint64` header hashes its 8 bytes, not its decimal text. The runtime places each key in the partition that Iggy picks for messages-key partitioning, a hash of the key modulo the partition count, and makes one send per partition of a batch, so equal values land in the same partition. The runtime reads the count from the topic details and reads it again every 60 seconds, so for up to 60 seconds after a change the placement can differ from a messages-key send of another client. If a read fails, the last count stays in use and the runtime tries again after 5 seconds, until a read succeeds. For a message without the header, and for a stream with neither this option nor `partition_id`, the producer uses balanced partitioning. `iggy_connector_messages_without_partition_key_total` counts only the messages of a stream with `partition_key_header` that lack the header, once they are sent.
 
 ```toml
 [[streams]]
@@ -303,6 +303,8 @@ topic = "hosts"
 schema = "json"
 partition_key_header = "host"
 ```
+
+The plugin must set the header with a string header key. The Elasticsearch, Fluss, InfluxDB and PostgreSQL sources set no headers, so the option does not route their messages. Use a header that the source sets from trusted data: whoever controls its value controls the partition of the message.
 
 Order holds per key, and among the keyed messages of one partition; unkeyed messages have no order relative to keyed ones. Up to 16 partitions of a batch are sent at the same time. A batch of more partitions waits out `linger_time` more than once, so keep `linger_time` small on a topic with many partitions. Delivery stays at-least-once: a failed partition send NACKs the batch and the replay sends every partition again. Create the topic with its partitions before the source starts, since a topic created by the runtime has one partition. A send that finds its partition, topic or stream missing fails the batch, and the replay reads the partition count fresh; if the count changed, keys move, and a key can split across two partitions. To place every batch by the new count, stop the runtime, change the topic, and start the runtime again. The option is rejected together with `partition_id` or `exactly_once`.
 

@@ -70,7 +70,8 @@ pub(super) fn validate_partition_key_header(
     }
     HeaderKey::try_from(name).map(Some).map_err(|error| {
         RuntimeError::InvalidConfiguration(format!(
-            "Invalid partition_key_header of {} bytes for source stream {target:?}: {error}",
+            "Invalid partition_key_header of {} bytes for source stream {target:?}, a header name \
+             has 1 to 255 bytes: {error}",
             name.len()
         ))
     })
@@ -86,11 +87,10 @@ pub(super) struct UnkeyedWarning {
 }
 
 impl UnkeyedWarning {
-    /// Whether to warn at `now`: the batch has messages, none has the key, and no warning went out
-    /// in the last [`UNKEYED_WARNING_INTERVAL`].
+    /// Whether to warn at `now` about a sent batch of `prepared` messages: none has the key, and no
+    /// warning went out in the last [`UNKEYED_WARNING_INTERVAL`].
     pub(super) fn due(&mut self, prepared: usize, without_key: u64, now: Instant) -> bool {
-        if prepared == 0
-            || u64::try_from(prepared) != Ok(without_key)
+        if u64::try_from(prepared) != Ok(without_key)
             || self
                 .warned_at
                 .is_some_and(|at| now.duration_since(at) < UNKEYED_WARNING_INTERVAL)
@@ -131,13 +131,16 @@ const fn key_partition(hash: u32, count: NonZeroU32) -> u32 {
 /// How long a partition count is used before the runtime reads it again.
 const PARTITION_COUNT_MAX_AGE: Duration = Duration::from_secs(60);
 
+/// How long the last count serves after a failed read before the runtime tries again.
+const PARTITION_COUNT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// The partition count of the topic, cached for [`PARTITION_COUNT_MAX_AGE`] so that partitions
-/// added by another client get keys after that time.
+/// added by another client get keys after that time. While reads fail, the last count serves.
 #[derive(Debug, Default)]
 pub(super) struct PartitionCount {
-    /// The last count and when it was last read, or kept after a failed read. `None` before the
-    /// first read and after a missing partition, topic or stream.
-    read: Option<(NonZeroU32, Instant)>,
+    /// The last count and when to read it again. `None` before the first read and after a missing
+    /// partition, topic or stream.
+    last: Option<(NonZeroU32, Instant)>,
 }
 
 impl PartitionCount {
@@ -146,7 +149,7 @@ impl PartitionCount {
     fn observe(&mut self, result: &Result<(), IggyError>) -> bool {
         let missing = result.as_ref().is_err_and(is_missing_target);
         if missing {
-            self.read = None;
+            self.last = None;
         }
         missing
     }
@@ -158,13 +161,13 @@ impl PartitionCount {
         topic: &Identifier,
         now: Instant,
     ) -> Result<NonZeroU32, IggyError> {
-        if let Some((count, read_at)) = self.read
-            && now.duration_since(read_at) < PARTITION_COUNT_MAX_AGE
+        if let Some((count, next_read)) = self.last
+            && now < next_read
         {
             return Ok(count);
         }
         // Taken, so a topic without partitions or a missing one leaves no count behind.
-        let last = self.read.take();
+        let last = self.last.take();
         let mut read = client.topic_partition_count(stream, topic).await;
         // Without a last count the batch fails before a send that would connect, so connect here.
         // Otherwise the replays can reach the NACK limit first.
@@ -177,9 +180,13 @@ impl PartitionCount {
         {
             read = client.topic_partition_count(stream, topic).await;
         }
-        let count = match (read, last) {
-            (Ok(Some(count)), _) => NonZeroU32::new(count)
-                .ok_or_else(|| IggyError::PartitionNotFound(0, topic.clone(), stream.clone()))?,
+        let (count, valid_for) = match (read, last) {
+            (Ok(Some(count)), _) => {
+                let count = NonZeroU32::new(count).ok_or_else(|| {
+                    IggyError::PartitionNotFound(0, topic.clone(), stream.clone())
+                })?;
+                (count, PARTITION_COUNT_MAX_AGE)
+            }
             (Ok(None), _) => {
                 return Err(IggyError::TopicIdNotFound(topic.clone(), stream.clone()));
             }
@@ -191,11 +198,11 @@ impl PartitionCount {
                     "Failed to read the partition count of {stream}/{topic}, using the last count \
                      {count}: {error}"
                 );
-                count
+                (count, PARTITION_COUNT_RETRY_INTERVAL)
             }
             (Err(error), None) => return Err(error),
         };
-        self.read = Some((count, now));
+        self.last = Some((count, now + valid_for));
         Ok(count)
     }
 }
@@ -293,7 +300,7 @@ async fn send_keyed_with<G, GroupsFut>(
     send_groups: G,
 ) -> Result<(), IggyError>
 where
-    G: FnOnce(Vec<PartitionGroup>) -> GroupsFut + Send,
+    G: FnOnce(PartitionGroups) -> GroupsFut + Send,
     GroupsFut: Future<Output = Result<(), IggyError>> + Send,
 {
     let count = if batch.iter().any(|(_, key_hash)| key_hash.is_some()) {
@@ -315,39 +322,19 @@ where
     result
 }
 
-/// The messages of one batch for one partition, in their order in the batch.
-#[derive(Debug)]
-struct PartitionGroup {
-    /// `None` for the messages without the key header, which the producer partitions itself.
-    partition: Option<u32>,
-    messages: Vec<IggyMessage>,
-}
+/// The messages of one batch by partition, in their order in the batch. `None` holds the messages
+/// without the key header, which the producer partitions itself.
+type PartitionGroups = BTreeMap<Option<u32>, Vec<IggyMessage>>;
 
 /// Splits a batch into one group per partition, and one for the messages without a key. Messages
 /// keep their batch order within a group.
-fn group_by_partition(batch: KeyedBatch, count: NonZeroU32) -> Vec<PartitionGroup> {
-    let partition_of = |key_hash: Option<u32>| key_hash.map(|hash| key_partition(hash, count));
-    let mut sizes = BTreeMap::<Option<u32>, usize>::new();
-    for (_, key_hash) in &batch {
-        *sizes.entry(partition_of(*key_hash)).or_default() += 1;
-    }
-    let mut groups: BTreeMap<Option<u32>, Vec<IggyMessage>> = sizes
-        .into_iter()
-        .map(|(partition, size)| (partition, Vec::with_capacity(size)))
-        .collect();
+fn group_by_partition(batch: KeyedBatch, count: NonZeroU32) -> PartitionGroups {
+    let mut groups = PartitionGroups::new();
     for (message, key_hash) in batch {
-        groups
-            .entry(partition_of(key_hash))
-            .or_default()
-            .push(message);
+        let partition = key_hash.map(|hash| key_partition(hash, count));
+        groups.entry(partition).or_default().push(message);
     }
     groups
-        .into_iter()
-        .map(|(partition, group)| PartitionGroup {
-            partition,
-            messages: group,
-        })
-        .collect()
 }
 
 /// Partition groups of one batch that are sent at the same time.
@@ -368,7 +355,7 @@ const PARTITION_GROUP_SEND_CONCURRENCY: usize = 16;
 ///
 /// Groups can call `client.connect()` at the same time. The SDK shares one attempt between them.
 async fn send_partition_groups<S, SendFut, R, ResolveFut>(
-    groups: Vec<PartitionGroup>,
+    groups: PartitionGroups,
     plugin_id: u32,
     client: &IggyClient,
     send: S,
@@ -383,27 +370,31 @@ where
     let failed = AtomicBool::new(false);
     let (send, resolve, failed) = (&send, &resolve, &failed);
     let mut sends = futures::stream::iter(groups)
-        .map(|group| async move {
+        .map(|(partition, messages)| async move {
             if failed.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let partitioning = group
-                .partition
-                .map(|partition| Arc::new(Partitioning::partition_id(partition)));
+            let partitioning =
+                partition.map(|partition| Arc::new(Partitioning::partition_id(partition)));
             let result = send_with_failed_tail_retries(
-                group.messages,
+                messages,
                 plugin_id,
                 client,
                 |cause| {
                     failed.load(Ordering::Acquire)
-                        || (group.partition.is_some() && is_missing_target(cause))
+                        || (partition.is_some() && is_missing_target(cause))
                 },
                 |messages| send(messages, partitioning.clone()),
                 resolve,
             )
             .await;
-            if result.is_err() {
+            if let Err(error) = &result {
                 failed.store(true, Ordering::Release);
+                let target = partition.map_or_else(
+                    || "the messages without a key".to_owned(),
+                    |partition| format!("a batch to partition {partition}"),
+                );
+                warn!("Source connector with ID: {plugin_id} failed to send {target}: {error}");
             }
             result
         })
@@ -527,8 +518,7 @@ mod tests {
         let start = Instant::now();
         let mut warning = UnkeyedWarning::default();
 
-        // Only a nonempty batch with no key at all warns.
-        assert!(!warning.due(0, 0, start));
+        // Only a batch with no key at all warns.
         assert!(!warning.due(3, 2, start));
         assert!(warning.due(3, 3, start));
         // Within the interval the next keyless batch stays silent.
@@ -707,7 +697,7 @@ mod tests {
         );
         counts.set_topic(Err(IggyError::Disconnected));
 
-        // The last count serves, and the next read waits for the max age again.
+        // The last count serves, and the next read waits for the retry interval.
         assert_eq!(
             count_at(&mut partition_count, &counts, max_age).await,
             (Ok(count(3)), 2)
@@ -722,6 +712,35 @@ mod tests {
         assert_eq!(
             count_at(&mut partition_count, &counts, max_age).await,
             (Err(IggyError::Disconnected), 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn given_failed_read_when_topic_is_readable_again_should_soon_use_the_new_count() {
+        let counts = FakeCounts::new(3);
+        let start = Instant::now();
+        let failed_at = start + PARTITION_COUNT_MAX_AGE;
+        let mut partition_count = PartitionCount::default();
+        assert_eq!(
+            count_at(&mut partition_count, &counts, start).await,
+            (Ok(count(3)), 1)
+        );
+        counts.set_topic(Err(IggyError::Disconnected));
+        assert_eq!(
+            count_at(&mut partition_count, &counts, failed_at).await,
+            (Ok(count(3)), 2)
+        );
+
+        // Another client added partitions while the topic could not be read.
+        counts.set_topic(Ok(Some(5)));
+        assert_eq!(
+            count_at(
+                &mut partition_count,
+                &counts,
+                failed_at + PARTITION_COUNT_RETRY_INTERVAL
+            )
+            .await,
+            (Ok(count(5)), 3)
         );
     }
 
@@ -860,9 +879,10 @@ mod tests {
                 68,
                 batch,
                 |groups| {
-                    let missing = groups.iter().find_map(|group| {
-                        group.partition.filter(|partition| *partition >= existing)
-                    });
+                    let missing = groups
+                        .into_keys()
+                        .flatten()
+                        .find(|partition| *partition >= existing);
                     ready(missing.map_or(Ok(()), |partition| {
                         Err(missing_partition(vec![], partition))
                     }))
@@ -926,7 +946,7 @@ mod tests {
 
         let shape: Vec<(Option<u32>, Vec<u8>)> = groups
             .iter()
-            .map(|group| (group.partition, markers(&group.messages)))
+            .map(|(partition, messages)| (*partition, markers(messages)))
             .collect();
         assert_eq!(
             shape,
@@ -935,12 +955,6 @@ mod tests {
                 (Some(1), vec![1, 4, 5]),
                 (Some(2), vec![2]),
             ]
-        );
-        // Each group is allocated once, for exactly its messages.
-        assert!(
-            groups
-                .iter()
-                .all(|group| group.messages.capacity() == group.messages.len())
         );
     }
 

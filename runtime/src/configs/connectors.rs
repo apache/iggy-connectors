@@ -124,7 +124,7 @@ const DEFAULT_FLUSH_MAX_MESSAGES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 /// path component. Requiring a leading letter or digit is what rules out `.`,
 /// `..` and hidden-file names outright, instead of relying on the `sink_` /
 /// `source_` filename prefix to neutralize them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConnectorKey(String);
 
 impl ConnectorKey {

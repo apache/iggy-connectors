@@ -340,8 +340,8 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(path);
         if let Some(pause) = pause {
-            let _ = pause.entered.send(());
-            let _ = pause.release.recv_timeout(Duration::from_secs(5));
+            let _entered = pause.entered.send(());
+            let _released = pause.release.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -382,7 +382,7 @@ mod tests {
 
         fn release(mut self) {
             if let Some(release) = self.release.take() {
-                let _ = release.send(());
+                let _released = release.send(());
             }
         }
     }
@@ -394,7 +394,7 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&self.path);
             if let Some(release) = self.release.take() {
-                let _ = release.send(());
+                let _released = release.send(());
             }
         }
     }

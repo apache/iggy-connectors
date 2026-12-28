@@ -1259,7 +1259,7 @@ mod tests {
             // Runs on the sole tokio worker; if stop_connector blocked that worker on
             // cleanup_sender, this task could not run before the holder's timeout expired.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = release_tx.send(());
+            let _released = release_tx.send(());
         });
 
         let stop_result = tokio::time::timeout(

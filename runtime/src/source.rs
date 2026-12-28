@@ -92,7 +92,7 @@ pub fn cleanup_sender(plugin_id: u32) {
 }
 
 #[cfg(test)]
-pub(crate) fn insert_test_sender(plugin_id: u32) {
+pub fn insert_test_sender(plugin_id: u32) {
     let (sender, _receiver) = flume::unbounded();
     let (stop_sender, _stop_receiver) = mpsc::unbounded_channel();
     let _: Option<_> = SOURCE_SENDERS.insert(

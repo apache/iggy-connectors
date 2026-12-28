@@ -850,11 +850,11 @@ mod tests {
         let (sink_shutdown_tx, mut sink_shutdown_rx) = watch::channel(());
 
         let source_task = tokio::spawn(async move {
-            let _ = sink_stopping_rx.await;
+            let _stopped = sink_stopping_rx.await;
         });
         let sink_task = tokio::spawn(async move {
-            let _ = sink_shutdown_rx.changed().await;
-            let _ = sink_stopping_tx.send(());
+            let _shutdown = sink_shutdown_rx.changed().await;
+            let _signaled = sink_stopping_tx.send(());
             Ok(())
         });
 

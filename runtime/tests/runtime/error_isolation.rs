@@ -482,7 +482,7 @@ async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_r
     harness: &TestHarness,
 ) {
     const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
-    const LOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     let client = harness
         .root_client()
@@ -501,25 +501,42 @@ async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_r
         .await
         .expect("message should reach Iggy");
 
-    let runtime = harness
+    let api_address = harness
         .connectors_runtime()
-        .expect("connector runtime should be available");
+        .expect("connector runtime should be available")
+        .http_url();
+    let http_client = Client::new();
+    let stats_url = format!("{api_address}/stats");
     timeout(DELIVERY_TIMEOUT, async {
         loop {
-            let logs = runtime.collect_logs().0;
-            if logs.contains("panicked in iggy_sink_consume")
-                && logs.contains("received: 1 messages")
-            {
+            let snapshot: ConnectorRuntimeStats = http_client
+                .get(&stats_url)
+                .send()
+                .await
+                .expect("stats request should complete")
+                .error_for_status()
+                .expect("stats endpoint should succeed")
+                .json()
+                .await
+                .expect("stats response should decode");
+            let connector = |key: &str| {
+                snapshot
+                    .connectors
+                    .iter()
+                    .find(|connector| connector.key == key)
+            };
+            let panicked = connector("faulty_consume").is_some_and(|sink| sink.errors > 0);
+            let delivered = connector("stdout_valid")
+                .is_some_and(|sink| sink.messages_processed.is_some_and(|count| count >= 1));
+            if panicked && delivered {
                 break;
             }
-            sleep(LOG_POLL_INTERVAL).await;
+            sleep(STATS_POLL_INTERVAL).await;
         }
     })
     .await
     .expect("both the healthy and the panicking sink should get the message");
 
-    let api_address = runtime.http_url();
-    let http_client = Client::new();
     assert_runtime_healthy(&http_client, &api_address).await;
     let sinks = fetch_sinks(&http_client, &api_address).await;
     let status_of = |key: &str| {

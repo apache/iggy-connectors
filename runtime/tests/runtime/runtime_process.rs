@@ -151,10 +151,6 @@ impl RuntimeProcess {
         }
     }
 
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "Used directly by unix signal tests")
-    )]
     pub async fn wait_for_exit(&mut self, budget: Duration) -> ExitStatus {
         let status = timeout(budget, self.child.wait())
             .await

@@ -33,8 +33,7 @@ use iggy_connector_sdk::api::ConnectorStatus;
 use secrecy::SecretString;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tracing::error;
 
 pub struct RuntimeContext {
@@ -46,18 +45,26 @@ pub struct RuntimeContext {
     pub start_time: IggyTimestamp,
     pub iggy_clients: Arc<IggyClients>,
     pub state_factory: Arc<dyn StateStorageFactory>,
-    pub shutting_down: AtomicBool,
+    pub shutting_down: watch::Sender<bool>,
 }
 
 impl RuntimeContext {
-    /// Marks the runtime as shutting down, after which it refuses to restart a connector. Call
-    /// it before the shutdown stops the first connector.
+    /// Marks the runtime as shutting down, after which it refuses to restart a connector and
+    /// cancels any restart that is still connecting or setting up. Call it before the shutdown
+    /// stops the first connector.
     pub fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        let _: bool = self.shutting_down.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        *self.shutting_down.borrow()
+    }
+
+    /// Waits until [`Self::begin_shutdown`] has been called, returning immediately if shutdown
+    /// has already begun.
+    pub async fn shutdown_requested(&self) {
+        let mut receiver = self.shutting_down.subscribe();
+        drop(receiver.wait_for(|shutting_down| *shutting_down).await);
     }
 }
 
@@ -100,7 +107,7 @@ pub fn init(
         start_time: IggyTimestamp::now(),
         iggy_clients,
         state_factory,
-        shutting_down: AtomicBool::new(false),
+        shutting_down: watch::Sender::new(false),
     }
 }
 

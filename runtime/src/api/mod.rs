@@ -33,7 +33,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 pub mod config;
-mod error;
+pub mod error;
 mod key;
 mod models;
 mod sink;
@@ -254,8 +254,8 @@ mod tests {
     use secrecy::SecretString;
     use std::fmt::Write as _;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
+    use tokio::sync::watch;
     use tracing::Level;
     use tracing::field::{Field, Visit};
     use tracing::subscriber::DefaultGuard;
@@ -432,7 +432,7 @@ mod tests {
             state_factory: Arc::new(FileStateFactory::new(
                 directory.path().display().to_string(),
             )),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: watch::Sender::new(false),
         };
         (Arc::new(context), directory)
     }

@@ -24,9 +24,11 @@ use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::source;
+use crate::state::StateStorage;
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use iggy::prelude::IggyClient;
+use iggy_connector_sdk::ConnectorState;
 use iggy_connector_sdk::api::{ConnectorError, ConnectorStatus};
 use std::collections::HashMap;
 use std::fmt;
@@ -252,21 +254,7 @@ impl SourceManager {
         let plugin_id = PLUGIN_ID.fetch_add(1, Ordering::SeqCst);
 
         let state_storage = context.state_factory.storage_for(key)?;
-        let state = state_storage.load().await.map_err(|load_error| {
-            if matches!(
-                load_error,
-                iggy_connector_sdk::Error::TransientState(_)
-                    | iggy_connector_sdk::Error::PermanentState(_)
-                    | iggy_connector_sdk::Error::StateLatched
-            ) {
-                RuntimeError::StateLoadFailed {
-                    connector_key: key.to_owned(),
-                    source: load_error,
-                }
-            } else {
-                RuntimeError::ConnectorSdkError(load_error)
-            }
-        })?;
+        let state = load_source_state_until_shutdown(key, &state_storage, context).await?;
         // An exactly-once source keeps its producer around the plugin's bytes.
         let stored = crate::exactly_once::StoredState::split(state)
             .map_err(RuntimeError::ConnectorSdkError)?;
@@ -285,8 +273,13 @@ impl SourceManager {
         // carries why that window strands the instance.
         let instance_guard = PluginInstanceGuard::for_source(container.clone(), plugin_id, key);
 
-        let (producer, transforms) =
-            match source::setup_source_producer(key, config, iggy_client, stored).await {
+        let (producer, transforms) = tokio::select! {
+            biased;
+            () = context.shutdown_requested() => {
+                instance_guard.close().await;
+                return Err(RuntimeError::ShuttingDown);
+            }
+            result = source::setup_source_producer(key, config, iggy_client, stored) => match result {
                 Ok(parts) => parts,
                 Err(error) => {
                     // Awaited rather than left to `drop`, so this error reaches
@@ -295,7 +288,12 @@ impl SourceManager {
                     instance_guard.close().await;
                     return Err(error);
                 }
-            };
+            },
+        };
+        if context.is_shutting_down() {
+            instance_guard.close().await;
+            return Err(RuntimeError::ShuttingDown);
+        }
 
         let handle_callback = container.iggy_source_handle_v2;
         let register_stop_callback = container.iggy_source_register_stop_callback;
@@ -389,11 +387,13 @@ impl SourceManager {
 
         info!("Restarting source connector: {key}");
         // Resolved before the stop, so a failed lookup leaves the connector running.
-        let config = config_provider
-            .get_source_config(key, None)
-            .await
-            .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
-            .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        let config = tokio::select! {
+            biased;
+            () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
+            config = config_provider.get_source_config(key, None) => config
+                .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
+                .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?,
+        };
         if config.enabled {
             let has_container = {
                 let details = self
@@ -417,6 +417,36 @@ impl SourceManager {
         info!("Source connector: {key} restarted successfully.");
         Ok(())
     }
+}
+
+async fn load_source_state_until_shutdown(
+    key: &str,
+    state_storage: &StateStorage,
+    context: &RuntimeContext,
+) -> Result<Option<ConnectorState>, RuntimeError> {
+    let state = tokio::select! {
+        biased;
+        () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
+        state = state_storage.load() => state.map_err(|load_error| {
+            if matches!(
+                load_error,
+                iggy_connector_sdk::Error::TransientState(_)
+                    | iggy_connector_sdk::Error::PermanentState(_)
+                    | iggy_connector_sdk::Error::StateLatched
+            ) {
+                RuntimeError::StateLoadFailed {
+                    connector_key: key.to_owned(),
+                    source: load_error,
+                }
+            } else {
+                RuntimeError::ConnectorSdkError(load_error)
+            }
+        })?,
+    };
+    if context.is_shutting_down() {
+        return Err(RuntimeError::ShuttingDown);
+    }
+    Ok(state)
 }
 
 #[derive(Debug, Clone)]
@@ -500,10 +530,11 @@ mod tests {
     use super::*;
     use crate::configs::connectors::SourceConfig;
     use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
-    use crate::configs::runtime::ConnectorsRuntimeConfig;
-    use crate::state::StateStorageFactory;
+    use crate::configs::runtime::{ConnectorsRuntimeConfig, HttpStateConfig};
+    use crate::state::{HttpStateFactory, StateStorageFactory};
     use crate::stream::IggyClients;
-    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     fn create_test_source_info(key: &str, id: u32) -> SourceInfo {
         SourceInfo {
@@ -1087,7 +1118,7 @@ streams = []
                 config: ConnectorsRuntimeConfig::default().iggy,
             }),
             state_factory: Arc::new(NoopStateFactory),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: watch::Sender::new(false),
         });
 
         let result = manager
@@ -1105,6 +1136,75 @@ streams = []
                 .as_ref()
                 .map(|err| err.message.as_str()),
             Some("incompatible interface version")
+        );
+    }
+
+    #[tokio::test]
+    async fn given_hanging_state_load_when_shutdown_begins_should_abort_source_start() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind state server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept request");
+            let _sent = accepted_tx.send(());
+            let _released = release_rx.await;
+        });
+
+        let http_config = HttpStateConfig {
+            url: format!("http://{addr}/state"),
+            ..Default::default()
+        };
+        let state_factory: Arc<dyn StateStorageFactory> =
+            Arc::new(HttpStateFactory::new(&http_config).expect("http state factory"));
+        let state_storage = state_factory.storage_for("pg").expect("storage for source");
+
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        let metrics = Arc::new(Metrics::init());
+        let context = Arc::new(RuntimeContext {
+            sinks: crate::manager::sink::SinkManager::new(vec![]),
+            sources: SourceManager::new(vec![]),
+            api_key: secrecy::SecretString::from(String::new()),
+            config_provider: Arc::new(
+                LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
+                    .init()
+                    .await
+                    .expect("provider should init"),
+            ),
+            metrics,
+            start_time: iggy_common::IggyTimestamp::now(),
+            iggy_clients: Arc::new(IggyClients {
+                producer: IggyClient::default(),
+                config: ConnectorsRuntimeConfig::default().iggy,
+            }),
+            state_factory,
+            shutting_down: watch::Sender::new(false),
+        });
+
+        let load_task = {
+            let context = Arc::clone(&context);
+            tokio::spawn(async move {
+                load_source_state_until_shutdown("pg", &state_storage, &context).await
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("state load should reach the server")
+            .expect("server should accept the connection");
+        context.begin_shutdown();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), load_task)
+            .await
+            .expect("shutdown must interrupt a hanging source state load promptly")
+            .expect("load task should not panic");
+        let _released = release_tx.send(());
+        server.await.expect("server task should finish");
+        assert!(
+            matches!(result, Err(RuntimeError::ShuttingDown)),
+            "expected ShuttingDown after begin_shutdown, got {result:?}"
         );
     }
 }

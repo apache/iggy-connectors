@@ -1433,10 +1433,11 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1525,7 +1526,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
-            shutting_down: AtomicBool::new(false),
+            shutting_down: watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }

@@ -17,16 +17,17 @@
 
 use super::{API_KEY, POLL_ATTEMPTS, POLL_INTERVAL_MS, SOURCE_KEY, STATE_FILE, TEST_ROW_COUNT};
 use crate::fixtures::{
-    FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture, FlussSourceBucketsFixture,
-    FlussSourceExplicitOffsetFixture, FlussSourceFixture, FlussSourceHealthyFirstBucketFixture,
-    FlussSourceHealthySecondBucketFixture, FlussSourceLatestFixture,
-    FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
-    FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
-    FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,
-    FlussSourceReservedColumnFixture, FlussSourceSaslFixture, FlussSourceSilentBootstrapFixture,
-    FlussSourceSilentConnectionFixture, FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture,
-    FlussSourceTieredProjectionFixture, FlussSourceUnconvertibleRowFixture,
-    FlussSourceUnreachableFixture, FlussSourceWideRowsFixture, FlussSourceWrongPasswordFixture,
+    DEEPEST_MAP_LEVELS, FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture,
+    FlussSourceBucketsFixture, FlussSourceExplicitOffsetFixture, FlussSourceFixture,
+    FlussSourceHealthyFirstBucketFixture, FlussSourceHealthySecondBucketFixture,
+    FlussSourceLatestFixture, FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture,
+    FlussSourceOutageFixture, FlussSourcePartitionedTableFixture,
+    FlussSourcePrimaryKeyTableFixture, FlussSourceProjectedFixture, FlussSourceQuickPollFixture,
+    FlussSourceRawStreamFixture, FlussSourceReservedColumnFixture, FlussSourceSaslFixture,
+    FlussSourceSilentBootstrapFixture, FlussSourceSilentConnectionFixture,
+    FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture, FlussSourceTieredProjectionFixture,
+    FlussSourceUnconvertibleRowFixture, FlussSourceUnreachableFixture, FlussSourceWideRowsFixture,
+    FlussSourceWrongPasswordFixture,
 };
 use iggy::prelude::IggyClient;
 use iggy_common::MessageClient;
@@ -428,6 +429,11 @@ async fn given_every_supported_column_type_should_map_each_to_json(
         "timestamp_ltz_col": "2023-11-14T22:13:20.123456+00:00",
         "bytes_col": "AQID",
         "binary_col": "BAUG",
+        "array_col": [1, null, 3],
+        "map_col": {"a": 1, "b": 2},
+        "int_map_col": {"1": "one"},
+        "row_col": {"city": "Seoul", "zip": 4321},
+        "deep_col": [{"id": 7, "scores": {"math": [10, 20]}}],
     });
     for (column, value) in expected
         .as_object()
@@ -1357,6 +1363,58 @@ async fn given_column_added_while_running_should_leave_it_out_until_the_runtime_
         assert_eq!(row["payload"], Value::from(after[index].as_str()));
         assert_eq!(row["note"], Value::from("read after the restart"));
     }
+}
+
+/// A row this deep has to be decoded on more stack than a worker thread of a debug build has.
+/// A column added after startup is decoded too, without a new connection, before it is left out.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_deepest_column_when_added_while_running_should_write_it_after_a_restart(
+    harness: &mut TestHarness,
+    fixture: FlussSourceFixture,
+) {
+    let before = numbered_payloads("before-column", 1);
+    fixture
+        .append_rows(&before)
+        .await
+        .expect("Failed to append rows");
+    let client = harness.root_client().await.unwrap();
+    let received = poll_payloads(&client, 1, POLL_ATTEMPTS).await;
+    assert_eq!(received.len(), 1);
+
+    fixture
+        .add_deepest_column("deep")
+        .await
+        .expect("Failed to add a column");
+    fixture
+        .append_row_with_deepest_column(1, "added while running")
+        .expect("Failed to append a row");
+    let received = poll_payloads(&client, 1, POLL_ATTEMPTS).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["payload"], "added while running");
+    assert!(received[0].get("deep").is_none());
+    wait_for_saved_offset(&state_path(harness), 0, 2).await;
+
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("Failed to stop connectors runtime");
+    fixture
+        .append_row_with_deepest_column(2, "read after the restart")
+        .expect("Failed to append a row");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("Failed to restart connectors runtime");
+
+    let received = poll_payloads(&client, 1, POLL_ATTEMPTS).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["payload"], "read after the restart");
+    let deep = (0..DEEPEST_MAP_LEVELS).fold(json!(7), |value, _| json!({"k": value}));
+    assert_eq!(received[0]["deep"], deep);
 }
 
 #[iggy_harness(

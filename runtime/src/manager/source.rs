@@ -23,7 +23,7 @@ use crate::error::RuntimeError;
 use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::source::{self, StreamEncoders};
+use crate::source::{self, SourceSettings};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use iggy::prelude::IggyClient;
@@ -231,7 +231,7 @@ impl SourceManager {
         &self,
         key: &str,
         config: &SourceConfig,
-        encoders: StreamEncoders,
+        settings: SourceSettings,
         iggy_client: &IggyClient,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
@@ -287,7 +287,7 @@ impl SourceManager {
         let instance_guard = PluginInstanceGuard::for_source(container.clone(), plugin_id, key);
 
         let (producer, transforms) =
-            match source::setup_source_producer(key, config, encoders, iggy_client, stored).await {
+            match source::setup_source_producer(key, config, settings, iggy_client, stored).await {
                 Ok(parts) => parts,
                 Err(error) => {
                     // Awaited rather than left to `drop`, so this error reaches
@@ -390,24 +390,23 @@ impl SourceManager {
         // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_source_config(key, None)
-            .await
-            .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
+            .await?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-        let encoders = if config.enabled {
-            let encoders =
+        let settings = if config.enabled {
+            let settings =
                 source::check_source_settings(&config.streams, config.transforms.as_ref()).await?;
             // Without a plugin there is nothing to stop, and the status keeps the reason.
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-            Some(encoders)
+            Some(settings)
         } else {
             None
         };
 
         info!("Restarting source connector: {key}");
         self.stop_connector(key, metrics).await?;
-        let Some(encoders) = encoders else {
+        let Some(settings) = settings else {
             self.keep_disabled(key, config).await;
             info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
@@ -417,7 +416,7 @@ impl SourceManager {
         }
 
         if let Err(error) = self
-            .start_connector(key, &config, encoders, iggy_client, metrics, context)
+            .start_connector(key, &config, settings, iggy_client, metrics, context)
             .await
         {
             if matches!(error, RuntimeError::ShuttingDown) {
@@ -519,6 +518,7 @@ mod tests {
         ConnectorKey, CreateSourceConfig, SourceConfig, StreamProducerConfig, TransformsConfig,
     };
     use crate::context::test_support::test_context;
+    use crate::manager::test_support::UnreachableConfigProvider;
     use iggy_connector_sdk::Schema;
     use iggy_connector_sdk::transforms::TransformType;
     use std::str::FromStr;
@@ -1260,5 +1260,37 @@ schema = "json"
                 .map(|err| err.message.as_str()),
             Some("incompatible interface version")
         );
+    }
+
+    #[tokio::test]
+    async fn given_an_unreachable_config_provider_when_restarting_source_should_return_provider_error_unchanged()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.handler_tasks = vec![tokio::spawn(std::future::pending())];
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        context.metrics.increment_sources_running();
+
+        let result = context
+            .sources
+            .restart_connector(
+                "pg",
+                &UnreachableConfigProvider,
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        let error = result.expect_err("unreachable provider should fail the restart");
+        assert!(
+            matches!(error, RuntimeError::HttpRequestFailed(_)),
+            "provider error must not be wrapped as invalid_configuration, got: {error:?}"
+        );
+        assert_eq!(error.as_code(), "http_request_failed");
+        let details = context.sources.get("pg").expect("source must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Running);
+        assert!(details.handler_tasks.iter().all(|task| !task.is_finished()));
     }
 }

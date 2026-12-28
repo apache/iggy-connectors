@@ -22,7 +22,7 @@ use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::sink::{self, ConsumeTask, StreamDecoders};
+use crate::sink::{self, ConsumeTask, SinkSettings};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use futures::future::join_all;
@@ -188,7 +188,7 @@ impl SinkManager {
         &self,
         key: &str,
         config: &SinkConfig,
-        decoders: StreamDecoders,
+        settings: SinkSettings,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
@@ -246,7 +246,7 @@ impl SinkManager {
             }
         };
 
-        let consumers = match sink::setup_sink_consumers(key, config, decoders, &client).await {
+        let consumers = match sink::setup_sink_consumers(key, config, settings, &client).await {
             Ok(consumers) => consumers,
             Err(error) => {
                 sink::release_sink_client(client, plugin_id).await;
@@ -326,11 +326,10 @@ impl SinkManager {
         // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_sink_config(key, None)
-            .await
-            .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
+            .await?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
-        let decoders = if config.enabled {
-            let decoders = sink::check_sink_settings(
+        let settings = if config.enabled {
+            let settings = sink::check_sink_settings(
                 key,
                 &config.streams,
                 config.transforms.as_ref(),
@@ -341,24 +340,26 @@ impl SinkManager {
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-            Some(decoders)
+            Some(settings)
         } else {
             None
         };
 
         info!("Restarting sink connector: {key}");
-        self.stop_connector(key, metrics).await?;
-        let Some(decoders) = decoders else {
+        let stop_result = self.stop_connector(key, metrics).await;
+        let Some(settings) = settings else {
             self.keep_disabled(key, config).await;
+            stop_result?;
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         };
+        stop_result?;
         if context.is_shutting_down() {
             return Err(RuntimeError::ShuttingDown);
         }
 
         if let Err(error) = self
-            .start_connector(key, &config, decoders, metrics, context)
+            .start_connector(key, &config, settings, metrics, context)
             .await
         {
             if matches!(error, RuntimeError::ShuttingDown) {
@@ -550,6 +551,7 @@ mod tests {
     };
     use crate::context::test_support::test_context;
     use crate::manager::block_in_place_if_multi_thread;
+    use crate::manager::test_support::UnreachableConfigProvider;
     use iggy::prelude::IggyError;
     use iggy_connector_sdk::Schema;
     use iggy_connector_sdk::transforms::TransformType;
@@ -1398,5 +1400,85 @@ schema = "json"
 
         let _ = release_tx.send(());
         blocking_task.await.expect("blocking task should finish");
+    }
+
+    #[tokio::test]
+    async fn given_a_consumer_shutdown_failure_when_restarted_with_disabled_config_should_record_disabled_and_return_error()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(());
+        let failing_stop = tokio::spawn(async move {
+            let _ = shutdown_rx.changed().await;
+            Err(RuntimeError::SinkConsumerShutdownFailed {
+                key: "es".to_owned(),
+                stream: "test_stream".to_owned(),
+                topic: "test_topic".to_owned(),
+                error: Box::new(IggyError::Disconnected),
+            })
+        });
+        let mut details = create_test_sink_details("es", 1);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![failing_stop];
+        let context = test_context(vec![details], vec![], directory.path()).await;
+        context.metrics.increment_sinks_running();
+        let disabled = CreateSinkConfig {
+            name: "Disabled Sink".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Yaml),
+            ..sink_config(false, stream(&["test_topic"]))
+        };
+        publish_config(&context, "es", disabled).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "es",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        let error = result.expect_err("the stop failure should be returned");
+        assert_eq!(error.as_code(), "sink_stop_failed");
+        let details = context.sinks.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert!(
+            !details.info.enabled,
+            "stopped sink should be listed as disabled"
+        );
+        assert!(!details.config.enabled);
+        assert_eq!(details.info.name, "Disabled Sink");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Yaml));
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert!(details.info.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn given_an_unreachable_config_provider_when_restarting_sink_should_return_provider_error_unchanged()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![running_sink("es", 1, Duration::ZERO)],
+            vec![],
+            directory.path(),
+        )
+        .await;
+        context.metrics.increment_sinks_running();
+
+        let result = context
+            .sinks
+            .restart_connector("es", &UnreachableConfigProvider, &context.metrics, &context)
+            .await;
+
+        let error = result.expect_err("unreachable provider should fail the restart");
+        assert!(
+            matches!(error, RuntimeError::HttpRequestFailed(_)),
+            "provider error must not be wrapped as invalid_configuration, got: {error:?}"
+        );
+        assert_eq!(error.as_code(), "http_request_failed");
+        let details = context.sinks.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Running);
+        assert!(details.task_handles.iter().all(|task| !task.is_finished()));
     }
 }

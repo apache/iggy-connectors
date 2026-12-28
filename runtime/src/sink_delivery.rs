@@ -224,6 +224,25 @@ struct Batch {
     messages: Vec<IggyMessage>,
 }
 
+/// The flush calls that cover the partitions with accepted messages.
+#[derive(Debug, Default)]
+struct FlushCalls {
+    /// The partitions that flush in one call.
+    joint: Vec<FlushPartition>,
+    /// The partitions that flush in a call each.
+    alone: Vec<FlushPartition>,
+}
+
+impl FlushCalls {
+    /// The partitions of each call, the joint call first.
+    fn iter(&self) -> impl Iterator<Item = &[FlushPartition]> {
+        (!self.joint.is_empty())
+            .then_some(self.joint.as_slice())
+            .into_iter()
+            .chain(self.alone.iter().map(std::slice::from_ref))
+    }
+}
+
 /// The checkpoints that one store sent, each with its result.
 type StoreOutcome = Vec<(Checkpoint, Result<(), IggyError>)>;
 
@@ -475,10 +494,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let mut resume = Vec::new();
         let mut attempts = 0;
         let mut failure = None;
-        for partitions in self.flush_calls() {
-            let status = self.call_flush(&partitions).await;
+        let calls = self.flush_calls();
+        for partitions in calls.iter() {
+            let status = self.call_flush(partitions).await;
             if status.is_success() {
-                self.flushed(&partitions);
+                self.flushed(partitions);
                 continue;
             }
             self.task
@@ -487,7 +507,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             for &FlushPartition {
                 partition_id,
                 offset,
-            } in &partitions
+            } in partitions
             {
                 attempts = attempts.max(self.count_failure(partition_id, offset));
                 if let Some(first) = self
@@ -521,9 +541,8 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// fails every partition it lists, so a partition whose delivery failed since its last
     /// flush goes in a call of its own until a flush proves it, and a destination that keeps
     /// refusing it does not hold the other partitions back.
-    fn flush_calls(&self) -> Vec<Vec<FlushPartition>> {
-        let mut joint = Vec::new();
-        let mut alone = Vec::new();
+    fn flush_calls(&self) -> FlushCalls {
+        let mut calls = FlushCalls::default();
         for (&partition_id, progress) in &self.partitions {
             let Some(last) = progress.last_unflushed else {
                 continue;
@@ -533,15 +552,12 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 offset: last.offset(),
             };
             if self.retries.contains_key(&partition_id) {
-                alone.push(vec![partition]);
+                calls.alone.push(partition);
             } else {
-                joint.push(partition);
+                calls.joint.push(partition);
             }
         }
-        if !joint.is_empty() {
-            alone.insert(0, joint);
-        }
-        alone
+        calls
     }
 
     /// Moves what a successful flush of `partitions` proved to the offsets waiting to be
@@ -1127,10 +1143,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// the flush does not prove stays above the stored offsets, so the next start delivers it
     /// again.
     async fn finish(&mut self) {
-        for partitions in self.flush_calls() {
-            let status = self.call_flush(&partitions).await;
+        let calls = self.flush_calls();
+        for partitions in calls.iter() {
+            let status = self.call_flush(partitions).await;
             if status.is_success() {
-                self.flushed(&partitions);
+                self.flushed(partitions);
             } else {
                 error!(
                     "Failed to flush sink connector with ID: {} before stopping, status: {}. The next start delivers again from the stored offsets.",

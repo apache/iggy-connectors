@@ -1001,7 +1001,7 @@ impl SourceForwarder {
                     .sources
                     .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
-                self.error_cause = Some(cause);
+                self.note_error_cause(cause, 0);
             }
 
             (SourceBatchResult::Nack, 0, iggy_send_elapsed, None)
@@ -1120,7 +1120,7 @@ impl SourceForwarder {
                     .sources
                     .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
-                self.error_cause = Some(ErrorCause::State);
+                self.note_error_cause(ErrorCause::State, sent_count);
                 (SourceBatchResult::Nack, None)
             }
             None => {
@@ -1128,6 +1128,19 @@ impl SourceForwarder {
                 (SourceBatchResult::Ack, None)
             }
         }
+    }
+
+    /// Records `cause` for the error that forwarding just reported. A state failure of a batch
+    /// that sent no messages says nothing about the sends, so an error of a send stays the cause
+    /// until a batch with messages goes out.
+    fn note_error_cause(&mut self, cause: ErrorCause, sent_count: usize) {
+        if cause == ErrorCause::State
+            && sent_count == 0
+            && self.error_cause == Some(ErrorCause::Batch)
+        {
+            return;
+        }
+        self.error_cause = Some(cause);
     }
 
     async fn report_result(
@@ -2148,6 +2161,109 @@ mod tests {
             source.info.last_error
         );
         assert_ne!(source.info.status, ConnectorStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn given_a_failed_batch_when_an_empty_checkpoint_fails_and_then_saves_should_keep_the_error()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let blocked_tmp = directory
+            .path()
+            .join(format!("source_{plugin_key}.state.tmp"));
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+            }
+            .run(receiver, stop_receiver),
+        );
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        // A message that does not decode fails its batch, which sends nothing.
+        sender
+            .send(ProducedBatch {
+                id: 1,
+                messages: ProducedMessages {
+                    schema: Schema::Json,
+                    messages: vec![iggy_connector_sdk::ProducedMessage {
+                        id: None,
+                        checksum: None,
+                        timestamp: None,
+                        origin_timestamp: None,
+                        headers: None,
+                        payload: b"not json".to_vec(),
+                    }],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while source.lock().await.info.status != ConnectorStatus::Error {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed batch should set the error");
+
+        std::fs::create_dir(&blocked_tmp).expect("a directory blocks the temp file");
+        sender
+            .send(empty_batch_with_state(2, 2))
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !source
+                .lock()
+                .await
+                .info
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains("Failed to save state"))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed save should replace the error message");
+        std::fs::remove_dir(&blocked_tmp).expect("the temp file path should clear");
+        sender
+            .send(empty_batch_with_state(3, 3))
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+
+        let state_file = directory.path().join(format!("source_{plugin_key}.state"));
+        assert_eq!(
+            std::fs::read(state_file).expect("the state is saved"),
+            vec![3]
+        );
+        let source = source.lock().await;
+        assert_eq!(
+            source.info.status,
+            ConnectorStatus::Error,
+            "a saved checkpoint without messages does not show that batches go out again: {:?}",
+            source.info.last_error
+        );
+        assert!(source.info.last_error.is_some());
     }
 
     #[tokio::test]

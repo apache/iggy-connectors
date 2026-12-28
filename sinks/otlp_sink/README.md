@@ -142,7 +142,7 @@ Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification s
 
 When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
 
-A gRPC status with a `grpc-status-details-bin` header that is not base64 is permanent, whatever its code, `UNAVAILABLE` included. The sink cannot read such a status, and the gRPC specification does not allow it.
+A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and a response that ends without a `grpc-status`. The gRPC specification allows none of them.
 
 A tonic receiver refuses a request above its size limit in one of two ways:
 

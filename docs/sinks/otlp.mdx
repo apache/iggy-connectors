@@ -16,9 +16,9 @@ docker exec iggy-demo iggy -u iggy -p iggy stream create telemetry
 docker exec iggy-demo iggy -u iggy -p iggy topic create telemetry logs 1 none 1d
 ```
 
-For a local build, follow [Build from source](https://github.com/apache/iggy-connectors#build-from-source) in the repository instead. Its broker publishes the port that a runtime on your machine connects to, and its container is named `iggy`. Build the sink with `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink`, and set `path` to `target/release/libiggy_connector_otlp_sink`.
+For a local build, follow [Build from source](https://github.com/apache/iggy-connectors#build-from-source) in the repository instead. Its broker publishes the port that a runtime on your machine connects to, and its container is named `iggy`. Build the sink with `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink`. The connector directory of that setup already holds `runtime/example_config/connectors/otlp_sink.toml`, a longer example with the same `key`, so edit that file and do not add the one below.
 
-Save this connector file in the runtime's connector directory. The repository has a longer example at `runtime/example_config/connectors/otlp_sink.toml`.
+With the quick start, save this connector file in the runtime's connector directory.
 
 ```toml
 type = "sink"
@@ -51,6 +51,7 @@ The stream uses `schema = "raw"`: with the default `encoding`, each message hold
 | `compression` | `none` | `none` or `gzip` |
 | `timeout` | `10s` | Timeout of one attempt |
 | `max_retries` | `8` | Total attempts per request, including the first |
+| `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request. A single message larger than this is sent on its own |
 
 ## Endpoint and protocol
 

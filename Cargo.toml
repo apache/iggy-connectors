@@ -46,6 +46,7 @@ members = [
     "sources/http_source",
     "sources/influxdb_source",
     "sources/mqtt_source",
+    "sources/mssql_source",
     "sources/opensearch_source",
     "sources/oracle_xstream_source",
     "sources/postgres_source",
@@ -127,7 +128,8 @@ libloading = "0.9.1"
 meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
     "reqwest",
     "tls",
-    "jwt_rust_crypto",
+    # Use the SDK's default JWT backend to avoid its older RustCrypto dependencies.
+    "jwt_aws_lc_rs",
 ] }
 mimalloc = "0.1"
 mongodb = { version = "3.10.2", features = ["rustls-tls"] }
@@ -154,7 +156,7 @@ opentelemetry_sdk = { version = "0.33.1", features = [
 parquet = "60.2.0"
 pges-replication = "0.2.1"
 pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }
-pgwire = "0.43.0"
+pgwire = "0.44.0"
 postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
 prost = "0.14.6"
@@ -205,6 +207,7 @@ sqlx = { version = "0.9.1", features = [
     "uuid",
     "json",
 ] }
+stacker = "0.1.25"
 strum = { version = "0.28.0", features = ["derive"] }
 strum_macros = "0.28.0"
 subtle = "2.6.1"
@@ -219,10 +222,16 @@ testcontainers-modules = { git = "https://github.com/testcontainers/testcontaine
     "http_wait",
 ] }
 thiserror = "2.0.21"
+tiberius = { version = "0.13.0", default-features = false, features = [
+    "chrono",
+    "rustls",
+    "tds80",
+] }
 token-source = "1.0.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-postgres = "0.7.19"
 tokio-stream = { version = "0.1.19", features = ["net"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
 tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "server"] }
 tonic-prost = "0.14.9"

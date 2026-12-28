@@ -295,13 +295,13 @@ impl SinkManager {
         }
 
         info!("Restarting sink connector: {key}");
-        self.stop_connector(key, metrics).await?;
-
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_sink_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        self.stop_connector(key, metrics).await?;
         if !config.enabled {
             self.keep_disabled(key, config).await;
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");

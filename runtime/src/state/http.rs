@@ -32,7 +32,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -51,6 +51,7 @@ pub struct HttpStateFactory {
     base_url_label: String,
     load_method: Method,
     save_method: Method,
+    timeout: Duration,
     retry: RetryPolicy,
     unsettled_saves: UnsettledSaves,
 }
@@ -114,11 +115,12 @@ impl HttpStateFactory {
             let _: Option<_> = headers.insert(header_name, header_value);
         }
 
+        let timeout = config.timeout.get_duration();
         // Redirects are disabled: a redirected conditional PUT could drop the
         // body or method, so any 3xx is surfaced as a protocol violation.
         let client = reqwest::Client::builder()
             .default_headers(headers)
-            .timeout(config.timeout.get_duration())
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|client_error| {
@@ -136,6 +138,7 @@ impl HttpStateFactory {
             base_url_label,
             load_method,
             save_method,
+            timeout,
             retry: RetryPolicy::from(&config.retry),
             unsettled_saves: UnsettledSaves::default(),
         })
@@ -158,15 +161,7 @@ impl StateStorageFactory for HttpStateFactory {
             let _: &mut _ = segments.pop_if_empty();
             let _: &mut _ = segments.push(&format!("source_{connector_key}"));
         }
-        let mut provider = HttpStateProvider::new(
-            self.client.clone(),
-            url_label(&resource_url),
-            resource_url,
-            self.load_method.clone(),
-            self.save_method.clone(),
-            self.retry.clone(),
-        );
-        provider.inherit_unsettled_save(connector_key, Arc::clone(&self.unsettled_saves));
+        let provider = HttpStateProvider::new(self, connector_key, resource_url);
         Ok(StateStorage::Http(Box::new(provider)))
     }
 }
@@ -178,6 +173,7 @@ impl fmt::Debug for HttpStateFactory {
             .field("base_url", &self.base_url_label)
             .field("load_method", &self.load_method)
             .field("save_method", &self.save_method)
+            .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .finish_non_exhaustive()
     }
@@ -201,60 +197,62 @@ pub struct HttpStateProvider {
     resource_url: Url,
     load_method: Method,
     save_method: Method,
+    timeout: Duration,
     retry: RetryPolicy,
     tracker: Mutex<StateTracker>,
     has_pending: AtomicBool,
     latched: AtomicBool,
-    handover: Option<(String, UnsettledSaves)>,
+    connector_key: String,
+    unsettled_saves: UnsettledSaves,
 }
 
 impl HttpStateProvider {
-    pub(crate) fn new(
-        client: ClientWithMiddleware,
-        resource_label: String,
-        resource_url: Url,
-        load_method: Method,
-        save_method: Method,
-        retry: RetryPolicy,
-    ) -> Self {
+    fn new(factory: &HttpStateFactory, connector_key: &str, resource_url: Url) -> Self {
+        let pending = factory
+            .unsettled_saves
+            .remove(connector_key)
+            .map(|(_, pending)| pending);
+        let has_pending = pending.is_some();
         Self {
-            client,
-            resource_label,
+            client: factory.client.clone(),
+            resource_label: url_label(&resource_url),
             resource_url,
-            load_method,
-            save_method,
-            retry,
-            tracker: Mutex::new(StateTracker::default()),
-            has_pending: AtomicBool::new(false),
+            load_method: factory.load_method.clone(),
+            save_method: factory.save_method.clone(),
+            timeout: factory.timeout,
+            retry: factory.retry.clone(),
+            tracker: Mutex::new(StateTracker {
+                pending,
+                ..StateTracker::default()
+            }),
+            has_pending: AtomicBool::new(has_pending),
             latched: AtomicBool::new(false),
-            handover: None,
+            connector_key: connector_key.to_owned(),
+            unsettled_saves: Arc::clone(&factory.unsettled_saves),
         }
-    }
-
-    /// Takes over the save that the previous provider of `connector_key` left without an
-    /// outcome, and leaves its own to the next one when it is dropped.
-    fn inherit_unsettled_save(&mut self, connector_key: &str, unsettled_saves: UnsettledSaves) {
-        if let Some((_, pending)) = unsettled_saves.remove(connector_key) {
-            self.tracker.get_mut().pending = Some(pending);
-            *self.has_pending.get_mut() = true;
-        }
-        self.handover = Some((connector_key.to_owned(), unsettled_saves));
     }
 
     /// Settles the save that a previous provider left without an outcome before the load
-    /// reads the state. A save that may still run stays pending, so the source starts and
-    /// writes nothing before the save settles. A refused save is the previous instance's
-    /// conflict, and this instance starts from the stored state.
-    async fn settle_inherited_save(&self, tracker: &mut StateTracker) {
+    /// reads the state. A save that may still run returns a transient error and stays pending,
+    /// so the restarted source does not load stale state and later overwrite the late commit.
+    /// A refused save is the previous instance's conflict, and this instance starts from the
+    /// stored state.
+    async fn settle_inherited_save(&self, tracker: &mut StateTracker) -> Result<(), Error> {
         match self.commit_pending(tracker).await {
-            Ok(()) => info!(
-                "Settled the save to {} that the previous instance of the source left without an answer",
-                self.resource_label
-            ),
-            Err(Error::TransientState(reason)) => warn!(
-                "The save to {} that the previous instance of the source left without an answer is not settled yet and stays pending: {reason}",
-                self.resource_label
-            ),
+            Ok(()) => {
+                info!(
+                    "Settled the save to {} that the previous instance of the source left without an answer",
+                    self.resource_label
+                );
+                Ok(())
+            }
+            Err(Error::TransientState(reason)) => {
+                warn!(
+                    "The save to {} that the previous instance of the source left without an answer is not settled yet and stays pending: {reason}",
+                    self.resource_label
+                );
+                Err(Error::TransientState(reason))
+            }
             Err(refusal) => {
                 warn!(
                     "The save to {} that the previous instance of the source left without an answer was refused, so this instance starts from the stored state: {refusal}",
@@ -263,6 +261,7 @@ impl HttpStateProvider {
                 tracker.pending = None;
                 self.has_pending.store(false, Ordering::Release);
                 self.latched.store(false, Ordering::Release);
+                Ok(())
             }
         }
     }
@@ -376,15 +375,22 @@ impl HttpStateProvider {
         }
     }
 
-    async fn execute_with_retry<F>(
+    fn build_save_request(&self, pending: &PendingSave) -> RequestBuilder {
+        self.client
+            .request(self.save_method.clone(), self.resource_url.clone())
+            .header(
+                pending.condition_name.clone(),
+                pending.condition_value.clone(),
+            )
+            .header(IDEMPOTENCY_KEY_HEADER, pending.idempotency_key.as_str())
+            .header(CONTENT_TYPE, OCTET_STREAM)
+            .body(pending.body.clone())
+    }
+
+    async fn execute_save_with_retry(
         &self,
-        method: Method,
-        operation: &str,
-        build_request: F,
-    ) -> Result<SaveAnswer, Error>
-    where
-        F: Fn(RequestBuilder) -> RequestBuilder,
-    {
+        pending: &mut PendingSave,
+    ) -> Result<reqwest::Response, Error> {
         let max_attempts = if self.retry.enabled {
             self.retry.max_attempts
         } else {
@@ -392,30 +398,24 @@ impl HttpStateProvider {
         };
         let mut attempt = 0u32;
         loop {
-            let request = build_request(
-                self.client
-                    .request(method.clone(), self.resource_url.clone()),
-            );
-            let failure = match request.send().await {
+            let failure = match self.build_save_request(pending).send().await {
                 Ok(response) if !is_transient_status(response.status()) => {
-                    return Ok(SaveAnswer {
-                        response,
-                        after_unsettled_try: attempt > 0,
-                    });
+                    return Ok(response);
                 }
                 Ok(response) => TransientFailure::Status(response),
                 Err(send_error) => TransientFailure::Send(send_error.without_url()),
             };
+            pending.unsettled = true;
             if attempt >= max_attempts {
                 return Err(Error::TransientState(failure.describe(
-                    operation,
+                    "save",
                     &self.resource_label,
                     attempt + 1,
                 )));
             }
             let delay = self.retry.delay_for(attempt, failure.retry_after());
             warn!(
-                "{operation} against {} hit a transient failure, retrying in {delay:?} (attempt {} of {})",
+                "save against {} hit a transient failure, retrying in {delay:?} (attempt {} of {})",
                 self.resource_label,
                 attempt + 1,
                 max_attempts + 1
@@ -425,94 +425,206 @@ impl HttpStateProvider {
         }
     }
 
+    async fn send_save_once(&self, pending: &mut PendingSave) -> Result<reqwest::Response, Error> {
+        match self.build_save_request(pending).send().await {
+            Ok(response) => {
+                if is_transient_status(response.status()) {
+                    pending.unsettled = true;
+                }
+                Ok(response)
+            }
+            Err(send_error) => {
+                pending.unsettled = true;
+                let failure = TransientFailure::Send(send_error.without_url());
+                Err(Error::TransientState(failure.describe(
+                    "save",
+                    &self.resource_label,
+                    1,
+                )))
+            }
+        }
+    }
+
     async fn commit_pending(&self, tracker: &mut StateTracker) -> Result<(), Error> {
-        let pending = tracker.pending.clone().ok_or_else(|| {
-            Error::PermanentState(format!(
+        let Some(pending) = tracker.pending.as_mut() else {
+            return Err(Error::PermanentState(format!(
                 "No pending state write exists for {}",
                 self.resource_label
-            ))
-        })?;
-        let answer = match self
-            .execute_with_retry(self.save_method.clone(), "save", |request| {
-                request
-                    .header(
-                        pending.condition_name.clone(),
-                        pending.condition_value.clone(),
-                    )
-                    .header(IDEMPOTENCY_KEY_HEADER, pending.idempotency_key.as_str())
-                    .header(CONTENT_TYPE, OCTET_STREAM)
-                    .body(pending.body.clone())
-            })
-            .await
-        {
-            Ok(answer) => answer,
-            Err(error) => {
-                if let Some(tracked) = tracker.pending.as_mut() {
-                    tracked.unsettled = true;
-                }
-                return Err(error);
-            }
+            )));
         };
-        let unsettled = pending.unsettled || answer.after_unsettled_try;
-        if unsettled && let Some(tracked) = tracker.pending.as_mut() {
-            tracked.unsettled = true;
-        }
-        let response = answer.response;
+        let response = self.execute_save_with_retry(pending).await?;
+        let status = response.status();
+        let unsettled = pending.unsettled;
 
-        match response.status() {
+        match status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                match required_etag(&response, "save", &self.resource_label) {
-                    Ok(etag) => {
-                        debug!(
-                            "Saved state to {} ({} bytes)",
-                            self.resource_label,
-                            pending.body.len()
-                        );
-                        tracker.version = TrackedVersion::Etag(etag);
-                        tracker.pending = None;
-                        self.has_pending.store(false, Ordering::Release);
-                        Ok(())
-                    }
-                    Err(etag_error) => {
-                        self.latch();
-                        Err(etag_error)
-                    }
-                }
+                self.finish_save_response(tracker, &response)
             }
-            status @ (StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) if unsettled => {
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT if unsettled => {
+                let retry_after = retry_after_header(&response);
                 let refusal =
                     describe_failure("save", status, &self.resource_label, response).await;
-                self.settle_refused_repeat(tracker, &pending, refusal).await
+                self.settle_refused_repeat(tracker, refusal, retry_after)
+                    .await
             }
-            status => {
-                let mut message =
-                    describe_failure("save", status, &self.resource_label, response).await;
-                if matches!(
-                    status,
-                    StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
-                ) {
-                    message.push_str(
-                        "; the stored state changed under this writer or its write authority was revoked",
-                    );
-                }
+            _ => {
+                let message = self.permanent_save_error(status, response).await;
                 self.latch();
                 Err(Error::PermanentState(message))
             }
         }
     }
 
+    fn finish_save_response(
+        &self,
+        tracker: &mut StateTracker,
+        response: &reqwest::Response,
+    ) -> Result<(), Error> {
+        match required_etag(response, "save", &self.resource_label) {
+            Ok(etag) => {
+                let body_len = tracker
+                    .pending
+                    .as_ref()
+                    .map_or(0, |pending| pending.body.len());
+                debug!("Saved state to {} ({body_len} bytes)", self.resource_label);
+                tracker.version = TrackedVersion::Etag(etag);
+                tracker.pending = None;
+                self.has_pending.store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(etag_error) => {
+                self.latch();
+                Err(etag_error)
+            }
+        }
+    }
+
+    async fn permanent_save_error(
+        &self,
+        status: StatusCode,
+        response: reqwest::Response,
+    ) -> String {
+        let mut message = describe_failure("save", status, &self.resource_label, response).await;
+        if matches!(
+            status,
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
+        ) {
+            message.push_str(
+                "; the stored state changed under this writer or its write authority was revoked",
+            );
+        }
+        message
+    }
+
     /// Settles a save that the server refused with 409 or 412 after an earlier try of it got no
     /// answer. That try may have stored the state, or may still run at the server, so the stored
-    /// state decides: the bytes of this save mean that the earlier try stored them, the version
-    /// that the save is conditioned on means that nothing was stored yet, and anything else is
-    /// another writer. A server that forgot the key answers the repeat with 412, and one that
-    /// still runs the first try may answer it with 409.
+    /// state decides: the version that the save is conditioned on means nothing committed yet,
+    /// a new version holding the bytes of this save means an earlier try stored them, and
+    /// anything else is another writer. While the version stays unchanged, the runtime waits
+    /// within a bounded budget and then repeats once under a new key so a stuck 409 key cannot
+    /// block the source indefinitely.
     async fn settle_refused_repeat(
         &self,
         tracker: &mut StateTracker,
-        pending: &PendingSave,
-        refusal: String,
+        mut refusal: String,
+        mut retry_after: Option<Duration>,
     ) -> Result<(), Error> {
+        let budget = self.in_flight_wait_budget();
+        let deadline = Instant::now() + budget;
+        let mut wait_attempt = 0u32;
+        let mut rotated_key = false;
+
+        loop {
+            let outcome = {
+                let pending = tracker.pending.as_ref().ok_or_else(|| {
+                    Error::PermanentState(format!(
+                        "No pending state write exists for {}",
+                        self.resource_label
+                    ))
+                })?;
+                self.inspect_refused_repeat(pending).await?
+            };
+            match outcome {
+                RepeatOutcome::Committed(stored_version) => {
+                    info!(
+                        "{refusal}, but {} holds the state of this save, so an earlier try stored it",
+                        self.resource_label
+                    );
+                    tracker.version = stored_version;
+                    tracker.pending = None;
+                    self.has_pending.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                RepeatOutcome::Conflict => {
+                    self.latch();
+                    return Err(Error::PermanentState(format!(
+                        "{refusal}; the stored state changed under this writer or its write authority was revoked"
+                    )));
+                }
+                RepeatOutcome::Unchanged => {}
+            }
+
+            if rotated_key {
+                warn!(
+                    "{refusal}, and {} still holds the version that the save expects after repeating under a new idempotency key; the save stays pending",
+                    self.resource_label
+                );
+                return Err(Error::TransientState(format!(
+                    "{refusal}; an earlier try of this save may still run"
+                )));
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let delay = self
+                    .in_flight_poll_delay(wait_attempt, retry_after)
+                    .min(remaining);
+                tokio::time::sleep(delay).await;
+                wait_attempt = wait_attempt.saturating_add(1);
+            }
+            let Some(pending) = tracker.pending.as_mut() else {
+                return Err(Error::PermanentState(format!(
+                    "No pending state write exists for {}",
+                    self.resource_label
+                )));
+            };
+            if remaining.is_zero() {
+                pending.rotate_idempotency_key();
+                rotated_key = true;
+                warn!(
+                    "{refusal}, and {} still holds the version that the save expects after waiting {budget:?}; repeating the save under a new idempotency key",
+                    self.resource_label
+                );
+            }
+            let response = self.send_save_once(pending).await?;
+
+            match response.status() {
+                StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                    return self.finish_save_response(tracker, &response);
+                }
+                status @ (StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) => {
+                    retry_after = retry_after_header(&response);
+                    refusal =
+                        describe_failure("save", status, &self.resource_label, response).await;
+                }
+                status if is_transient_status(status) => {
+                    let failure = TransientFailure::Status(response);
+                    return Err(Error::TransientState(failure.describe(
+                        "save",
+                        &self.resource_label,
+                        1,
+                    )));
+                }
+                status => {
+                    let message = self.permanent_save_error(status, response).await;
+                    self.latch();
+                    return Err(Error::PermanentState(message));
+                }
+            }
+        }
+    }
+
+    async fn inspect_refused_repeat(&self, pending: &PendingSave) -> Result<RepeatOutcome, Error> {
         let mut stored_version = TrackedVersion::Unknown;
         let stored = match self.load_with_version(&mut stored_version).await {
             Ok(stored) => stored,
@@ -523,29 +635,28 @@ impl HttpStateProvider {
                 return Err(load_error);
             }
         };
+        // Check the version before the bytes: saving unchanged bytes while the first try still
+        // runs matches the pre-commit body at the expected version.
+        if pending.expects_version(&stored_version) {
+            return Ok(RepeatOutcome::Unchanged);
+        }
         if stored.is_some_and(|state| pending.body == state.0) {
-            info!(
-                "{refusal}, but {} holds the state of this save, so an earlier try stored it",
-                self.resource_label
-            );
-            tracker.version = stored_version;
-            tracker.pending = None;
-            self.has_pending.store(false, Ordering::Release);
-            return Ok(());
+            return Ok(RepeatOutcome::Committed(stored_version));
         }
-        if stored_version == pending.condition {
-            warn!(
-                "{refusal}, and {} holds the version that the save expects, so an earlier try may still run; the save stays pending",
-                self.resource_label
-            );
-            return Err(Error::TransientState(format!(
-                "{refusal}; an earlier try of this save may still run"
-            )));
+        Ok(RepeatOutcome::Conflict)
+    }
+
+    const fn in_flight_wait_budget(&self) -> Duration {
+        self.timeout
+    }
+
+    fn in_flight_poll_delay(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        let delay = self.retry.delay_for(attempt, retry_after);
+        if delay.is_zero() {
+            Duration::from_millis(10).min(self.in_flight_wait_budget())
+        } else {
+            delay
         }
-        self.latch();
-        Err(Error::PermanentState(format!(
-            "{refusal}; the stored state changed under this writer or its write authority was revoked"
-        )))
     }
 
     fn latch(&self) {
@@ -561,7 +672,7 @@ impl StateProvider for HttpStateProvider {
     async fn load(&self) -> Result<Option<ConnectorState>, Error> {
         let mut tracker = self.tracker.lock().await;
         if tracker.pending.is_some() {
-            self.settle_inherited_save(&mut tracker).await;
+            self.settle_inherited_save(&mut tracker).await?;
         }
         let result = self.load_with_version(&mut tracker.version).await;
         if result.is_ok() {
@@ -628,10 +739,10 @@ impl Drop for HttpStateProvider {
         if *self.latched.get_mut() {
             return;
         }
-        if let (Some(pending), Some((connector_key, unsettled_saves))) =
-            (self.tracker.get_mut().pending.take(), self.handover.take())
-        {
-            let _: Option<PendingSave> = unsettled_saves.insert(connector_key, pending);
+        if let Some(mut pending) = self.tracker.get_mut().pending.take() {
+            pending.unsettled = true;
+            let connector_key = std::mem::take(&mut self.connector_key);
+            let _: Option<PendingSave> = self.unsettled_saves.insert(connector_key, pending);
         }
     }
 }
@@ -643,6 +754,7 @@ impl fmt::Debug for HttpStateProvider {
             .field("resource_url", &self.resource_label)
             .field("load_method", &self.load_method)
             .field("save_method", &self.save_method)
+            .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .field("has_pending", &self.has_pending.load(Ordering::Relaxed))
             .field("latched", &self.latched.load(Ordering::Relaxed))
@@ -659,9 +771,8 @@ struct StateTracker {
     resolved: Option<Bytes>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PendingSave {
-    condition: TrackedVersion,
     condition_name: HeaderName,
     condition_value: HeaderValue,
     idempotency_key: String,
@@ -670,10 +781,10 @@ struct PendingSave {
     unsettled: bool,
 }
 
-/// The answer to a save, and whether an earlier try of it got no answer.
-struct SaveAnswer {
-    response: reqwest::Response,
-    after_unsettled_try: bool,
+enum RepeatOutcome {
+    Committed(TrackedVersion),
+    Unchanged,
+    Conflict,
 }
 
 impl PendingSave {
@@ -695,13 +806,29 @@ impl PendingSave {
             }
         };
         Ok(Self {
-            condition: version.clone(),
             condition_name,
             condition_value,
             idempotency_key: Uuid::new_v4().to_string(),
             body,
             unsettled: false,
         })
+    }
+
+    fn expects_version(&self, version: &TrackedVersion) -> bool {
+        match version {
+            TrackedVersion::Absent => {
+                self.condition_name == IF_NONE_MATCH && self.condition_value.as_bytes() == b"*"
+            }
+            TrackedVersion::Etag(etag) => {
+                self.condition_name == IF_MATCH
+                    && self.condition_value.as_bytes() == etag.as_bytes()
+            }
+            TrackedVersion::Unknown => false,
+        }
+    }
+
+    fn rotate_idempotency_key(&mut self) {
+        self.idempotency_key = Uuid::new_v4().to_string();
     }
 }
 
@@ -766,12 +893,7 @@ enum TransientFailure {
 impl TransientFailure {
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Status(response) => response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs),
+            Self::Status(response) => retry_after_header(response),
             Self::Send(_) | Self::Read(_) => None,
         }
     }
@@ -823,6 +945,15 @@ fn save_method(method: HttpStateMethod) -> Result<Method, RuntimeError> {
             "state.http.save_method must be PUT, POST, or PATCH, got {other}"
         ))),
     }
+}
+
+fn retry_after_header(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 fn is_transient_status(status: StatusCode) -> bool {
@@ -900,10 +1031,9 @@ mod tests {
     use super::*;
     use iggy_common::IggyDuration;
     use secrecy::SecretString;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex as StdMutex};
-    use std::time::Instant;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use wiremock::matchers::{header, method, path, query_param};
@@ -1604,14 +1734,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_save_slower_than_timeout_when_saved_should_wait_and_commit_without_rejecting()
+    {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        // Mirror a 7 s save with a 5 s timeout: the first try times out while the server still
+        // runs it, and repeats answer 409 until it commits.
+        store.commit_next_write_after(Duration::from_millis(140));
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(100));
+        config.retry.max_attempts = 4;
+        config.retry.initial_backoff = IggyDuration::new(Duration::from_millis(10));
+        config.retry.max_backoff = IggyDuration::new(Duration::from_millis(30));
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+
+        storage.save(ConnectorState(vec![1])).await.expect(
+            "the save should wait for the running try within its budget instead of rejecting",
+        );
+        assert!(!storage.is_latched());
+        assert_eq!(store.body(), vec![1]);
+        storage
+            .save(ConnectorState(vec![2]))
+            .await
+            .expect("the next save must advance from the settled ETag");
+        assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn given_unchanged_bytes_while_first_try_still_runs_when_saved_should_not_drop_save_or_latch()
+     {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![1]);
+        store.commit_next_write_after(Duration::from_millis(500));
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(80));
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+
+        // Saving identical bytes while the first try still runs at the expected version must not
+        // mistake the pre-commit body for a completed write.
+        let saved = storage.save(ConnectorState(vec![1])).await;
+        assert!(
+            matches!(saved, Err(Error::TransientState(_))),
+            "unchanged bytes at the expected version must stay pending, got {saved:?}"
+        );
+        assert!(!storage.is_latched());
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        storage
+            .resolve_pending()
+            .await
+            .expect("once the first try commits, resolve_pending should capture its ETag");
+        storage
+            .save(ConnectorState(vec![2]))
+            .await
+            .expect("the next save must use the post-commit ETag without latching");
+        assert!(!storage.is_latched());
+        assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn given_a_server_stuck_on_409_for_one_key_when_saved_should_recover_with_a_new_key() {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        store.stick_first_key_on_409();
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(80));
+        config.retry.initial_backoff = IggyDuration::new(Duration::from_millis(5));
+        config.retry.max_backoff = IggyDuration::new(Duration::from_millis(15));
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+
+        storage.save(ConnectorState(vec![1])).await.expect(
+            "repeating under a new key after a bounded wait should recover from a stuck 409",
+        );
+
+        let keys: HashSet<String> = requests_of(&server, Method::PUT)
+            .await
+            .into_iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get(&IDEMPOTENCY_KEY_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .expect("idempotency key header")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            keys.len(),
+            2,
+            "the save must rotate to a fresh key once the bounded wait expires"
+        );
+        assert!(!storage.is_latched());
+        assert_eq!(store.body(), vec![1]);
+        storage
+            .save(ConnectorState(vec![2]))
+            .await
+            .expect("further saves must continue cleanly");
+        assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
     async fn given_a_save_that_still_runs_when_repeated_again_should_not_latch() {
         let server = MockServer::start().await;
         let store = Arc::new(ScriptedStore::default());
         store.seed(vec![0]);
-        store.commit_next_write_after(Duration::from_millis(600));
+        store.commit_next_write_after(Duration::from_millis(1_000));
         mount_scripted_store(&server, &store).await;
         let mut config = test_config(&server.uri());
-        config.timeout = IggyDuration::new(Duration::from_millis(150));
+        config.timeout = IggyDuration::new(Duration::from_millis(80));
         let storage = storage_for(&config);
         storage.load().await.unwrap();
         let unanswered = storage.save(ConnectorState(vec![1])).await;
@@ -1624,7 +1863,7 @@ mod tests {
             "the save may still run, got {repeated:?}"
         );
         assert!(!storage.is_latched());
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
         storage
             .resolve_pending()
             .await
@@ -1632,15 +1871,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_a_save_that_commits_after_a_restart_when_the_next_instance_saves_should_not_latch()
+    async fn given_an_unsettled_inherited_save_when_restarted_source_loads_should_return_transient_error()
      {
         let server = MockServer::start().await;
         let store = Arc::new(ScriptedStore::default());
         store.seed(vec![0]);
-        store.commit_next_write_after(Duration::from_millis(600));
+        store.commit_next_write_after(Duration::from_millis(900));
         mount_scripted_store(&server, &store).await;
         let mut config = test_config(&server.uri());
-        config.timeout = IggyDuration::new(Duration::from_millis(150));
+        config.timeout = IggyDuration::new(Duration::from_millis(80));
         let factory = HttpStateFactory::new(&config).expect("test factory should build");
         let stopped = factory.storage_for("test").expect("storage should build");
         stopped.load().await.unwrap();
@@ -1649,18 +1888,30 @@ mod tests {
         drop(stopped);
 
         let restarted = factory.storage_for("test").expect("storage should build");
-        restarted
+        let early_load = restarted.load().await;
+        assert!(
+            matches!(early_load, Err(Error::TransientState(_))),
+            "load must fail transiently instead of returning stale state while the inherited save runs, got {early_load:?}"
+        );
+        drop(restarted);
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let recovered = factory.storage_for("test").expect("storage should build");
+        let loaded = recovered
             .load()
             .await
-            .expect("the load must not wait for the earlier save");
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let saved = restarted.save(ConnectorState(vec![2])).await;
-
+            .expect("load should succeed once the inherited save settles");
+        assert_eq!(
+            loaded.map(|state| state.0),
+            Some(vec![1]),
+            "the restarted source must observe the settled state rather than the stale one"
+        );
+        let saved = recovered.save(ConnectorState(vec![2])).await;
         assert!(
             saved.is_ok(),
             "the earlier instance wrote the state, not another writer, got {saved:?}"
         );
-        assert!(!restarted.is_latched());
+        assert!(!recovered.is_latched());
         assert_eq!(store.body(), vec![2]);
     }
 
@@ -1669,17 +1920,17 @@ mod tests {
         let server = MockServer::start().await;
         let store = Arc::new(ScriptedStore::default());
         store.seed(vec![0]);
-        store.commit_next_write_after(Duration::from_millis(300));
+        store.commit_next_write_after(Duration::from_millis(500));
         mount_scripted_store(&server, &store).await;
         let mut config = test_config(&server.uri());
-        config.timeout = IggyDuration::new(Duration::from_millis(100));
+        config.timeout = IggyDuration::new(Duration::from_millis(80));
         let factory = HttpStateFactory::new(&config).expect("test factory should build");
         let stopped = factory.storage_for("test").expect("storage should build");
         stopped.load().await.unwrap();
         let unanswered = stopped.save(ConnectorState(vec![1])).await;
         assert!(unanswered.is_err(), "the first save gets no answer in time");
         drop(stopped);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
 
         let restarted = factory.storage_for("test").expect("storage should build");
         let loaded = restarted.load().await.expect("the state should load");
@@ -1789,6 +2040,8 @@ mod tests {
         commit_delay: Option<Duration>,
         lose_next_reply: bool,
         refused_writes: u32,
+        stick_next_key: bool,
+        stuck_409_keys: HashSet<String>,
     }
 
     struct RunningWrite {
@@ -1849,6 +2102,10 @@ mod tests {
         fn forget_keys(&self) {
             self.lock().keys.clear();
         }
+
+        fn stick_first_key_on_409(&self) {
+            self.lock().stick_next_key = true;
+        }
     }
 
     fn etag_of(version: u64) -> String {
@@ -1875,12 +2132,19 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 .expect("idempotency key must be present")
                 .to_owned();
-            if state
-                .running
-                .as_ref()
-                .is_some_and(|running| running.key == key)
-            {
+            if state.stuck_409_keys.contains(&key) {
                 return ResponseTemplate::new(409);
+            }
+            if std::mem::take(&mut state.stick_next_key) {
+                state.stuck_409_keys.insert(key);
+                return ResponseTemplate::new(503);
+            }
+            if let Some(running) = &state.running {
+                if running.key == key {
+                    return ResponseTemplate::new(409);
+                }
+                let wait = running.commits_at.saturating_duration_since(Instant::now());
+                return ResponseTemplate::new(412).set_delay(wait);
             }
             if let Some((body, version)) = state.keys.get(&key) {
                 if *body != request.body {

@@ -200,7 +200,6 @@ pub struct HttpStateProvider {
     timeout: Duration,
     retry: RetryPolicy,
     tracker: Mutex<StateTracker>,
-    has_pending: AtomicBool,
     latched: AtomicBool,
     connector_key: String,
     unsettled_saves: UnsettledSaves,
@@ -212,7 +211,6 @@ impl HttpStateProvider {
             .unsettled_saves
             .remove(connector_key)
             .map(|(_, pending)| pending);
-        let has_pending = pending.is_some();
         Self {
             client: factory.client.clone(),
             resource_label: url_label(&resource_url),
@@ -225,7 +223,6 @@ impl HttpStateProvider {
                 pending,
                 ..StateTracker::default()
             }),
-            has_pending: AtomicBool::new(has_pending),
             latched: AtomicBool::new(false),
             connector_key: connector_key.to_owned(),
             unsettled_saves: Arc::clone(&factory.unsettled_saves),
@@ -259,7 +256,6 @@ impl HttpStateProvider {
                     self.resource_label
                 );
                 tracker.pending = None;
-                self.has_pending.store(false, Ordering::Release);
                 self.latched.store(false, Ordering::Release);
                 Ok(())
             }
@@ -278,15 +274,15 @@ impl HttpStateProvider {
         if self.is_latched() {
             return Err(Error::StateLatched);
         }
-        if !self.has_pending.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let mut tracker = self.tracker.lock().await;
+        // The forwarding loop resolves before each batch, so only the batch that resolved a save
+        // may reuse its outcome. A later batch writes again, and a checkpoint that another writer
+        // replaced in between answers with a conflict.
+        tracker.resolved = None;
         if self.is_latched() {
             return Err(Error::StateLatched);
         }
         let Some(body) = tracker.pending.as_ref().map(|pending| pending.body.clone()) else {
-            self.has_pending.store(false, Ordering::Release);
             return Ok(());
         };
         self.commit_pending(&mut tracker).await?;
@@ -489,7 +485,6 @@ impl HttpStateProvider {
                 debug!("Saved state to {} ({body_len} bytes)", self.resource_label);
                 tracker.version = TrackedVersion::Etag(etag);
                 tracker.pending = None;
-                self.has_pending.store(false, Ordering::Release);
                 Ok(())
             }
             Err(etag_error) => {
@@ -552,7 +547,6 @@ impl HttpStateProvider {
                     );
                     tracker.version = stored_version;
                     tracker.pending = None;
-                    self.has_pending.store(false, Ordering::Release);
                     return Ok(());
                 }
                 RepeatOutcome::Conflict => {
@@ -728,7 +722,6 @@ impl StateProvider for HttpStateProvider {
             body,
             &self.resource_label,
         )?);
-        self.has_pending.store(true, Ordering::Release);
         self.commit_pending(&mut tracker).await
     }
 }
@@ -755,7 +748,6 @@ impl fmt::Debug for HttpStateProvider {
             .field("save_method", &self.save_method)
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
-            .field("has_pending", &self.has_pending.load(Ordering::Relaxed))
             .field("latched", &self.latched.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -765,8 +757,9 @@ impl fmt::Debug for HttpStateProvider {
 struct StateTracker {
     version: TrackedVersion,
     pending: Option<PendingSave>,
-    /// The bytes of the save that `resolve_pending` stored last. The forwarding loop saves the
-    /// same bytes again after the send, and that is the same logical save.
+    /// The bytes of the save that `resolve_pending` stored before the current batch. The
+    /// forwarding loop saves the same bytes again after the send of that batch, and that is the
+    /// same logical save.
     resolved: Option<Bytes>,
 }
 
@@ -2022,6 +2015,35 @@ mod tests {
         );
         storage.save(ConnectorState(vec![2])).await.unwrap();
         assert_eq!(store.body(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn given_a_resolved_save_when_a_later_batch_saves_the_same_bytes_should_write_them_again()
+    {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(100));
+        config.retry.enabled = false;
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+        store.lose_next_reply();
+        let saved = storage.save(ConnectorState(vec![1])).await;
+        assert!(matches!(saved, Err(Error::TransientState(_))), "{saved:?}");
+        // The batch that resolves the save carries no state, so no save follows it.
+        storage.resolve_pending().await.unwrap();
+        store.seed(vec![7]);
+
+        storage.resolve_pending().await.unwrap();
+        let later = storage.save(ConnectorState(vec![1])).await;
+
+        assert!(
+            matches!(later, Err(Error::PermanentState(_))),
+            "a later batch must not reuse the resolved save after another writer replaced it, got {later:?}"
+        );
+        assert!(storage.is_latched());
+        assert_eq!(store.body(), vec![7]);
     }
 
     /// A state server that keeps one resource, enforces the conditional writes and the

@@ -160,7 +160,7 @@ impl RandomSource {
         let messages_count = rng.sample(distribution) as usize;
         let messages_count =
             remaining.map_or(messages_count, |remaining| messages_count.min(remaining));
-        for index in produced..produced + messages_count {
+        for offset in 0..messages_count {
             let record = Record {
                 id: Uuid::new_v4(),
                 title: "Hello".to_string(),
@@ -177,7 +177,7 @@ impl RandomSource {
 
             let message = ProducedMessage {
                 id: None,
-                headers: self.key_headers(index)?,
+                headers: self.key_headers(produced.wrapping_add(offset))?,
                 checksum: None,
                 timestamp: None,
                 origin_timestamp: None,
@@ -236,7 +236,7 @@ impl Source for RandomSource {
             .map(|max_count| max_count.saturating_sub(messages_produced));
         let messages = self.generate_messages(messages_produced, remaining)?;
         let candidate_state = State {
-            messages_produced: messages_produced + messages.len(),
+            messages_produced: messages_produced.saturating_add(messages.len()),
         };
         let persisted_state = self.serialize_state(&candidate_state).ok_or_else(|| {
             Error::Serialization("failed to serialize random source state".to_string())

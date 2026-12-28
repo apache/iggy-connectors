@@ -720,9 +720,10 @@ impl SourceForwarder {
             {
                 warn!(
                     "Source connector with ID: {plugin_id} sent a batch of {sent_count} messages \
-                     without the partition key header '{header}', so they went with balanced \
+                     without the partition key header {:?}, so they went with balanced \
                      partitioning. Check that the plugin sets the header. This warning repeats \
                      at most every {}s.",
+                    header.to_string_value(),
                     UNKEYED_WARNING_INTERVAL.as_secs()
                 );
             }
@@ -1637,6 +1638,14 @@ mod tests {
         }
     }
 
+    pub(super) fn failed_send_with(cause: IggyError, messages: Vec<IggyMessage>) -> IggyError {
+        let mut failure = failed_send(messages);
+        if let IggyError::ProducerSendFailed { cause: kept, .. } = &mut failure {
+            **kept = cause;
+        }
+        failure
+    }
+
     /// A send whose first `chunk_length` messages were operation `op` and may
     /// have committed.
     fn uncertain_send(op: u64, chunk_length: usize, messages: Vec<IggyMessage>) -> IggyError {
@@ -1652,11 +1661,7 @@ mod tests {
     }
 
     fn blocked_send(op: u64, messages: Vec<IggyMessage>) -> IggyError {
-        let mut failure = failed_send(messages);
-        if let IggyError::ProducerSendFailed { cause, .. } = &mut failure {
-            **cause = IggyError::LaneBlocked(op);
-        }
-        failure
+        failed_send_with(IggyError::LaneBlocked(op), messages)
     }
 
     pub(super) fn no_resolve(op: u64) -> Ready<Result<(), IggyError>> {
@@ -2564,14 +2569,6 @@ mod tests {
         );
         // The rejected batch did not use up the warning of the interval either.
         assert!(forwarder.unkeyed_warning.due(1, 1, Instant::now()));
-    }
-
-    pub(super) fn failed_send_with(cause: IggyError, messages: Vec<IggyMessage>) -> IggyError {
-        let mut failure = failed_send(messages);
-        if let IggyError::ProducerSendFailed { cause: kept, .. } = &mut failure {
-            **kept = cause;
-        }
-        failure
     }
 
     pub(super) fn missing_partition(messages: Vec<IggyMessage>, id: u32) -> IggyError {

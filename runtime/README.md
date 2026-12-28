@@ -227,7 +227,7 @@ schema = "json"
 partition_key_header = "host" # the header whose value is the partition key
 ```
 
-The plugin sets that header on each message, with a string header key. The runtime reads it after the transforms.
+The plugin sets that header on each message, with a string header key. The runtime reads it after the transforms. Use a header that the source sets from trusted data: whoever controls its value controls the partition of the message.
 
 The key is the raw bytes of the header value, so a message goes where `Partitioning::messages_key(value.as_bytes())` would send it. For a typed header that is its encoded value: a `Uint64` header hashes its 8 bytes, not its decimal text, so it does not match `Partitioning::messages_key_str` of that text.
 

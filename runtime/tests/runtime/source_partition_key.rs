@@ -18,6 +18,7 @@
 //! Keyed source partitioning: a source with `partition_key_header` sends each key to the partition
 //! that a messages-key send of the SDK picks, also after the partition count changes.
 
+use crate::benchmark::{parse_metric_value, scrape_metrics};
 use iggy::prelude::{IggyClient, PartitionClient, TopicClient};
 use iggy_common::{
     Consumer, Durability, HeaderKey, Identifier, IggyMessage, MessageClient, Partitioning,
@@ -32,7 +33,6 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 const KEYED_TOPIC: &str = "keyed_topic";
-const RESIZE_TOPIC: &str = "resize_topic";
 const RESIZE_SOURCE: &str = "random_keyed_resize";
 const PARTITIONS: u32 = 3;
 const KEYS: usize = 12;
@@ -46,12 +46,6 @@ const RESIZE_WINDOW: usize = 500;
 async fn keyed_topic(client: &IggyClient) -> Result<(), seeds::SeedError> {
     seeds::connector_stream(client).await?;
     create_topic(client, KEYED_TOPIC, PARTITIONS).await
-}
-
-/// The seeded stream with `resize_topic` of [`PARTITIONS`] partitions.
-async fn resize_topic(client: &IggyClient) -> Result<(), seeds::SeedError> {
-    seeds::connector_stream(client).await?;
-    create_topic(client, RESIZE_TOPIC, PARTITIONS).await
 }
 
 async fn create_topic(
@@ -164,11 +158,11 @@ async fn sdk_partitions(client: &IggyClient, partitions: u32) -> BTreeMap<String
         .collect()
 }
 
-/// Waits until each of the first `PARTITIONS` partitions of `resize_topic` holds messages, so
+/// Waits until each of the first `PARTITIONS` partitions of `keyed_topic` holds messages, so
 /// the runtime has placed keys by that count.
 async fn wait_for_every_partition(client: &IggyClient) {
     let deadline = Instant::now() + WAIT_DEADLINE;
-    while keys_by_partition(client, RESIZE_TOPIC, PARTITIONS)
+    while keys_by_partition(client, KEYED_TOPIC, PARTITIONS)
         .await
         .values()
         .any(Vec::is_empty)
@@ -181,26 +175,25 @@ async fn wait_for_every_partition(client: &IggyClient) {
     }
 }
 
-/// Checks that the next [`RESIZE_WINDOW`] messages of `resize_topic` are placed as in `expected`,
+/// Checks that the next [`RESIZE_WINDOW`] messages of `keyed_topic` are placed as in `expected`,
 /// the placement for the current count of `partitions`.
 async fn assert_next_messages_placed(
     client: &IggyClient,
     partitions: u32,
     expected: &BTreeMap<String, u32>,
 ) {
-    let settled: BTreeMap<u32, usize> = keys_by_partition(client, RESIZE_TOPIC, partitions)
+    let settled: BTreeMap<u32, usize> = keys_by_partition(client, KEYED_TOPIC, partitions)
         .await
         .into_iter()
         .map(|(partition, keys)| (partition, keys.len()))
         .collect();
     let deadline = Instant::now() + WAIT_DEADLINE;
     let window = loop {
-        let window: BTreeMap<u32, Vec<String>> =
-            keys_by_partition(client, RESIZE_TOPIC, partitions)
-                .await
-                .into_iter()
-                .map(|(partition, keys)| (partition, keys[settled[&partition]..].to_vec()))
-                .collect();
+        let window: BTreeMap<u32, Vec<String>> = keys_by_partition(client, KEYED_TOPIC, partitions)
+            .await
+            .into_iter()
+            .map(|(partition, keys)| (partition, keys[settled[&partition]..].to_vec()))
+            .collect();
         let stored: usize = window.values().map(Vec::len).sum();
         if stored >= RESIZE_WINDOW {
             break window;
@@ -282,21 +275,14 @@ async fn given_partition_key_header_when_sourcing_should_send_each_key_to_its_sd
         "the runtime and the SDK place keys differently"
     );
 
-    let api = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let metrics = reqwest::get(format!("{api}/metrics"))
-        .await
-        .expect("metrics request")
-        .text()
-        .await
-        .expect("metrics response");
-    let without_key = metrics
-        .lines()
-        .find(|line| line.starts_with("iggy_connector_messages_without_partition_key_total{"))
-        .expect("a keyed source shows the counter from its first batch");
-    assert!(without_key.ends_with(" 0"), "{without_key}");
+    let metrics = scrape_metrics(harness).await;
+    let without_key = parse_metric_value(
+        &metrics,
+        "iggy_connector_messages_without_partition_key_total",
+        &[],
+    )
+    .expect("a keyed source shows the counter from its first batch");
+    assert_eq!(without_key, 0);
 }
 
 #[iggy_harness(
@@ -306,28 +292,17 @@ async fn given_partition_key_header_when_sourcing_should_send_each_key_to_its_sd
 async fn given_messages_without_the_key_header_when_sourcing_should_count_each_of_them(
     harness: &TestHarness,
 ) {
-    let api = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let expected = format!(" {MESSAGES}");
+    let expected = Some(MESSAGES as u64);
     let deadline = Instant::now() + WAIT_DEADLINE;
     loop {
-        let metrics = reqwest::get(format!("{api}/metrics"))
-            .await
-            .expect("metrics request")
-            .text()
-            .await
-            .expect("metrics response");
-        let counted: Vec<&str> = metrics
-            .lines()
-            .filter(|line| {
-                line.starts_with("iggy_connector_messages_sent_total{")
-                    || line.starts_with("iggy_connector_messages_without_partition_key_total{")
-            })
-            .collect();
+        let metrics = scrape_metrics(harness).await;
+        let counted = [
+            "iggy_connector_messages_sent_total",
+            "iggy_connector_messages_without_partition_key_total",
+        ]
+        .map(|metric| parse_metric_value(&metrics, metric, &[]));
         // Every sent message lacks the header, so both counters end at the same number.
-        if counted.len() == 2 && counted.iter().all(|line| line.ends_with(&expected)) {
+        if counted == [expected; 2] {
             break;
         }
         assert!(
@@ -340,14 +315,14 @@ async fn given_messages_without_the_key_header_when_sourcing_should_count_each_o
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/runtime/source_partition_key_resize.toml")),
-    seed = resize_topic
+    seed = keyed_topic
 )]
 async fn given_partitions_deleted_by_another_client_when_sourcing_should_place_keys_by_the_new_count(
     harness: &TestHarness,
 ) {
     let client = harness.root_client().await.expect("root client");
     let stream: Identifier = seeds::names::STREAM.try_into().expect("stream name");
-    let topic: Identifier = RESIZE_TOPIC.try_into().expect("topic name");
+    let topic: Identifier = KEYED_TOPIC.try_into().expect("topic name");
     let remaining = PARTITIONS - 1;
     let before = sdk_partitions(&client, PARTITIONS).await;
     let after = sdk_partitions(&client, remaining).await;
@@ -362,7 +337,7 @@ async fn given_partitions_deleted_by_another_client_when_sourcing_should_place_k
     // partition. Its replay reads the new count, and from then on no batch goes by the old one.
     // The first key in a partition that only the new count picks shows that this happened.
     let deadline = Instant::now() + WAIT_DEADLINE;
-    while !keys_by_partition(&client, RESIZE_TOPIC, remaining)
+    while !keys_by_partition(&client, KEYED_TOPIC, remaining)
         .await
         .iter()
         .any(|(partition, keys)| {
@@ -382,14 +357,14 @@ async fn given_partitions_deleted_by_another_client_when_sourcing_should_place_k
 
 #[iggy_harness(
     server(connectors_runtime(config_path = "tests/runtime/source_partition_key_resize.toml")),
-    seed = resize_topic
+    seed = keyed_topic
 )]
 async fn given_partitions_added_by_another_client_when_restarting_source_should_use_the_new_count(
     harness: &TestHarness,
 ) {
     let client = harness.root_client().await.expect("root client");
     let stream: Identifier = seeds::names::STREAM.try_into().expect("stream name");
-    let topic: Identifier = RESIZE_TOPIC.try_into().expect("topic name");
+    let topic: Identifier = KEYED_TOPIC.try_into().expect("topic name");
     let grown = PARTITIONS + 1;
     let after = sdk_partitions(&client, grown).await;
     wait_for_every_partition(&client).await;

@@ -56,21 +56,22 @@ pub(super) fn validate_partition_key_header(
     let target = format!("{}/{}", stream.stream, stream.topic);
     if stream.partition_id.is_some() {
         return Err(RuntimeError::InvalidConfiguration(format!(
-            "Source stream '{target}' sets both partition_id and partition_key_header. \
+            "Source stream {target:?} sets both partition_id and partition_key_header. \
              partition_id sends every message to one partition, partition_key_header picks \
              the partition of each message by key. Remove one of them."
         )));
     }
     if exactly_once {
         return Err(RuntimeError::InvalidConfiguration(format!(
-            "Source stream '{target}' sets partition_key_header, which exactly_once does not \
+            "Source stream {target:?} sets partition_key_header, which exactly_once does not \
              support. An exactly-once source writes each batch to one partition under one \
              producer sequence, and keyed routing would split a batch across partitions."
         )));
     }
     HeaderKey::try_from(name).map(Some).map_err(|error| {
         RuntimeError::InvalidConfiguration(format!(
-            "Invalid partition_key_header '{name}' for source stream '{target}': {error}"
+            "Invalid partition_key_header of {} bytes for source stream {target:?}: {error}",
+            name.len()
         ))
     })
 }
@@ -506,6 +507,19 @@ mod tests {
             message.contains("Invalid partition_key_header"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn given_too_long_partition_key_header_should_name_only_its_length() {
+        let name = "x".repeat(256);
+        let mut stream = producer_stream(Some(&name), None);
+        stream.topic = "line\nbreak".to_owned();
+
+        let message = rejection(validate_partition_key_header(false, &stream));
+
+        assert!(message.contains("of 256 bytes"), "{message}");
+        assert!(!message.contains(&name), "{message}");
+        assert!(!message.contains('\n'), "{message}");
     }
 
     #[test]

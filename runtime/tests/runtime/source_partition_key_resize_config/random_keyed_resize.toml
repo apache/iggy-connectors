@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# A source without a message limit that routes by the host header on resize_topic. The
+# A source without a message limit that routes by the host header on keyed_topic. The
 # tests change the partition count while it runs.
 
 type = "source"
@@ -28,7 +28,7 @@ plugin_config_format = "json"
 
 [[streams]]
 stream = "test_stream"
-topic = "resize_topic"
+topic = "keyed_topic"
 schema = "json"
 batch_length = 1000
 linger_time = "5ms"

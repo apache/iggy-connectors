@@ -16,8 +16,9 @@
 // under the License.
 
 //! Restarts of a source while a save of its state is slow, against an HTTP state server that
-//! keeps the conditional-write contract: a write that arrives while another one runs waits for
-//! it, and a repeat of a running write answers 409.
+//! keeps the conditional-write contract: a write names the version that it replaces, and a
+//! repeat of a stored write answers with the outcome of that write. While the server holds a
+//! write, the writes that arrive meanwhile wait for it.
 
 use async_trait::async_trait;
 use iggy_connector_sdk::api::{ConnectorRuntimeStats, ConnectorStatus, SourceInfoResponse};
@@ -40,26 +41,34 @@ const WAIT_DEADLINE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CLOSED_COUNT: &str = "closed. Total messages produced: ";
 const RESTORED_COUNT: &str = ". Messages produced: ";
-/// Longer than the 2 s timeout of a save, so the runtime gives up on the save before the state
-/// server stores it.
-const LATE_COMMIT: Duration = Duration::from_secs(3);
+/// When the answer to a write leaves while the server holds a write: long after the 2 s timeout
+/// of a save, so the runtime gives up on it first.
+const HELD_ANSWER: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct SlowState {
     version: u64,
     body: Vec<u8>,
     committed: HashMap<String, (Vec<u8>, u64)>,
-    running: Option<RunningWrite>,
+    /// A write that the server took and neither stores nor answers until the test releases it.
+    held: Option<HeldWrite>,
+    hold_next_write: bool,
     answer_delay: Duration,
-    defer_next_commit: Option<Duration>,
     /// When the answer to the last write leaves.
     answered_at: Option<Instant>,
+    /// Every request, in the order of arrival.
+    requests: Vec<SeenRequest>,
 }
 
-struct RunningWrite {
+struct HeldWrite {
     key: String,
     body: Vec<u8>,
-    commits_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct SeenRequest {
+    method: Method,
+    key: Option<String>,
 }
 
 impl SlowState {
@@ -68,17 +77,6 @@ impl SlowState {
         self.body.clone_from(&body);
         self.committed.insert(key, (body, self.version));
         self.version
-    }
-
-    fn finish_running_write(&mut self) {
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|running| Instant::now() >= running.commits_at)
-            && let Some(running) = self.running.take()
-        {
-            self.commit(running.key, running.body);
-        }
     }
 }
 
@@ -94,23 +92,38 @@ impl SlowStateStore {
     }
 
     fn version(&self) -> u64 {
-        let mut state = self.lock();
-        state.finish_running_write();
-        state.version
+        self.lock().version
     }
 
     fn answer_writes_after(&self, delay: Duration) {
         self.lock().answer_delay = delay;
     }
 
-    fn defer_next_commit(&self, delay: Duration) {
-        self.lock().defer_next_commit = Some(delay);
+    fn hold_next_write(&self) {
+        self.lock().hold_next_write = true;
+    }
+
+    fn held_key(&self) -> Option<String> {
+        self.lock().held.as_ref().map(|held| held.key.clone())
+    }
+
+    /// Stores the held write, and returns how many requests arrived before.
+    fn release_held_write(&self) -> usize {
+        let mut state = self.lock();
+        if let Some(held) = state.held.take() {
+            state.commit(held.key, held.body);
+        }
+        state.requests.len()
+    }
+
+    fn requests_since(&self, start: usize) -> Vec<SeenRequest> {
+        self.lock().requests[start..].to_vec()
     }
 
     /// Whether a write waits for its answer, with time to spare for a restart request.
     fn write_runs(&self) -> bool {
         let state = self.lock();
-        state.running.is_some()
+        state.held.is_some()
             || state
                 .answered_at
                 .is_some_and(|answered| answered > Instant::now() + Duration::from_millis(200))
@@ -118,7 +131,15 @@ impl SlowStateStore {
 
     fn reply(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.lock();
-        state.finish_running_write();
+        let key = request
+            .headers
+            .get(&IDEMPOTENCY_KEY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        state.requests.push(SeenRequest {
+            method: request.method.clone(),
+            key: key.clone(),
+        });
         if request.method == Method::GET {
             if state.version == 0 {
                 return ResponseTemplate::new(404);
@@ -127,22 +148,11 @@ impl SlowStateStore {
                 .insert_header(ETAG, etag_of(state.version).as_str())
                 .set_body_bytes(state.body.clone());
         }
-        let Some(key) = request
-            .headers
-            .get(&IDEMPOTENCY_KEY_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-        else {
+        let Some(key) = key else {
             return ResponseTemplate::new(400);
         };
-        if let Some(running) = &state.running {
-            if running.key == key {
-                return ResponseTemplate::new(409);
-            }
-            // The write waits for the running one, after which its condition no longer holds.
-            let wait = running.commits_at.saturating_duration_since(Instant::now());
-            self.refused_writes.fetch_add(1, Ordering::SeqCst);
-            return ResponseTemplate::new(412).set_delay(wait);
+        if state.held.is_some() {
+            return ResponseTemplate::new(503).set_delay(HELD_ANSWER);
         }
         if let Some((body, version)) = state.committed.get(&key) {
             if *body != request.body {
@@ -166,16 +176,12 @@ impl SlowStateStore {
             self.refused_writes.fetch_add(1, Ordering::SeqCst);
             return ResponseTemplate::new(412);
         }
-        if let Some(delay) = state.defer_next_commit.take() {
-            let version = state.version + 1;
-            state.running = Some(RunningWrite {
+        if std::mem::take(&mut state.hold_next_write) {
+            state.held = Some(HeldWrite {
                 key,
                 body: request.body.clone(),
-                commits_at: Instant::now() + delay,
             });
-            return ResponseTemplate::new(200)
-                .insert_header(ETAG, etag_of(version).as_str())
-                .set_delay(delay);
+            return ResponseTemplate::new(503).set_delay(HELD_ANSWER);
         }
         let version = state.commit(key, request.body.clone());
         state.answered_at = Some(Instant::now() + state.answer_delay);
@@ -301,13 +307,33 @@ async fn given_a_save_that_commits_after_the_restart_should_keep_the_source_runn
 ) {
     let api = Api::new(harness);
     wait_until("the first checkpoint", || fixture.store.version() > 0).await;
-    fixture.store.defer_next_commit(LATE_COMMIT);
-    wait_until("a save in flight", || fixture.store.write_runs()).await;
+    fixture.store.hold_next_write();
+    wait_until("a held save", || fixture.store.held_key().is_some()).await;
+    let held_key = fixture.store.held_key().expect("the save is held");
     let late_version = fixture.store.version() + 1;
 
-    let status = api.restart().await;
+    let restart = tokio::spawn(api.client.post(api.restart_url()).send());
+    // The server stores the held save only once the first instance gave up on it and closed.
+    wait_for_log(harness, CLOSED_COUNT).await;
+    let closed_at = fixture.store.release_held_write();
+    let status = restart
+        .await
+        .expect("the restart task should finish")
+        .expect("restart request should complete")
+        .status();
 
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let next_instance = fixture.store.requests_since(closed_at);
+    let first_load = next_instance
+        .iter()
+        .position(|request| request.method == Method::GET);
+    assert!(
+        first_load.is_some_and(|load| load > 0
+            && next_instance[..load]
+                .iter()
+                .all(|request| request.key.as_deref() == Some(held_key.as_str()))),
+        "the next instance should repeat the held save under its key before it loads the state: {next_instance:?}"
+    );
     wait_until("a checkpoint after the late one", || {
         fixture.store.version() > late_version
     })

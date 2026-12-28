@@ -228,8 +228,9 @@ succeeds, also the save of a batch without messages, or until an acknowledged
 batch sends messages without state, even while saves of other batches still
 fail. So `running` alone does not confirm that a checkpoint was saved. An error
 from a failed send clears only with a batch whose messages went out, since a
-batch without messages never reaches Iggy. An exactly-once source that cannot save its producer before
-a send names the state storage in `last_error`, as nothing was sent.
+batch without messages never reaches Iggy, and a failed checkpoint save after it
+does not change that. An exactly-once source that cannot save its producer
+before a send names the state storage in `last_error`, as nothing was sent.
 
 ### HTTP backend semantics
 

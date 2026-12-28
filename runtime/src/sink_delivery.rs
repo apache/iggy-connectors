@@ -586,7 +586,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 
     fn spawn_store(&mut self, checkpoints: Vec<Checkpoint>) {
-        if self.storing.is_some() || checkpoints.is_empty() {
+        if checkpoints.is_empty() {
             return;
         }
         let offsets = self.offsets.clone();

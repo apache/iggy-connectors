@@ -61,7 +61,7 @@ use crate::{
 use iggy_connector_sdk::api::ConnectorStatus;
 use prometheus_client::metrics::counter::Counter;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 const MAX_FAILED_TAIL_RETRIES: u32 = 3;
@@ -379,7 +379,10 @@ async fn initialize_plugin(
     let setup_result = tokio::select! {
         biased;
         () = shutdown_rx.requested() => None,
-        result = setup_source_producer(key, config, iggy_client, stored) => Some(result),
+        result = async {
+            let encoders = stream_encoders(&config.streams).await?;
+            setup_source_producer(key, config, encoders, iggy_client, stored).await
+        } => Some(result),
     };
     match setup_result {
         Some(Ok((producer, transforms))) => {
@@ -454,10 +457,11 @@ pub fn init_source(
 
 /// Checks what of the streams, transforms, and schemas of a source needs no connection, so that
 /// a restart can refuse a configuration that cannot start before it stops the running instance.
-pub fn check_source_settings(
+/// Returns the encoders of the streams, which the restart starts with.
+pub async fn check_source_settings(
     streams: &[StreamProducerConfig],
     transforms: Option<&TransformsConfig>,
-) -> Result<(), RuntimeError> {
+) -> Result<StreamEncoders, RuntimeError> {
     if streams.is_empty() {
         return Err(RuntimeError::InvalidConfiguration(
             "No streams configured for source".to_owned(),
@@ -480,9 +484,26 @@ pub fn check_source_settings(
                 stream.topic, stream.stream
             ))
         })?;
-        let _: Arc<dyn StreamEncoder> = stream_encoder(stream)?;
     }
-    Ok(())
+    stream_encoders(streams).await
+}
+
+/// The encoder of each stream of a source, in the order of its streams.
+pub type StreamEncoders = Vec<Arc<dyn StreamEncoder>>;
+
+/// Builds the encoder of each of `streams` on the blocking pool, since an Avro encoder reads
+/// its schema file and a slow file would hold the worker, and with it the HTTP API.
+pub async fn stream_encoders(
+    streams: &[StreamProducerConfig],
+) -> Result<StreamEncoders, RuntimeError> {
+    let streams = streams.to_vec();
+    spawn_blocking(move || streams.iter().map(stream_encoder).collect())
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Failed to create the stream encoders: {error}"
+            ))
+        })?
 }
 
 fn load_source_transforms(
@@ -532,6 +553,7 @@ fn stream_encoder(stream: &StreamProducerConfig) -> Result<Arc<dyn StreamEncoder
 pub async fn setup_source_producer(
     key: &str,
     config: &SourceConfig,
+    encoders: StreamEncoders,
     iggy_client: &IggyClient,
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
@@ -548,7 +570,7 @@ pub async fn setup_source_producer(
     let mut last_producer = None;
     let mut last_encoder = None;
     let mut last_target = None;
-    for stream in &config.streams {
+    for (stream, encoder) in config.streams.iter().zip(encoders) {
         let linger_time = parse_linger_time(stream)?;
         ensure_durable_source_topic(iggy_client, &stream.stream, &stream.topic).await?;
         let batch_length = stream.batch_length.unwrap_or(1000);
@@ -578,7 +600,6 @@ pub async fn setup_source_producer(
         } else {
             None
         };
-        let encoder = stream_encoder(stream)?;
         last_encoder = Some(encoder);
         last_producer = Some(producer);
     }

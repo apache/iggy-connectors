@@ -23,7 +23,7 @@ use crate::error::RuntimeError;
 use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::source;
+use crate::source::{self, StreamEncoders};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use iggy::prelude::IggyClient;
@@ -231,6 +231,7 @@ impl SourceManager {
         &self,
         key: &str,
         config: &SourceConfig,
+        encoders: StreamEncoders,
         iggy_client: &IggyClient,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
@@ -286,7 +287,7 @@ impl SourceManager {
         let instance_guard = PluginInstanceGuard::for_source(container.clone(), plugin_id, key);
 
         let (producer, transforms) =
-            match source::setup_source_producer(key, config, iggy_client, stored).await {
+            match source::setup_source_producer(key, config, encoders, iggy_client, stored).await {
                 Ok(parts) => parts,
                 Err(error) => {
                     // Awaited rather than left to `drop`, so this error reaches
@@ -392,27 +393,31 @@ impl SourceManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-        if config.enabled {
-            source::check_source_settings(&config.streams, config.transforms.as_ref())?;
+        let encoders = if config.enabled {
+            let encoders =
+                source::check_source_settings(&config.streams, config.transforms.as_ref()).await?;
             // Without a plugin there is nothing to stop, and the status keeps the reason.
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-        }
+            Some(encoders)
+        } else {
+            None
+        };
 
         info!("Restarting source connector: {key}");
         self.stop_connector(key, metrics).await?;
-        if !config.enabled {
+        let Some(encoders) = encoders else {
             self.keep_disabled(key, config).await;
             info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
-        }
+        };
         if context.is_shutting_down() {
             return Err(RuntimeError::ShuttingDown);
         }
 
         if let Err(error) = self
-            .start_connector(key, &config, iggy_client, metrics, context)
+            .start_connector(key, &config, encoders, iggy_client, metrics, context)
             .await
         {
             if matches!(error, RuntimeError::ShuttingDown) {

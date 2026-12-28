@@ -24,7 +24,7 @@ use super::{
 use crate::api::models::SinkConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSinkConfig};
 use crate::manager::run_detached;
-use crate::sink::check_sink_settings;
+use crate::sink::{StreamDecoders, check_sink_settings};
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -170,12 +170,13 @@ async fn create_sink_config(
 ) -> Result<Json<SinkConfigResponse>, ApiError> {
     // A disabled configuration does not start, so it is checked once it enables the sink.
     if config.enabled {
-        check_sink_settings(
+        let _: StreamDecoders = check_sink_settings(
             &key,
             &config.streams,
             config.transforms.as_ref(),
             &config.delivery,
-        )?;
+        )
+        .await?;
     }
     let created_config = context
         .config_provider

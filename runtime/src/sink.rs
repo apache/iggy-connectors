@@ -248,7 +248,10 @@ async fn initialize_plugin(
     let setup_outcome = connect_and_setup_until_shutdown(
         shutdown,
         iggy_clients.connect_sink_client(connect_shutdown.requested()),
-        |client| async move { setup_sink_consumers(key, config, &client).await },
+        |client| async move {
+            let decoders = stream_decoders(&config.streams).await?;
+            setup_sink_consumers(key, config, decoders, &client).await
+        },
         |client| release_sink_client(client, plugin_id),
     )
     .await;
@@ -1073,21 +1076,36 @@ pub async fn enable_delivery(
 
 /// Checks what of the streams, transforms, schemas, and delivery settings of a sink needs no
 /// connection, so that a restart can refuse a configuration that cannot start before it stops
-/// the running instance.
-pub fn check_sink_settings(
+/// the running instance. Returns the decoders of the streams, which the restart starts with.
+pub async fn check_sink_settings(
     key: &str,
     streams: &[StreamConsumerConfig],
     transforms: Option<&TransformsConfig>,
     delivery: &SinkDeliveryConfig,
-) -> Result<(), RuntimeError> {
+) -> Result<StreamDecoders, RuntimeError> {
     if let Some(transforms_config) = transforms {
         let _: Vec<Arc<dyn Transform>> = load_sink_transforms(transforms_config)?;
     }
     check_sink_streams(key, streams, delivery)?;
-    for stream in streams {
-        let _: Arc<dyn StreamDecoder> = stream_decoder(stream)?;
-    }
-    Ok(())
+    stream_decoders(streams).await
+}
+
+/// The decoder of each stream of a sink, in the order of its streams.
+pub type StreamDecoders = Vec<Arc<dyn StreamDecoder>>;
+
+/// Builds the decoder of each of `streams` on the blocking pool, since an Avro decoder reads
+/// its schema file and a slow file would hold the worker, and with it the HTTP API.
+pub async fn stream_decoders(
+    streams: &[StreamConsumerConfig],
+) -> Result<StreamDecoders, RuntimeError> {
+    let streams = streams.to_vec();
+    spawn_blocking(move || streams.iter().map(stream_decoder).collect())
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Failed to create the stream decoders: {error}"
+            ))
+        })?
 }
 
 fn check_sink_streams(
@@ -1209,9 +1227,12 @@ pub fn init_sink(
     }
 }
 
+/// Sets up a consumer for each topic of each stream, which decodes with the decoder of its
+/// stream in `decoders`.
 pub async fn setup_sink_consumers(
     key: &str,
     config: &SinkConfig,
+    decoders: StreamDecoders,
     iggy_client: &IggyClient,
 ) -> Result<
     Vec<(
@@ -1234,14 +1255,13 @@ pub async fn setup_sink_consumers(
 
     check_sink_streams(key, &config.streams, &config.delivery)?;
     let mut consumers = Vec::new();
-    for stream in &config.streams {
+    for (stream, decoder) in config.streams.iter().zip(decoders) {
         let poll_options = poll_options(stream, config.delivery.guarantee)?;
         let default_consumer_group = format!("iggy-connect-sink-{key}");
         let consumer_group = stream
             .consumer_group
             .as_deref()
             .unwrap_or(&default_consumer_group);
-        let decoder = stream_decoder(stream)?;
         for topic in &stream.topics {
             let mut consumer = iggy_client
                 .consumer_group(consumer_group, &stream.stream, topic)?
@@ -1826,6 +1846,7 @@ mod tests {
     use std::ops::RangeInclusive;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use tempfile::TempDir;
     use tracing::{Level, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
@@ -2298,6 +2319,8 @@ mod tests {
     }
 
     const TASK_END_SINK: &str = "rewinding_sink";
+    /// When a schema file that blocks its reader gets its content.
+    const BLOCKED_SCHEMA_RELEASE: Duration = Duration::from_secs(2);
 
     /// A sink manager that holds one running sink.
     fn running_task_end_sink() -> SinkManager {
@@ -3436,8 +3459,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn given_invalid_names_transforms_or_avro_schema_when_checking_sink_settings_should_refuse_them()
+    #[tokio::test]
+    async fn given_invalid_names_transforms_or_avro_schema_when_checking_sink_settings_should_refuse_them()
      {
         let valid_stream = StreamConsumerConfig {
             stream: "test_stream".to_owned(),
@@ -3451,6 +3474,7 @@ mod tests {
                 None,
                 &SinkDeliveryConfig::default(),
             )
+            .await
             .is_ok()
         );
 
@@ -3489,7 +3513,8 @@ mod tests {
                         std::slice::from_ref(&stream),
                         None,
                         &SinkDeliveryConfig::default()
-                    ),
+                    )
+                    .await,
                     Err(RuntimeError::InvalidConfiguration(_))
                 ),
                 "stream {stream:?} should be refused"
@@ -3508,9 +3533,55 @@ mod tests {
                 &[valid_stream],
                 Some(&broken_transform),
                 &SinkDeliveryConfig::default(),
-            ),
+            )
+            .await,
             Err(RuntimeError::InvalidConfiguration(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_an_avro_schema_file_that_blocks_when_checking_sink_settings_should_leave_the_worker_free()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.avsc");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            schema: Schema::Avro,
+            avro_schema_path: Some(schema_path.clone()),
+            ..StreamConsumerConfig::default()
+        };
+        let check = tokio::spawn(async move {
+            check_sink_settings("es", &[stream], None, &SinkDeliveryConfig::default()).await
+        });
+        // The schema arrives after a while whether or not the read holds the worker, so a
+        // failing run ends too.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(&schema_path, avro_schema().canonical_form())
+                .expect("the schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while the schema file blocks, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let decoders = check
+            .await
+            .expect("the check should finish")
+            .expect("the schema is valid");
+        assert_eq!(decoders.len(), 1);
     }
 
     #[tokio::test]

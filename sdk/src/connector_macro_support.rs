@@ -102,18 +102,18 @@ pub fn open_instance<C>(
 
 /// Removes the instance registered under `id` and closes it with `close`.
 ///
-/// An `id` whose open still runs holds only its reservation, which `is_open` refuses. Removing
+/// An `id` whose open still runs holds only its reservation, which `has_instance` refuses. Removing
 /// that reservation would let a second open of the `id` register an instance that the first
 /// open then overwrites without its close.
 pub fn close_instance<C>(
     instances: &DashMap<u32, C>,
     id: u32,
-    is_open: impl Fn(&C) -> bool,
+    has_instance: impl Fn(&C) -> bool,
     close: impl FnOnce(C) -> i32,
 ) -> i32 {
     // Removed before the close, so a close that panics leaves no dead
     // instance registered under the id.
-    let Some((_, instance)) = instances.remove_if(&id, |_, instance| is_open(instance)) else {
+    let Some((_, instance)) = instances.remove_if(&id, |_, instance| has_instance(instance)) else {
         error!("Connector with ID: {id} is not open and cannot be closed.");
         return PANIC_FAILURE;
     };

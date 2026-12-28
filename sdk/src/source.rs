@@ -263,10 +263,11 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
-    /// Whether an open of this container succeeded, as opposed to a reservation whose open still
-    /// runs.
+    /// Whether the container holds a source instance. A reservation whose open still runs holds
+    /// none. An open that the plugin rejected can still leave its instance here, so this does not
+    /// tell whether the open succeeded.
     #[must_use]
-    pub const fn is_open(&self) -> bool {
+    pub const fn has_instance(&self) -> bool {
         self.source.is_some()
     }
 
@@ -945,7 +946,7 @@ macro_rules! source_connector {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_close(id: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_close", id, || {
-                $crate::connector_macro_support::close_instance(&INSTANCES, id, SourceContainer::is_open, |mut instance| unsafe {
+                $crate::connector_macro_support::close_instance(&INSTANCES, id, SourceContainer::has_instance, |mut instance| unsafe {
                     instance.close()
                 })
             })

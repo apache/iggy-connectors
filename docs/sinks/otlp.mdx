@@ -84,4 +84,6 @@ The runtime commits offsets on read, so a batch that fails is not replayed. The 
 
 Every other answer ends the request after one attempt. So does `OUT_OF_RANGE` without a `RetryInfo` when the request holds one message larger than `max_request_bytes`, because the receiver would refuse the same request again.
 
+A receiver can ask for a longer wait before the next attempt, with a `Retry-After` header over `http/protobuf` or a `RetryInfo` over gRPC. The sink follows it up to `max_retry_delay`, which defaults to `10s`.
+
 The sink does not support at-least-once delivery yet, so a connector with `guarantee = "at_least_once"` in its `[delivery]` table does not start. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.

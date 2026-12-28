@@ -63,9 +63,9 @@ const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
 pub enum ExportError {
-    /// `retry_after` is the delay the response asked for, in `Retry-After` over HTTP and in
-    /// a `RetryInfo` over gRPC. Over HTTP it is kept for every retried status, though the
-    /// OTLP/HTTP specification asks a client to honor it on 429 and 503 only.
+    /// `retry_after` is the delay the response asked for: `Retry-After` with `http/protobuf`,
+    /// a `RetryInfo` with gRPC. With `http/protobuf` it is kept for every retried status,
+    /// though the OTLP/HTTP specification asks a client to honor it on 429 and 503 only.
     Transient {
         message: String,
         retry_after: Option<Duration>,
@@ -137,14 +137,11 @@ impl ExportError {
                 | tonic::Code::Unavailable
                 | tonic::Code::DataLoss,
                 retry_after,
-            ) => Self::Transient {
-                message,
-                retry_after,
-            },
-            (tonic::Code::ResourceExhausted | tonic::Code::OutOfRange, Some(delay)) => {
+            )
+            | (tonic::Code::ResourceExhausted | tonic::Code::OutOfRange, retry_after @ Some(_)) => {
                 Self::Transient {
                     message,
-                    retry_after: Some(delay),
+                    retry_after,
                 }
             }
             // tonic reports a connection that breaks during a call with one of these, built on

@@ -59,7 +59,7 @@ Every record is exported under one resource, which holds the `resource_attribute
 | `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, and a connection is closed when its keep-alive ping gets no answer within half of it. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them, or up to about 70 s when every answer carries a long `Retry-After` or `RetryInfo` delay. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
-| `max_retry_delay` | `10s` | Upper bound on one wait between attempts. When `retry_delay` is larger, every backoff is `max_retry_delay`. An HTTP `Retry-After` header or a gRPC `RetryInfo` can lengthen a wait up to this bound, never past it. |
+| `max_retry_delay` | `10s` | Upper bound on one wait between attempts. When `retry_delay` is larger, every backoff is `max_retry_delay`. A `Retry-After` header with `http/protobuf` or a `RetryInfo` with gRPC can lengthen a wait up to this bound, never past it. |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request, below the 4 MiB limit most receivers use. Messages are packed whole into requests, so a single message larger than this is sent on its own. With `log_record`, a value that the resource and the scope fill before the first record is rejected. |
 | `resource_attributes` | none | `log_record` only. The attributes of the resource that every record is exported under, as strings. A key must not be empty. Set them where `headers` are set: a map cannot come from an environment variable. |
 | `include_metadata` | `true` | `log_record` only. Add the `iggy.*` attributes to each record. |
@@ -140,7 +140,7 @@ Every other answer is permanent and is not retried: an HTTP status such as `400`
 
 Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit.
 
-When a retried HTTP response carries a `Retry-After` header in whole seconds, or a retryable gRPC status carries a `RetryInfo`, the sink waits at least that long before the next attempt, up to `max_retry_delay`. A delay shorter than the computed backoff keeps the backoff. To follow longer server windows, raise `max_retry_delay`.
+When a retried response carries a `Retry-After` header in whole seconds with `http/protobuf`, or a `RetryInfo` with gRPC, the sink waits at least that long before the next attempt, up to `max_retry_delay`. A delay shorter than the computed backoff keeps the backoff. To follow longer server windows, raise `max_retry_delay`. Over gRPC the sink does not read `Retry-After`, so the HTTP answer of a proxy gets the computed backoff.
 
 A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and an HTTP `200` response that ends without a `grpc-status`. The gRPC specification allows none of them.
 

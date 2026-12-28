@@ -273,7 +273,7 @@ SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime 
 
 During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
 
-A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+Any SIGINT during the shutdown (whether shutdown began from SIGINT or SIGTERM) ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
 
 ## Configuration Providers
 

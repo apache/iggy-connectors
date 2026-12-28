@@ -51,7 +51,7 @@ The `path` field of a connector configuration accepts both `plugin.so` and `plug
 
 To require your own plugin, set an absolute path inside the container. For example, if the mount is missing, `path = "/plugins/libiggy_connector_stdout_sink.so"` fails to load. With `path = "plugins/libiggy_connector_stdout_sink.so"`, the search continues and can load the copy in the fat image.
 
-A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors. A plugin built with an SDK of another plugin interface version is refused the same way. One built before the SDK reported that version still loads, with a warning to rebuild it.
+A connector whose plugin cannot be resolved or loaded is surfaced with the `Error` status via the HTTP API instead of blocking the remaining connectors. A plugin built with an SDK of another plugin interface version is refused the same way. One built before the SDK reported that version still loads, with a warning to rebuild it, as long as it exports all required FFI symbols.
 
 ## Shutdown
 
@@ -59,7 +59,7 @@ SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime 
 
 During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
 
-A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+Any SIGINT during the shutdown (whether shutdown began from SIGINT or SIGTERM) ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
 
 ## Minimal configuration
 

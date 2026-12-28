@@ -393,7 +393,7 @@ Integration tests poll until an expected condition - never `sleep(big_duration)`
 ## SDK + runtime tests
 
 - `sdk/tests/` - cross-module SDK concerns. In tree: `protobuf_integration.rs`, `flatbuffer_integration.rs` (round-trip schema decoders/encoders), `plugin_logging.rs`.
-- Runtime tests live under `runtime/tests/runtime/`, `runtime/tests/api/` and `runtime/tests/http_config_provider/`. They exercise the runtime alone (no plugin-specific backend, only `random_source` and `stdout_sink`) - error isolation, missing plugin, invalid config, HTTP API contract.
+- Runtime tests live under `runtime/tests/runtime/`, `runtime/tests/api/` and `runtime/tests/http_config_provider/`. They exercise the runtime alone (no plugin-specific backend, only `random_source`, `stdout_sink`, and `test_plugin`) - error isolation, missing plugin, invalid config, HTTP API contract.
 
 ## CI / verification flow
 

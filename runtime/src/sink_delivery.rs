@@ -368,7 +368,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             .as_ref()
             .is_some_and(|batch| self.messages.generation(&batch.last) == generation);
         if !same_generation {
-            self.renew(message.partition_id, generation);
+            self.renew(message.partition_id, generation, offset);
         }
         let capacity = self.task.batch_size;
         let batch = self.batch.get_or_insert_with(|| Batch {
@@ -388,14 +388,27 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// than theirs without a seek of this delivery. A rebalance then moved the partition away
     /// and back, and the reads go on after the offset that its other owner stored. So neither
     /// the messages read before, nor the failures of their calls, nor an offset that their
-    /// generation can no longer store apply to it.
-    fn renew(&mut self, partition_id: u32, generation: Option<u64>) {
+    /// generation can no longer store apply to it. The first read after a seek, at `offset`,
+    /// has no notes to compare. A replay starts at or before the highest failed offset, so a
+    /// read past it means that the partition moved away and back before its replay.
+    fn renew(&mut self, partition_id: u32, generation: Option<u64>, offset: u64) {
         let Some(generation) = generation else {
             return;
         };
         let progress = self.partitions.entry(partition_id).or_default();
         let Some(known) = progress.generation else {
             progress.generation = Some(generation);
+            if self
+                .retries
+                .get(&partition_id)
+                .is_some_and(|retry| offset > retry.offset)
+            {
+                let _: Option<_> = self.retries.remove(&partition_id);
+                info!(
+                    "Partition: {partition_id} of sink connector with ID: {} was assigned to it again before its replay, so its failures before the move no longer count.",
+                    self.task.plugin_id
+                );
+            }
             return;
         };
         if known == generation {
@@ -1374,6 +1387,10 @@ mod tests {
         /// position: the other member delivers up to the offset, stores it, and the reads go on
         /// after it in a new generation.
         reassignments: Vec<(u32, usize, u64)>,
+        /// Rebalances that move a partition to another member and back right after its next
+        /// seek, before any replay: the other member stores the offset, and the reads go on
+        /// after it in a new generation.
+        reassigned_on_seek: Vec<(u32, u64)>,
         /// The partition history that every message is read under. Its owner generation grows
         /// with the generation of the reads, which the fake reports as their generation.
         context: PartitionContext,
@@ -1514,6 +1531,7 @@ mod tests {
                 moved_on_seek: Vec::new(),
                 failing_seeks: Vec::new(),
                 reassignments: Vec::new(),
+                reassigned_on_seek: Vec::new(),
                 context: PartitionContext::default(),
                 generations: BTreeMap::new(),
                 seeks: Vec::new(),
@@ -1706,6 +1724,21 @@ mod tests {
             };
             self.positions
                 .insert(partition_id, usize::try_from(position).unwrap());
+            if let Some(index) = self
+                .reassigned_on_seek
+                .iter()
+                .position(|&(partition, _)| partition == partition_id)
+            {
+                let (_, stored) = self.reassigned_on_seek.remove(index);
+                self.offsets
+                    .commits
+                    .lock()
+                    .expect("the commits were poisoned")
+                    .push((partition_id, stored));
+                self.next_generation(partition_id);
+                self.positions
+                    .insert(partition_id, usize::try_from(stored).unwrap() + 1);
+            }
             Ok(())
         }
 
@@ -2689,6 +2722,31 @@ mod tests {
             vec![(1, 4), (1, 6)],
             "the stored offset never moves back"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_assigned_again_before_its_replay_when_a_new_batch_fails_should_count_anew()
+     {
+        // Offsets 0 and 1 fail their flush. Before their replay the partition moves to another
+        // member, which stores offset 4, and back. Offsets 5 and 6 then fail once.
+        let plugin_id = plugin(&[0, 1], &[1]);
+        let mut log = FakeLog::json(&[(1, 7)]);
+        log.reassigned_on_seek = vec![(1, 4)];
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            ..test_options()
+        });
+        let (_shutdown, shutdown_rx) = watch::channel(());
+
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+            .await
+            .expect("the failed flush before the move does not count after it");
+
+        assert_eq!(
+            consumed(plugin_id),
+            vec![(vec![0, 1], 0), (vec![5, 6], 1), (vec![5, 6], 0)]
+        );
+        assert_eq!(log.commits(), vec![(1, 4), (1, 6)]);
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ use crate::configs::connectors::{
 };
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
+use crate::manager::sink::SinkManager;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::shutdown::ShutdownSignal;
@@ -442,7 +443,8 @@ pub fn spawn_consume_tasks(
             topic: consumer.topic().to_string(),
         };
         let handle = tokio::spawn(async move {
-            let shutdown_probe = shutdown_rx.clone();
+            let stream = consumer.stream().to_string();
+            let topic = consumer.topic().to_string();
             let mut messages = ConsumerMessages {
                 consumer: &mut consumer,
                 client: &task_client,
@@ -471,57 +473,94 @@ pub fn spawn_consume_tasks(
                 }
             }
             .await;
-            let stopped_by_caller = shutdown_probe.has_changed().unwrap_or(true);
-            if let Err(error) = result {
-                error!(
-                    "Failed to consume messages for sink connector with ID: {plugin_id}: {error}"
-                );
-                // The step that stopped a delivery counted its error already.
-                if !matches!(error, RuntimeError::DeliveryStopped { .. }) {
-                    metrics.inc_errors_with_labels(&labels.counter);
-                }
-                context
-                    .sinks
-                    .set_error(&plugin_key, plugin_id, &error.to_string(), Some(&metrics))
-                    .await;
-            }
-            // At most once, the polls also committed the batches the consumer
-            // still holds, and only a shutdown moves the offsets back over them.
-            // At least once, the polls store no offset.
-            let shutdown = match consumer.shutdown().await {
-                Ok(()) => Ok(()),
-                Err(error) if at_most_once => {
-                    metrics.inc_errors_with_labels(&labels.counter);
-                    let error = RuntimeError::SinkConsumerShutdownFailed {
-                        key: plugin_key.clone(),
-                        stream: consumer.stream().to_string(),
-                        topic: consumer.topic().to_string(),
-                        error: Box::new(error),
-                    };
-                    error!("Sink connector with ID: {plugin_id}: {error}");
-                    if stopped_by_caller {
-                        Err(error)
-                    } else {
-                        context
-                            .sinks
-                            .set_error(&plugin_key, plugin_id, &error.to_string(), Some(&metrics))
-                            .await;
-                        Ok(())
-                    }
-                }
-                Err(error) => {
-                    warn!(
-                        "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
-                    );
-                    Ok(())
-                }
+            let task_end = ConsumeTaskEnd {
+                plugin_id,
+                plugin_key: &plugin_key,
+                stream: &stream,
+                topic: &topic,
+                at_most_once,
+                metrics: &metrics,
+                labels: &labels,
+                sinks: &context.sinks,
             };
+            let ended = task_end.finish(result, consumer.shutdown()).await;
             release_sink_client(task_client, plugin_id).await;
-            shutdown
+            ended
         });
         task_handles.push(handle);
     }
     (shutdown_tx, task_handles)
+}
+
+/// The sink and the topic of a consume task, to which the end of the task reports.
+struct ConsumeTaskEnd<'a> {
+    plugin_id: u32,
+    plugin_key: &'a str,
+    stream: &'a str,
+    topic: &'a str,
+    at_most_once: bool,
+    metrics: &'a Arc<Metrics>,
+    labels: &'a SinkLabels,
+    sinks: &'a SinkManager,
+}
+
+impl ConsumeTaskEnd<'_> {
+    /// Records the error that ended the consumption, then shuts the consumer down with
+    /// `shutdown` and returns the error that the stop waiting for this task has to report.
+    async fn finish(
+        &self,
+        consumed: Result<(), RuntimeError>,
+        shutdown: impl Future<Output = Result<(), IggyError>>,
+    ) -> Result<(), RuntimeError> {
+        let plugin_id = self.plugin_id;
+        if let Err(error) = consumed {
+            error!("Failed to consume messages for sink connector with ID: {plugin_id}: {error}");
+            // The step that stopped a delivery counted its error already.
+            if !matches!(error, RuntimeError::DeliveryStopped { .. }) {
+                self.metrics.inc_errors_with_labels(&self.labels.counter);
+            }
+            self.record_error(&error).await;
+        }
+        // At most once, the polls also committed the batches the consumer
+        // still holds, and only a shutdown moves the offsets back over them.
+        // At least once, the polls store no offset.
+        match shutdown.await {
+            Ok(()) => Ok(()),
+            Err(error) if self.at_most_once => {
+                self.metrics.inc_errors_with_labels(&self.labels.counter);
+                let error = RuntimeError::SinkConsumerShutdownFailed {
+                    key: self.plugin_key.to_owned(),
+                    stream: self.stream.to_owned(),
+                    topic: self.topic.to_owned(),
+                    error: Box::new(error),
+                };
+                error!("Sink connector with ID: {plugin_id}: {error}");
+                // A stop can begin while the consumer shuts down, and the error then has to
+                // reach that stop, so it is returned either way. The status recorded here
+                // stays only for a task that ended before any stop: a running stop keeps its
+                // own status, and a later stop only logs the result of a task that had ended.
+                self.record_error(&error).await;
+                Err(error)
+            }
+            Err(error) => {
+                warn!(
+                    "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn record_error(&self, error: &RuntimeError) {
+        self.sinks
+            .set_error(
+                self.plugin_key,
+                self.plugin_id,
+                &error.to_string(),
+                Some(self.metrics),
+            )
+            .await;
+    }
 }
 
 /// Logs the client of a sink start out and shuts it down when the caller holds
@@ -1775,9 +1814,12 @@ impl SinkBatchTiming {
 )]
 mod tests {
     use super::*;
+    use crate::configs::connectors::SinkConfig;
+    use crate::manager::sink::{SinkDetails, SinkInfo};
     use crate::metrics::Stage;
     use dashmap::{DashMap, DashSet};
     use iggy::prelude::{Identifier, IggyMessageHeader};
+    use iggy_connector_sdk::api::ConnectorStatus;
     use iggy_connector_sdk::transforms::TransformType;
     use iggy_connector_sdk::transforms::{ProtoConvert, ProtoConvertConfig};
     use iggy_connector_sdk::{Error, Payload};
@@ -2254,6 +2296,107 @@ mod tests {
         )
         .await
         .expect("consuming the stream should succeed");
+    }
+
+    const TASK_END_SINK: &str = "rewinding_sink";
+
+    /// A sink manager that holds one running sink.
+    fn running_task_end_sink() -> SinkManager {
+        let info = SinkInfo {
+            id: 1,
+            key: TASK_END_SINK.to_owned(),
+            name: "Rewinding sink".to_owned(),
+            path: "/path/to/test".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            status: ConnectorStatus::Running,
+            last_error: None,
+            plugin_config_format: None,
+        };
+        SinkManager::new(vec![SinkDetails::new(info, SinkConfig::default(), Some(1))])
+    }
+
+    fn at_most_once_task_end<'a>(
+        sinks: &'a SinkManager,
+        metrics: &'a Arc<Metrics>,
+        labels: &'a SinkLabels,
+    ) -> ConsumeTaskEnd<'a> {
+        ConsumeTaskEnd {
+            plugin_id: 1,
+            plugin_key: TASK_END_SINK,
+            stream: "test_stream",
+            topic: "test_topic",
+            at_most_once: true,
+            metrics,
+            labels,
+            sinks,
+        }
+    }
+
+    async fn task_end_sink_info(sinks: &SinkManager) -> SinkInfo {
+        sinks
+            .get(TASK_END_SINK)
+            .expect("the sink should exist")
+            .lock()
+            .await
+            .info
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn given_a_stop_that_begins_while_the_consumer_shuts_down_when_the_rewind_fails_should_return_the_error()
+     {
+        let sinks = running_task_end_sink();
+        let metrics = Arc::new(Metrics::init());
+        let labels = SinkLabels::new(TASK_END_SINK);
+        let task_end = at_most_once_task_end(&sinks, &metrics, &labels);
+        let stop_begins_during_shutdown = async {
+            sinks
+                .get(TASK_END_SINK)
+                .expect("the sink should exist")
+                .lock()
+                .await
+                .info
+                .status = ConnectorStatus::Stopping;
+            Err(IggyError::Disconnected)
+        };
+
+        let ended = task_end.finish(Ok(()), stop_begins_during_shutdown).await;
+
+        assert!(
+            matches!(ended, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
+            "the stop must learn that the offsets were not moved back, got: {ended:?}"
+        );
+        assert_eq!(
+            task_end_sink_info(&sinks).await.status,
+            ConnectorStatus::Stopping
+        );
+    }
+
+    #[tokio::test]
+    async fn given_no_stop_when_the_rewind_fails_should_record_and_return_the_error() {
+        let sinks = running_task_end_sink();
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sinks_running();
+        let labels = SinkLabels::new(TASK_END_SINK);
+        let task_end = at_most_once_task_end(&sinks, &metrics, &labels);
+
+        let ended = task_end
+            .finish(Ok(()), async { Err(IggyError::Disconnected) })
+            .await;
+
+        assert!(
+            matches!(ended, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
+            "got: {ended:?}"
+        );
+        let info = task_end_sink_info(&sinks).await;
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert!(
+            info.last_error
+                .is_some_and(|error| error.message.contains("test_topic")),
+            "the error should name the topic"
+        );
+        assert_eq!(metrics.get_sinks_running(), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

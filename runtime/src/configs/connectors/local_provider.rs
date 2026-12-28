@@ -536,7 +536,12 @@ impl LocalConnectorsConfigProvider<Initialized> {
             // Saved first, so that a failed save leaves the config in place
             // rather than a selection naming a version that is gone.
             if selection_changed {
-                save_active_versions_blocking(&active_path, &updated_versions, &sync_dir)?;
+                replace_active_versions_blocking(
+                    &active_path,
+                    &previous_versions,
+                    &updated_versions,
+                    &sync_dir,
+                )?;
             }
 
             let config_path = Path::new(&config_file.path);
@@ -549,16 +554,11 @@ impl LocalConnectorsConfigProvider<Initialized> {
                     );
                 }
                 Err(remove_err) => {
-                    if selection_changed
-                        && let Err(restore_err) = save_active_versions_blocking(
+                    if selection_changed {
+                        restore_active_versions_blocking(
                             &active_path,
                             &previous_versions,
                             &sync_dir,
-                        )
-                    {
-                        warn!(
-                            "Failed to restore active versions after failed delete of '{}': {restore_err}",
-                            config_path.display()
                         );
                     }
                     return Err(remove_err.into());
@@ -620,7 +620,12 @@ impl LocalConnectorsConfigProvider<Initialized> {
             }
             let selection_changed = updated_versions != previous_versions;
             if selection_changed {
-                save_active_versions_blocking(&active_path, &updated_versions, &sync_dir)?;
+                replace_active_versions_blocking(
+                    &active_path,
+                    &previous_versions,
+                    &updated_versions,
+                    &sync_dir,
+                )?;
             }
 
             let config_path = Path::new(&config_file.path);
@@ -633,16 +638,11 @@ impl LocalConnectorsConfigProvider<Initialized> {
                     );
                 }
                 Err(remove_err) => {
-                    if selection_changed
-                        && let Err(restore_err) = save_active_versions_blocking(
+                    if selection_changed {
+                        restore_active_versions_blocking(
                             &active_path,
                             &previous_versions,
                             &sync_dir,
-                        )
-                    {
-                        warn!(
-                            "Failed to restore active versions after failed delete of '{}': {restore_err}",
-                            config_path.display()
                         );
                     }
                     return Err(remove_err.into());
@@ -688,6 +688,33 @@ fn update_active_versions_blocking(
     let mut versions = load_active_versions_strict(&path)?;
     update(&mut versions);
     save_active_versions_blocking(&path, &versions, sync_dir)
+}
+
+/// Saves `updated` over the selection that holds `previous`, and puts
+/// `previous` back if the save fails. The rename can succeed before the
+/// directory sync fails, and a delete retried without `version` would then
+/// read the fallback as the selection and delete it too.
+fn replace_active_versions_blocking(
+    path: &Path,
+    previous: &ActiveConfigVersions,
+    updated: &ActiveConfigVersions,
+    sync_dir: &impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), RuntimeError> {
+    save_active_versions_blocking(path, updated, sync_dir)
+        .inspect_err(|_| restore_active_versions_blocking(path, previous, sync_dir))
+}
+
+fn restore_active_versions_blocking(
+    path: &Path,
+    previous: &ActiveConfigVersions,
+    sync_dir: &impl Fn(&Path) -> io::Result<()>,
+) {
+    if let Err(restore_err) = save_active_versions_blocking(path, previous, sync_dir) {
+        warn!(
+            "Failed to restore active versions in '{}' after a failed delete: {restore_err}",
+            path.display()
+        );
+    }
 }
 
 /// Renames a temporary file over the selection, so a concurrent read
@@ -2338,5 +2365,54 @@ streams = []
             .await
             .expect("Create task should not panic")
             .expect("Create should succeed");
+    }
+
+    #[tokio::test]
+    async fn given_failing_selection_sync_when_deleting_active_version_should_delete_it_on_retry() {
+        let dir = TempDir::new().expect("Config directory should be created");
+        let key = "selection_sync_fail";
+        write_connector_versions(dir.path(), key, &[0, 1]);
+        let provider = init_provider(dir.path()).await;
+        provider
+            .set_active_sink_version(key, 1)
+            .await
+            .expect("Sink version 1 should be activated");
+        provider
+            .set_active_source_version(key, 1)
+            .await
+            .expect("Source version 1 should be activated");
+        let fail_sync = |_: &Path| Err(io::Error::other("injected dir sync failure"));
+
+        assert!(
+            provider
+                .delete_sink_config_with_sync(key, None, fail_sync)
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .delete_source_config_with_sync(key, None, fail_sync)
+                .await
+                .is_err()
+        );
+        let versions = provider.load_active_versions().await;
+        assert_eq!(versions.sinks.get(key), Some(&1));
+        assert_eq!(versions.sources.get(key), Some(&1));
+
+        provider
+            .delete_sink_config(key, None)
+            .await
+            .expect("Retried sink delete should succeed");
+        provider
+            .delete_source_config(key, None)
+            .await
+            .expect("Retried source delete should succeed");
+        let (sink, source) = configs_without_version(&provider, key).await;
+        assert_eq!(
+            sink.map(|config| config.version),
+            Some(0),
+            "the retry must delete the selected version, not its fallback"
+        );
+        assert_eq!(source.map(|config| config.version), Some(0));
     }
 }

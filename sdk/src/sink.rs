@@ -626,6 +626,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Barrier, BarrierWaitResult, Mutex};
     use std::time::Duration;
 
@@ -1176,17 +1177,34 @@ mod tests {
             "every opened instance must be closed"
         );
     }
+    /// How long each side of an [`OpenGate`] waits for the other, so a test that no longer
+    /// reaches the gate fails instead of hanging.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Tells a test that the `open` of a [`GatedOpenSink`] runs, then holds that open until the
+    /// test releases it.
+    #[derive(Debug)]
+    struct OpenGate {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
     /// A sink whose `open` waits at `gate`, so a test can act while the open still runs.
     #[derive(Debug)]
     struct GatedOpenSink {
-        gate: Option<Arc<Barrier>>,
+        gate: Option<Arc<OpenGate>>,
     }
 
     #[async_trait]
     impl Sink for GatedOpenSink {
         async fn open(&mut self) -> Result<(), Error> {
             if let Some(gate) = &self.gate {
-                let _: BarrierWaitResult = gate.wait();
+                let _entered = gate.entered.send(());
+                let _released = gate
+                    .release
+                    .lock()
+                    .expect("the gate should lock")
+                    .recv_timeout(GATE_TIMEOUT);
             }
             Ok(())
         }
@@ -1208,7 +1226,7 @@ mod tests {
     fn open_gated(
         instances: &DashMap<u32, SinkContainer<GatedOpenSink>>,
         id: u32,
-        gate: Option<Arc<Barrier>>,
+        gate: Option<Arc<OpenGate>>,
     ) -> i32 {
         let config = b"{}";
         open_instance(instances, id, SinkContainer::new, |container| unsafe {
@@ -1235,19 +1253,25 @@ mod tests {
     fn given_an_open_that_still_runs_when_its_id_is_closed_should_keep_the_reservation() {
         const ID: u32 = 9;
         let instances = Arc::new(DashMap::<u32, SinkContainer<GatedOpenSink>>::new());
-        let gate = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(OpenGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
         let first_open = {
             let instances = Arc::clone(&instances);
-            let gate = Arc::clone(&gate);
             std::thread::spawn(move || open_gated(&instances, ID, Some(gate)))
         };
-        while !instances.contains_key(&ID) {
-            std::thread::yield_now();
-        }
+        entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("the first open should start");
 
         let early_close = close_open(&instances, ID);
         let second_open = open_gated(&instances, ID, None);
-        let _: BarrierWaitResult = gate.wait();
+        release_tx
+            .send(())
+            .expect("the first open should wait at its gate");
         let first_open = first_open.join().expect("open thread panicked");
 
         assert_eq!(

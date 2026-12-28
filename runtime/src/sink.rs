@@ -1516,10 +1516,10 @@ impl SinkTask {
         // One `Schema` tag covers a whole FFI call, so messages are grouped into
         // contiguous runs of the same payload variant and each run is sent on its
         // own. No decoder mixes variants within one configured instance, but a
-        // transform can: `ProtoConvert` returns `Payload::Raw` when it can encode a
-        // message against its descriptor and `Payload::Proto` when it cannot, which
-        // turns on the message rather than the config. A uniform batch stays one run
-        // and one call.
+        // transform can: `ProtoConvert` returns `Payload::Raw` when it encodes a
+        // message against its descriptor and `Payload::Proto` for a document that is
+        // not an object and for text that is not JSON, which turns on the message
+        // rather than the config. A uniform batch stays one run and one call.
         let mut runs: Vec<(Schema, Vec<RawMessage>)> = Vec::with_capacity(1);
         let mut remaining = decoded.len();
         for input in decoded {

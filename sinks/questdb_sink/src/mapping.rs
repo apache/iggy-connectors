@@ -3020,7 +3020,7 @@ mod tests {
 
     #[test]
     fn given_proto_payload_holding_json_when_appending_should_take_the_field_path() {
-        // A transform that cannot encode against its descriptor hands the sink
+        // A transform that has no descriptor for the message hands the sink
         // proto-tagged JSON text. Treating that as one opaque column would lose
         // the field structure the document carries.
         let mut message = json_message(r#"{"unused":1}"#);

@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use gcloud_gax::grpc::Code;
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async};
 use iggy_connector_sdk::{ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata};
 use tokio::time::timeout;
@@ -156,22 +157,49 @@ impl BigQuerySink {
     async fn try_open(&mut self) -> Result<(), Error> {
         self.config.validate()?;
         let timeout_duration = self.settings.timeout;
-        timeout(timeout_duration, self.try_open_inner())
+        let last_failure = std::sync::Mutex::new(None);
+        timeout(timeout_duration, self.try_open_inner(&last_failure))
             .await
             .map_err(|_| {
-                Error::InitError(format!(
-                    "opening BigQuery sink timed out after {timeout_duration:?}"
-                ))
+                let recorded = last_failure
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                recorded.map_or_else(
+                    || {
+                        Error::InitError(format!(
+                            "opening BigQuery sink timed out after {timeout_duration:?}"
+                        ))
+                    },
+                    |failure| {
+                        Error::InitError(format!(
+                            "opening BigQuery sink timed out after {timeout_duration:?}. Last failure: {failure}"
+                        ))
+                    },
+                )
             })?
     }
 
-    async fn try_open_inner(&mut self) -> Result<(), Error> {
+    async fn try_open_inner(
+        &mut self,
+        last_failure: &std::sync::Mutex<Option<String>>,
+    ) -> Result<(), Error> {
         let mut client = BigQueryClient::connect(self.id, &self.config, &self.settings).await?;
         let policy = self.retry_policy();
 
         let context = format!("BigQuery sink ID: {} tables.get", self.id);
-        let body = retry_async(policy, &context, TableError::is_retryable, || {
-            client.fetch_table()
+        let body = retry_async(policy, &context, TableError::is_retryable, || async {
+            *last_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            match client.fetch_table().await {
+                Ok(body) => Ok(body),
+                Err(err) => {
+                    *last_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err.to_string());
+                    Err(err)
+                }
+            }
         })
         .await
         .map_err(|failure| Error::InitError(format!("cannot read the table schema: {failure}")))?;
@@ -181,11 +209,41 @@ impl BigQuerySink {
             .map_err(|e| Error::InitError(e.to_string()))?;
 
         let stream_context = format!("BigQuery sink ID: {} write stream setup", self.id);
-        let stream = retry_async(policy, &stream_context, AppendError::is_retryable, || {
-            client.resolve_write_stream()
-        })
+        let stream = retry_async(
+            policy,
+            &stream_context,
+            AppendError::is_retryable,
+            || async {
+                *last_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                match client.resolve_write_stream().await {
+                    Ok(stream) => Ok(stream),
+                    Err(err) => {
+                        if !matches!(
+                            err,
+                            AppendError::Rpc {
+                                code: Code::DeadlineExceeded,
+                                ..
+                            }
+                        ) {
+                            *last_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(format_write_stream_error(&err));
+                        }
+                        Err(err)
+                    }
+                }
+            },
+        )
         .await
-        .map_err(|failure| Error::InitError(format!("cannot open the write stream: {failure}")))?;
+        .map_err(|failure| {
+            Error::InitError(format!(
+                "cannot open the write stream: {}",
+                format_write_stream_error(&failure.error)
+            ))
+        })?;
         client.set_write_stream(stream);
 
         info!(
@@ -370,6 +428,16 @@ fn validate_row_errors(
         let _: &mut _ = unique.entry(row).or_insert(reason);
     }
     Ok(unique.into_iter().collect())
+}
+
+fn format_write_stream_error(error: &AppendError) -> String {
+    match error {
+        AppendError::Rpc { code, message } => {
+            format!("write stream setup {code:?}: {message}")
+        }
+        AppendError::MissingStream => "write stream is not initialized".to_owned(),
+        AppendError::ResponseStreamClosed => "write stream closed without a response".to_owned(),
+    }
 }
 
 #[cfg(test)]

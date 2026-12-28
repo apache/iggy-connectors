@@ -474,7 +474,34 @@ async fn given_write_stream_permission_denied_should_fail_open() {
 
     let result = sink.open().await;
 
-    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(!reason.contains("AppendRows"), "{reason}");
+}
+
+#[tokio::test]
+async fn given_table_lookup_keeps_retrying_429_should_include_last_failure_in_open_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_responses(&[(429, "rate limited")]);
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("5s".into());
+    sink_config.max_retry_delay = Some("30s".into());
+    sink_config.timeout = Some("500ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("timed out after"), "{reason}");
+    assert!(
+        reason.contains("Last failure: tables.get returned HTTP 429"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]
@@ -489,7 +516,12 @@ async fn given_write_stream_setup_keeps_retrying_should_hit_overall_open_timeout
         .await
         .expect("open deadline should finish before the test timeout");
 
-    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("timed out after"), "{reason}");
+    assert!(!reason.contains("Last failure:"), "{reason}");
+    assert!(!reason.contains("AppendRows"), "{reason}");
 }
 
 #[tokio::test]

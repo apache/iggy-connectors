@@ -249,7 +249,6 @@ impl HttpStateProvider {
                     "The save to {} that the previous instance of the source left without an answer was refused, so this instance starts from the stored state: {refusal}",
                     self.resource_label
                 );
-                self.latched.store(false, Ordering::Release);
                 Ok(())
             }
             Err(SaveError::Failed(Error::TransientState(reason))) => {
@@ -292,7 +291,7 @@ impl HttpStateProvider {
         let Some(body) = tracker.pending.as_ref().map(|pending| pending.body.clone()) else {
             return Ok(());
         };
-        self.commit_pending(&mut tracker).await?;
+        self.commit_pending_and_latch(&mut tracker).await?;
         tracker.resolved = Some(body);
         Ok(())
     }
@@ -462,6 +461,16 @@ impl HttpStateProvider {
             .map(|retry_after| Instant::now() + retry_after.min(self.retry.max_backoff));
     }
 
+    async fn commit_pending_and_latch(&self, tracker: &mut StateTracker) -> Result<(), Error> {
+        self.commit_pending(tracker).await.map_err(|save_error| {
+            let error = Error::from(save_error);
+            if matches!(error, Error::PermanentState(_)) {
+                self.latch();
+            }
+            error
+        })
+    }
+
     async fn commit_pending(&self, tracker: &mut StateTracker) -> Result<(), SaveError> {
         let Some(pending) = tracker.pending.as_mut() else {
             return Err(Error::PermanentState(format!(
@@ -485,11 +494,11 @@ impl HttpStateProvider {
             }
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
                 let message = self.permanent_save_error(status, response).await;
-                Err(self.refuse_conflict(tracker, message))
+                Err(tracker.refuse_conflict(message))
             }
             _ => {
                 let message = self.permanent_save_error(status, response).await;
-                Err(self.refuse_save(tracker, message))
+                Err(tracker.refuse_save(message))
             }
         }
     }
@@ -513,33 +522,9 @@ impl HttpStateProvider {
             Err(etag_error) => {
                 // The server stored the save, so no later instance repeats it.
                 tracker.pending = None;
-                self.latch();
                 Err(etag_error)
             }
         }
-    }
-
-    /// Latches after the stored state changed under this writer. The save can never be stored,
-    /// so it leaves the tracker.
-    fn refuse_conflict(&self, tracker: &mut StateTracker, message: String) -> SaveError {
-        tracker.pending = None;
-        self.latch();
-        SaveError::Conflict(message)
-    }
-
-    /// Latches after any other permanent save failure. A save without a try of unknown outcome
-    /// was not stored and leaves the tracker. Otherwise an earlier try may still be stored, so
-    /// the save stays, and a stopped provider hands it to the next instance.
-    fn refuse_save(&self, tracker: &mut StateTracker, message: String) -> SaveError {
-        if tracker
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !pending.unsettled)
-        {
-            tracker.pending = None;
-        }
-        self.latch();
-        SaveError::Failed(Error::PermanentState(message))
     }
 
     async fn permanent_save_error(
@@ -598,12 +583,9 @@ impl HttpStateProvider {
                     return Ok(());
                 }
                 RepeatOutcome::Conflict => {
-                    return Err(self.refuse_conflict(
-                        tracker,
-                        format!(
-                            "{refusal}; the stored state changed under this writer or its write authority was revoked"
-                        ),
-                    ));
+                    return Err(tracker.refuse_conflict(format!(
+                        "{refusal}; the stored state changed under this writer or its write authority was revoked"
+                    )));
                 }
                 RepeatOutcome::Unchanged => {}
             }
@@ -663,7 +645,7 @@ impl HttpStateProvider {
                 }
                 status => {
                     let message = self.permanent_save_error(status, response).await;
-                    return Err(self.refuse_save(tracker, message));
+                    return Err(tracker.refuse_save(message));
                 }
             }
         }
@@ -671,15 +653,7 @@ impl HttpStateProvider {
 
     async fn inspect_refused_repeat(&self, pending: &PendingSave) -> Result<RepeatOutcome, Error> {
         let mut stored_version = TrackedVersion::Unknown;
-        let stored = match self.load_with_version(&mut stored_version).await {
-            Ok(stored) => stored,
-            Err(load_error) => {
-                if matches!(load_error, Error::PermanentState(_)) {
-                    self.latch();
-                }
-                return Err(load_error);
-            }
-        };
+        let stored = self.load_with_version(&mut stored_version).await?;
         // Check the version before the bytes: saving unchanged bytes while the first try still
         // runs matches the pre-commit body at the expected version.
         if pending.expects_version(&stored_version) {
@@ -764,16 +738,16 @@ impl StateProvider for HttpStateProvider {
         }
         if let Some(pending) = tracker.pending.as_ref() {
             if pending.body == body {
-                return self.commit_pending(&mut tracker).await.map_err(Error::from);
+                return self.commit_pending_and_latch(&mut tracker).await;
             }
-            self.commit_pending(&mut tracker).await?;
+            self.commit_pending_and_latch(&mut tracker).await?;
         }
         tracker.pending = Some(PendingSave::new(
             &tracker.version,
             body,
             &self.resource_label,
         )?);
-        self.commit_pending(&mut tracker).await.map_err(Error::from)
+        self.commit_pending_and_latch(&mut tracker).await
     }
 }
 
@@ -811,6 +785,28 @@ struct StateTracker {
     /// forwarding loop saves the same bytes again after the send of that batch, and that is the
     /// same logical save.
     resolved: Option<Bytes>,
+}
+
+impl StateTracker {
+    /// Drops a save that can never be stored because the stored state changed under this writer.
+    fn refuse_conflict(&mut self, message: String) -> SaveError {
+        self.pending = None;
+        SaveError::Conflict(message)
+    }
+
+    /// Drops a save without a try of unknown outcome after a permanent failure other than a
+    /// version conflict. Otherwise an earlier try may still be stored, so the save stays and a
+    /// stopped provider hands it to the next instance.
+    fn refuse_save(&mut self, message: String) -> SaveError {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.unsettled)
+        {
+            self.pending = None;
+        }
+        SaveError::Failed(Error::PermanentState(message))
+    }
 }
 
 #[derive(Debug)]
@@ -1115,10 +1111,17 @@ mod tests {
     use iggy_common::IggyDuration;
     use secrecy::SecretString;
     use std::collections::{HashMap, HashSet};
+    use std::fmt::Write as _;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpSocket};
+    use tracing::Level;
+    use tracing::field::{Field, Visit};
+    use tracing::subscriber::DefaultGuard;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -2143,8 +2146,14 @@ mod tests {
             matches!(unanswered, Err(Error::TransientState(_))),
             "{unanswered:?}"
         );
-        drop(stopped);
         store.forbid_writes(true);
+        let refused_before_stop = stopped.resolve_pending().await;
+        assert!(
+            matches!(refused_before_stop, Err(Error::PermanentState(_))),
+            "{refused_before_stop:?}"
+        );
+        assert!(stopped.is_latched());
+        drop(stopped);
 
         for _ in 0..2 {
             let restarted = factory.storage_for("test").expect("storage should build");
@@ -2153,7 +2162,7 @@ mod tests {
                 matches!(refused, Err(Error::PermanentState(_))),
                 "a store that refuses the inherited save must fail the load, got {refused:?}"
             );
-            assert!(restarted.is_latched());
+            assert!(!restarted.is_latched());
         }
         store.forbid_writes(false);
 
@@ -2168,6 +2177,138 @@ mod tests {
             .await
             .expect("the next save follows the settled one");
         assert_eq!(store.body(), vec![2]);
+    }
+
+    type CapturedEvents = Arc<StdMutex<Vec<(Level, String)>>>;
+
+    fn capture_events() -> (DefaultGuard, CapturedEvents) {
+        let captured: CapturedEvents = Arc::new(StdMutex::new(Vec::new()));
+        let layer = CaptureEvents {
+            captured: Arc::clone(&captured),
+        }
+        .with_filter(LevelFilter::WARN);
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        (guard, captured)
+    }
+
+    struct CaptureEvents {
+        captured: CapturedEvents,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureEvents {
+        fn on_event(&self, event: &tracing::Event<'_>, _context: LayerContext<'_, S>) {
+            let mut recorded = Recorded(String::new());
+            event.record(&mut recorded);
+            self.captured
+                .lock()
+                .expect("capture lock")
+                .push((*event.metadata().level(), recorded.0));
+        }
+    }
+
+    struct Recorded(String);
+
+    impl Visit for Recorded {
+        fn record_debug(&mut self, _field: &Field, value: &dyn fmt::Debug) {
+            write!(self.0, "{value:?} ").expect("writing to String cannot fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_inherited_save_refused_by_a_conflict_when_restarted_source_loads_should_not_log_latch_error()
+     {
+        let server = MockServer::start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        mount_scripted_store(&server, &store).await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(100));
+        config.retry.enabled = false;
+        let factory = HttpStateFactory::new(&config).expect("test factory should build");
+        let stopped = factory.storage_for("test").expect("storage should build");
+        stopped.load().await.unwrap();
+        store.refuse_next_writes(1);
+        let unanswered = stopped.save(ConnectorState(vec![1])).await;
+        assert!(
+            matches!(unanswered, Err(Error::TransientState(_))),
+            "{unanswered:?}"
+        );
+        drop(stopped);
+        store.seed(vec![9]);
+
+        let (_capture, captured) = capture_events();
+        let restarted = factory.storage_for("test").expect("storage should build");
+        let loaded = restarted.load().await.expect(
+            "a conflicting inherited save should be dropped so the restart loads the stored state",
+        );
+        assert_eq!(loaded.map(|state| state.0), Some(vec![9]));
+        assert!(!restarted.is_latched());
+        {
+            let events = captured.lock().expect("capture lock");
+            assert!(
+                events.iter().any(|(level, message)| {
+                    *level == Level::WARN
+                        && message
+                            .contains("was refused, so this instance starts from the stored state")
+                }),
+                "expected conflict recovery warning during load, got {events:?}"
+            );
+            assert!(
+                !events.iter().any(|(level, message)| {
+                    *level == Level::ERROR && message.contains("fail fast until restart")
+                }),
+                "settling a conflicting inherited save must not log a latch error, got {events:?}"
+            );
+        }
+
+        // `resolve_pending` must still latch and log the error on a conflict.
+        store.lose_next_reply();
+        let pending_save = restarted.save(ConnectorState(vec![2])).await;
+        assert!(
+            matches!(pending_save, Err(Error::TransientState(_))),
+            "{pending_save:?}"
+        );
+        store.forget_keys();
+        store.seed(vec![10]);
+        captured.lock().expect("capture lock").clear();
+        let resolved = restarted.resolve_pending().await;
+        assert!(
+            matches!(resolved, Err(Error::PermanentState(_))),
+            "{resolved:?}"
+        );
+        assert!(restarted.is_latched());
+        {
+            let events = captured.lock().expect("capture lock");
+            assert!(
+                events.iter().any(|(level, message)| {
+                    *level == Level::ERROR && message.contains("fail fast until restart")
+                }),
+                "resolve_pending conflict must log the latch error, got {events:?}"
+            );
+        }
+        drop(restarted);
+
+        // `save` must still latch and log the error on a conflict.
+        let fresh = factory.storage_for("test").expect("storage should build");
+        let reloaded = fresh.load().await.expect("fresh load should succeed");
+        assert_eq!(reloaded.map(|state| state.0), Some(vec![10]));
+        store.seed(vec![11]);
+        captured.lock().expect("capture lock").clear();
+        let conflicted = fresh.save(ConnectorState(vec![3])).await;
+        assert!(
+            matches!(conflicted, Err(Error::PermanentState(_))),
+            "{conflicted:?}"
+        );
+        assert!(fresh.is_latched());
+        {
+            let events = captured.lock().expect("capture lock");
+            assert!(
+                events.iter().any(|(level, message)| {
+                    *level == Level::ERROR && message.contains("fail fast until restart")
+                }),
+                "save conflict must log the latch error, got {events:?}"
+            );
+        }
     }
 
     #[tokio::test]

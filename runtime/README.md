@@ -502,8 +502,11 @@ A restart applies the `enabled` field of the configuration it starts from. With
 `GET /sources/{key}` shows it as disabled. A connector that was disabled when the
 runtime started is listed as stopped and disabled, but the runtime loads plugins
 only when it starts, so a restart that enables it answers `409 Conflict` with
-`plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
-restart keeps its plugin loaded, so a later restart can enable it again.
+`plugin_not_loaded` until the runtime itself restarts. A connector whose plugin
+loaded at startup keeps it loaded when a restart disables it, so a later restart
+can enable it again. If the plugin failed to load at startup, a restart that
+disables the connector succeeds, but a later restart that enables it answers
+`409 Conflict` with `plugin_not_loaded` until the runtime itself restarts.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

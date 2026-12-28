@@ -151,6 +151,8 @@ Additional mechanics of the local provider:
 
 - Only `*.toml` files directly inside the directory are loaded - hidden files (starting with `.`) and `Cargo.toml` are skipped.
 - Multiple files sharing the same connector `key` form a version history (each file carries its own `version`). The active version of each connector is persisted in `{config_dir}/.active_versions.toml` and can be selected via the HTTP API. Without a saved selection, the highest version is used. Changing this selection does not update a running connector. The selected version runs after the next connector restart or process startup.
+- If `.active_versions.toml` cannot be read or parsed, startup and connector restarts fall back to the highest version of each connector, but `PUT /{sinks|sources}/{key}/configs/active` and `DELETE /{sinks|sources}/{key}/configs` fail without changing anything, so they cannot overwrite the selections of other connectors. Repair or remove the file before you retry those requests.
+- On Unix, the provider syncs the directory after each change. If that sync fails after the new file is in place, the API answers `500 Internal Server Error` although the change is stored: `POST /{sinks|sources}/{key}/configs` has added the new version, and a delete has removed its version. A retry of the same request then adds another version or deletes another one, so list the stored versions with `GET /{sinks|sources}/{key}/configs` before you retry. A delete whose selection change cannot be saved puts the previous selection back.
 - Top-level `plugin_config` fields can be overridden per connector via environment variables using the `IGGY_CONNECTORS_{SINK|SOURCE}_{KEY}_PLUGIN_CONFIG_<FIELD>` convention, e.g. `IGGY_CONNECTORS_SINK_QUICKWIT_PLUGIN_CONFIG_URL`.
 
 ### HTTP Configuration Provider
@@ -262,8 +264,11 @@ A restart applies the `enabled` field of the configuration it starts from. With
 `GET /sources/{key}` shows it as disabled. A connector that was disabled when the
 runtime started is listed as stopped and disabled, but the runtime loads plugins
 only when it starts, so a restart that enables it answers `409 Conflict` with
-`plugin_not_loaded` until the runtime itself restarts. A connector disabled by a
-restart keeps its plugin loaded, so a later restart can enable it again.
+`plugin_not_loaded` until the runtime itself restarts. A connector whose plugin
+loaded at startup keeps it loaded when a restart disables it, so a later restart
+can enable it again. If the plugin failed to load at startup, a restart that
+disables the connector succeeds, but a later restart that enables it answers
+`409 Conflict` with `plugin_not_loaded` until the runtime itself restarts.
 
 The HTTP API exposes these endpoints.
 

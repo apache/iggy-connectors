@@ -6842,7 +6842,6 @@ name = "iggy_connector_test_plugin"
 version = "0.0.1"
 dependencies = [
  "async-trait",
- "dashmap",
  "iggy_connector_sdk",
  "serde",
  "tokio",

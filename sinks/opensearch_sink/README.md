@@ -624,11 +624,11 @@ mapping. Then:
    and in `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it
    overrides the file. With the HTTP config provider, make a version with
    `enabled = false` the active one on the config server. Then restart the
-   runtime process, or stop the runtime. Do not use
-   `POST /sinks/{key}/restart` for this: it never checks `enabled`, so it
-   starts the sink again. Wait for the log line
-   `Sink: <name> is disabled (<key>)` on each runtime, or for the process to
-   exit.
+   runtime process, stop the runtime, or publish a newest version with
+   `enabled = false` and call `POST /sinks/{key}/restart` so the sink stops
+   and stays disabled. Wait for the log line
+   `Sink: <name> is disabled (<key>)` or `GET /sinks/{key}` showing
+   `"status": "stopped"` on each runtime, or for the process to exit.
 
    A sink still writing hits the write block set in migration step 2. With
    `at_most_once` it drops every batch until it stops, and logs their
@@ -872,9 +872,9 @@ indexed.
 adds one. The sink's own retries, up to `max_retries` for each bulk request,
 run inside one call, so a call that fails after them counts once. At least
 once, each redelivery by the runtime is a new call and counts again if it
-fails. When the delivery stops, for example on a permanent failure or once
-`retry_max_attempts` runs out, the runtime counts the stop as well, so the
-last failed call and the stop together add two.
+fails. Stopping the delivery on a permanent failure or once
+`retry_max_attempts` runs out does not add a second error beyond the failed
+call that triggered it.
 
 The sink's own counters, reported in its close-time log line, count documents:
 `documents_indexed` the messages OpenSearch indexed and `errors` the

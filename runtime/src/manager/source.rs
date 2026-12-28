@@ -379,8 +379,10 @@ impl SourceManager {
     /// Records the configuration of a connector that a restart leaves stopped, because the
     /// configuration disables it.
     async fn keep_disabled(&self, key: &str, config: SourceConfig) {
-        if let Some(details) = self.sources.get(key).map(|entry| entry.value().clone()) {
+        if let Some(details) = self.get(key) {
             let mut details = details.lock().await;
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config;
             details.info.enabled = false;
         }
@@ -413,14 +415,18 @@ impl SourceManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_source_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-        // Without a plugin there is nothing to stop, and the status keeps the reason.
-        if config.enabled && details.lock().await.container.is_none() {
-            return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+        if config.enabled {
+            source::check_source_settings(&config.streams, config.transforms.as_ref())?;
+            // Without a plugin there is nothing to stop, and the status keeps the reason.
+            if details.lock().await.container.is_none() {
+                return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
+            }
         }
 
         info!("Restarting source connector: {key}");
@@ -430,17 +436,24 @@ impl SourceManager {
             info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         }
+        if context.is_shutting_down() {
+            return Err(RuntimeError::ShuttingDown);
+        }
 
         if let Err(error) = self
             .start_connector(key, &config, iggy_client, metrics, context)
             .await
         {
-            error!("Failed to restart source connector: {key}. {error}");
-            details
-                .lock()
-                .await
-                .record_error(&error.to_string(), Some(metrics));
-            return Err(error);
+            if matches!(error, RuntimeError::ShuttingDown) {
+                return Err(error);
+            }
+            let reason = error.to_string();
+            error!("Failed to restart source connector: {key}. {reason}");
+            details.lock().await.record_error(&reason, Some(metrics));
+            return Err(RuntimeError::ConnectorStartFailed {
+                key: key.to_owned(),
+                reason,
+            });
         }
         info!("Source connector: {key} restarted successfully.");
         Ok(())
@@ -568,8 +581,12 @@ impl fmt::Debug for SourceDetails {
 )]
 mod tests {
     use super::*;
-    use crate::configs::connectors::{ConnectorKey, CreateSourceConfig, SourceConfig};
+    use crate::configs::connectors::{
+        ConnectorKey, CreateSourceConfig, SourceConfig, StreamProducerConfig, TransformsConfig,
+    };
     use crate::context::test_support::test_context;
+    use iggy_connector_sdk::Schema;
+    use iggy_connector_sdk::transforms::TransformType;
     use std::str::FromStr;
     use tempfile::TempDir;
 
@@ -1150,22 +1167,41 @@ mod tests {
         );
     }
 
-    /// Writes an enabled configuration for the source `key` as its next version.
-    async fn publish_enabled_config(context: &RuntimeContext, key: &str) {
+    fn source_stream(stream: &str, topic: &str) -> StreamProducerConfig {
+        StreamProducerConfig {
+            stream: stream.to_owned(),
+            topic: topic.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn source_config(enabled: bool, streams: Vec<StreamProducerConfig>) -> CreateSourceConfig {
+        CreateSourceConfig {
+            enabled,
+            name: "test source".to_owned(),
+            path: "/path/to/test".to_owned(),
+            streams,
+            ..Default::default()
+        }
+    }
+
+    async fn publish_config(context: &RuntimeContext, key: &str, config: CreateSourceConfig) {
         let key = ConnectorKey::from_str(key).expect("a valid connector key");
         let _: SourceConfig = context
             .config_provider
-            .create_source_config(
-                &key,
-                CreateSourceConfig {
-                    enabled: true,
-                    name: "test source".to_owned(),
-                    path: "/path/to/test".to_owned(),
-                    ..Default::default()
-                },
-            )
+            .create_source_config(&key, config)
             .await
             .expect("the configuration should be written");
+    }
+
+    /// Writes an enabled configuration for the source `key` as its next version.
+    async fn publish_enabled_config(context: &RuntimeContext, key: &str) {
+        publish_config(
+            context,
+            key,
+            source_config(true, vec![source_stream("test_stream", "test_topic")]),
+        )
+        .await;
     }
 
     async fn restart(context: &Arc<RuntimeContext>, key: &str) -> Result<(), RuntimeError> {
@@ -1276,5 +1312,137 @@ mod tests {
             "the tokio worker stayed blocked during cleanup_sender instead of running sibling tasks"
         );
         assert!(!source::SOURCE_SENDERS.contains_key(&plugin_id));
+    }
+
+    #[tokio::test]
+    async fn given_a_running_source_when_restarted_with_a_config_that_cannot_start_should_keep_it_running()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.handler_tasks = vec![tokio::spawn(std::future::pending())];
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        context.metrics.increment_sources_running();
+
+        let invalid_configs = [
+            source_config(true, vec![]),
+            source_config(
+                true,
+                vec![StreamProducerConfig {
+                    linger_time: Some("not_a_duration".to_owned()),
+                    ..source_stream("test_stream", "test_topic")
+                }],
+            ),
+            source_config(true, vec![source_stream("", "test_topic")]),
+            source_config(true, vec![source_stream("test_stream", "")]),
+            source_config(
+                true,
+                vec![StreamProducerConfig {
+                    schema: Schema::Avro,
+                    avro_schema_json: Some("{invalid avro".to_owned()),
+                    ..source_stream("test_stream", "test_topic")
+                }],
+            ),
+            CreateSourceConfig {
+                transforms: Some(TransformsConfig {
+                    transforms: HashMap::from([(
+                        TransformType::AddFields,
+                        serde_json::json!({"enabled": "not_a_bool"}),
+                    )]),
+                }),
+                ..source_config(true, vec![source_stream("test_stream", "test_topic")])
+            },
+        ];
+
+        for invalid in invalid_configs {
+            publish_config(&context, "pg", invalid).await;
+            let result = restart(&context, "pg").await;
+
+            assert!(
+                matches!(result, Err(RuntimeError::InvalidConfiguration(_))),
+                "the restart should refuse the configuration before stopping, got: {result:?}"
+            );
+            let details = context.sources.get("pg").expect("the source should exist");
+            let details = details.lock().await;
+            assert_eq!(details.info.status, ConnectorStatus::Running);
+            assert!(
+                details.handler_tasks.iter().all(|task| !task.is_finished()),
+                "the running source task should not be stopped"
+            );
+        }
+        assert_eq!(context.metrics.get_sources_running(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_restart_disabling_source_when_kept_disabled_should_update_name_and_format() {
+        let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
+        let updated = SourceConfig {
+            key: "pg".to_owned(),
+            enabled: false,
+            version: 2,
+            name: "Renamed Disabled Source".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Toml),
+            ..Default::default()
+        };
+
+        manager.keep_disabled("pg", updated).await;
+
+        let details = manager.get("pg").expect("source must exist");
+        let details = details.lock().await;
+        assert!(!details.info.enabled);
+        assert_eq!(details.info.name, "Renamed Disabled Source");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Toml));
+    }
+
+    #[tokio::test]
+    async fn given_source_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
+     {
+        let dir = TempDir::new().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("source_bad_0.toml"),
+            r#"
+type = "source"
+key = "bad"
+enabled = true
+version = 0
+name = "Bad Source"
+path = "unused"
+
+[[streams]]
+stream = "events"
+topic = "orders"
+schema = "json"
+"#,
+        )
+        .expect("write source config");
+
+        let mut details = create_test_source_details("bad", 1);
+        details.container = None;
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
+        let context = test_context(vec![], vec![details], dir.path()).await;
+
+        let result = context
+            .sources
+            .restart_connector(
+                "bad",
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
+        let details = context.sources.get("bad").expect("source must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert_eq!(
+            details
+                .info
+                .last_error
+                .as_ref()
+                .map(|err| err.message.as_str()),
+            Some("incompatible interface version")
+        );
     }
 }

@@ -100,12 +100,52 @@ async fn given_a_source_whose_restart_fails_when_listed_should_show_the_error(
 
     let (status, body) = api.restart("sources", SOURCE_KEY).await;
 
-    assert!(!status.is_success(), "the restart should fail: {body}");
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a start that fails after the stop should answer 500, got: {body}"
+    );
+    let reply: Value = serde_json::from_str(&body).expect("error response JSON");
+    assert_eq!(
+        reply["code"], "connector_start_failed",
+        "a post-stop start failure must not reuse invalid_configuration: {body}"
+    );
     let source = api.connector("sources", SOURCE_KEY).await;
     assert_eq!(source["status"], "error", "{source}");
     assert!(
         source["last_error"]["message"].is_string(),
         "the failed restart should leave its reason: {source}"
+    );
+}
+
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_a_sink_whose_open_fails_on_restart_should_answer_connector_start_failed(
+    harness: &TestHarness,
+) {
+    let (runtime, _config_dir) = start_runtime(harness, &[]).await;
+    let api = Api::new(&runtime);
+    api.wait_for_status("sinks", SINK_KEY, "running").await;
+    let mut config = api.active_config("sinks", SINK_KEY).await;
+    config["plugin_config"]["open_delay_ms"] = Value::from("not a delay");
+    api.publish_config("sinks", SINK_KEY, &config).await;
+
+    let (status, body) = api.restart("sinks", SINK_KEY).await;
+
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a sink start that fails after the stop should answer 500, got: {body}"
+    );
+    let reply: Value = serde_json::from_str(&body).expect("error response JSON");
+    assert_eq!(
+        reply["code"], "connector_start_failed",
+        "a post-stop sink start failure must not reuse invalid_configuration: {body}"
+    );
+    let sink = api.connector("sinks", SINK_KEY).await;
+    assert_eq!(sink["status"], "error", "{sink}");
+    assert!(
+        sink["last_error"]["message"].is_string(),
+        "the failed sink restart should leave its reason: {sink}"
     );
 }
 

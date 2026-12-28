@@ -273,6 +273,13 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
+    /// Whether an open of this container succeeded, as opposed to a reservation whose open still
+    /// runs.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.source.is_some()
+    }
+
     /// # Safety
     /// Do not copy the configuration pointer
     #[expect(
@@ -992,6 +999,7 @@ macro_rules! source_connector {
                 $crate::connector_macro_support::close_instance(
                     &INSTANCES,
                     id,
+                    SourceContainer::is_open,
                     || {
                         tracing::error!(
                             "Source connector with ID: {id} was not found and cannot be closed."

@@ -18,6 +18,7 @@
 use crate::benchmark;
 use crate::configs::connectors::{
     DeliveryGuarantee, InvalidMessages, SinkConfig, SinkDeliveryConfig, StreamConsumerConfig,
+    TransformsConfig,
 };
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
@@ -35,7 +36,7 @@ use bytes::Bytes;
 use dlopen2::wrapper::Container;
 use futures::{Stream, StreamExt};
 use iggy::prelude::{
-    Checkpoint, Client, CommitPolicy, HeaderKey, HeaderValue, IggyClient, IggyConsumer,
+    Checkpoint, Client, CommitPolicy, HeaderKey, HeaderValue, Identifier, IggyClient, IggyConsumer,
     IggyConsumerState, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollOptions,
     PollingStrategy, ReadError, UserClient,
 };
@@ -71,10 +72,6 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 ///
 /// Only system-level errors that prevent any connector from running are
 /// propagated as `Err`.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
@@ -149,8 +146,19 @@ pub async fn init(
                 })
             }
         };
-        let plugin =
-            initialize_plugin(connector, plugin_id, &key, &path, &config, iggy_clients).await;
+        let Some(plugin) = initialize_plugin(
+            connector,
+            plugin_id,
+            &key,
+            &path,
+            &config,
+            iggy_clients,
+            shutdown,
+        )
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
@@ -181,7 +189,8 @@ async fn initialize_plugin(
     path: &str,
     config: &SinkConfig,
     iggy_clients: &IggyClients,
-) -> SinkConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SinkConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = open_sink(
@@ -211,35 +220,40 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Failed to initialize sink container with name: {name} ({key}). {error}");
-        return plugin;
+        return Some(plugin);
     }
 
-    let enabled = enable_delivery(
+    let delivery = match enable_delivery(
         connector.container.clone(),
         plugin_id,
         key,
         &config.delivery,
     )
-    .await;
-    let setup = async {
-        // A delivery refusal names its own cause, so it is not reported as a consumer failure.
-        let delivery = enabled.map_err(|error| error.to_string())?;
-        let consumers_failed =
-            |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
-        let client = iggy_clients
-            .connect_sink_client()
-            .await
-            .map_err(consumers_failed)?;
-        match setup_sink_consumers(key, config, &client).await {
-            Ok(consumers) => Ok((client, consumers, delivery)),
-            Err(error) => {
-                release_sink_client(client, plugin_id).await;
-                Err(consumers_failed(error))
-            }
+    .await
+    {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            let message = error.to_string();
+            error!("Sink: {name} ({key}) - {message}");
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            plugin.error = Some(message);
+            return Some(plugin);
         }
     };
-    match setup.await {
-        Ok((client, consumers, delivery)) => {
+
+    let mut connect_shutdown = shutdown.clone();
+    let setup_outcome = connect_and_setup_until_shutdown(
+        shutdown,
+        iggy_clients.connect_sink_client(connect_shutdown.requested()),
+        |client| async move { setup_sink_consumers(key, config, &client).await },
+        |client| release_sink_client(client, plugin_id),
+    )
+    .await;
+
+    match setup_outcome {
+        SetupOutcome::Ready(client, consumers) => {
             plugin.client = Some(client);
             plugin.delivery = delivery;
             for (consumer, decoder, batch_size, transforms) in consumers {
@@ -253,16 +267,80 @@ async fn initialize_plugin(
             info!(
                 "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(message) => {
+        SetupOutcome::Failed(error) => {
+            let message = format!("Failed to set up sink consumers: {error}");
             error!("Sink: {name} ({key}) - {message}");
             PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
                 .close()
                 .await;
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        SetupOutcome::Shutdown => {
+            info!(
+                "Shutting down during setup of sink: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            None
         }
     }
-    plugin
+}
+
+enum SetupOutcome<C, T> {
+    Ready(C, T),
+    Failed(RuntimeError),
+    Shutdown,
+}
+
+async fn connect_and_setup_until_shutdown<
+    C,
+    T,
+    ConnectFut,
+    SetupFn,
+    SetupFut,
+    ReleaseFn,
+    ReleaseFut,
+>(
+    shutdown: &ShutdownSignal,
+    connect: ConnectFut,
+    setup: SetupFn,
+    release: ReleaseFn,
+) -> SetupOutcome<C, T>
+where
+    C: Clone,
+    ConnectFut: Future<Output = Result<C, RuntimeError>>,
+    SetupFn: FnOnce(C) -> SetupFut,
+    SetupFut: Future<Output = Result<T, RuntimeError>>,
+    ReleaseFn: FnOnce(C) -> ReleaseFut,
+    ReleaseFut: Future<Output = ()>,
+{
+    let mut shutdown_rx = shutdown.clone();
+    let client = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return SetupOutcome::Shutdown,
+        connected = connect => match connected {
+            Ok(client) => client,
+            Err(error) => return SetupOutcome::Failed(error),
+        },
+    };
+    tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => {
+            release(client).await;
+            SetupOutcome::Shutdown
+        }
+        configured = setup(client.clone()) => match configured {
+            Ok(consumers) => SetupOutcome::Ready(client, consumers),
+            Err(error) => {
+                release(client).await;
+                SetupOutcome::Failed(error)
+            }
+        },
+    }
 }
 
 /// Starts the consume tasks of every sink that started and marks it as Running.
@@ -345,15 +423,10 @@ pub fn spawn_consume_tasks(
         );
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    if consumers.is_empty() {
-        // Without a task, nothing else shuts the client down.
-        drop(tokio::spawn(release_sink_client(client, plugin_id)));
-        return (shutdown_tx, Vec::new());
-    }
     // Each task gets its own reference and none stays here, so the task that
     // ends last finds the client unshared.
     let clients = vec![client; consumers.len()];
-    let mut task_handles = Vec::new();
+    let mut task_handles = Vec::with_capacity(consumers.len());
     let labels = Arc::new(SinkLabels::new(plugin_key));
     let at_most_once = delivery.is_none();
     for ((mut consumer, decoder, batch_size, transforms), task_client) in
@@ -369,6 +442,7 @@ pub fn spawn_consume_tasks(
             topic: consumer.topic().to_string(),
         };
         let handle = tokio::spawn(async move {
+            let shutdown_probe = shutdown_rx.clone();
             let mut messages = ConsumerMessages {
                 consumer: &mut consumer,
                 client: &task_client,
@@ -397,6 +471,7 @@ pub fn spawn_consume_tasks(
                 }
             }
             .await;
+            let stopped_by_caller = shutdown_probe.has_changed().unwrap_or(true);
             if let Err(error) = result {
                 error!(
                     "Failed to consume messages for sink connector with ID: {plugin_id}: {error}"
@@ -418,12 +493,21 @@ pub fn spawn_consume_tasks(
                 Err(error) if at_most_once => {
                     metrics.inc_errors_with_labels(&labels.counter);
                     let error = RuntimeError::SinkConsumerShutdownFailed {
+                        key: plugin_key.clone(),
                         stream: consumer.stream().to_string(),
                         topic: consumer.topic().to_string(),
                         error: Box::new(error),
                     };
                     error!("Sink connector with ID: {plugin_id}: {error}");
-                    Err(error)
+                    if stopped_by_caller {
+                        Err(error)
+                    } else {
+                        context
+                            .sinks
+                            .set_error(&plugin_key, plugin_id, &error.to_string(), Some(&metrics))
+                            .await;
+                        Ok(())
+                    }
                 }
                 Err(error) => {
                     warn!(
@@ -494,7 +578,10 @@ pub trait SinkOffsets: Clone + Sync + Send + 'static {
 
 impl SinkOffsets for IggyConsumerState {
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send {
-        self.commit(checkpoint)
+        iggy_common::with_binary_deadline(
+            iggy_common::binary_operation_deadline(),
+            self.commit(checkpoint),
+        )
     }
 }
 
@@ -946,9 +1033,27 @@ pub async fn enable_delivery(
         })?
 }
 
-/// Checks what of the streams and the delivery settings of a sink needs no connection, so that
-/// a restart can refuse a configuration that cannot start before it stops the running instance.
+/// Checks what of the streams, transforms, schemas, and delivery settings of a sink needs no
+/// connection, so that a restart can refuse a configuration that cannot start before it stops
+/// the running instance.
 pub fn check_sink_settings(
+    key: &str,
+    streams: &[StreamConsumerConfig],
+    transforms: Option<&TransformsConfig>,
+    delivery: &SinkDeliveryConfig,
+) -> Result<(), RuntimeError> {
+    if let Some(transforms_config) = transforms {
+        let _: Vec<Arc<dyn Transform>> = load_sink_transforms(transforms_config)?;
+    }
+    check_sink_streams(key, streams, delivery)?;
+    for stream in streams {
+        let _: Arc<dyn StreamDecoder> = stream_decoder(stream)?;
+    }
+    Ok(())
+}
+
+fn check_sink_streams(
+    key: &str,
     streams: &[StreamConsumerConfig],
     delivery: &SinkDeliveryConfig,
 ) -> Result<(), RuntimeError> {
@@ -957,8 +1062,24 @@ pub fn check_sink_settings(
             "The sink lists no stream, so it would consume nothing.".to_owned(),
         ));
     }
+    let default_consumer_group = format!("iggy-connect-sink-{key}");
     let mut topics = HashSet::new();
     for stream in streams {
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let consumer_group = stream
+            .consumer_group
+            .as_deref()
+            .unwrap_or(&default_consumer_group);
+        let _: Identifier = Identifier::named(consumer_group).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid consumer group name {consumer_group:?}: {error}"
+            ))
+        })?;
         let _: PollOptions = poll_options(stream, delivery.guarantee)?;
         if stream.topics.is_empty() {
             return Err(RuntimeError::InvalidConfiguration(format!(
@@ -967,6 +1088,12 @@ pub fn check_sink_settings(
             )));
         }
         for topic in &stream.topics {
+            let _: Identifier = Identifier::named(topic).map_err(|error| {
+                RuntimeError::InvalidConfiguration(format!(
+                    "Invalid topic name {topic:?} for stream {:?}: {error}",
+                    stream.stream
+                ))
+            })?;
             // The plugin learns only the stream and the topic of a batch, so it cannot keep two
             // consumers of one topic apart. The consumers name both by their names.
             if !topics.insert((stream.stream.as_str(), topic.as_str())) {
@@ -975,6 +1102,38 @@ pub fn check_sink_settings(
         }
     }
     sink_delivery::check_options(delivery)
+}
+
+fn load_sink_transforms(
+    transforms_config: &TransformsConfig,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    transform::load(transforms_config).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn stream_decoder(stream: &StreamConsumerConfig) -> Result<Arc<dyn StreamDecoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroConfig::default()
+            };
+            Ok(Arc::new(AvroStreamDecoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro decoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.decoder())
+        }
+    }
 }
 
 fn duplicate_topic(stream: &str, topic: &str) -> RuntimeError {
@@ -1026,9 +1185,7 @@ pub async fn setup_sink_consumers(
     RuntimeError,
 > {
     let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
+        let loaded = load_sink_transforms(transforms_config)?;
         for t in &loaded {
             info!("Loaded transform: {:?} for sink: {key}", t.r#type());
         }
@@ -1037,7 +1194,7 @@ pub async fn setup_sink_consumers(
         vec![]
     };
 
-    check_sink_settings(&config.streams, &config.delivery)?;
+    check_sink_streams(key, &config.streams, &config.delivery)?;
     let mut consumers = Vec::new();
     for stream in &config.streams {
         let poll_options = poll_options(stream, config.delivery.guarantee)?;
@@ -1046,6 +1203,7 @@ pub async fn setup_sink_consumers(
             .consumer_group
             .as_deref()
             .unwrap_or(&default_consumer_group);
+        let decoder = stream_decoder(stream)?;
         for topic in &stream.topics {
             let mut consumer = iggy_client
                 .consumer_group(consumer_group, &stream.stream, topic)?
@@ -1054,27 +1212,12 @@ pub async fn setup_sink_consumers(
                 .poll_options(poll_options)
                 .build();
             consumer.init().await?;
-            let decoder: Arc<dyn StreamDecoder> = match stream.schema {
-                Schema::Avro => {
-                    let avro_config = AvroConfig {
-                        schema_json: stream.avro_schema_json.clone(),
-                        schema_path: stream.avro_schema_path.clone(),
-                        ..AvroConfig::default()
-                    };
-                    Arc::new(AvroStreamDecoder::try_new(avro_config).map_err(|error| {
-                        RuntimeError::InvalidConfiguration(format!(
-                            "Failed to create Avro decoder for stream '{}': {error}",
-                            stream.stream
-                        ))
-                    })?)
-                }
-                other @ (Schema::Json
-                | Schema::Raw
-                | Schema::Text
-                | Schema::Proto
-                | Schema::FlatBuffer) => other.decoder(),
-            };
-            consumers.push((consumer, decoder, poll_options.count, transforms.clone()));
+            consumers.push((
+                consumer,
+                decoder.clone(),
+                poll_options.count,
+                transforms.clone(),
+            ));
         }
     }
     Ok(consumers)
@@ -1110,6 +1253,12 @@ fn poll_options(
     if let Some(min_count) = stream.min_count {
         options.min_count = min_count;
     }
+    options.validate().map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!(
+            "Invalid poll options for stream '{}': {error}",
+            stream.stream
+        ))
+    })?;
     Ok(options)
 }
 
@@ -3111,6 +3260,171 @@ mod tests {
         assert!(
             message.contains("max_wait") && message.contains("min_count"),
             "the error must name the settings that replace poll_interval, got: {message}"
+        );
+    }
+
+    #[test]
+    fn given_out_of_range_poll_limits_when_building_poll_options_should_refuse_them() {
+        for stream in [
+            StreamConsumerConfig {
+                max_wait: Some("11m".to_owned()),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                min_count: Some(0),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                batch_length: Some(0),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                batch_length: Some(10),
+                min_count: Some(11),
+                ..StreamConsumerConfig::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    poll_options(&stream, DeliveryGuarantee::AtMostOnce),
+                    Err(RuntimeError::InvalidConfiguration(_))
+                ),
+                "poll limits in {stream:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn given_invalid_names_transforms_or_avro_schema_when_checking_sink_settings_should_refuse_them()
+     {
+        let valid_stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            ..StreamConsumerConfig::default()
+        };
+        assert!(
+            check_sink_settings(
+                "es",
+                std::slice::from_ref(&valid_stream),
+                None,
+                &SinkDeliveryConfig::default(),
+            )
+            .is_ok()
+        );
+
+        let invalid_streams = [
+            StreamConsumerConfig {
+                stream: String::new(),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                topics: vec![String::new()],
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                consumer_group: Some(String::new()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                schema: Schema::Avro,
+                avro_schema_json: Some("{not valid avro".to_owned()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                max_wait: Some("11m".to_owned()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                min_count: Some(0),
+                ..valid_stream.clone()
+            },
+        ];
+        for stream in invalid_streams {
+            assert!(
+                matches!(
+                    check_sink_settings(
+                        "es",
+                        std::slice::from_ref(&stream),
+                        None,
+                        &SinkDeliveryConfig::default()
+                    ),
+                    Err(RuntimeError::InvalidConfiguration(_))
+                ),
+                "stream {stream:?} should be refused"
+            );
+        }
+
+        let broken_transform = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::AddFields,
+                serde_json::json!({"enabled": "not_a_bool"}),
+            )]),
+        };
+        assert!(matches!(
+            check_sink_settings(
+                "es",
+                &[valid_stream],
+                Some(&broken_transform),
+                &SinkDeliveryConfig::default(),
+            ),
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_connect_when_shutdown_requested_should_abort_setup_promptly() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let setup_task = tokio::spawn(async move {
+            connect_and_setup_until_shutdown(
+                &shutdown,
+                std::future::pending::<Result<u32, RuntimeError>>(),
+                |_| async { Ok::<(), RuntimeError>(()) },
+                |_| async {},
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt a hanging sink client connect")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_consumer_setup_when_shutdown_requested_should_release_client() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setup_task = {
+            let released = Arc::clone(&released);
+            tokio::spawn(async move {
+                connect_and_setup_until_shutdown(
+                    &shutdown,
+                    async { Ok::<u32, RuntimeError>(42) },
+                    |_| std::future::pending::<Result<(), RuntimeError>>(),
+                    move |client| async move {
+                        assert_eq!(client, 42);
+                        released.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt hanging consumer setup")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+        assert!(
+            released.load(Ordering::SeqCst),
+            "connected sink client must be released when shutdown interrupts setup"
         );
     }
 }

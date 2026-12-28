@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::{error, info, warn};
 
 #[derive(Debug)]
@@ -150,10 +150,23 @@ impl SinkManager {
             )
         };
 
+        let (finished, running): (Vec<_>, Vec<_>) =
+            task_handles.into_iter().partition(JoinHandle::is_finished);
+        for handle in finished {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(
+                    "Sink connector: {key} had a consume task that ended with an error before this stop: {error}"
+                ),
+                Err(error) => warn!(
+                    "Sink connector: {key} had a consume task that ended abnormally before this stop: {error}"
+                ),
+            }
+        }
         if let Some(tx) = shutdown_tx {
             let _shutdown = tx.send(());
         }
-        let failures = drain_consume_tasks(key, task_handles, budget).await;
+        let failures = drain_consume_tasks(key, running, budget).await;
         if let (Some(plugin_id), Some(container)) = (instance, container) {
             close_instance(container, plugin_id, key).await;
         }
@@ -196,7 +209,10 @@ impl SinkManager {
 
         // Connected before the plugin starts, so a refused connection leaves no
         // plugin instance behind.
-        let client = context.iggy_clients.connect_sink_client().await?;
+        let client = context
+            .iggy_clients
+            .connect_sink_client(context.shutdown_requested())
+            .await?;
         if let Err(error) = sink::open_sink(
             container.clone(),
             config.plugin_config.clone().unwrap_or_default(),
@@ -269,8 +285,10 @@ impl SinkManager {
     /// Records the configuration of a connector that a restart leaves stopped, because the
     /// configuration disables it.
     async fn keep_disabled(&self, key: &str, config: SinkConfig) {
-        if let Some(details) = self.sinks.get(key).map(|entry| entry.value().clone()) {
+        if let Some(details) = self.get(key) {
             let mut details = details.lock().await;
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config;
             details.info.enabled = false;
         }
@@ -302,13 +320,19 @@ impl SinkManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_sink_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
         if config.enabled {
-            sink::check_sink_settings(&config.streams, &config.delivery)?;
+            sink::check_sink_settings(
+                key,
+                &config.streams,
+                config.transforms.as_ref(),
+                &config.delivery,
+            )?;
             // Without a plugin there is nothing to stop, and the status keeps the reason.
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
@@ -322,14 +346,21 @@ impl SinkManager {
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
         }
+        if context.is_shutting_down() {
+            return Err(RuntimeError::ShuttingDown);
+        }
 
         if let Err(error) = self.start_connector(key, &config, metrics, context).await {
-            error!("Failed to restart sink connector: {key}. {error}");
-            details
-                .lock()
-                .await
-                .record_error(&error.to_string(), Some(metrics));
-            return Err(error);
+            if matches!(error, RuntimeError::ShuttingDown) {
+                return Err(error);
+            }
+            let reason = error.to_string();
+            error!("Failed to restart sink connector: {key}. {reason}");
+            details.lock().await.record_error(&reason, Some(metrics));
+            return Err(RuntimeError::ConnectorStartFailed {
+                key: key.to_owned(),
+                reason,
+            });
         }
         info!("Sink connector: {key} restarted successfully.");
         Ok(())
@@ -361,9 +392,10 @@ async fn drain_consume_tasks(
         .into_iter()
         .filter_map(|ended| match ended {
             Ok(result) => result.err(),
-            Err(error) => Some(RuntimeError::TaskFailed(format!(
-                "a consume task of sink connector: {key} ended with {error}"
-            ))),
+            Err(error) => Some(RuntimeError::SinkStopFailed {
+                key: key.to_owned(),
+                reason: error.to_string(),
+            }),
         })
         .collect()
 }
@@ -504,10 +536,12 @@ fn close_budget(config: &SinkConfig) -> Duration {
 mod tests {
     use super::*;
     use crate::configs::connectors::{
-        ConnectorKey, CreateSinkConfig, SinkConfig, StreamConsumerConfig,
+        ConnectorKey, CreateSinkConfig, SinkConfig, StreamConsumerConfig, TransformsConfig,
     };
     use crate::context::test_support::test_context;
     use iggy::prelude::IggyError;
+    use iggy_connector_sdk::Schema;
+    use iggy_connector_sdk::transforms::TransformType;
     use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
@@ -928,6 +962,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = shutdown_rx.changed().await;
             Err(RuntimeError::SinkConsumerShutdownFailed {
+                key: "es".to_owned(),
                 stream: "test_stream".to_owned(),
                 topic: "test_topic".to_owned(),
                 error: Box::new(IggyError::Disconnected),
@@ -940,16 +975,24 @@ mod tests {
 
         let result = manager.stop_connector("es", &metrics).await;
 
+        let error = result.expect_err("the stop should report the failed shutdown");
         assert!(
-            matches!(result, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
-            "the stop should report the failed shutdown, got: {result:?}"
+            matches!(error, RuntimeError::SinkConsumerShutdownFailed { .. }),
+            "unexpected stop error: {error:?}"
+        );
+        assert_eq!(error.as_code(), "sink_stop_failed");
+        assert!(
+            error.to_string().contains("es"),
+            "the stop error should name the stopped sink, got: {error}"
         );
         let info = manager.get_all().await.remove(0);
         assert_eq!(info.status, ConnectorStatus::Error);
         let last_error = info.last_error.expect("the error should stay visible");
         assert!(
-            last_error.message.contains("test_topic") && last_error.message.contains("skipped"),
-            "the error should say which messages can be skipped, got: {}",
+            last_error.message.contains("es")
+                && last_error.message.contains("test_topic")
+                && last_error.message.contains("skipped"),
+            "the error should name the sink and say which messages can be skipped, got: {}",
             last_error.message
         );
         assert_eq!(metrics.get_sinks_running(), 0);
@@ -1108,6 +1151,209 @@ mod tests {
         assert!(
             matches!(result, Err(RuntimeError::RestartInProgress(_))),
             "a restart that does not run should not report success, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_running_sink_when_restarted_with_invalid_transforms_avro_poll_limits_or_names_should_keep_it_running()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![running_sink("es", 1, Duration::ZERO)],
+            vec![],
+            directory.path(),
+        )
+        .await;
+        context.metrics.increment_sinks_running();
+
+        let broken_transform = CreateSinkConfig {
+            transforms: Some(TransformsConfig {
+                transforms: HashMap::from([(
+                    TransformType::AddFields,
+                    serde_json::json!({"enabled": "not_a_bool"}),
+                )]),
+            }),
+            ..sink_config(true, stream(&["test_topic"]))
+        };
+        let invalid_configs = [
+            broken_transform,
+            sink_config(
+                true,
+                StreamConsumerConfig {
+                    schema: Schema::Avro,
+                    avro_schema_json: Some("{invalid avro".to_owned()),
+                    ..stream(&["test_topic"])
+                },
+            ),
+            sink_config(
+                true,
+                StreamConsumerConfig {
+                    max_wait: Some("11m".to_owned()),
+                    ..stream(&["test_topic"])
+                },
+            ),
+            sink_config(
+                true,
+                StreamConsumerConfig {
+                    min_count: Some(0),
+                    ..stream(&["test_topic"])
+                },
+            ),
+            sink_config(true, stream(&[""])),
+            sink_config(
+                true,
+                StreamConsumerConfig {
+                    stream: String::new(),
+                    ..stream(&["test_topic"])
+                },
+            ),
+            sink_config(
+                true,
+                StreamConsumerConfig {
+                    consumer_group: Some(String::new()),
+                    ..stream(&["test_topic"])
+                },
+            ),
+        ];
+
+        for invalid in invalid_configs {
+            publish_config(&context, "es", invalid).await;
+            let result = context
+                .sinks
+                .restart_connector(
+                    "es",
+                    context.config_provider.as_ref(),
+                    &context.metrics,
+                    &context,
+                )
+                .await;
+
+            assert!(
+                matches!(result, Err(RuntimeError::InvalidConfiguration(_))),
+                "the restart should refuse the configuration before stopping, got: {result:?}"
+            );
+            let details = context.sinks.get("es").expect("the sink should exist");
+            let details = details.lock().await;
+            assert_eq!(details.info.status, ConnectorStatus::Running);
+            assert_eq!(details.instance, Some(1));
+            assert!(details.task_handles.iter().all(|task| !task.is_finished()));
+        }
+        assert_eq!(context.metrics.get_sinks_running(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_an_old_consumer_shutdown_failure_when_restarted_should_only_log_it_and_finish_the_restart()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let old_failure = tokio::spawn(async {
+            Err(RuntimeError::SinkConsumerShutdownFailed {
+                key: "es".to_owned(),
+                stream: "test_stream".to_owned(),
+                topic: "failed_topic".to_owned(),
+                error: Box::new(IggyError::Disconnected),
+            })
+        });
+        while !old_failure.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let live_task = consume_task(shutdown_rx, Duration::ZERO);
+        let mut details = create_test_sink_details("es", 1);
+        details.shutdown_tx = Some(shutdown_tx);
+        details.task_handles = vec![old_failure, live_task];
+        let context = test_context(vec![details], vec![], directory.path()).await;
+        context.metrics.increment_sinks_running();
+        publish_config(&context, "es", sink_config(false, stream(&["test_topic"]))).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "es",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "an old task failure must not abort a later restart, got: {result:?}"
+        );
+        let info = context.sinks.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Stopped);
+        assert!(!info.enabled);
+    }
+
+    #[tokio::test]
+    async fn given_restart_disabling_sink_when_kept_disabled_should_update_name_and_format() {
+        let manager = SinkManager::new(vec![create_test_sink_details("es", 1)]);
+        let updated = SinkConfig {
+            key: "es".to_owned(),
+            enabled: false,
+            version: 2,
+            name: "Renamed Disabled Sink".to_owned(),
+            plugin_config_format: Some(ConfigFormat::Yaml),
+            ..Default::default()
+        };
+
+        manager.keep_disabled("es", updated).await;
+
+        let details = manager.get("es").expect("sink must exist");
+        let details = details.lock().await;
+        assert!(!details.info.enabled);
+        assert_eq!(details.info.name, "Renamed Disabled Sink");
+        assert_eq!(details.info.plugin_config_format, Some(ConfigFormat::Yaml));
+    }
+
+    #[tokio::test]
+    async fn given_sink_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
+     {
+        let dir = TempDir::new().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("sink_bad_0.toml"),
+            r#"
+type = "sink"
+key = "bad"
+enabled = true
+version = 0
+name = "Bad Sink"
+path = "unused"
+
+[[streams]]
+stream = "events"
+topics = ["orders"]
+schema = "json"
+"#,
+        )
+        .expect("write sink config");
+
+        let mut details = create_test_sink_details("bad", 1);
+        details.container = None;
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
+        let context = test_context(vec![details], vec![], dir.path()).await;
+
+        let result = context
+            .sinks
+            .restart_connector(
+                "bad",
+                context.config_provider.as_ref(),
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
+        let details = context.sinks.get("bad").expect("sink must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Error);
+        assert_eq!(
+            details
+                .info
+                .last_error
+                .as_ref()
+                .map(|err| err.message.as_str()),
+            Some("incompatible interface version")
         );
     }
 }

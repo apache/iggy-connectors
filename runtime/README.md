@@ -113,11 +113,15 @@ At least once, the runtime behaves as follows:
   message can arrive more than once, but none is skipped. The failed `consume`
   and `flush` calls of a partition count together against
   `retry_max_attempts`, until a flush proves the message that failed. Until
-  then the partition flushes in a call of its own, so a destination that
-  refuses one partition does not hold back the others.
-- A failed offset store is retried after a backoff of its own, which grows from
-  `retry_initial_backoff` to `retry_max_backoff` and does not count against
-  `retry_max_attempts`. A partition is not read again from an earlier offset
+  then the partition flushes in a call of its own so its failure does not fail
+  the flushes of the other partitions, though each retry backoff pauses the
+  whole topic (for up to `retry_max_backoff` per attempt) because every
+  partition of a topic shares one task.
+- A failed offset store counts an error and is retried after a backoff of its
+  own, which grows from `retry_initial_backoff` to `retry_max_backoff` and does
+  not count against `retry_max_attempts`. A lasting store refusal such as
+  `TooManyConsumerOffsets` or `Unauthorized` stops the delivery of that topic
+  instead of retrying. A partition is not read again from an earlier offset
   while the offset that a flush proved is not stored, so the stored offset
   does not stay behind what the plugin already flushed.
 - A permanent failure, or a transient one past `retry_max_attempts`, stops the
@@ -156,9 +160,10 @@ At least once, the runtime behaves as follows:
   resume.
 - A partition that a rebalance moves to another member and back starts over
   after the offset that the other member stored.
-- A shutdown flushes once and stores what the flush proved. A batch or flush
-  that fails during the shutdown is not retried. What the shutdown did not
-  prove is delivered again at the next start.
+- A shutdown flushes once and stores what the flush proved within one shared
+  deadline and without retries. A batch or flush that fails during the shutdown
+  is not retried. What the shutdown did not prove is delivered again at the
+  next start.
 
 The guarantee needs a plugin that supports it. A sink configured for it whose
 plugin does not support it refuses to start. Of the bundled sinks, `http`,
@@ -302,7 +307,7 @@ SIGTERM or SIGINT stops every connector and closes its plugin, then the runtime 
 
 During the shutdown a restart through the HTTP API is refused with `503 Service Unavailable` and the error code `shutting_down`, so no connector starts again after the shutdown stopped it.
 
-A second SIGINT ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
+Any SIGINT during the shutdown (whether shutdown began from SIGINT or SIGTERM) ends a shutdown that hangs at once, with status 130 and without closing the remaining connectors. A second SIGTERM is logged and the shutdown goes on, because an orchestrator sends SIGKILL itself when its grace period ends.
 
 A sink stops at a shutdown or a restart only once the plugin call of each of its
 consume tasks has returned and each consumer has shut down, and only then is its
@@ -310,9 +315,15 @@ plugin closed. The wait has no limit, because the runtime cannot interrupt a
 plugin call, and a plugin closed before it would refuse the batch that the task
 still holds. While it waits the sink is listed as `stopping`, and the runtime
 logs a warning each time the longest shutdown of its consumers passes, about 70
-seconds with the default `max_wait`. All sinks stop at the same time. Give an
-orchestrator a grace period longer than the longest plugin call of a sink, such
-as a slow delivery with its retries.
+seconds with the default `max_wait`. All sinks and sources stop at the same time
+during shutdown. Give an orchestrator a grace period that covers the whole stop:
+the slowest connector's full teardown, whether a source's in-flight send or
+state save with its retries and plugin close, or a sink's in-flight plugin call
+(such as a slow delivery with its retries), its final flush, its final offset
+stores (up to one 30-second deadline), its consumer shutdown (about 70 seconds
+with the default `max_wait`, already above a typical 60-second chart default),
+and its plugin close. A SIGKILL before that completes leaves at-most-once
+consumers without their offset rewind and skips messages they already read.
 
 A source stops at a shutdown or a restart once its forwarding task has sent the
 batches it took and saved their state, and only then is its plugin closed, so
@@ -331,9 +342,10 @@ restarted.
 With at-most-once delivery the reads have already stored the offsets of the
 messages that a consumer holds, and its shutdown moves them back. If that fails,
 for example because the server cannot be reached, those messages are skipped.
-The sink then ends in `error` with a `last_error` that names the stream and the
-topic, an error is counted, and a restart that stopped it answers with the error
-instead of starting the sink again.
+The sink then ends in `error` with a `last_error` that names the sink, stream,
+and topic, an error is counted, and a restart that stopped it answers
+`500 Internal Server Error` with `sink_stop_failed` instead of starting the
+sink again.
 
 ## Configuration Providers
 
@@ -460,14 +472,15 @@ key_file = "certs/iggy_key.pem"
 > masks the `api-key` in its own logs and redacts the state-store headers when
 > it serializes them, but no such path exists for plugin configuration.
 >
-> The exposure is not limited to disclosure. Publishing a configuration with
-> `POST /{sinks,sources}/{key}/configs` and then calling `POST .../restart` is
-> enough to repoint a connector at a destination of the caller's choosing,
-> because `restart` re-reads the stored configuration and starts the connector
-> from it - on the local provider that is whatever version was published last,
-> with no activation step in between. The runtime then forwards the operator's
-> topic data using its own Iggy credentials. `PUT .../configs/active` and
-> `DELETE .../configs` sit behind the same key.
+> The exposure is not limited to disclosure. A caller can repoint a connector
+> at a destination of its choosing. It publishes a configuration with
+> `POST /{sinks,sources}/{key}/configs`, activates it with
+> `PUT .../configs/active` and calls `POST .../restart`, which re-reads the
+> stored configuration and starts the active version. On the local provider,
+> a connector that has no selected version runs its highest version, so there
+> the activation step is not needed. The runtime then forwards the
+> operator's topic data using its own Iggy credentials. `DELETE .../configs`
+> sits behind the same key.
 >
 > A rewritten plugin `path` is not loaded by the restart. `start_connector`
 > reuses the container `dlopen`ed at boot and only re-runs the plugin's init
@@ -537,7 +550,7 @@ Currently, it does expose the following endpoints:
 - `GET /sinks/{key}/configs/active`: active configuration details.
 - `PUT /sinks/{key}/configs/active`: activate a specific configuration version for the sink.
 - `GET /sinks/{key}/configs/plugin`: sink plugin config, including the optional `format` query parameter to specify the config format.
-- `POST /sinks/{key}/restart`: stop the sink and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
+- `POST /sinks/{key}/restart`: stop the sink and start it again from its active configuration version.
 - `GET /sinks/{key}/transforms`: sink transforms to be applied to the fields.
 - `GET /sources`: list of sources.
 - `GET /sources/{key}`: source details.
@@ -548,11 +561,13 @@ Currently, it does expose the following endpoints:
 - `GET /sources/{key}/configs/active`: active configuration details.
 - `PUT /sources/{key}/configs/active`: activate a specific configuration version for the source.
 - `GET /sources/{key}/configs/plugin`: source plugin config, including the optional `format` query parameter to specify the config format.
-- `POST /sources/{key}/restart`: stop the source and start it again from its highest stored configuration version, which on the local provider is not necessarily the active one ([apache/iggy#3848](https://github.com/apache/iggy/issues/3848)).
+- `POST /sources/{key}/restart`: stop the source and start it again from its active configuration version.
 - `GET /sources/{key}/transforms`: source transforms to be applied to the fields.
 
 If the connector exists but the requested configuration version does not, the API returns
 `404 Not Found` with `sink_config_not_found` or `source_config_not_found`.
+If a restart finds no active configuration, the API returns `404 Not Found` with
+`sink_not_found` or `source_not_found`, and the connector keeps running.
 
 A restart applies the `enabled` field of the configuration it starts from. With
 `enabled = false` the connector stops and stays stopped, and `GET /sinks/{key}` or
@@ -564,18 +579,28 @@ restart keeps its plugin loaded, so a later restart can enable it again.
 
 A restart reads the configuration and checks what needs no connection before it
 stops the running connector, so a configuration that cannot start leaves it
-running. For a sink that is no stream at all or a stream without topics, the same
-stream and topic listed twice, `poll_interval`, an invalid `max_wait` or an
-invalid `[delivery]` setting, answered with `400 Bad Request`. A plugin consumes
-the batches of every entry under the same stream and topic, so it cannot keep
-two consumers of one topic apart. `POST /sinks/{key}/configs` refuses the same
-enabled configurations, and a sink that starts with one is listed as `error`. A
-connector whose plugin did not load keeps its status and `last_error` on a
-restart. A start that fails after the stop leaves the connector in `error`, with
-the reason in `last_error`. A restart of a connector that another restart still
-runs for answers `409 Conflict` with `restart_in_progress`, so repeat it once
-that restart ended to start from a newer configuration. A restart runs to its
-end also when the client stops waiting for the answer.
+running and answers `400 Bad Request` with `invalid_configuration`. For a sink
+that includes no stream at all or a stream without topics, empty or invalid
+stream, topic, or consumer group names, the same stream and topic listed twice,
+`poll_interval`, out-of-range poll limits (`max_wait`, `min_count`, or
+`batch_length`), invalid transforms, invalid Avro schemas, or an invalid
+`[delivery]` setting. A plugin consumes the batches of every entry under the
+same stream and topic, so it cannot keep two consumers of one topic apart. For
+a source that includes no streams, an invalid `linger_time`, invalid stream or
+topic names, invalid transforms, or invalid Avro schemas. `POST /sinks/{key}/configs`
+and `POST /sources/{key}/configs` refuse the same enabled configurations, and a
+connector that starts with one is listed as `error`. A connector whose plugin
+did not load keeps its status and `last_error` on a restart. A stop failure
+during a sink restart answers `500 Internal Server Error` with
+`sink_stop_failed` naming the stopped sink. A start that fails after the stop
+leaves the connector in `error`, with the reason in `last_error`, and answers
+`500 Internal Server Error` with `connector_start_failed` so callers can tell it
+apart from a pre-stop `400 invalid_configuration` refusal. A restart of a
+connector that another restart still runs for answers `409 Conflict` with
+`restart_in_progress`, so repeat it once that restart ended to start from a
+newer configuration. A sink or source restart runs to its end also when the
+client stops waiting for the answer, while its Iggy connect is bounded and ends
+when a runtime shutdown begins.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that
@@ -656,7 +681,7 @@ The runtime exposes Prometheus-compatible metrics via the `/metrics` endpoint wh
 
 Stage label values (snake_case): `decode`, `prepare`, `total` on both sides; `ffi` on sinks; `iggy_send`, `state_save` on sources. The `connector_type` label is also snake_case (`source` / `sink`). Histograms are always exposed (independent of `benchmark`); buckets cover 50us to 5s.
 
-Every stage records one sample per batch. The `ffi` sample is the summed duration of every `consume()` call the batch was split into, so a batch that split into several runs still counts once; `iggy_connector_sink_runs_total` shows how often that happens.
+`total` records one sample per batch, `decode` and `prepare` record one per processed batch, and `ffi` records one only for batches that reach the plugin (an at-least-once batch stopped at an invalid message before calling `consume()` records no `ffi` sample). The `ffi` sample is the summed duration of every `consume()` call the batch was split into, so a batch that split into several runs still counts once; `iggy_connector_sink_runs_total` shows how often that happens.
 
 **Cardinality:** each `(connector_key, stage)` pair yields ~16 series (13 explicit buckets + `+Inf` + `_sum` + `_count`), times 3 stages per sink or 5 per source, times the number of distinct `connector_key` values. `connector_key` comes from operator config, so keep it bounded. Do not template per-user or per-request keys into it or the time-series database will blow up.
 

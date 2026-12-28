@@ -47,7 +47,7 @@ use std::{
 use tracing::{debug, error, info, trace, warn};
 
 use crate::benchmark;
-use crate::configs::connectors::SourceConfig;
+use crate::configs::connectors::{SourceConfig, StreamProducerConfig, TransformsConfig};
 use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, SendError, StoredState};
 use crate::log::LOG_CALLBACK;
@@ -125,10 +125,6 @@ extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
 /// enabled source's state: the store is unhealthy, so the process must fail
 /// rather than rewind the source or mint a `FailedPlugin`. Unclassified
 /// state-load failures (the file backend) keep the per-connector path.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     source_configs: HashMap<String, SourceConfig>,
     iggy_client: &IggyClient,
@@ -175,16 +171,22 @@ pub async fn init(
         );
 
         let state_storage = state_factory.storage_for(&key)?;
-        let Some(stored) = load_plugin_state(
+        let load_outcome = load_plugin_state_until_shutdown(
             &state_storage,
             &key,
             plugin_id,
             &config,
             &mut failed_plugins,
+            shutdown,
         )
-        .await?
-        else {
-            continue;
+        .await?;
+        let stored = match load_outcome {
+            StateLoadOutcome::Loaded(stored) => stored,
+            StateLoadOutcome::Failed => continue,
+            StateLoadOutcome::Shutdown => {
+                info!("Shutting down, so source: {name} ({key}) is not started.");
+                break;
+            }
         };
         let connector = match source_connectors.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -216,7 +218,7 @@ pub async fn init(
                 })
             }
         };
-        let plugin = initialize_plugin(
+        let Some(plugin) = initialize_plugin(
             connector,
             plugin_id,
             &key,
@@ -224,8 +226,12 @@ pub async fn init(
             &config,
             iggy_client,
             (stored, state_storage),
+            shutdown,
         )
-        .await;
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
@@ -247,6 +253,32 @@ fn load_container(path: &str) -> Result<Container<SourceApi>, String> {
     check_plugin_interface(ConnectorType::Source, path, reported)
         .map_err(|error| error.to_string())?;
     Ok(container)
+}
+
+enum StateLoadOutcome {
+    Loaded(StoredState),
+    Failed,
+    Shutdown,
+}
+
+async fn load_plugin_state_until_shutdown(
+    state_storage: &StateStorage,
+    key: &str,
+    plugin_id: u32,
+    config: &SourceConfig,
+    failed_plugins: &mut Vec<FailedPlugin>,
+    shutdown: &ShutdownSignal,
+) -> Result<StateLoadOutcome, RuntimeError> {
+    let mut shutdown_rx = shutdown.clone();
+    let loaded = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return Ok(StateLoadOutcome::Shutdown),
+        loaded = load_plugin_state(state_storage, key, plugin_id, config, failed_plugins) => loaded?,
+    };
+    if shutdown.is_requested() {
+        return Ok(StateLoadOutcome::Shutdown);
+    }
+    Ok(loaded.map_or(StateLoadOutcome::Failed, StateLoadOutcome::Loaded))
 }
 
 async fn load_plugin_state(
@@ -321,7 +353,8 @@ async fn initialize_plugin(
     config: &SourceConfig,
     iggy_client: &IggyClient,
     (stored, state_storage): (StoredState, StateStorage),
-) -> SourceConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SourceConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = init_source(
@@ -350,7 +383,7 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Source container with name: {name} ({key}) failed to initialize: {error}");
-        return plugin;
+        return Some(plugin);
     }
 
     // A plugin left with `error` set is skipped by `handle`, so nothing
@@ -358,24 +391,38 @@ async fn initialize_plugin(
     let instance_guard =
         PluginInstanceGuard::for_source(connector.container.clone(), plugin_id, key);
 
-    match setup_source_producer(key, config, iggy_client, stored).await {
-        Ok((producer, transforms)) => {
+    let mut shutdown_rx = shutdown.clone();
+    let setup_result = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => None,
+        result = setup_source_producer(key, config, iggy_client, stored) => Some(result),
+    };
+    match setup_result {
+        Some(Ok((producer, transforms))) => {
             plugin.producer = Some(producer);
             plugin.transforms = transforms;
             instance_guard.disarm();
             info!(
                 "Source container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             let message = format!("Failed to set up source producer: {error}");
             error!("Source: {name} ({key}) - {message}");
             instance_guard.close().await;
 
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        None => {
+            info!(
+                "Shutting down during setup of source: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            instance_guard.close().await;
+            None
         }
     }
-    plugin
 }
 
 #[expect(
@@ -421,6 +468,77 @@ pub fn init_source(
     }
 }
 
+/// Checks what of the streams, transforms, and schemas of a source needs no connection, so that
+/// a restart can refuse a configuration that cannot start before it stops the running instance.
+pub fn check_source_settings(
+    streams: &[StreamProducerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<(), RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "No streams configured for source".to_owned(),
+        ));
+    }
+    if let Some(transforms_config) = transforms {
+        let _: Vec<Arc<dyn Transform>> = load_source_transforms(transforms_config)?;
+    }
+    for stream in streams {
+        let _: IggyDuration = parse_linger_time(stream)?;
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let _: Identifier = Identifier::named(&stream.topic).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid topic name {:?} for stream {:?}: {error}",
+                stream.topic, stream.stream
+            ))
+        })?;
+        let _: Arc<dyn StreamEncoder> = stream_encoder(stream)?;
+    }
+    Ok(())
+}
+
+fn load_source_transforms(
+    transforms_config: &TransformsConfig,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    transform::load(transforms_config).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn parse_linger_time(stream: &StreamProducerConfig) -> Result<IggyDuration, RuntimeError> {
+    IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms")).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
+    })
+}
+
+fn stream_encoder(stream: &StreamProducerConfig) -> Result<Arc<dyn StreamEncoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroEncoderConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroEncoderConfig::default()
+            };
+            Ok(Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro encoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.encoder())
+        }
+    }
+}
+
 /// Returns the last stream's producer with its encoder, and the transforms.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
@@ -434,9 +552,7 @@ pub async fn setup_source_producer(
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
     let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
+        let loaded = load_source_transforms(transforms_config)?;
         for t in &loaded {
             info!("Loaded transform: {:?} for source: {key}", t.r#type());
         }
@@ -449,10 +565,7 @@ pub async fn setup_source_producer(
     let mut last_encoder = None;
     let mut last_target = None;
     for stream in &config.streams {
-        let linger_time = IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms"))
-            .map_err(|error| {
-                RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
-            })?;
+        let linger_time = parse_linger_time(stream)?;
         ensure_durable_source_topic(iggy_client, &stream.stream, &stream.topic).await?;
         let batch_length = stream.batch_length.unwrap_or(1000);
         let mut builder = iggy_client
@@ -481,26 +594,7 @@ pub async fn setup_source_producer(
         } else {
             None
         };
-        let encoder: Arc<dyn StreamEncoder> = match stream.schema {
-            Schema::Avro => {
-                let avro_config = AvroEncoderConfig {
-                    schema_json: stream.avro_schema_json.clone(),
-                    schema_path: stream.avro_schema_path.clone(),
-                    ..AvroEncoderConfig::default()
-                };
-                Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(|error| {
-                    RuntimeError::InvalidConfiguration(format!(
-                        "Failed to create Avro encoder for stream '{}': {error}",
-                        stream.stream
-                    ))
-                })?)
-            }
-            other @ (Schema::Json
-            | Schema::Raw
-            | Schema::Text
-            | Schema::Proto
-            | Schema::FlatBuffer) => other.encoder(),
-        };
+        let encoder = stream_encoder(stream)?;
         last_encoder = Some(encoder);
         last_producer = Some(producer);
     }
@@ -1494,7 +1588,7 @@ mod tests {
     use crate::manager::sink::SinkManager;
     use crate::manager::source::{SourceDetails, SourceInfo, SourceManager};
     use crate::metrics::Metrics;
-    use crate::state::FileStateFactory;
+    use crate::state::{FileStateFactory, HttpStateFactory};
     use crate::stream::IggyClients;
     use iggy_common::IggyTimestamp;
     use iggy_connector_sdk::api::ConnectorStatus;
@@ -1503,8 +1597,10 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1596,7 +1692,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
-            shutting_down: AtomicBool::new(false),
+            shutdown: tokio::sync::watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }
@@ -2755,5 +2851,69 @@ mod tests {
             assert_eq!(result, Ok(()));
             assert_eq!(attempts, [vec![1, 2, 3]]);
         });
+    }
+
+    #[tokio::test]
+    async fn given_shutdown_during_checkpoint_read_when_initializing_sources_should_skip_opening() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind state server");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _bytes = stream.read(&mut buf).await.expect("read request");
+            // Signal shutdown while the HTTP checkpoint read is in flight, then
+            // reply 404 so load_plugin_state completes right as shutdown is set.
+            let _: bool = shutdown_tx.send_replace(true);
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 404");
+        });
+
+        let http_config = crate::configs::runtime::HttpStateConfig {
+            url: format!("http://{addr}/state"),
+            ..Default::default()
+        };
+        let factory: Arc<dyn StateStorageFactory> =
+            Arc::new(HttpStateFactory::new(&http_config).expect("http state factory"));
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        // An existing non-library file passes `resolve_plugin_path`, so if
+        // `source::init` fails to re-check shutdown after the checkpoint read,
+        // it reaches `load_container` and pushes a `FailedPlugin`.
+        let fake_plugin = dir.path().join("fake_source.so");
+        std::fs::write(&fake_plugin, b"not a shared library").expect("write fake plugin");
+
+        let mut source_configs = HashMap::new();
+        let _: Option<_> = source_configs.insert(
+            "random".to_owned(),
+            SourceConfig {
+                key: "random".to_owned(),
+                enabled: true,
+                name: "Random Source".to_owned(),
+                path: fake_plugin.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+
+        let (connectors, failed) =
+            init(source_configs, &IggyClient::default(), &factory, &shutdown)
+                .await
+                .expect("source init should return cleanly on shutdown");
+        server.await.expect("state server task");
+
+        assert!(
+            connectors.is_empty(),
+            "source must not be opened after shutdown arrived during checkpoint read"
+        );
+        assert!(
+            failed.is_empty(),
+            "source must skip container loading after shutdown arrived during checkpoint read"
+        );
     }
 }

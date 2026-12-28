@@ -104,13 +104,20 @@ pub enum RuntimeError {
     /// At most once, the reads stored the offsets of the messages that the consumer held, and
     /// only its shutdown moves them back.
     #[error(
-        "The consumer of stream: {stream}, topic: {topic} did not shut down, so the messages that it read but did not hand to the plugin can be skipped. {error}"
+        "Sink connector: {key} stopped, but the consumer of stream: {stream}, topic: {topic} did not shut down, so the messages that it read but did not hand to the plugin can be skipped. {error}"
     )]
     SinkConsumerShutdownFailed {
+        key: String,
         stream: String,
         topic: String,
         error: Box<iggy::prelude::IggyError>,
     },
+    #[error("Sink connector: {key} stopped with a failed task: {reason}")]
+    SinkStopFailed { key: String, reason: String },
+    /// A restart stopped the running instance first, and the new start then failed, leaving the
+    /// connector down in Error instead of keeping the old instance running.
+    #[error("Connector: {key} stopped, but failed to start again: {reason}")]
+    ConnectorStartFailed { key: String, reason: String },
     #[error("A task of the runtime did not run to completion: {0}")]
     TaskFailed(String),
     #[error("Sink not found with key: {0}")]
@@ -169,9 +176,12 @@ impl RuntimeError {
             Self::ShuttingDown => "shutting_down",
             Self::PluginNotLoaded(_) => "plugin_not_loaded",
             Self::RestartInProgress(_) => "restart_in_progress",
+            Self::SinkConsumerShutdownFailed { .. } | Self::SinkStopFailed { .. } => {
+                "sink_stop_failed"
+            }
+            Self::ConnectorStartFailed { .. } => "connector_start_failed",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
-            | Self::SinkConsumerShutdownFailed { .. }
             | Self::TaskFailed(_)
             | Self::PluginInterfaceMismatch { .. }
             | Self::FailedToSerializeTopicMetadata

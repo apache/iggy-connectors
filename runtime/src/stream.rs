@@ -15,15 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy::prelude::{Client, IggyClient, IggyClientBuilder};
+use iggy::prelude::{Client, IggyClient, IggyClientBuilder, IggyError};
+use iggy_common::BINARY_OPERATION_TIMEOUT;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info};
 
 use crate::configs::runtime::IggyConfig;
 use crate::error::RuntimeError;
 
 const TOKEN_FILE_PREFIX: &str = "file:";
+/// How long a sink start tries to connect its own Iggy client before giving up.
+const SINK_CONNECT_TIMEOUT: Duration = BINARY_OPERATION_TIMEOUT;
 
 /// `address` must match the suffix of `connection_string`. It is inspected
 /// separately because credentials may contain `?`, which does not start the
@@ -90,8 +95,16 @@ impl IggyClients {
     /// client a parked poll of one sink holds back the polls and offset stores
     /// of another. A stopped start that leaves its group late also cannot touch
     /// the group membership of the next start.
-    pub async fn connect_sink_client(&self) -> Result<Arc<IggyClient>, RuntimeError> {
-        create_client(&self.config).await.map(Arc::new)
+    ///
+    /// The initial connect is bounded so an unreachable server cannot hold the
+    /// restart guard indefinitely, and ends immediately once `shutdown` fires.
+    pub async fn connect_sink_client(
+        &self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<Arc<IggyClient>, RuntimeError> {
+        connect_client_until(&self.config, SINK_CONNECT_TIMEOUT, shutdown)
+            .await
+            .map(Arc::new)
     }
 }
 
@@ -166,6 +179,36 @@ async fn create_client(config: &IggyConfig) -> Result<IggyClient, RuntimeError> 
     let client = IggyClientBuilder::from_connection_string(&connection_string)?.build()?;
     client.connect().await?;
     Ok(client)
+}
+
+async fn connect_client_until(
+    config: &IggyConfig,
+    limit: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Result<IggyClient, RuntimeError> {
+    let connection_string = connection_string(config)?;
+    let client = IggyClientBuilder::from_connection_string(&connection_string)?.build()?;
+    let connected = tokio::select! {
+        biased;
+        () = shutdown => {
+            drop(client.shutdown().await);
+            return Err(RuntimeError::ShuttingDown);
+        }
+        result = tokio::time::timeout(limit, client.connect()) => result,
+    };
+    match connected {
+        Ok(Ok(())) => Ok(client),
+        Ok(Err(error)) => {
+            drop(client.shutdown().await);
+            Err(RuntimeError::IggyError(error))
+        }
+        Err(_) => {
+            drop(client.shutdown().await);
+            Err(RuntimeError::IggyError(
+                IggyError::CannotEstablishConnection,
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -371,5 +414,84 @@ mod tests {
             result,
             Err(RuntimeError::MissingTlsCertificateFile)
         ));
+    }
+
+    #[tokio::test]
+    async fn given_an_unreachable_server_when_connecting_a_sink_client_should_stop_at_its_limit() {
+        // Accept connections and never reply so the client stays in connect without a fast error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local listener");
+        let address = listener.local_addr().expect("listener address").to_string();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+            held
+        });
+        let config = IggyConfig {
+            address,
+            ..IggyConfig::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_client_until(&config, Duration::from_millis(150), std::future::pending()),
+        )
+        .await
+        .expect("connect must stop at its limit instead of retrying forever");
+        accept.abort();
+
+        assert!(
+            matches!(
+                result,
+                Err(RuntimeError::IggyError(
+                    IggyError::CannotEstablishConnection
+                ))
+            ),
+            "unexpected connect result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_sink_connect_in_flight_when_shutdown_begins_should_end_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local listener");
+        let address = listener.local_addr().expect("listener address").to_string();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+            held
+        });
+        let config = IggyConfig {
+            address,
+            ..IggyConfig::default()
+        };
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _: bool = shutdown_tx.send_replace(true);
+            shutdown_tx
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_client_until(&config, SINK_CONNECT_TIMEOUT, async move {
+                drop(shutdown_rx.wait_for(|shutting_down| *shutting_down).await);
+            }),
+        )
+        .await
+        .expect("connect must end as soon as shutdown begins");
+        accept.abort();
+        let _shutdown_tx = trigger.await.expect("shutdown trigger should complete");
+
+        assert!(
+            matches!(result, Err(RuntimeError::ShuttingDown)),
+            "expected ShuttingDown, got: {result:?}"
+        );
     }
 }

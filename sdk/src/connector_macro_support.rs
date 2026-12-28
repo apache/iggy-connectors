@@ -74,23 +74,26 @@ pub fn open_instance<C>(
 
     let opened = catch_unwind(AssertUnwindSafe(|| {
         let mut container = new(id);
-        let result = open(&mut container);
-        (container, result)
+        match open(&mut container) {
+            0 => Ok(container),
+            // Dropped rather than registered. `open` stores the instance on
+            // the container whatever it returns, and the host gets an error
+            // back before it has recorded the id, so nothing outside could
+            // name a registered one to close it. The drop releases whatever
+            // the plugin took before it failed, and runs under this guard
+            // because a plugin's `Drop` can panic too.
+            result => {
+                drop(container);
+                Err(result)
+            }
+        }
     }));
     let result = match opened {
-        Ok((container, 0)) => {
+        Ok(Ok(container)) => {
             let _: Option<C> = instances.insert(id, container);
             return 0;
         }
-        // Dropped rather than registered. `open` stores the instance on the
-        // container whatever it returns, and the host gets an error back
-        // before it has recorded the id, so nothing outside could name a
-        // registered one to close it. The drop releases whatever the plugin
-        // took before it failed.
-        Ok((container, result)) => {
-            drop(container);
-            result
-        }
+        Ok(Err(result)) => result,
         Err(payload) => {
             error!(
                 "Connector with ID: {id} panicked while opening: {}",
@@ -140,13 +143,21 @@ pub fn with_instance_mut<C>(
 
 /// Removes the instance `id` from `instances` and runs `close` on it once its running calls
 /// have returned, or returns `missing` when no such instance is open.
+///
+/// An `id` whose open still runs holds only its reservation, which `is_open` refuses. Removing
+/// that reservation would let a second open of the `id` register an instance that the first
+/// open then overwrites without its close.
 pub fn close_instance<C>(
     instances: &Instances<C>,
     id: u32,
+    is_open: impl Fn(&C) -> bool,
     missing: impl FnOnce() -> i32,
     close: impl FnOnce(&mut C) -> i32,
 ) -> i32 {
-    let Some((_, instance)) = instances.remove(&id) else {
+    let Some((_, instance)) = instances.remove_if(&id, |_, instance| {
+        let guard = instance.read().unwrap_or_else(PoisonError::into_inner);
+        is_open(&guard)
+    }) else {
         return missing();
     };
     let mut instance = instance.write().unwrap_or_else(PoisonError::into_inner);

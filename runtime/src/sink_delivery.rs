@@ -719,6 +719,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 }
                 None
             }
+            Err(error) if !self.of_current_reads(&checkpoint) => {
+                warn!(
+                    "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which was read before the partition was assigned to it again. The reads since then store their own offsets. {error}",
+                    checkpoint.offset()
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                None
+            }
             Err(error) if store_stops_delivery(&error) => {
                 error!(
                     "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, stopping delivery. {error}",
@@ -772,6 +782,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 None
             }
         }
+    }
+
+    /// Whether `checkpoint` comes from the current reads of its partition. The result of a
+    /// store from before a rebalance moved the partition away and back says nothing about the
+    /// offsets of the reads since then.
+    fn of_current_reads(&self, checkpoint: &Checkpoint) -> bool {
+        self.partitions
+            .get(&checkpoint.partition_id())
+            .and_then(|progress| progress.generation)
+            .is_none_or(|current| Some(current) == self.messages.generation(checkpoint))
     }
 
     fn store_failed(&mut self, partition_id: u32) {
@@ -1391,6 +1411,9 @@ mod tests {
         /// seek, before any replay: the other member stores the offset, and the reads go on
         /// after it in a new generation.
         reassigned_on_seek: Vec<(u32, u64)>,
+        /// Read counts after which the reader yields once to the other tasks before it goes
+        /// on, as a read that waits for the network does.
+        yields: VecDeque<usize>,
         /// The partition history that every message is read under. Its owner generation grows
         /// with the generation of the reads, which the fake reports as their generation.
         context: PartitionContext,
@@ -1421,7 +1444,8 @@ mod tests {
         /// Partitions whose generation advances right after their first failed store, standing in
         /// for a rebalance that moves the partition away while a store retries.
         advance_after_failure: Arc<Mutex<Vec<u32>>>,
-        /// How long each store of a partition takes, standing in for a slow server.
+        /// How long the reply to each store of a partition takes, standing in for a slow server.
+        /// The store counts as sent, stale or not, before the wait.
         delays: Arc<Mutex<BTreeMap<u32, Duration>>>,
     }
 
@@ -1444,6 +1468,12 @@ mod tests {
                     .lock()
                     .expect("the attempts were poisoned")
                     .push((partition_id, Instant::now()));
+                let stale = offsets
+                    .current
+                    .lock()
+                    .expect("the generations were poisoned")
+                    .get(&partition_id)
+                    .is_some_and(|&current| checkpoint.context().owner_generation < current);
                 let delay = offsets
                     .delays
                     .lock()
@@ -1453,12 +1483,6 @@ mod tests {
                 if let Some(delay) = delay {
                     sleep(delay).await;
                 }
-                let stale = offsets
-                    .current
-                    .lock()
-                    .expect("the generations were poisoned")
-                    .get(&partition_id)
-                    .is_some_and(|&current| checkpoint.context().owner_generation < current);
                 if stale {
                     return Ok(());
                 }
@@ -1532,6 +1556,7 @@ mod tests {
                 failing_seeks: Vec::new(),
                 reassignments: Vec::new(),
                 reassigned_on_seek: Vec::new(),
+                yields: VecDeque::new(),
                 context: PartitionContext::default(),
                 generations: BTreeMap::new(),
                 seeks: Vec::new(),
@@ -1631,7 +1656,7 @@ mod tests {
     impl Stream for FakeLog {
         type Item = Result<ReceivedMessage, ReadError>;
 
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             if let Some(error) = self.errors.pop_front() {
                 return Poll::Ready(Some(Err(error)));
             }
@@ -1642,6 +1667,11 @@ mod tests {
                 && let Some((_, error)) = self.scheduled_errors.pop_front()
             {
                 return Poll::Ready(Some(Err(error)));
+            }
+            if self.yields.front().is_some_and(|&after| after <= self.read) {
+                let _: Option<_> = self.yields.pop_front();
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
             let log = &mut *self;
             for partition_id in log.read_order() {
@@ -3337,6 +3367,71 @@ mod tests {
                 metrics.get_errors("test_sink", ConnectorType::Sink),
                 1,
                 "failed store must be counted once for {refusal:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_store_error_from_before_a_reassignment_when_it_arrives_should_count_it_and_store_the_new_offset()
+     {
+        for error in [
+            IggyError::TooManyConsumerOffsets,
+            IggyError::TransientNotCommitted,
+        ] {
+            // Offsets 0 and 1 flush, and their store waits for its reply while the partition
+            // moves to another member, which stores offset 4, and back. Offsets 5 and 6 flush
+            // before that store fails.
+            let plugin_id = plugin(&[], &[]);
+            let mut log = FakeLog::json(&[(1, 7)]);
+            log.endless = true;
+            log.yields = VecDeque::from([2]);
+            log.reassignments = vec![(1, 2, 4)];
+            log.fail_stores_of(1, [error.clone()]);
+            log.offsets
+                .delays
+                .lock()
+                .expect("the delays were poisoned")
+                .insert(1, Duration::from_millis(100));
+            let delivery = delivery(DeliveryOptions {
+                retry_initial_backoff: Duration::from_secs(10),
+                retry_max_backoff: Duration::from_secs(10),
+                ..test_options()
+            });
+            let offsets = log.offsets();
+            let (shutdown, shutdown_rx) = watch::channel(());
+            let stored_before_stop = tokio::spawn(async move {
+                sleep(Duration::from_millis(400)).await;
+                let commits = offsets
+                    .commits
+                    .lock()
+                    .expect("the commits were poisoned")
+                    .clone();
+                shutdown
+                    .send(())
+                    .expect("the delivery should hold a receiver");
+                (commits, shutdown)
+            });
+
+            let (result, metrics) =
+                deliver_with_metrics(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+                    .await;
+
+            assert!(
+                result.is_ok(),
+                "a store error of the previous assignment must not stop the delivery, {error:?}: {result:?}"
+            );
+            let (commits, _shutdown) = stored_before_stop
+                .await
+                .expect("the stop task should finish");
+            assert_eq!(
+                commits,
+                vec![(1, 4), (1, 6)],
+                "the new assignment stores its first offset without a backoff, {error:?}"
+            );
+            assert_eq!(
+                metrics.get_errors("test_sink", ConnectorType::Sink),
+                1,
+                "the failed store still counts, {error:?}"
             );
         }
     }

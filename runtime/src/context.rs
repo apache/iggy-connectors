@@ -179,6 +179,9 @@ fn map_sources(
                 ConnectorStatus::Stopped
             };
 
+            // A source whose plugin failed to open or whose setup failed has its instance
+            // closed already, so a stop must not close it again.
+            let instance = source_plugin.error.is_none().then_some(source_plugin.id);
             sources.push(SourceDetails {
                 info: SourceInfo {
                     id: source_plugin.id,
@@ -197,6 +200,7 @@ fn map_sources(
                 config: config.clone(),
                 handler_tasks: vec![],
                 container: None,
+                instance,
                 restart_guard: Arc::new(Mutex::new(())),
             });
         }
@@ -257,6 +261,7 @@ fn map_disabled_sources(
             config: config.clone(),
             handler_tasks: vec![],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         })
 }
@@ -315,6 +320,7 @@ fn map_failed_sources(
             config: config.clone(),
             handler_tasks: vec![],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         });
     }
@@ -456,6 +462,7 @@ mod tests {
             config: sources_config["live"].clone(),
             handler_tasks: vec![],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         }];
         source_details.extend(map_disabled_sources(&sources_config));

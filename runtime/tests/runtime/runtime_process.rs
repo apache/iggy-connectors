@@ -19,7 +19,6 @@
 //! send it signals, or give it a configuration directory that the test may change.
 
 use std::ffi::OsStr;
-use std::net::TcpListener;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,7 +37,6 @@ const LOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// A runtime process with its output collected as it arrives.
 pub struct RuntimeProcess {
     child: Child,
-    pub http_url: String,
     logs: Arc<Mutex<String>>,
     log_tasks: Vec<JoinHandle<()>>,
     _state_dir: TempDir,
@@ -47,18 +45,19 @@ pub struct RuntimeProcess {
 impl RuntimeProcess {
     /// Starts the runtime with the runtime configuration at `config_path`, the state in a
     /// directory of its own and `envs` on top.
+    ///
+    /// The runtime binds a port of its own choice, since a port that the test reserved and
+    /// released first can be taken by a parallel test before the runtime binds it. It logs at
+    /// `info` unless `envs` says otherwise, because the tests wait for its `info` events.
     pub fn start(harness: &TestHarness, config_path: &str, envs: &[(&str, &OsStr)]) -> Self {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("reserve the HTTP address")
-            .to_string();
         let server = harness.server().tcp_addr().expect("server TCP address");
         let state_dir = TempDir::new().expect("create the state directory");
         let mut child = Command::new(env!("CARGO_BIN_EXE_iggy-connectors"))
             .env("IGGY_CONNECTORS_CONFIG_PATH", config_path)
             .env("IGGY_CONNECTORS_STATE_PATH", state_dir.path())
             .env("IGGY_CONNECTORS_IGGY_ADDRESS", server.to_string())
-            .env("IGGY_CONNECTORS_HTTP_ADDRESS", &address)
+            .env("IGGY_CONNECTORS_HTTP_ADDRESS", "127.0.0.1:0")
+            .env("RUST_LOG", "info")
             .envs(envs.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -85,7 +84,6 @@ impl RuntimeProcess {
         }
         Self {
             child,
-            http_url: format!("http://{address}"),
             logs,
             log_tasks,
             _state_dir: state_dir,
@@ -94,6 +92,21 @@ impl RuntimeProcess {
 
     pub fn logs(&self) -> String {
         self.logs.lock().unwrap().clone()
+    }
+
+    /// The URL of the HTTP API, from the address that the runtime logs once it listens.
+    pub async fn http_url(&self) -> String {
+        self.wait_for_log(API_STARTED).await;
+        let logs = self.logs();
+        let address = logs
+            .split_once(API_STARTED)
+            .and_then(|(_, rest)| {
+                rest.split(|character: char| character.is_whitespace() || character == '\u{1b}')
+                    .next()
+            })
+            .filter(|address| !address.is_empty())
+            .unwrap_or_else(|| panic!("the runtime should log its HTTP address: {logs}"));
+        format!("http://{address}")
     }
 
     pub async fn wait_for_log(&self, expected: &str) {

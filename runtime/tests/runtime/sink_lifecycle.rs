@@ -47,7 +47,7 @@ async fn given_one_worker_when_a_restart_closes_and_opens_a_slow_sink_should_kee
     harness: &TestHarness,
 ) {
     let (runtime, _config_dir) = start_runtime(harness, &[("TOKIO_WORKER_THREADS", "1")]).await;
-    let api = Api::new(&runtime);
+    let api = Api::new(&runtime).await;
     api.wait_for_status("sinks", SINK_KEY, "running").await;
 
     let restart = tokio::spawn({
@@ -92,7 +92,7 @@ async fn given_a_source_whose_restart_fails_when_listed_should_show_the_error(
     harness: &TestHarness,
 ) {
     let (runtime, _config_dir) = start_runtime(harness, &[]).await;
-    let api = Api::new(&runtime);
+    let api = Api::new(&runtime).await;
     api.wait_for_status("sources", SOURCE_KEY, "running").await;
     let mut config = api.active_config("sources", SOURCE_KEY).await;
     config["plugin_config"]["max_count"] = Value::from("not a count");
@@ -123,7 +123,7 @@ async fn given_a_sink_whose_open_fails_on_restart_should_answer_connector_start_
     harness: &TestHarness,
 ) {
     let (runtime, _config_dir) = start_runtime(harness, &[]).await;
-    let api = Api::new(&runtime);
+    let api = Api::new(&runtime).await;
     api.wait_for_status("sinks", SINK_KEY, "running").await;
     let mut config = api.active_config("sinks", SINK_KEY).await;
     config["plugin_config"]["open_delay_ms"] = Value::from("not a delay");
@@ -176,10 +176,10 @@ struct Api {
 }
 
 impl Api {
-    fn new(runtime: &RuntimeProcess) -> Self {
+    async fn new(runtime: &RuntimeProcess) -> Self {
         Self {
             client: Client::new(),
-            url: runtime.http_url.clone(),
+            url: runtime.http_url().await,
         }
     }
 

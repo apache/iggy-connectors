@@ -1560,6 +1560,7 @@ mod tests {
                 },
                 handler_tasks: vec![],
                 container: None,
+                instance: None,
                 restart_guard: Arc::new(tokio::sync::Mutex::new(())),
             }]),
             api_key: SecretString::from("test".to_string()),

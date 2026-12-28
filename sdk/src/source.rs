@@ -20,7 +20,7 @@
     reason = "This FFI adapter borrows plugin buffers only for the duration of a call under the documented pointer contracts"
 )]
 
-use crate::connector_macro_support::panic_message;
+use crate::connector_macro_support::{drop_panic_payload, panic_message};
 use crate::log::{LogCallback, init_plugin_logging};
 use crate::retry::exponential_backoff;
 use crate::{ConnectorState, ProducedMessages, Source, get_runtime};
@@ -263,10 +263,11 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
-    /// Whether an open of this container succeeded, as opposed to a reservation whose open still
-    /// runs.
+    /// Whether the container holds a source instance. A reservation whose open still runs holds
+    /// none. An open that the plugin rejected can still leave its instance here, so this does not
+    /// tell whether the open succeeded.
     #[must_use]
-    pub const fn is_open(&self) -> bool {
+    pub const fn has_instance(&self) -> bool {
         self.source.is_some()
     }
 
@@ -704,6 +705,7 @@ where
             "Failed to process {result:?} for source connector with ID: {plugin_id}, the source panicked: {}",
             panic_message(payload.as_ref())
         );
+        drop_panic_payload(payload);
         BatchCompletion::Stop(SourceStopReason::BatchResultError)
     });
     let Some(current) = take_pending_batch(pending_batch, batch_id, plugin_id) else {
@@ -944,7 +946,7 @@ macro_rules! source_connector {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_close(id: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_close", id, || {
-                $crate::connector_macro_support::close_unshared_instance(&INSTANCES, id, SourceContainer::is_open, |mut instance| unsafe {
+                $crate::connector_macro_support::close_unshared_instance(&INSTANCES, id, SourceContainer::has_instance, |mut instance| unsafe {
                     instance.close()
                 })
             })
@@ -987,6 +989,8 @@ mod tests {
     static PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
     static RESULT_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
     static RESULT_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static PAYLOAD_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static PAYLOAD_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
     static SENT_BATCHES: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn record_stop(plugin_id: u32, reason: u8) {
@@ -1023,6 +1027,11 @@ mod tests {
     extern "C" fn record_result_panic_stop(_: u32, reason: u8) {
         RESULT_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
         RESULT_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn record_payload_panic_stop(_: u32, reason: u8) {
+        PAYLOAD_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
+        PAYLOAD_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
     }
 
     extern "C" fn count_sent_batch(_: u32, _: u64, _: *const u8, _: usize) -> i32 {
@@ -1095,6 +1104,42 @@ mod tests {
         });
         assert_eq!(
             RESULT_PANIC_STOP_REASON.load(Ordering::SeqCst),
+            SourceStopReason::BatchResultError as u32
+        );
+        assert_eq!(unsafe { container.close() }, 0);
+    }
+
+    #[test]
+    fn given_batch_result_panic_whose_payload_panics_on_drop_should_stop_polling_and_close() {
+        let mut container = SourceContainer::<TestSource>::new(43);
+        open_test_source(
+            &mut container,
+            TestSource {
+                panic_on_batch_result_with_payload_that_panics_on_drop: AtomicBool::new(true),
+                ..TestSource::default()
+            },
+        );
+        assert_eq!(
+            container.register_stop_callback(record_payload_panic_stop),
+            0
+        );
+        assert_eq!(unsafe { container.handle(accept_batch) }, 0);
+        wait_for_pending_batch(&container, 1);
+
+        let status = container.complete_batch(1, SourceBatchResult::Ack as u8);
+
+        assert_eq!(status, -1, "a panicking result hook must fail the call");
+        get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while PAYLOAD_PANIC_STOP_COUNT.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the poll task should get the result and stop");
+        });
+        assert_eq!(
+            PAYLOAD_PANIC_STOP_REASON.load(Ordering::SeqCst),
             SourceStopReason::BatchResultError as u32
         );
         assert_eq!(unsafe { container.close() }, 0);
@@ -1384,6 +1429,7 @@ mod tests {
         fail_batch_result: AtomicBool,
         panic_on_poll: AtomicBool,
         panic_on_batch_result: AtomicBool,
+        panic_on_batch_result_with_payload_that_panics_on_drop: AtomicBool,
         close_error: Option<crate::Error>,
         batch_result_delay: Duration,
         batch_policy: BatchPolicy,
@@ -1412,6 +1458,12 @@ mod tests {
 
         async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), crate::Error> {
             assert!(!self.panic_on_batch_result.load(Ordering::SeqCst));
+            if self
+                .panic_on_batch_result_with_payload_that_panics_on_drop
+                .load(Ordering::SeqCst)
+            {
+                std::panic::panic_any(PanicsOnDrop);
+            }
             if result == SourceBatchResult::Nack
                 && let Some((entered, finish)) = &self.nack_pause
             {
@@ -1435,6 +1487,15 @@ mod tests {
 
         async fn close(&mut self) -> Result<(), crate::Error> {
             self.close_error.clone().map_or(Ok(()), Err)
+        }
+    }
+
+    /// A panic payload whose `Drop` panics again.
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("the panic payload panics while it is dropped");
         }
     }
 

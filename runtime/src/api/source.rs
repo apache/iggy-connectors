@@ -339,6 +339,7 @@ mod tests {
                 release.await.unwrap_or_default();
             })],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         }
     }

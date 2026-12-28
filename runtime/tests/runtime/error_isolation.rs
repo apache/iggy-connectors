@@ -552,7 +552,7 @@ async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_r
     harness: &TestHarness,
 ) {
     const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
-    const LOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     let client = harness
         .root_client()
@@ -571,25 +571,42 @@ async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_r
         .await
         .expect("message should reach Iggy");
 
-    let runtime = harness
+    let api_address = harness
         .connectors_runtime()
-        .expect("connector runtime should be available");
+        .expect("connector runtime should be available")
+        .http_url();
+    let http_client = Client::new();
+    let stats_url = format!("{api_address}/stats");
     timeout(DELIVERY_TIMEOUT, async {
         loop {
-            let logs = runtime.collect_logs().0;
-            if logs.contains("panicked in iggy_sink_consume")
-                && logs.contains("received: 1 messages")
-            {
+            let snapshot: ConnectorRuntimeStats = http_client
+                .get(&stats_url)
+                .send()
+                .await
+                .expect("stats request should complete")
+                .error_for_status()
+                .expect("stats endpoint should succeed")
+                .json()
+                .await
+                .expect("stats response should decode");
+            let connector = |key: &str| {
+                snapshot
+                    .connectors
+                    .iter()
+                    .find(|connector| connector.key == key)
+            };
+            let panicked = connector("faulty_consume").is_some_and(|sink| sink.errors > 0);
+            let delivered = connector("stdout_valid")
+                .is_some_and(|sink| sink.messages_processed.is_some_and(|count| count >= 1));
+            if panicked && delivered {
                 break;
             }
-            sleep(LOG_POLL_INTERVAL).await;
+            sleep(STATS_POLL_INTERVAL).await;
         }
     })
     .await
     .expect("both the healthy and the panicking sink should get the message");
 
-    let api_address = runtime.http_url();
-    let http_client = Client::new();
     assert_runtime_healthy(&http_client, &api_address).await;
     let sinks = fetch_sinks(&http_client, &api_address).await;
     let status_of = |key: &str| {
@@ -644,4 +661,65 @@ async fn given_source_of_another_plugin_interface_when_runtime_starts_should_ref
         .find(|source| source.key == "random_valid")
         .expect("Healthy sibling source should be reported");
     assert_eq!(valid_source.status, ConnectorStatus::Running);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/sink_missing_stream.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_sink_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sinks", "stdout_missing_stream").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/source_invalid_config.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_source_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sources", "random_invalid").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+/// Restarts a connector that cannot start twice. The setup that fails at startup and the one of
+/// each restart close their own plugin instance, so each stop finds nothing left to close.
+async fn restart_failing_connector(api_address: &str, kind: &str, key: &str) {
+    let http_client = Client::new();
+    for _ in 0..2 {
+        let response = http_client
+            .post(format!("{api_address}/{kind}/{key}/restart"))
+            .send()
+            .await
+            .expect("restart request should complete");
+        assert!(
+            !response.status().is_success(),
+            "{kind}/{key} cannot start, so its restart should fail"
+        );
+    }
+}
+
+fn assert_no_second_close(logs: &str) {
+    assert!(
+        !logs.contains("did not close cleanly")
+            && !logs.contains("is not open and cannot be closed"),
+        "a stop must not close an instance that its failed setup closed already: {logs}"
+    );
 }

@@ -159,8 +159,15 @@ At least once, the runtime behaves as follows:
   before it. A message whose user headers do not decode,
   for example a header kind that this runtime does not know, also stops the
   sink. With `invalid_messages = "skip"`, the runtime delivers it without its
-  user headers and counts an error. A message that a transform filters counts
-  as delivered.
+  user headers and counts an error. To recover after `invalid_messages = "stop"`
+  stops a topic, restart the sink with `invalid_messages = "skip"` so that it
+  delivers the valid messages before and after the bad one (then switch back to
+  `"stop"` if you want future invalid messages to stop it again). Do not use
+  `iggy consumer-offset set` to move past the reported offset here: the runtime
+  stops before handing the batch to the plugin and forgets unflushed messages of
+  that partition, so moving the stored offset to the bad message would skip
+  earlier valid messages that were never delivered. A message that a transform
+  filters counts as delivered.
 - A partition whose next message no longer exists, after a new partition
   history, stops the sink instead of skipping ahead. Move the stored offset to
   resume.
@@ -317,14 +324,14 @@ sinks stop at the same time. Give an orchestrator a grace period that covers the
 whole stop: sequential source stops, the slowest sink's in-flight plugin call
 (such as a slow delivery with its retries), its final flush, its final offset
 stores (up to one 30-second deadline), its consumer shutdown (about 70 seconds
-with the default `max_wait`, already above a typical 60-second chart default),
-and its plugin close. At most once, the consumer shutdown also moves the offset
-of each partition back over the messages that the consumer held, one partition
-after another and each under its own request deadline of up to 30 seconds, so
-the rewinds of three partitions alone can outlast the 70-second warning
-interval. Allow 30 seconds more for each partition that an at-most-once sink
-consumes. A SIGKILL before that completes leaves at-most-once consumers without
-their offset rewind and skips messages they already read.
+with the default `max_wait`), and its plugin close. At most once, the consumer
+shutdown also moves the offset of each partition back over the messages that the
+consumer held, one partition after another and each under its own request
+deadline of up to 30 seconds, so the rewinds of three partitions alone can
+outlast the 70-second warning interval. Allow 30 seconds more for each partition
+that an at-most-once sink consumes. A SIGKILL before that completes leaves
+at-most-once consumers without their offset rewind and skips messages they
+already read.
 
 With at-most-once delivery the reads have already stored the offsets of the
 messages that a consumer holds, and its shutdown moves them back. If that fails,
@@ -585,7 +592,7 @@ type, leaves the connector in `error` and the restart answers
 `POST /sinks/{key}/configs` and `POST /sources/{key}/configs` refuse the same
 enabled configurations, and a connector that starts with one is listed as
 `error`. A connector whose plugin did not load keeps its status and `last_error`
-on a restart. A sink restart answers `500 Internal Server Error` with
+on a restart that keeps the connector enabled. A sink restart answers `500 Internal Server Error` with
 `sink_stop_failed` naming the stopped sink when a consume task of that sink
 ended abnormally or an at-most-once consumer failed to move its offsets back. A
 plugin whose close fails is only logged as a warning, and the restart goes on. A

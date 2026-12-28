@@ -581,6 +581,10 @@ impl ProtoStreamEncoder {
 
     /// Text in a repeated numeric, bool or enum field is the base64 of a packed field, as
     /// the decoder gives it, and not a value that the field holds.
+    ///
+    /// A singular field is not checked, because text can hold its number. The decoder gives
+    /// base64 there too, for a field that its writer declared as repeated, and base64 of
+    /// digits only is read as that number.
     pub(crate) fn holds_packed_text(
         json_value: &simd_json::OwnedValue,
         field_desc: &prost_types::FieldDescriptorProto,

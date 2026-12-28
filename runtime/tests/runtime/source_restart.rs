@@ -265,6 +265,7 @@ async fn given_a_restart_request_dropped_during_a_slow_save_should_leave_the_sou
 ) {
     let api = Api::new(harness);
     wait_until("the first checkpoint", || fixture.store.version() > 0).await;
+    let first_instance = api.source().await.id;
     fixture
         .store
         .answer_writes_after(Duration::from_millis(1_200));
@@ -280,10 +281,13 @@ async fn given_a_restart_request_dropped_during_a_slow_save_should_leave_the_sou
         dropped.is_err(),
         "the first request gives up during the stop"
     );
+    // A later restart would finish one that the dropped request left halfway, so the first
+    // restart has to bring up its instance on its own.
+    api.wait_for_instance_after(first_instance).await;
     let second = api.restart().await;
     assert!(
         matches!(second, StatusCode::NO_CONTENT | StatusCode::CONFLICT),
-        "the second restart should run or wait for the first, got {second}"
+        "the second restart should run, or find the first one still returning, got {second}"
     );
     fixture.store.answer_writes_after(Duration::ZERO);
     api.wait_for_status(ConnectorStatus::Running).await;
@@ -442,6 +446,22 @@ impl Api {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for {expected:?}, last seen {source:?}"
+            );
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Waits until an instance other than `previous` runs the source.
+    async fn wait_for_instance_after(&self, previous: u32) {
+        let deadline = Instant::now() + WAIT_DEADLINE;
+        loop {
+            let source = self.source().await;
+            if source.id != previous && source.status == ConnectorStatus::Running {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for an instance after {previous} to run, last seen {source:?}"
             );
             sleep(POLL_INTERVAL).await;
         }

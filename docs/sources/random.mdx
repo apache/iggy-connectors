@@ -49,7 +49,7 @@ payload_size = 256
 
 Setting `max_count = 0` stops production immediately (the connector produces zero messages). To generate messages without a limit, leave the key out.
 
-The connector stages its count for each batch and commits it only after the runtime acknowledges delivery and saves the checkpoint. Restoring that checkpoint enforces `max_count` across restarts. Missing or undecodable state starts the count at zero. After reaching the limit, polling continues but returns no messages or new checkpoint.
+The connector stages its count for each batch with messages and commits it only after the runtime acknowledges delivery and saves the checkpoint. A poll that generates no messages, for example with `messages_range = [0, 1]`, stages nothing and returns no checkpoint. Restoring that checkpoint enforces `max_count` across restarts. Missing or undecodable state starts the count at zero. After reaching the limit, polling continues but returns no messages or new checkpoint.
 
 A non-increasing `messages_range` returns a configuration error when message generation is attempted. The SDK logs poll errors and continues polling. Each generated JSON record contains a random UUID `id`, fixed `title = "Hello"` and `name = "World"`, and random alphanumeric `text`. `payload_size` controls only that text, not the total serialized record size.
 

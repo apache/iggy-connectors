@@ -249,6 +249,8 @@ cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
 ```
 
+With `[http.tls]` enabled, `cert_file` and `key_file` must name regular files, or symbolic links to them. The runtime refuses a named pipe or another special file at startup, because a read from a pipe that has no writer cannot be cancelled and would keep the runtime from exiting after a shutdown signal.
+
 When CORS is enabled, put `"*"` first in `allowed_origins` to allow every origin.
 A wildcard after a specific origin fails startup. With `allow_credentials = true`, use explicit origins and headers.
 

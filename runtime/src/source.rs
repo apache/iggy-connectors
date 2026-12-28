@@ -703,6 +703,9 @@ struct SourceForwarder {
     labels: Arc<SourceLabels>,
     /// What caused the last error that forwarding recorded for the source.
     error_cause: Option<ErrorCause>,
+    /// Whether the plugin reports through the stop callback that its polling stopped. Without
+    /// the callback, only a batch result that answers `BATCH_RESULT_STOPS_SOURCE` tells of it.
+    reports_stops: bool,
 }
 
 impl SourceForwarder {
@@ -750,12 +753,15 @@ impl SourceForwarder {
 
             // A panic would end the task with the source shown as Running and nothing
             // forwarding its batches.
-            if let Err(payload) =
-                AssertUnwindSafe(self.forward(produced_batch, &topic_metadata, &mut number))
-                    .catch_unwind()
-                    .await
+            match AssertUnwindSafe(self.forward(produced_batch, &topic_metadata, &mut number))
+                .catch_unwind()
+                .await
             {
-                break ForwardingEnd::Panicked(panic_message(payload.as_ref()).to_owned());
+                Ok(None) => {}
+                Ok(Some(reason)) => break ForwardingEnd::PluginStopped(reason),
+                Err(payload) => {
+                    break ForwardingEnd::Panicked(panic_message(payload.as_ref()).to_owned());
+                }
             }
         };
         info!("Source connector with ID: {plugin_id} stopped.");
@@ -802,12 +808,14 @@ impl SourceForwarder {
         }
     }
 
+    /// Forwards one batch and hands its result to the plugin. Returns why the plugin stopped
+    /// polling when only its answer to that result tells of the stop.
     async fn forward(
         &mut self,
         produced_batch: ProducedBatch,
         topic_metadata: &TopicMetadata,
         number: &mut u64,
-    ) {
+    ) -> Option<SourceStopReason> {
         let plugin_id = self.plugin_id;
         let context = &self.context;
         let labels = &self.labels;
@@ -852,7 +860,8 @@ impl SourceForwarder {
                 count,
             )
             .await;
-        self.report_result(batch_id, batch_result, sent_count, state_save_us.is_some())
+        let stopped = self
+            .report_result(batch_id, batch_result, sent_count, state_save_us.is_some())
             .await;
         let total_elapsed = total_start.elapsed();
         self.context
@@ -873,6 +882,7 @@ impl SourceForwarder {
                 benchmark::as_micros(total_elapsed),
             );
         }
+        stopped
     }
 
     fn decode(
@@ -1143,13 +1153,15 @@ impl SourceForwarder {
         self.error_cause = Some(cause);
     }
 
+    /// Hands the result of a batch to the plugin. Returns why the plugin stopped polling when its
+    /// answer says that it stopped and no stop callback reports that.
     async fn report_result(
         &mut self,
         batch_id: u64,
         batch_result: SourceBatchResult,
         sent_count: usize,
         state_saved: bool,
-    ) {
+    ) -> Option<SourceStopReason> {
         let batch_result_callback = self.batch_result_callback;
         let plugin_id = self.plugin_id;
         let context = &self.context;
@@ -1164,6 +1176,11 @@ impl SourceForwarder {
             debug!(
                 "Source connector with ID: {plugin_id} received {batch_result:?} for batch ID: {batch_id} and stops polling"
             );
+            // Without the callback, this answer is the only word of the stop, and it names no
+            // reason.
+            if !self.reports_stops {
+                return Some(SourceStopReason::Unexpected);
+            }
         } else if result_code != 0 {
             if context
                 .sources
@@ -1192,6 +1209,7 @@ impl SourceForwarder {
                 .await;
             self.error_cause = None;
         }
+        None
     }
 }
 
@@ -1260,6 +1278,7 @@ pub fn spawn_source_handler(
 ) -> Vec<JoinHandle<()>> {
     let (sender, receiver) = flume::unbounded();
     let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+    let reports_stops = register_stop_callback.is_some();
     let plugin_key = plugin_key.to_string();
     let labels = Arc::new(SourceLabels::new(&plugin_key));
     let _: Option<_> = SOURCE_SENDERS.insert(
@@ -1287,6 +1306,7 @@ pub fn spawn_source_handler(
             context,
             labels,
             error_cause: None,
+            reports_stops,
         }
         .run(receiver, stop_receiver)
         .await;
@@ -2023,6 +2043,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -2120,6 +2141,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -2189,6 +2211,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -2304,6 +2327,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         )
@@ -2360,6 +2384,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         )
@@ -2377,6 +2402,78 @@ mod tests {
             "the plugin received the result, so no delivery failed: {:?}",
             source.info.last_error
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_plugin_without_a_stop_callback_when_a_result_stops_it_should_report_the_stop_once()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        SOURCE_SENDERS.insert(
+            plugin_id,
+            SourceSenderEntry {
+                sender: sender.clone(),
+                stop_sender,
+                error_counter: Counter::default(),
+            },
+        );
+        let labels = Arc::new(SourceLabels::new(&plugin_key));
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: stop_after_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::clone(&labels),
+                error_cause: None,
+                reports_stops: false,
+            }
+            .run(receiver, stop_receiver),
+        );
+
+        sender
+            .send(ProducedBatch {
+                id: 1,
+                messages: ProducedMessages {
+                    schema: Schema::Raw,
+                    messages: vec![],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("a result that stops the plugin should end the forwarding loop")
+            .expect("forwarding task should complete");
+
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should remain registered");
+        let source = source.lock().await;
+        assert_eq!(source.info.status, ConnectorStatus::Error);
+        assert!(
+            source
+                .info
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains("restart required")),
+            "the stop should leave its reason: {:?}",
+            source.info.last_error
+        );
+        assert_eq!(context.metrics.error_counter(&labels.counter).get(), 1);
+        assert_eq!(context.metrics.get_sources_running(), 0);
+        assert!(!SOURCE_SENDERS.contains_key(&plugin_id));
     }
 
     #[tokio::test]
@@ -2406,6 +2503,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -2468,6 +2566,7 @@ mod tests {
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
                 error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -2617,14 +2716,16 @@ mod tests {
             context,
             labels: Arc::new(SourceLabels::new("healthy")),
             error_cause: None,
+            reports_stops: true,
         };
 
-        tokio::time::timeout(
+        let stopped = tokio::time::timeout(
             Duration::from_secs(1),
             forwarder.report_result(1, SourceBatchResult::Ack, 1, false),
         )
         .await
         .expect("an ACK with no error to clear must not take the manager lock");
+        assert_eq!(stopped, None);
     }
 
     #[test]

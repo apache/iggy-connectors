@@ -66,23 +66,26 @@ pub fn open_instance<C>(
 
     let opened = catch_unwind(AssertUnwindSafe(|| {
         let mut container = new(id);
-        let result = open(&mut container);
-        (container, result)
+        match open(&mut container) {
+            0 => Ok(container),
+            // Dropped rather than registered. `open` stores the instance on
+            // the container whatever it returns, and the host gets an error
+            // back before it has recorded the id, so nothing outside could
+            // name a registered one to close it. The drop releases whatever
+            // the plugin took before it failed, and runs under this guard
+            // because a plugin's `Drop` can panic too.
+            result => {
+                drop(container);
+                Err(result)
+            }
+        }
     }));
     let result = match opened {
-        Ok((container, 0)) => {
+        Ok(Ok(container)) => {
             let _: Option<C> = instances.insert(id, container);
             return 0;
         }
-        // Dropped rather than registered. `open` stores the instance on the
-        // container whatever it returns, and the host gets an error back
-        // before it has recorded the id, so nothing outside could name a
-        // registered one to close it. The drop releases whatever the plugin
-        // took before it failed.
-        Ok((container, result)) => {
-            drop(container);
-            result
-        }
+        Ok(Err(result)) => result,
         Err(payload) => {
             error!(
                 "Connector with ID: {id} panicked while opening: {}",
@@ -93,6 +96,26 @@ pub fn open_instance<C>(
     };
     let _: Option<(u32, C)> = instances.remove(&id);
     result
+}
+
+/// Removes the instance registered under `id` and closes it with `close`.
+///
+/// An `id` whose open still runs holds only its reservation, which `is_open` refuses. Removing
+/// that reservation would let a second open of the `id` register an instance that the first
+/// open then overwrites without its close.
+pub fn close_instance<C>(
+    instances: &DashMap<u32, C>,
+    id: u32,
+    is_open: impl Fn(&C) -> bool,
+    close: impl FnOnce(C) -> i32,
+) -> i32 {
+    // Removed before the close, so a close that panics leaves no dead
+    // instance registered under the id.
+    let Some((_, instance)) = instances.remove_if(&id, |_, instance| is_open(instance)) else {
+        error!("Connector with ID: {id} is not open and cannot be closed.");
+        return PANIC_FAILURE;
+    };
+    close(instance)
 }
 
 /// The text of a panic, which `panic!` and `assert!` give as `&str` or `String`.

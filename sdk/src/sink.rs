@@ -131,6 +131,13 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         }
     }
 
+    /// Whether an open of this container succeeded, as opposed to a reservation whose open still
+    /// runs.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.sink.is_some()
+    }
+
     /// Turns on at-least-once delivery when the plugin implements `version` of the contract and
     /// the sink accepts it for its configuration. Returns the [`SinkCallStatus`] code.
     pub fn enable_at_least_once(&mut self, version: u32) -> i32 {
@@ -587,11 +594,9 @@ macro_rules! sink_connector {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_sink_close(id: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_sink_close", id, || {
-                let Some((_, mut instance)) = INSTANCES.remove(&id) else {
-                    tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
-                    return -1;
-                };
-                unsafe { instance.close() }
+                $crate::connector_macro_support::close_instance(&INSTANCES, id, SinkContainer::is_open, |mut instance| unsafe {
+                    instance.close()
+                })
             })
         }
 
@@ -612,7 +617,7 @@ macro_rules! sink_connector {
 
 #[cfg(test)]
 mod tests {
-    use crate::connector_macro_support::{DashMap, open_instance};
+    use crate::connector_macro_support::{DashMap, PANIC_FAILURE, close_instance, open_instance};
     use crate::sink::{DELIVERY_CONTRACT_VERSION, SinkCallStatus, SinkContainer};
     use crate::{
         ConsumedMessage, Error, FlushPartition, MessagesMetadata, Payload, RawMessage, RawMessages,
@@ -1168,6 +1173,147 @@ mod tests {
             opened.load(Ordering::SeqCst),
             closed.load(Ordering::SeqCst),
             "every opened instance must be closed"
+        );
+    }
+    /// A sink whose `open` waits at `gate`, so a test can act while the open still runs.
+    #[derive(Debug)]
+    struct GatedOpenSink {
+        gate: Option<Arc<Barrier>>,
+    }
+
+    #[async_trait]
+    impl Sink for GatedOpenSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            if let Some(gate) = &self.gate {
+                let _: BarrierWaitResult = gate.wait();
+            }
+            Ok(())
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn open_gated(
+        instances: &DashMap<u32, SinkContainer<GatedOpenSink>>,
+        id: u32,
+        gate: Option<Arc<Barrier>>,
+    ) -> i32 {
+        let config = b"{}";
+        open_instance(instances, id, SinkContainer::new, |container| unsafe {
+            container.open(
+                id,
+                config.as_ptr(),
+                config.len(),
+                ignore_log,
+                |_, _: serde_json::Value| GatedOpenSink { gate },
+            )
+        })
+    }
+
+    fn close_open(instances: &DashMap<u32, SinkContainer<GatedOpenSink>>, id: u32) -> i32 {
+        close_instance(
+            instances,
+            id,
+            SinkContainer::is_open,
+            |mut instance| unsafe { instance.close() },
+        )
+    }
+
+    #[test]
+    fn given_an_open_that_still_runs_when_its_id_is_closed_should_keep_the_reservation() {
+        const ID: u32 = 9;
+        let instances = Arc::new(DashMap::<u32, SinkContainer<GatedOpenSink>>::new());
+        let gate = Arc::new(Barrier::new(2));
+        let first_open = {
+            let instances = Arc::clone(&instances);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || open_gated(&instances, ID, Some(gate)))
+        };
+        while !instances.contains_key(&ID) {
+            std::thread::yield_now();
+        }
+
+        let early_close = close_open(&instances, ID);
+        let second_open = open_gated(&instances, ID, None);
+        let _: BarrierWaitResult = gate.wait();
+        let first_open = first_open.join().expect("open thread panicked");
+
+        assert_eq!(
+            early_close, PANIC_FAILURE,
+            "an open that runs has nothing to close"
+        );
+        assert_eq!(first_open, 0);
+        assert_eq!(
+            second_open, -1,
+            "a second open must not take the ID while the first one runs"
+        );
+        assert_eq!(close_open(&instances, ID), 0);
+        assert!(instances.is_empty());
+    }
+
+    /// A sink whose `open` fails and whose `Drop` panics.
+    #[derive(Debug)]
+    struct PanicOnDropSink;
+
+    impl Drop for PanicOnDropSink {
+        fn drop(&mut self) {
+            panic!("the plugin panics while it is dropped");
+        }
+    }
+
+    #[async_trait]
+    impl Sink for PanicOnDropSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            Err(Error::InitError(
+                "the backend refused the connection".to_owned(),
+            ))
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn given_a_sink_whose_drop_panics_when_its_open_fails_should_return_a_failure() {
+        const ID: u32 = 11;
+        let instances = DashMap::<u32, SinkContainer<PanicOnDropSink>>::new();
+        let config = b"{}";
+
+        let result = open_instance(&instances, ID, SinkContainer::new, |container| unsafe {
+            container.open(
+                ID,
+                config.as_ptr(),
+                config.len(),
+                ignore_log,
+                |_, _: serde_json::Value| PanicOnDropSink,
+            )
+        });
+
+        assert_ne!(result, 0, "a failed open must not read as a clean one");
+        assert!(
+            !instances.contains_key(&ID),
+            "a failed open must not register its instance"
         );
     }
 }

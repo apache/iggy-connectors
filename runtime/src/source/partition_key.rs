@@ -34,6 +34,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::time::{self, timeout};
 use tracing::warn;
 
 use super::{connects_in_time, is_disconnected, send_with_failed_tail_retries};
@@ -133,13 +134,16 @@ const PARTITION_COUNT_MAX_AGE: Duration = Duration::from_secs(60);
 /// How long the last count serves after a failed read before the runtime tries again.
 const PARTITION_COUNT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a read can hold up a batch that the last count can place.
+const PARTITION_COUNT_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The partition count of the topic, cached for [`PARTITION_COUNT_MAX_AGE`] so that partitions
 /// added by another client get keys after that time. While reads fail, the last count serves.
 #[derive(Debug, Default)]
 pub(super) struct PartitionCount {
     /// The last count and when to read it again. `None` before the first read and after a missing
     /// partition, topic or stream.
-    last: Option<(NonZeroU32, Instant)>,
+    last: Option<(NonZeroU32, time::Instant)>,
 }
 
 impl PartitionCount {
@@ -158,16 +162,22 @@ impl PartitionCount {
         client: &impl PartitionCountSource,
         stream: &Identifier,
         topic: &Identifier,
-        now: Instant,
     ) -> Result<NonZeroU32, IggyError> {
         if let Some((count, next_read)) = self.last
-            && now < next_read
+            && time::Instant::now() < next_read
         {
             return Ok(count);
         }
         // Taken, so a topic without partitions or a missing one leaves no count behind.
         let last = self.last.take();
-        let mut read = client.topic_partition_count(stream, topic).await;
+        let read = client.topic_partition_count(stream, topic);
+        let mut read = if last.is_some() {
+            timeout(PARTITION_COUNT_REFRESH_TIMEOUT, read)
+                .await
+                .unwrap_or(Err(IggyError::TaskTimeout))
+        } else {
+            read.await
+        };
         // Without a last count the batch fails before a send that would connect, so connect here.
         // Otherwise the replays can reach the NACK limit first.
         if last.is_none()
@@ -198,7 +208,8 @@ impl PartitionCount {
             }
             (Err(error), None) => return Err(error),
         };
-        self.last = Some((count, now + valid_for));
+        // Counted from the end of the read, so a slow one does not use up the time.
+        self.last = Some((count, time::Instant::now() + valid_for));
         Ok(count)
     }
 }
@@ -300,9 +311,7 @@ where
     GroupsFut: Future<Output = Result<(), IggyError>> + Send,
 {
     let count = if batch.iter().any(|(_, key_hash)| key_hash.is_some()) {
-        partition_count
-            .get(counts, stream, topic, Instant::now())
-            .await?
+        partition_count.get(counts, stream, topic).await?
     } else {
         // No key to place, so any count will do.
         NonZeroU32::MIN
@@ -570,8 +579,10 @@ mod tests {
     /// A count source whose topic details the test sets, counting the reads.
     struct FakeCounts {
         topic: std::sync::Mutex<Result<Option<u32>, IggyError>>,
-        /// The topic details after a connect, `None` when a connect fails.
-        after_connect: Option<u32>,
+        /// How long a read takes.
+        read_time: Duration,
+        /// The result of a read after a connect, `None` when a connect fails.
+        after_connect: Option<Result<Option<u32>, IggyError>>,
         reads: AtomicUsize,
         connects: AtomicUsize,
     }
@@ -580,6 +591,7 @@ mod tests {
         fn new(topic: u32) -> Self {
             Self {
                 topic: std::sync::Mutex::new(Ok(Some(topic))),
+                read_time: Duration::ZERO,
                 after_connect: None,
                 reads: AtomicUsize::new(0),
                 connects: AtomicUsize::new(0),
@@ -596,69 +608,69 @@ mod tests {
     }
 
     impl PartitionCountSource for FakeCounts {
-        fn topic_partition_count(
+        async fn topic_partition_count(
             &self,
             _: &Identifier,
             _: &Identifier,
-        ) -> impl Future<Output = Result<Option<u32>, IggyError>> + Send {
+        ) -> Result<Option<u32>, IggyError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            ready(self.topic.lock().expect("topic lock").clone())
+            if !self.read_time.is_zero() {
+                time::sleep(self.read_time).await;
+            }
+            self.topic.lock().expect("topic lock").clone()
         }
 
         fn connect(&self) -> impl Future<Output = Result<(), IggyError>> + Send {
             self.connects.fetch_add(1, Ordering::SeqCst);
-            if self.after_connect.is_some() {
-                self.set_topic(Ok(self.after_connect));
-                ready(Ok(()))
-            } else {
-                ready(Err(IggyError::CannotEstablishConnection))
-            }
+            ready(self.after_connect.clone().map_or(
+                Err(IggyError::CannotEstablishConnection),
+                |topic| {
+                    self.set_topic(topic);
+                    Ok(())
+                },
+            ))
         }
     }
 
-    /// The count at `at` and the number of reads so far.
-    async fn count_at(
+    /// The count now and the number of reads so far.
+    async fn count_now(
         partition_count: &mut PartitionCount,
         counts: &FakeCounts,
-        at: Instant,
     ) -> (Result<NonZeroU32, IggyError>, usize) {
         let id = Identifier::default();
-        let got = partition_count.get(counts, &id, &id, at).await;
+        let got = partition_count.get(counts, &id, &id).await;
         (got, counts.reads())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_changed_topic_when_getting_count_should_read_it_at_the_max_age() {
         let counts = FakeCounts::new(3);
-        let start = Instant::now();
-        let max_age = start + PARTITION_COUNT_MAX_AGE;
-        let before_max_age =
-            start + PARTITION_COUNT_MAX_AGE.saturating_sub(Duration::from_millis(1));
         let mut partition_count = PartitionCount::default();
 
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 1)
         );
         // Another client adds partitions.
         counts.set_topic(Ok(Some(5)));
+        time::advance(PARTITION_COUNT_MAX_AGE.saturating_sub(Duration::from_millis(1))).await;
         assert_eq!(
-            count_at(&mut partition_count, &counts, before_max_age).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 1)
         );
+        time::advance(Duration::from_millis(1)).await;
         assert_eq!(
-            count_at(&mut partition_count, &counts, max_age).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(5)), 2)
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_missing_partition_when_getting_count_should_read_it_at_once() {
         let counts = FakeCounts::new(5);
-        let start = Instant::now();
         let mut partition_count = PartitionCount::default();
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(5)), 1)
         );
         counts.set_topic(Ok(Some(4)));
@@ -667,91 +679,117 @@ mod tests {
         assert!(!partition_count.observe(&Ok(())));
         assert!(!partition_count.observe(&Err(IggyError::Error)));
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(5)), 1)
         );
         assert!(partition_count.observe(&Err(missing_partition(vec![], 4))));
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(4)), 2)
         );
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(4)), 2)
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_failed_read_when_getting_count_should_keep_the_last_count_unless_dropped() {
         let counts = FakeCounts::new(3);
-        let start = Instant::now();
-        let max_age = start + PARTITION_COUNT_MAX_AGE;
         let mut partition_count = PartitionCount::default();
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 1)
         );
         counts.set_topic(Err(IggyError::Disconnected));
 
+        time::advance(PARTITION_COUNT_MAX_AGE).await;
         // The last count serves, and the next read waits for the retry interval.
         assert_eq!(
-            count_at(&mut partition_count, &counts, max_age).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 2)
         );
         assert_eq!(
-            count_at(&mut partition_count, &counts, max_age).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 2)
         );
         assert_eq!(counts.connects.load(Ordering::SeqCst), 0);
         // After a missing partition the last count is wrong, so the failed read is an error.
         assert!(partition_count.observe(&Err(missing_partition(vec![], 2))));
         assert_eq!(
-            count_at(&mut partition_count, &counts, max_age).await,
+            count_now(&mut partition_count, &counts).await,
             (Err(IggyError::Disconnected), 3)
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_failed_read_when_topic_is_readable_again_should_soon_use_the_new_count() {
         let counts = FakeCounts::new(3);
-        let start = Instant::now();
-        let failed_at = start + PARTITION_COUNT_MAX_AGE;
         let mut partition_count = PartitionCount::default();
         assert_eq!(
-            count_at(&mut partition_count, &counts, start).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 1)
         );
         counts.set_topic(Err(IggyError::Disconnected));
+        time::advance(PARTITION_COUNT_MAX_AGE).await;
         assert_eq!(
-            count_at(&mut partition_count, &counts, failed_at).await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(3)), 2)
         );
 
         // Another client added partitions while the topic could not be read.
         counts.set_topic(Ok(Some(5)));
+        time::advance(PARTITION_COUNT_RETRY_INTERVAL).await;
         assert_eq!(
-            count_at(
-                &mut partition_count,
-                &counts,
-                failed_at + PARTITION_COUNT_RETRY_INTERVAL
-            )
-            .await,
+            count_now(&mut partition_count, &counts).await,
             (Ok(count(5)), 3)
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn given_slow_read_when_getting_count_should_soon_use_the_last_count_until_the_retry() {
+        let mut counts = FakeCounts::new(3);
+        let mut partition_count = PartitionCount::default();
+        assert_eq!(
+            count_now(&mut partition_count, &counts).await,
+            (Ok(count(3)), 1)
+        );
+        counts.read_time = BINARY_OPERATION_TIMEOUT;
+        time::advance(PARTITION_COUNT_MAX_AGE).await;
+
+        let asked_at = time::Instant::now();
+        assert_eq!(
+            count_now(&mut partition_count, &counts).await,
+            (Ok(count(3)), 2)
+        );
+        let waited = asked_at.elapsed();
+        assert!(waited < BINARY_OPERATION_TIMEOUT, "{waited:?}");
+
+        // The retry interval starts after the slow read, so the next batch does not wait again.
+        assert_eq!(
+            count_now(&mut partition_count, &counts).await,
+            (Ok(count(3)), 2)
+        );
+        time::advance(PARTITION_COUNT_RETRY_INTERVAL).await;
+        assert_eq!(
+            count_now(&mut partition_count, &counts).await,
+            (Ok(count(3)), 3)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_no_connection_and_no_count_when_getting_count_should_connect_once() {
         for error in [IggyError::NotConnected, IggyError::Disconnected] {
             for (after_connect, expected) in [
-                (Some(3), (Ok(count(3)), 2)),
+                (Some(Ok(Some(3))), (Ok(count(3)), 2)),
+                (Some(Err(IggyError::Error)), (Err(IggyError::Error), 2)),
                 (None, (Err(error.clone()), 1)),
             ] {
                 let mut counts = FakeCounts::new(0);
                 counts.set_topic(Err(error.clone()));
-                counts.after_connect = after_connect;
+                counts.after_connect.clone_from(&after_connect);
 
-                let got = count_at(&mut PartitionCount::default(), &counts, Instant::now()).await;
+                let got = count_now(&mut PartitionCount::default(), &counts).await;
 
                 assert_eq!(got, expected, "{error:?}, {after_connect:?}");
                 assert_eq!(counts.connects.load(Ordering::SeqCst), 1);
@@ -759,25 +797,24 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_no_partition_or_no_topic_when_getting_count_should_forget_the_last_count() {
         for gone in [Some(0), None] {
             let counts = FakeCounts::new(3);
-            let start = Instant::now();
-            let max_age = start + PARTITION_COUNT_MAX_AGE;
             let mut partition_count = PartitionCount::default();
             assert_eq!(
-                count_at(&mut partition_count, &counts, start).await,
+                count_now(&mut partition_count, &counts).await,
                 (Ok(count(3)), 1)
             );
             counts.set_topic(Ok(gone));
-            let (missing, _) = count_at(&mut partition_count, &counts, max_age).await;
+            time::advance(PARTITION_COUNT_MAX_AGE).await;
+            let (missing, _) = count_now(&mut partition_count, &counts).await;
             assert!(missing.is_err(), "{gone:?}: {missing:?}");
 
             counts.set_topic(Err(IggyError::Error));
 
             assert_eq!(
-                count_at(&mut partition_count, &counts, max_age).await,
+                count_now(&mut partition_count, &counts).await,
                 (Err(IggyError::Error), 3),
                 "{gone:?}"
             );
@@ -836,15 +873,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn given_no_partition_or_no_topic_when_getting_count_should_name_what_is_missing() {
         let counts = FakeCounts::new(0);
-        let start = Instant::now();
         let mut partition_count = PartitionCount::default();
 
-        let (no_partition, _) = count_at(&mut partition_count, &counts, start).await;
+        let (no_partition, _) = count_now(&mut partition_count, &counts).await;
         counts.set_topic(Ok(None));
-        let (no_topic, _) = count_at(&mut partition_count, &counts, start).await;
+        let (no_topic, _) = count_now(&mut partition_count, &counts).await;
 
         assert!(
             matches!(no_partition, Err(IggyError::PartitionNotFound(0, ..))),

@@ -126,14 +126,13 @@ impl SinkManager {
             .map(|e| e.value().clone())
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
 
-        let (shutdown_tx, task_handles, plugin_id, container, budget) = {
+        let (shutdown_tx, task_handles, instance, container, budget) = {
             let mut details = details.lock().await;
             (
                 details.shutdown_tx.take(),
                 std::mem::take(&mut details.task_handles),
-                details.info.id,
-                // A disabled sink has no plugin instance open.
-                details.container.clone().filter(|_| details.info.enabled),
+                details.instance.take(),
+                details.container.clone(),
                 close_budget(&details.config),
             )
         };
@@ -145,7 +144,7 @@ impl SinkManager {
         // The consumers close at the same time, so one budget covers them all.
         let _drained = tokio::time::timeout(budget, join_all(task_handles)).await;
 
-        if let Some(container) = &container {
+        if let (Some(plugin_id), Some(container)) = (instance, &container) {
             info!("Closing sink connector with ID: {plugin_id} for plugin: {key}");
             let close_result =
                 block_in_place_if_multi_thread(|| (container.iggy_sink_close)(plugin_id));
@@ -351,6 +350,9 @@ pub struct SinkDetails {
     pub shutdown_tx: Option<watch::Sender<()>>,
     pub task_handles: Vec<JoinHandle<()>>,
     pub container: Option<Arc<Container<SinkApi>>>,
+    /// The plugin instance that is open, which a stop takes and closes. `None` once it is
+    /// closed, and for a sink whose plugin never opened or whose setup closed it again.
+    pub instance: Option<u32>,
     pub restart_guard: Arc<Mutex<()>>,
 }
 
@@ -372,6 +374,7 @@ impl SinkDetails {
         self.info.id = plugin_id;
         self.info.status = ConnectorStatus::Running;
         self.info.last_error = None;
+        self.instance = Some(plugin_id);
         self.shutdown_tx = Some(shutdown_tx);
         self.task_handles = task_handles;
     }
@@ -454,6 +457,7 @@ mod tests {
             shutdown_tx: None,
             task_handles: vec![],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         }
     }

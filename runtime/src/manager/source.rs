@@ -178,27 +178,27 @@ impl SourceManager {
         self.update_status(key, ConnectorStatus::Stopping, Some(metrics))
             .await;
 
-        let (task_handles, plugin_id, container) = {
+        let (task_handles, plugin_id, instance, container) = {
             let mut details = details.lock().await;
             (
                 std::mem::take(&mut details.handler_tasks),
                 details.info.id,
-                // A disabled source has no plugin instance open.
-                details.container.clone().filter(|_| details.info.enabled),
+                details.instance.take(),
+                details.container.clone(),
             )
         };
 
         // The result callback can race with close, so the forwarding loop
         // treats callback failures during Stopping as expected shutdown.
-        if let Some(container) = &container {
-            info!("Closing source connector with ID: {plugin_id} for plugin: {key}");
+        if let (Some(instance), Some(container)) = (instance, &container) {
+            info!("Closing source connector with ID: {instance} for plugin: {key}");
             let close_result =
-                block_in_place_if_multi_thread(|| (container.iggy_source_close)(plugin_id));
+                block_in_place_if_multi_thread(|| (container.iggy_source_close)(instance));
             if close_result == 0 {
-                info!("Closed source connector with ID: {plugin_id} for plugin: {key}");
+                info!("Closed source connector with ID: {instance} for plugin: {key}");
             } else {
                 warn!(
-                    "Source connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_source_close returned {close_result}"
+                    "Source connector with ID: {instance} for plugin: {key} did not close cleanly, iggy_source_close returned {close_result}"
                 );
             }
         }
@@ -331,6 +331,7 @@ impl SourceManager {
                 context.clone(),
             );
             details.info.id = plugin_id;
+            details.instance = Some(plugin_id);
             details.config = config.clone();
             details.info.enabled = true;
             // In the same hold as the id record, not after it. Released first,
@@ -434,6 +435,9 @@ pub struct SourceDetails {
     pub config: SourceConfig,
     pub handler_tasks: Vec<JoinHandle<()>>,
     pub container: Option<Arc<Container<SourceApi>>>,
+    /// The plugin instance that is open, which a stop takes and closes. `None` once it is
+    /// closed, and for a source whose plugin never opened or whose setup closed it again.
+    pub instance: Option<u32>,
     pub restart_guard: Arc<Mutex<()>>,
 }
 
@@ -526,6 +530,7 @@ mod tests {
             },
             handler_tasks: vec![],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         }
     }

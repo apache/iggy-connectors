@@ -575,3 +575,64 @@ async fn given_source_of_another_plugin_interface_when_runtime_starts_should_ref
         .expect("Healthy sibling source should be reported");
     assert_eq!(valid_source.status, ConnectorStatus::Running);
 }
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/sink_missing_stream.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_sink_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sinks", "stdout_missing_stream").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/source_invalid_config.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_source_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sources", "random_invalid").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+/// Restarts a connector that cannot start twice. The setup that fails at startup and the one of
+/// each restart close their own plugin instance, so each stop finds nothing left to close.
+async fn restart_failing_connector(api_address: &str, kind: &str, key: &str) {
+    let http_client = Client::new();
+    for _ in 0..2 {
+        let response = http_client
+            .post(format!("{api_address}/{kind}/{key}/restart"))
+            .send()
+            .await
+            .expect("restart request should complete");
+        assert!(
+            !response.status().is_success(),
+            "{kind}/{key} cannot start, so its restart should fail"
+        );
+    }
+}
+
+fn assert_no_second_close(logs: &str) {
+    assert!(
+        !logs.contains("did not close cleanly")
+            && !logs.contains("is not open and cannot be closed"),
+        "a stop must not close an instance that its failed setup closed already: {logs}"
+    );
+}

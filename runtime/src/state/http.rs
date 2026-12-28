@@ -401,11 +401,15 @@ impl HttpStateProvider {
         };
         let mut attempt = 0u32;
         loop {
+            pending.wait_for_retry_at().await;
             let failure = match self.build_save_request(pending).send().await {
-                Ok(response) if !is_transient_status(response.status()) => {
-                    return Ok(response);
+                Ok(response) => {
+                    self.record_retry_at(pending, &response);
+                    if !is_transient_status(response.status()) {
+                        return Ok(response);
+                    }
+                    TransientFailure::Status(response)
                 }
-                Ok(response) => TransientFailure::Status(response),
                 Err(send_error) => TransientFailure::Send(send_error.without_url()),
             };
             // Not reset on a failed connect: an earlier try of unknown outcome still counts.
@@ -430,8 +434,10 @@ impl HttpStateProvider {
     }
 
     async fn send_save_once(&self, pending: &mut PendingSave) -> Result<reqwest::Response, Error> {
+        pending.wait_for_retry_at().await;
         match self.build_save_request(pending).send().await {
             Ok(response) => {
+                self.record_retry_at(pending, &response);
                 if is_transient_status(response.status()) {
                     pending.unsettled = true;
                 }
@@ -447,6 +453,13 @@ impl HttpStateProvider {
                 )))
             }
         }
+    }
+
+    /// Records when the server allows the next try of `pending`, from the `Retry-After` of
+    /// `response` capped at `max_backoff`.
+    fn record_retry_at(&self, pending: &mut PendingSave, response: &reqwest::Response) {
+        pending.retry_at = retry_after_header(response)
+            .map(|retry_after| Instant::now() + retry_after.min(self.retry.max_backoff));
     }
 
     async fn commit_pending(&self, tracker: &mut StateTracker) -> Result<(), SaveError> {
@@ -466,11 +479,9 @@ impl HttpStateProvider {
                 .finish_save_response(tracker, &response)
                 .map_err(SaveError::Failed),
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT if unsettled => {
-                let retry_after = retry_after_header(&response);
                 let refusal =
                     describe_failure("save", status, &self.resource_label, response).await;
-                self.settle_refused_repeat(tracker, refusal, retry_after)
-                    .await
+                self.settle_refused_repeat(tracker, refusal).await
             }
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
                 let message = self.permanent_save_error(status, response).await;
@@ -554,12 +565,12 @@ impl HttpStateProvider {
     /// a new version holding the bytes of this save means an earlier try stored them, and
     /// anything else is another writer. While the version stays unchanged, the runtime waits
     /// within a bounded budget and then repeats once under a new key so a stuck 409 key cannot
-    /// block the source indefinitely.
+    /// block the source indefinitely. No repeat goes out before the time that the server's
+    /// capped `Retry-After` allows, not even past the budget or under the new key.
     async fn settle_refused_repeat(
         &self,
         tracker: &mut StateTracker,
         mut refusal: String,
-        mut retry_after: Option<Duration>,
     ) -> Result<(), SaveError> {
         let budget = self.in_flight_wait_budget();
         let deadline = Instant::now() + budget;
@@ -610,9 +621,7 @@ impl HttpStateProvider {
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
-                let delay = self
-                    .in_flight_poll_delay(wait_attempt, retry_after)
-                    .min(remaining);
+                let delay = self.in_flight_poll_delay(wait_attempt).min(remaining);
                 tokio::time::sleep(delay).await;
                 wait_attempt = wait_attempt.saturating_add(1);
             }
@@ -640,7 +649,6 @@ impl HttpStateProvider {
                         .map_err(SaveError::Failed);
                 }
                 status @ (StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) => {
-                    retry_after = retry_after_header(&response);
                     refusal =
                         describe_failure("save", status, &self.resource_label, response).await;
                 }
@@ -687,8 +695,8 @@ impl HttpStateProvider {
         self.timeout
     }
 
-    fn in_flight_poll_delay(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
-        let delay = self.retry.delay_for(attempt, retry_after);
+    fn in_flight_poll_delay(&self, attempt: u32) -> Duration {
+        let delay = self.retry.delay_for(attempt, None);
         if delay.is_zero() {
             Duration::from_millis(10).min(self.in_flight_wait_budget())
         } else {
@@ -813,6 +821,9 @@ struct PendingSave {
     body: Bytes,
     /// A try of this save got no answer, so the server may have stored it or may still run it.
     unsettled: bool,
+    /// The earliest time that the server allows another try, from the capped `Retry-After` of
+    /// its last answer. It also holds for a later call and for a try under a new key.
+    retry_at: Option<Instant>,
 }
 
 enum RepeatOutcome {
@@ -867,6 +878,7 @@ impl PendingSave {
             idempotency_key: Uuid::new_v4().to_string(),
             body,
             unsettled: false,
+            retry_at: None,
         })
     }
 
@@ -885,6 +897,12 @@ impl PendingSave {
 
     fn rotate_idempotency_key(&mut self) {
         self.idempotency_key = Uuid::new_v4().to_string();
+    }
+
+    async fn wait_for_retry_at(&self) {
+        if let Some(retry_at) = self.retry_at {
+            tokio::time::sleep_until(retry_at.into()).await;
+        }
     }
 }
 
@@ -1905,6 +1923,85 @@ mod tests {
             .await
             .expect("further saves must continue cleanly");
         assert_eq!(store.body(), vec![2]);
+    }
+
+    /// Answers the first save with 503 and every later one with a 409 that asks for a second
+    /// before the next try, until `accept` is set. Records when each save arrived.
+    struct ThrottledSaves {
+        arrivals: StdMutex<Vec<Instant>>,
+        accept: AtomicBool,
+    }
+
+    impl ThrottledSaves {
+        fn reply(&self) -> ResponseTemplate {
+            let mut arrivals = self.arrivals.lock().expect("arrivals lock");
+            arrivals.push(Instant::now());
+            if arrivals.len() == 1 {
+                return ResponseTemplate::new(503);
+            }
+            if self.accept.load(Ordering::SeqCst) {
+                return ok_with_etag("\"v2\"");
+            }
+            ResponseTemplate::new(409).insert_header(RETRY_AFTER, "1")
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_409_with_retry_after_longer_than_the_wait_budget_should_not_repeat_the_save_earlier()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(RESOURCE_PATH))
+            .respond_with(ok_with_etag("\"v1\"").set_body_bytes(vec![0]))
+            .mount(&server)
+            .await;
+        let saves = Arc::new(ThrottledSaves {
+            arrivals: StdMutex::new(Vec::new()),
+            accept: AtomicBool::new(false),
+        });
+        let responder = Arc::clone(&saves);
+        Mock::given(method("PUT"))
+            .and(path(RESOURCE_PATH))
+            .respond_with(move |_: &Request| responder.reply())
+            .mount(&server)
+            .await;
+        let mut config = test_config(&server.uri());
+        config.timeout = IggyDuration::new(Duration::from_millis(150));
+        config.retry.enabled = false;
+        config.retry.max_backoff = IggyDuration::new(Duration::from_millis(400));
+        let storage = storage_for(&config);
+        storage.load().await.unwrap();
+        let unanswered = storage.save(ConnectorState(vec![1])).await;
+        assert!(
+            matches!(unanswered, Err(Error::TransientState(_))),
+            "{unanswered:?}"
+        );
+
+        let throttled = storage.resolve_pending().await;
+        assert!(
+            matches!(throttled, Err(Error::TransientState(_))),
+            "{throttled:?}"
+        );
+        saves.accept.store(true, Ordering::SeqCst);
+        storage
+            .resolve_pending()
+            .await
+            .expect("the save goes through once the server accepts it");
+
+        let arrivals = saves.arrivals.lock().expect("arrivals lock").clone();
+        assert_eq!(
+            arrivals.len(),
+            5,
+            "the first try, two repeats under the same key, one under a new key and one in the next call"
+        );
+        for (index, pair) in arrivals.windows(2).enumerate().skip(1) {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(
+                gap >= Duration::from_millis(400),
+                "try {} went out {gap:?} after a 409 that asked for the capped 400 ms",
+                index + 2
+            );
+        }
     }
 
     #[tokio::test]

@@ -879,6 +879,9 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 .map(|progress| progress.store_due)
                 .collect();
             if pending.is_empty() {
+                // Waiting for the store in flight did not start the next one, which may hold an
+                // offset that another partition flushed meanwhile.
+                self.store();
                 self.arm_store_timer();
                 return Ok(true);
             }
@@ -1401,6 +1404,8 @@ mod tests {
         /// Partitions whose generation advances right after their first failed store, standing in
         /// for a rebalance that moves the partition away while a store retries.
         advance_after_failure: Arc<Mutex<Vec<u32>>>,
+        /// How long each store of a partition takes, standing in for a slow server.
+        delays: Arc<Mutex<BTreeMap<u32, Duration>>>,
     }
 
     impl SinkOffsets for FakeOffsets {
@@ -1422,6 +1427,15 @@ mod tests {
                     .lock()
                     .expect("the attempts were poisoned")
                     .push((partition_id, Instant::now()));
+                let delay = offsets
+                    .delays
+                    .lock()
+                    .expect("the delays were poisoned")
+                    .get(&partition_id)
+                    .copied();
+                if let Some(delay) = delay {
+                    sleep(delay).await;
+                }
                 let stale = offsets
                     .current
                     .lock()
@@ -2800,6 +2814,57 @@ mod tests {
             vec![(vec![0, 1, 2], 0)],
             "the seek reads on after the stored offset"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_flush_while_another_partition_stores_when_a_seek_collects_that_store_should_store_the_flush_on_an_idle_topic()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 2), (1, 2)]);
+        log.endless = true;
+        // Partition 1 flushes while the store of partition 0 runs, and the reader then refuses
+        // partition 0, whose seek waits for that store.
+        log.offsets
+            .delays
+            .lock()
+            .expect("the delays were poisoned")
+            .insert(0, Duration::from_millis(100));
+        log.scheduled_errors
+            .push_back((4, ReadError::new(Some(0), IggyError::Unauthorized)));
+        let offsets = log.offsets();
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stored_before_stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(400)).await;
+            let commits = offsets
+                .commits
+                .lock()
+                .expect("the commits were poisoned")
+                .clone();
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            (commits, shutdown)
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("the delivery should stop cleanly");
+        let (commits, _shutdown) = stored_before_stop
+            .await
+            .expect("the stop task should finish");
+
+        assert!(
+            commits.contains(&(1, 1)),
+            "the idle topic must store the flushed offset of partition 1 before the stop, stored: {commits:?}"
+        );
+        assert_eq!(log.stored(0), Some(1));
     }
 
     #[tokio::test]

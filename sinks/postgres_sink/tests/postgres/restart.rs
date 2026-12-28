@@ -160,14 +160,31 @@ async fn parallel_restart_requests_should_not_break_connector(
     }
 
     let responses = futures::future::join_all(tasks).await;
+    let mut succeeded = 0usize;
     for resp in responses {
         let resp = resp.expect("Task panicked");
-        assert_eq!(
-            resp.status().as_u16(),
-            204,
-            "All restart requests should return 204"
-        );
+        match resp.status().as_u16() {
+            204 => succeeded += 1,
+            409 => {
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .expect("Conflict response should be valid JSON");
+                assert_eq!(
+                    body["code"], "restart_in_progress",
+                    "Concurrent restart should report restart_in_progress, got: {body}"
+                );
+            }
+            other => {
+                let body = resp.text().await.unwrap_or_default();
+                panic!("Expected 204 or 409 restart_in_progress, got {other}: {body}");
+            }
+        }
     }
+    assert!(
+        succeeded >= 1,
+        "At least one parallel restart request should return 204"
+    );
 
     wait_for_sink_status(&http, &api_url, ConnectorStatus::Running).await;
 

@@ -59,7 +59,7 @@ verbose_logging = false
 
 ### `json_each_row` (Default)
 
-Accepts messages with a `Payload::Json` payload, or a `Payload::Proto` payload whose text is a JSON document (what a `proto_convert` transform hands over when it has no descriptor or cannot encode a message). Each document is serialized on its own line using ClickHouse's `JSONEachRow` format. Send JSON objects whose fields and values are compatible with the existing table and its ClickHouse input settings. The connector does not validate JSON rows against the table schema before sending them.
+Accepts messages with a `Payload::Json` payload, or a `Payload::Proto` payload whose text is a JSON document (what `proto_convert` hands over without a descriptor, or for a document that is not an object). Each document is serialized on its own line using ClickHouse's `JSONEachRow` format. Send JSON objects whose fields and values are compatible with the existing table and its ClickHouse input settings. The connector does not validate JSON rows against the table schema before sending them.
 
 ```toml
 [plugin_config]

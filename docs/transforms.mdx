@@ -5,7 +5,7 @@ description: "Mutate, filter and convert messages as they pass through the conne
 
 Transforms mutate, filter, or convert messages as they flow through the connector runtime. They run inside the runtime process, not inside the plugins. For source connectors they're applied after the plugin's messages are decoded and before producing to Iggy. For sink connectors, after consuming from Iggy and before handing the messages to the plugin.
 
-A transform receives each decoded message and returns either the (possibly modified) message, or nothing - in which case the message is dropped from the batch. A transform can also return an error. A source rejects the whole batch and its checkpoint on a transform error. A sink drops the affected message and continues processing the batch.
+A transform receives each decoded message and returns either the (possibly modified) message, or nothing - in which case the message is dropped from the batch. A transform can also return an error. A source rejects the whole batch and its checkpoint on a transform error. A sink drops the affected message and continues processing the batch. A sink that delivers at least once stops the delivery of the topic at that message instead, unless `invalid_messages = "skip"`, as the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees) describe.
 
 ## Configuration
 
@@ -152,7 +152,16 @@ strict_mode = false
 
 Optional keys: `schema_path`, `message_type`, `field_mappings` (rename JSON input fields, e.g. `field_mappings = { "old" = "new" }`), `descriptor_set` (pre-compiled descriptor bytes instead of a `.proto` file), and the inactive `schema_registry_url`.
 
-A loaded descriptor is used for JSON-to-protobuf encoding. Without one, that direction produces JSON text in `Payload::Proto`. Protobuf-to-JSON conversion does not decode a custom message descriptor: it parses text as JSON, exposes an Any envelope, or returns metadata containing base64 raw data. Protobuf-to-Avro/FlatBuffers conversion only rewraps the bytes.
+A loaded descriptor is used for JSON-to-protobuf encoding. A value that the field cannot take has one of these outcomes:
+
+- **Left out, with a log line**: a value of the wrong JSON type, text that is not base64 for a bytes or message field, and text in a repeated numeric, bool or enum field, because the SDK's decoder gives the base64 of a packed field there. A proto3 reader then sees the field's implicit default, and a proto2 reader finds a `required` field missing.
+- **Fails the message**: a number or text that an integer field cannot hold, an enum number that is out of the int32 range or has a fraction, and a number that a float field rounds to infinity in single precision, which starts at about `±3.4028236e38`.
+
+A float field rounds every other number to single precision, so `3.4028235e38` becomes the largest float.
+
+With `source_format = "text"`, text that does not parse as JSON is passed on unchanged in `Payload::Proto`, which includes an integer beyond 64 bits such as `18446744073709551616` and a number beyond the double range such as `1e400`. Without a descriptor, JSON-to-protobuf conversion produces JSON text in `Payload::Proto`.
+
+Protobuf-to-JSON conversion does not decode a custom message descriptor: it parses text as JSON, exposes an Any envelope, or returns metadata containing base64 raw data. Protobuf-to-Avro/FlatBuffers conversion only rewraps the bytes.
 
 `preserve_unknown_fields`, `validate_messages`, `type_url_prefix`, and `strict_mode` are accepted but have no effect. `pretty_json` affects JSON text output, and `include_metadata` adds fields on the supported protobuf-to-JSON paths.
 

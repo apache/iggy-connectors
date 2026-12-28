@@ -99,7 +99,7 @@ invalid_messages = "stop"    # or "skip"
 Every field is also an environment override, for example
 `IGGY_CONNECTORS_SINK_<KEY>_DELIVERY_GUARANTEE=at_least_once`. The waits
 `retry_initial_backoff`, `retry_max_backoff` and `flush_interval` accept at
-most 24 hours.
+most 24 hours, so a sink with a longer one fails to start.
 
 At least once, the runtime behaves as follows:
 
@@ -121,9 +121,15 @@ At least once, the runtime behaves as follows:
   own, which grows from `retry_initial_backoff` to `retry_max_backoff` and does
   not count against `retry_max_attempts`. A lasting store refusal such as
   `TooManyConsumerOffsets` or `Unauthorized` stops the delivery of that topic
-  instead of retrying. A partition is not read again from an earlier offset
-  while the offset that a flush proved is not stored, so the stored offset
-  does not stay behind what the plugin already flushed.
+  instead of retrying. A store that fails after a rebalance moved its partition
+  away and back only counts an error, since the reads after the return store
+  their own offsets. Within one assignment of a partition to this member, the
+  partition is not read again from an earlier offset while the offset that a
+  flush proved is not stored, so the stored offset does not stay behind what the
+  plugin already flushed. A member that loses the partition before that store,
+  for example in a rebalance, cannot store it anymore. The member that gets the
+  partition next reads it from the stored offset and delivers the flushed
+  messages after it again.
 - A permanent failure, or a transient one past `retry_max_attempts`, stops the
   delivery of that topic with an error naming the stream, the topic, the
   partitions and the offset. The sink reports the error, while its other
@@ -159,7 +165,8 @@ At least once, the runtime behaves as follows:
   history, stops the sink instead of skipping ahead. Move the stored offset to
   resume.
 - A partition that a rebalance moves to another member and back starts over
-  after the offset that the other member stored.
+  after the offset that the other member stored, and its failed calls from
+  before the move no longer count against `retry_max_attempts`.
 - A shutdown flushes once and stores what the flush proved within one shared
   deadline and without retries. A batch or flush that fails during the shutdown
   is not retried. What the shutdown did not prove is delivered again at the
@@ -306,14 +313,18 @@ plugin call, and a plugin closed before it would refuse the batch that the task
 still holds. While it waits the sink is listed as `stopping`, and the runtime
 logs a warning each time the longest shutdown of its consumers passes, about 70
 seconds with the default `max_wait`. Sources stop first one by one, then all
-sinks stop at the same time. Give an orchestrator a grace period that covers
-the whole stop: sequential source stops, the slowest sink's in-flight plugin
-call (such as a slow delivery with its retries), its final flush, its final
-offset stores (up to one 30-second deadline), its consumer shutdown (about 70
-seconds with the default `max_wait`, already above a typical 60-second chart
-default), and its plugin close. A SIGKILL before that completes leaves
-at-most-once consumers without their offset rewind and skips messages they
-already read.
+sinks stop at the same time. Give an orchestrator a grace period that covers the
+whole stop: sequential source stops, the slowest sink's in-flight plugin call
+(such as a slow delivery with its retries), its final flush, its final offset
+stores (up to one 30-second deadline), its consumer shutdown (about 70 seconds
+with the default `max_wait`, already above a typical 60-second chart default),
+and its plugin close. At most once, the consumer shutdown also moves the offset
+of each partition back over the messages that the consumer held, one partition
+after another and each under its own request deadline of up to 30 seconds, so
+the rewinds of three partitions alone can outlast the 70-second warning
+interval. Allow 30 seconds more for each partition that an at-most-once sink
+consumes. A SIGKILL before that completes leaves at-most-once consumers without
+their offset rewind and skips messages they already read.
 
 With at-most-once delivery the reads have already stored the offsets of the
 messages that a consumer holds, and its shutdown moves them back. If that fails,
@@ -556,30 +567,39 @@ can enable it again. If the plugin failed to load at startup, a restart that
 disables the connector succeeds, but a later restart that enables it answers
 `409 Conflict` with `plugin_not_loaded` until the runtime itself restarts.
 
-A restart reads the configuration and checks what needs no connection before it
-stops the running connector, so a configuration that cannot start leaves it
-running and answers `400 Bad Request` with `invalid_configuration`. For a sink
-that includes no stream at all or a stream without topics, empty or invalid
-stream, topic, or consumer group names, the same stream and topic listed twice,
-`poll_interval`, out-of-range poll limits (`max_wait`, `min_count`, or
-`batch_length`), invalid transforms, invalid Avro schemas, or an invalid
-`[delivery]` setting. A plugin consumes the batches of every entry under the
-same stream and topic, so it cannot keep two consumers of one topic apart. For
-a source that includes no streams, an invalid `linger_time`, invalid stream or
-topic names, invalid transforms, or invalid Avro schemas. `POST /sinks/{key}/configs`
-and `POST /sources/{key}/configs` refuse the same enabled configurations, and a
-connector that starts with one is listed as `error`. A connector whose plugin
-did not load keeps its status and `last_error` on a restart. A stop failure
-during a sink restart answers `500 Internal Server Error` with
-`sink_stop_failed` naming the stopped sink. A start that fails after the stop
-leaves the connector in `error`, with the reason in `last_error`, and answers
-`500 Internal Server Error` with `connector_start_failed` so callers can tell it
-apart from a pre-stop `400 invalid_configuration` refusal. A restart of a
-connector that another restart still runs for answers `409 Conflict` with
-`restart_in_progress`, so repeat it once that restart ended to start from a
-newer configuration. A sink or source restart runs to its end also when the
-client stops waiting for the answer, while its Iggy connect is bounded and ends
-when a runtime shutdown begins.
+A restart reads the configuration and runs the checks of the runtime, which need
+no connection, before it stops the running connector, so a configuration that
+fails them leaves it running and answers `400 Bad Request` with
+`invalid_configuration`. For a sink they cover no stream at all or a stream
+without topics, empty or invalid stream, topic, or consumer group names, the
+same stream and topic listed twice, `poll_interval`, out-of-range poll limits
+(`max_wait`, `min_count`, or `batch_length`), invalid transforms, invalid Avro
+schemas, or an invalid `[delivery]` setting. A plugin consumes the batches of
+every entry under the same stream and topic, so it cannot keep two consumers of
+one topic apart. For a source they cover no streams, an invalid `linger_time`,
+invalid stream or topic names, invalid transforms, or invalid Avro schemas. The
+runtime does not check `plugin_config`. The plugin reads it only when it opens
+after the stop, so a value that the plugin refuses, such as one of the wrong
+type, leaves the connector in `error` and the restart answers
+`500 Internal Server Error` with `connector_start_failed`.
+`POST /sinks/{key}/configs` and `POST /sources/{key}/configs` refuse the same
+enabled configurations, and a connector that starts with one is listed as
+`error`. A connector whose plugin did not load keeps its status and `last_error`
+on a restart. A sink restart answers `500 Internal Server Error` with
+`sink_stop_failed` naming the stopped sink when a consume task of that sink
+ended abnormally or an at-most-once consumer failed to move its offsets back. A
+plugin whose close fails is only logged as a warning, and the restart goes on. A
+start that fails after the stop leaves the connector in `error`, with the reason
+in `last_error`, and answers `500 Internal Server Error` with
+`connector_start_failed` so callers can tell it apart from a pre-stop
+`400 invalid_configuration` refusal. A restart of a connector that another
+restart still runs for answers `409 Conflict` with `restart_in_progress`, so
+repeat it once that restart ended to start from a newer configuration. A sink or
+source restart runs to its end also when the client stops waiting for the
+answer. A sink restart connects an Iggy client of its own, and that connect is
+bounded and ends when a runtime shutdown begins. A source restart reuses the
+producer client of the runtime, so neither applies to it, and a shutdown waits
+until its producer setup ends.
 
 `{key}` is the connector key: at most 128 bytes of ASCII letters, digits, `-`,
 `_` and `.`, starting with a letter or digit. A decoded segment outside that

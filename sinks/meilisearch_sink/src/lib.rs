@@ -605,7 +605,6 @@ impl MeilisearchSink {
         task: TaskInfo,
         max_get_task_retries: u32,
     ) -> Result<Task, Error> {
-        let task_uid = task.get_task_uid();
         let started = Instant::now();
 
         loop {
@@ -619,7 +618,7 @@ impl MeilisearchSink {
                 self.retry_sdk_operation_with_retries(
                     "get task status",
                     max_get_task_retries,
-                    || client.get_task(TaskUid(task_uid)),
+                    || client.get_task(&task),
                 ),
             )
             .await
@@ -639,6 +638,7 @@ impl MeilisearchSink {
             sleep(cmp::min(self.config.task_poll_interval, poll_budget)).await;
         }
 
+        let task_uid = task.get_task_uid();
         Err(Error::HttpRequestFailed(format!(
             "Meilisearch task {task_uid} timed out after {:?}",
             self.config.task_timeout
@@ -1068,15 +1068,6 @@ struct PartialIndexError {
     accepted: usize,
     failed: usize,
     error: Error,
-}
-
-#[derive(Clone, Copy)]
-struct TaskUid(u32);
-
-impl AsRef<u32> for TaskUid {
-    fn as_ref(&self) -> &u32 {
-        &self.0
-    }
 }
 
 fn is_index_not_found(error: &MeilisearchSdkError) -> bool {

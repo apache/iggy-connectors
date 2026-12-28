@@ -328,7 +328,7 @@ enum StartingOffset {
 #[derive(Debug, Deserialize)]
 #[serde(
     untagged,
-    expecting = "invalid starting_offset, expected 'earliest', 'latest' or a non-negative offset"
+    expecting = "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 through 9223372036854775807"
 )]
 pub enum StartingOffsetValue {
     /// An offset given as a number.
@@ -378,7 +378,8 @@ impl TryFrom<&StartingOffsetValue> for StartingOffset {
 fn invalid_starting_offset(value: impl std::fmt::Display) -> Error {
     Error::InitError(format!(
         "invalid starting_offset '{value}' for {CONNECTOR_NAME}, expected 'earliest', 'latest' or \
-         a non-negative offset"
+         an offset from 0 through {}",
+        i64::MAX
     ))
 }
 
@@ -1144,7 +1145,8 @@ impl FlussSource {
     }
 
     /// Waits for `call` up to `limit`. Past it the client is due for a reconnect, or for a check
-    /// at the cap.
+    /// at the cap. If `call` refused the table before it ran out of time, that refusal is the
+    /// error, since no later read connects.
     async fn answered<T>(
         &self,
         request: &str,
@@ -1153,6 +1155,9 @@ impl FlussSource {
         call: impl Future<Output = T>,
     ) -> Result<T, Error> {
         timeout(limit, call).await.map_err(|_| {
+            if let Some(refusal) = self.refusal.get() {
+                return Error::InitError(refusal.clone());
+            }
             let wait = self.plan_reconnect();
             let when = if wait.is_zero() {
                 "at the next poll".to_owned()
@@ -2509,19 +2514,6 @@ mod tests {
         assert!(source.validate_config().is_err());
     }
 
-    #[test]
-    fn given_negative_starting_offset_should_be_rejected() {
-        let mut config = test_config();
-        config.starting_offset = Some(StartingOffsetValue::Name("-1".to_owned()));
-        let source = FlussSource::new(1, config, None);
-
-        let error = source
-            .validate_config()
-            .expect_err("A negative offset should be rejected");
-
-        assert!(matches!(error, Error::InitError(message) if message.contains("-1")));
-    }
-
     /// The runtime hands plugin configuration over as JSON, where a TOML integer and an
     /// environment override made of digits both become numbers.
     fn config_with_starting_offset(starting_offset: &Value) -> FlussSourceConfig {
@@ -2581,12 +2573,34 @@ mod tests {
                 .to_string();
 
             assert!(
-                error.contains(
-                    "invalid starting_offset, expected 'earliest', 'latest' or a non-negative offset"
-                ),
+                error.contains(&format!(
+                    "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 \
+                     through {}",
+                    i64::MAX
+                )),
                 "{starting_offset}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn given_starting_offset_out_of_range_should_name_the_accepted_range() {
+        let above_the_maximum = (i64::MAX as u64 + 1).to_string();
+        for starting_offset in ["-1", above_the_maximum.as_str()] {
+            let error = starting_offset
+                .parse::<StartingOffset>()
+                .expect_err("An offset out of range should be rejected");
+
+            assert!(
+                matches!(&error, Error::InitError(message)
+                    if message.contains(&format!("'{starting_offset}'"))
+                        && message.contains(&format!("an offset from 0 through {}", i64::MAX))),
+                "{starting_offset}: {error}"
+            );
+        }
+
+        let maximum = i64::MAX.to_string().parse::<StartingOffset>();
+        assert!(matches!(maximum, Ok(StartingOffset::Explicit(i64::MAX))));
     }
 
     #[test]
@@ -3275,23 +3289,17 @@ mod tests {
         source.state.get_mut().table = Some(events_table(1));
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
-        let error = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The end offsets should get no answer");
-        let refused = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The next read should be refused");
-
-        assert!(
-            matches!(&error, Error::Connection(message) if message.contains("did not answer")),
-            "unexpected error: {error}"
-        );
-        assert!(
-            matches!(&refused, Error::InitError(message) if message.contains("not from table")),
-            "unexpected error: {refused}"
-        );
+        for read in ["the read that finds it", "the next read"] {
+            let error = runtime
+                .block_on(source.read())
+                .err()
+                .expect("A table created again should be refused");
+            assert!(
+                matches!(&error, Error::InitError(message) if message.contains("not from table")),
+                "{read}: unexpected error: {error}"
+            );
+            assert!(!source.reconnect_planned(), "{read}");
+        }
     }
 
     /// fluss-rs 1.0 keeps waiting on an offset request the connector gave up on, so a silent

@@ -2441,18 +2441,27 @@ streams = []
             .await
             .expect("Source version 1 should be activated");
 
-        let (sync, entered, release) = first_sync_blocks_then_fails();
-        let delete = tokio::spawn({
+        let (sink_sync, sink_entered, sink_release) = first_sync_blocks_then_fails();
+        let sink_delete = tokio::spawn({
             let provider = Arc::clone(&provider);
-            async move { provider.delete_sink_config_with_sync(key, None, sync).await }
+            async move {
+                provider
+                    .delete_sink_config_with_sync(key, None, sink_sync)
+                    .await
+            }
         });
-        wait_for_blocked_sync(entered).await;
-        let read = tokio::spawn({
+        wait_for_blocked_sync(sink_entered).await;
+        let sink_read = tokio::spawn({
             let provider = Arc::clone(&provider);
             async move { provider.get_sink_config(key, None).await }
         });
-        let sink = read_after_release(read, release).await;
-        assert!(delete.await.expect("Delete task should finish").is_err());
+        let sink = read_after_release(sink_read, sink_release).await;
+        assert!(
+            sink_delete
+                .await
+                .expect("Delete task should finish")
+                .is_err()
+        );
         assert_eq!(
             sink.expect("Sink lookup should succeed")
                 .map(|config| config.version),
@@ -2460,22 +2469,27 @@ streams = []
             "a read during a failing delete must not see the fallback"
         );
 
-        let (sync, entered, release) = first_sync_blocks_then_fails();
-        let delete = tokio::spawn({
+        let (source_sync, source_entered, source_release) = first_sync_blocks_then_fails();
+        let source_delete = tokio::spawn({
             let provider = Arc::clone(&provider);
             async move {
                 provider
-                    .delete_source_config_with_sync(key, None, sync)
+                    .delete_source_config_with_sync(key, None, source_sync)
                     .await
             }
         });
-        wait_for_blocked_sync(entered).await;
-        let read = tokio::spawn({
+        wait_for_blocked_sync(source_entered).await;
+        let source_read = tokio::spawn({
             let provider = Arc::clone(&provider);
             async move { provider.get_source_config(key, None).await }
         });
-        let source = read_after_release(read, release).await;
-        assert!(delete.await.expect("Delete task should finish").is_err());
+        let source = read_after_release(source_read, source_release).await;
+        assert!(
+            source_delete
+                .await
+                .expect("Delete task should finish")
+                .is_err()
+        );
         assert_eq!(
             source
                 .expect("Source lookup should succeed")

@@ -102,7 +102,9 @@ impl Sink for FaultySink {
             "Opening faulty sink connector with ID: {} in {:?}",
             self.id, self.open_delay
         );
-        tokio::time::sleep(self.open_delay).await;
+        if !self.open_delay.is_zero() {
+            tokio::time::sleep(self.open_delay).await;
+        }
         self.panic_if_told(SinkCall::Open);
         info!("Opened faulty sink connector with ID: {}", self.id);
         Ok(())
@@ -121,7 +123,9 @@ impl Sink for FaultySink {
             messages.len(),
             self.consume_delay
         );
-        tokio::time::sleep(self.consume_delay).await;
+        if !self.consume_delay.is_zero() {
+            tokio::time::sleep(self.consume_delay).await;
+        }
         info!(
             "Faulty sink connector with ID: {} consumed {} messages",
             self.id,
@@ -135,9 +139,41 @@ impl Sink for FaultySink {
             "Closing faulty sink connector with ID: {} in {:?}",
             self.id, self.close_delay
         );
-        tokio::time::sleep(self.close_delay).await;
+        if !self.close_delay.is_zero() {
+            tokio::time::sleep(self.close_delay).await;
+        }
         self.panic_if_told(SinkCall::Close);
         info!("Faulty sink connector with ID: {} is closed.", self.id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn given_zero_delays_when_opening_and_closing_many_instances_should_not_sleep() {
+        const ITERATIONS: u32 = 200;
+        let started = Instant::now();
+        for id in 1..=ITERATIONS {
+            let mut sink = FaultySink::new(
+                id,
+                FaultySinkConfig {
+                    panic_in: None,
+                    open_delay_ms: None,
+                    close_delay_ms: None,
+                    consume_delay_ms: None,
+                },
+            );
+            sink.open().await.expect("zero-delay open should succeed");
+            sink.close().await.expect("zero-delay close should succeed");
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "zero delays should not await a timer tick, took {elapsed:?}"
+        );
     }
 }

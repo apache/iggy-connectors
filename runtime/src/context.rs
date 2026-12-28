@@ -32,9 +32,9 @@ use iggy_connector_sdk::api::ConnectorError;
 use iggy_connector_sdk::api::ConnectorStatus;
 use secrecy::SecretString;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tracing::error;
 
 pub struct RuntimeContext {
@@ -46,18 +46,27 @@ pub struct RuntimeContext {
     pub start_time: IggyTimestamp,
     pub iggy_clients: Arc<IggyClients>,
     pub state_factory: Arc<dyn StateStorageFactory>,
-    pub shutting_down: AtomicBool,
+    pub shutdown: watch::Sender<bool>,
 }
 
 impl RuntimeContext {
-    /// Marks the runtime as shutting down, after which it refuses to restart a connector. Call
-    /// it before the shutdown stops the first connector.
+    /// Marks the runtime as shutting down, after which it refuses to restart a connector and
+    /// cancels in-flight sink client connections. Call it before the shutdown stops the first
+    /// connector.
     pub fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        let _: bool = self.shutdown.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        *self.shutdown.borrow()
+    }
+
+    /// Resolves once [`Self::begin_shutdown`] has been called.
+    pub fn shutdown_requested(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut receiver = self.shutdown.subscribe();
+        async move {
+            drop(receiver.wait_for(|shutting_down| *shutting_down).await);
+        }
     }
 }
 
@@ -100,7 +109,7 @@ pub fn init(
         start_time: IggyTimestamp::now(),
         iggy_clients,
         state_factory,
-        shutting_down: AtomicBool::new(false),
+        shutdown: watch::Sender::new(false),
     }
 }
 
@@ -313,8 +322,8 @@ fn map_failed_sources(
 #[cfg(test)]
 pub mod test_support {
     use super::{
-        AtomicBool, IggyClients, IggyTimestamp, Metrics, RuntimeContext, SecretString, SinkDetails,
-        SinkManager, SourceDetails, SourceManager,
+        IggyClients, IggyTimestamp, Metrics, RuntimeContext, SecretString, SinkDetails,
+        SinkManager, SourceDetails, SourceManager, watch,
     };
     use crate::configs::connectors::create_connectors_config_provider;
     use crate::configs::runtime::{ConnectorsConfig, IggyConfig, LocalConnectorsConfig};
@@ -349,7 +358,7 @@ pub mod test_support {
                 config: IggyConfig::default(),
             }),
             state_factory: Arc::new(FileStateFactory::new(config_dir)),
-            shutting_down: AtomicBool::new(false),
+            shutdown: watch::Sender::new(false),
         })
     }
 }

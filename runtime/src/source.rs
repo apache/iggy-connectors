@@ -44,7 +44,7 @@ use std::{
 use tracing::{debug, error, info, trace, warn};
 
 use crate::benchmark;
-use crate::configs::connectors::SourceConfig;
+use crate::configs::connectors::{SourceConfig, StreamProducerConfig, TransformsConfig};
 use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
 use crate::log::LOG_CALLBACK;
@@ -405,6 +405,77 @@ pub fn init_source(
     }
 }
 
+/// Checks what of the streams, transforms, and schemas of a source needs no connection, so that
+/// a restart can refuse a configuration that cannot start before it stops the running instance.
+pub fn check_source_settings(
+    streams: &[StreamProducerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<(), RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "No streams configured for source".to_owned(),
+        ));
+    }
+    if let Some(transforms_config) = transforms {
+        let _: Vec<Arc<dyn Transform>> = load_source_transforms(transforms_config)?;
+    }
+    for stream in streams {
+        let _: IggyDuration = parse_linger_time(stream)?;
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let _: Identifier = Identifier::named(&stream.topic).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid topic name {:?} for stream {:?}: {error}",
+                stream.topic, stream.stream
+            ))
+        })?;
+        let _: Arc<dyn StreamEncoder> = stream_encoder(stream)?;
+    }
+    Ok(())
+}
+
+fn load_source_transforms(
+    transforms_config: &TransformsConfig,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    transform::load(transforms_config).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn parse_linger_time(stream: &StreamProducerConfig) -> Result<IggyDuration, RuntimeError> {
+    IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms")).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
+    })
+}
+
+fn stream_encoder(stream: &StreamProducerConfig) -> Result<Arc<dyn StreamEncoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroEncoderConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroEncoderConfig::default()
+            };
+            Ok(Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro encoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.encoder())
+        }
+    }
+}
+
 /// Returns the last stream's producer with its encoder, and the transforms.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
@@ -418,9 +489,7 @@ pub async fn setup_source_producer(
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
     let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
+        let loaded = load_source_transforms(transforms_config)?;
         for t in &loaded {
             info!("Loaded transform: {:?} for source: {key}", t.r#type());
         }
@@ -433,10 +502,7 @@ pub async fn setup_source_producer(
     let mut last_encoder = None;
     let mut last_target = None;
     for stream in &config.streams {
-        let linger_time = IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms"))
-            .map_err(|error| {
-                RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
-            })?;
+        let linger_time = parse_linger_time(stream)?;
         ensure_durable_source_topic(iggy_client, &stream.stream, &stream.topic).await?;
         let batch_length = stream.batch_length.unwrap_or(1000);
         let mut builder = iggy_client
@@ -465,26 +531,7 @@ pub async fn setup_source_producer(
         } else {
             None
         };
-        let encoder: Arc<dyn StreamEncoder> = match stream.schema {
-            Schema::Avro => {
-                let avro_config = AvroEncoderConfig {
-                    schema_json: stream.avro_schema_json.clone(),
-                    schema_path: stream.avro_schema_path.clone(),
-                    ..AvroEncoderConfig::default()
-                };
-                Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(|error| {
-                    RuntimeError::InvalidConfiguration(format!(
-                        "Failed to create Avro encoder for stream '{}': {error}",
-                        stream.stream
-                    ))
-                })?)
-            }
-            other @ (Schema::Json
-            | Schema::Raw
-            | Schema::Text
-            | Schema::Proto
-            | Schema::FlatBuffer) => other.encoder(),
-        };
+        let encoder = stream_encoder(stream)?;
         last_encoder = Some(encoder);
         last_producer = Some(producer);
     }
@@ -1386,7 +1433,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
@@ -1475,7 +1522,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
-            shutting_down: AtomicBool::new(false),
+            shutdown: tokio::sync::watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }

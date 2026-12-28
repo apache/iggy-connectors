@@ -170,7 +170,12 @@ async fn create_sink_config(
 ) -> Result<Json<SinkConfigResponse>, ApiError> {
     // A disabled configuration does not start, so it is checked once it enables the sink.
     if config.enabled {
-        check_sink_settings(&config.streams, &config.delivery)?;
+        check_sink_settings(
+            &key,
+            &config.streams,
+            config.transforms.as_ref(),
+            &config.delivery,
+        )?;
     }
     let created_config = context
         .config_provider

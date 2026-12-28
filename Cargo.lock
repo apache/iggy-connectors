@@ -6556,6 +6556,7 @@ dependencies = [
  "http",
  "http-body",
  "humantime",
+ "hyper",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",

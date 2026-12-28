@@ -132,7 +132,7 @@ encoding = "log_record"
 The sink delivers at most once: the connectors runtime commits a batch's offsets before handing it to the sink, so a batch that fails is not redelivered. The sink retries instead, inside `consume`, for these failures:
 
 - HTTP: `429`, `502`, `503`, `504` and transport errors, such as a refused connection.
-- gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS` and a connection that breaks during a call.
+- gRPC: `UNAVAILABLE`, which a refused connection also gives, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS`, a connection that breaks during a call and an attempt that gets no answer within `timeout`.
 - gRPC: `RESOURCE_EXHAUSTED`, only when the receiver sends a `RetryInfo` with it.
 - gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which is the answer of a proxy or a load balancer that cannot reach the receiver.
 
@@ -142,7 +142,7 @@ Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification s
 
 When a retryable gRPC status carries a `RetryInfo`, the sink waits for the delay it asks for before the next attempt, or for its own backoff when that is longer. `max_retry_delay` is the upper bound on this wait too.
 
-A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and a response that ends without a `grpc-status`. The gRPC specification allows none of them.
+A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and an HTTP `200` response that ends without a `grpc-status`. The gRPC specification allows none of them.
 
 A tonic receiver refuses a request above its size limit in one of two ways:
 

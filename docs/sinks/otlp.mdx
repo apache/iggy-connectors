@@ -9,7 +9,7 @@ This page covers the transport settings. The [sink README](https://github.com/ap
 
 ## Configuration
 
-Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#quick-start). The fat image holds this sink. Create the stream and the topic of the sample below before the runtime starts, because a sink does not start without them:
+Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#run-the-fat-image). The fat image holds this sink. Create the stream and the topic of the sample below before the runtime starts, because a sink does not start without them:
 
 ```bash
 docker exec iggy-demo iggy -u iggy -p iggy stream create telemetry
@@ -79,7 +79,7 @@ An `https` endpoint uses TLS with the system's root certificates. Credentials go
 The runtime commits offsets on read, so a batch that fails is not replayed. The sink retries inside `consume` instead:
 
 - HTTP: `429`, `502`, `503`, `504` and transport errors. The OTLP specification also retries `408`, which the sink does not.
-- gRPC: the statuses that the OTLP specification retries, and a connection that breaks during a call.
+- gRPC: the statuses that the OTLP specification retries, a connection that breaks during a call and an attempt that gets no answer within `timeout`.
 - gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which a proxy sends when it cannot reach the receiver.
 
 Every other answer ends the request after one attempt. So does `OUT_OF_RANGE` without a `RetryInfo` when the request holds one message larger than `max_request_bytes`, because the receiver would refuse the same request again.

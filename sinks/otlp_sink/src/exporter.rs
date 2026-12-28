@@ -17,12 +17,13 @@
 
 //! OTLP transports. A request is encoded once and the same bytes are reused on every retry.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::FutureExt as _;
 use http::uri::PathAndQuery;
 use http_body::Frame;
+use hyper::rt::Executor;
 use iggy_connector_sdk::Error;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -37,9 +38,10 @@ use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use tokio::task::AbortHandle;
 use tonic::body::Body;
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::Service;
@@ -56,9 +58,6 @@ const GRPC_STATUS: &str = "grpc-status";
 /// The most that the response headers of a gRPC call can hold, the status and its details
 /// among them.
 const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
-/// The prefix of a gRPC message: one byte that says whether it is compressed, and four bytes
-/// of its length.
-const GRPC_PREFIX_BYTES: usize = 5;
 
 /// Why one export attempt failed, and whether trying again could help.
 #[derive(Debug)]
@@ -112,10 +111,16 @@ impl ExportError {
     /// `from_receiver` tells a status that the receiver sent from one that tonic built with
     /// the same code for a response it could not read.
     fn from_status(status: &tonic::Status, from_receiver: bool) -> Self {
-        let head = match status.source() {
+        let head = match (status.source(), from_receiver) {
             // tonic built this status on the client and took its message from the source.
-            Some(_) => format!("gRPC {:?}", status.code()),
-            None => format!("gRPC {:?}: {}", status.code(), excerpt(status.message())),
+            (Some(_), _) => format!("gRPC {:?}", status.code()),
+            (None, true) => format!("gRPC {:?}: {}", status.code(), excerpt(status.message())),
+            // tonic built this one as well, for an answer without a status that it could read.
+            (None, false) => format!(
+                "gRPC {:?}, set by the client: {}",
+                status.code(),
+                excerpt(status.message())
+            ),
         };
         let message = with_causes(head, status.source());
         match (status.code(), requested_retry_delay(status)) {
@@ -270,7 +275,22 @@ pub struct GrpcExporter {
 struct CurrentChannel {
     channel: Channel,
     generation: u64,
+    /// Held by the exporter and by every call on the channel, so the tasks end with the last
+    /// of them.
+    #[expect(dead_code, reason = "Held for its drop, never read")]
+    tasks: Arc<ChannelTasks>,
 }
+
+/// The tasks that tonic and hyper spawned for one channel. They are detached, and hyper keeps
+/// a request that the receiver gave no stream, with its connection, after the channel is
+/// gone. The drop of this list ends them all, and the connection with them.
+#[derive(Debug, Default)]
+struct ChannelTasks(Mutex<Vec<AbortHandle>>);
+
+/// Spawns the tasks of one channel and adds them to its list. The tasks own a copy of it, so
+/// it must not keep the list alive.
+#[derive(Debug, Clone)]
+struct ChannelExecutor(Weak<ChannelTasks>);
 
 impl GrpcExporter {
     /// Build the channel without connecting it. It connects on the first export and again
@@ -282,9 +302,8 @@ impl GrpcExporter {
             .map_err(|error| Error::InvalidConfigValue(format!("endpoint: {error}")))?
             .connect_timeout(settings.timeout)
             // A ping that goes unanswered ends a connection whose peer died without a reset.
-            // The first export after a quiet period then fails half a `timeout` in, and a
-            // connection that `export` replaced does not wait for the TCP timeout of the
-            // system. Pings go out only while a request is open. grpc-go servers, the Collector
+            // The first export after a quiet period then fails half a `timeout` in. Pings go
+            // out only while a request is open. grpc-go servers, the Collector
             // among them, count a ping on an idle connection and a ping within 5 minutes of
             // the last one, and close the connection after more than two of them.
             .http2_keep_alive_interval(settings.timeout)
@@ -308,10 +327,7 @@ impl GrpcExporter {
         }
 
         Ok(Self {
-            current: Mutex::new(CurrentChannel {
-                channel: endpoint.connect_lazy(),
-                generation: 0,
-            }),
+            current: Mutex::new(CurrentChannel::new(&endpoint, 0)),
             endpoint,
             path: PathAndQuery::from_static(settings.path),
             metadata,
@@ -321,15 +337,13 @@ impl GrpcExporter {
     }
 
     async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
-        let CurrentChannel {
-            channel,
-            generation,
-        } = self.current();
+        let current = self.current();
+        let generation = current.generation;
         // tonic reads the status details of a response with an `expect`. A panic that leaves
         // `consume` ends the runtime with every connector in it, so it stops here. The panic
         // hides the status, so the failure is permanent, even when the receiver refused the
         // request with a status that the sink retries.
-        let attempt = AssertUnwindSafe(self.call(channel, generation, body)).catch_unwind();
+        let attempt = AssertUnwindSafe(self.call(current, body)).catch_unwind();
         // tonic's own timeout ends when the response headers arrive, so a receiver that stalls
         // the body or the trailers would hold the attempt open without this one.
         match tokio::time::timeout(self.timeout, attempt).await {
@@ -357,29 +371,27 @@ impl GrpcExporter {
 
     /// Replace the channel that an attempt timed out on. tonic keeps a connect that the
     /// attempt left behind, and nothing polls it until the next export, which would get its
-    /// failure at once without a connect of its own. A new channel starts from nothing.
+    /// failure at once without a connect of its own. A new channel starts from nothing, and
+    /// the old one ends its tasks when its last call is over.
     ///
     /// Exports of several topics share the exporter, so an attempt that timed out on a
     /// channel that another one already replaced leaves the new channel alone.
     fn replace_channel(&self, timed_out: u64) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if current.generation == timed_out {
-            *current = CurrentChannel {
-                channel: self.endpoint.connect_lazy(),
-                generation: current.generation.wrapping_add(1),
-            };
+            *current = CurrentChannel::new(&self.endpoint, current.generation.wrapping_add(1));
         }
     }
 
+    /// `current` lives as long as the call, which keeps the tasks of its channel running.
     async fn call(
         &self,
-        channel: Channel,
-        generation: u64,
+        current: CurrentChannel,
         body: Bytes,
     ) -> Result<ExportLogsServiceResponse, ExportError> {
         let status_from_receiver = Arc::new(AtomicBool::new(false));
         let mut grpc = tonic::client::Grpc::new(ObservedChannel {
-            channel,
+            channel: current.channel,
             message: grpc_message(body, self.gzip)?,
             status_from_receiver: Arc::clone(&status_from_receiver),
         });
@@ -411,10 +423,54 @@ impl GrpcExporter {
                 // tonic ends a call without response headers at the timeout it was given,
                 // which is the one of `export`, so either of the two can come first.
                 if ended_by_tonic_timeout(&status) {
-                    self.replace_channel(generation);
+                    self.replace_channel(current.generation);
                 }
                 ExportError::from_status(&status, status_from_receiver.load(Ordering::Relaxed))
             })
+    }
+}
+
+impl CurrentChannel {
+    /// A channel that is not connected yet, with a task list of its own.
+    fn new(endpoint: &Endpoint, generation: u64) -> Self {
+        let tasks = Arc::new(ChannelTasks::default());
+        let channel = endpoint
+            .clone()
+            .executor(ChannelExecutor(Arc::downgrade(&tasks)))
+            .connect_lazy();
+        Self {
+            channel,
+            generation,
+            tasks,
+        }
+    }
+}
+
+impl Drop for ChannelTasks {
+    fn drop(&mut self) {
+        let tasks = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for task in tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl<Task> Executor<Task> for ChannelExecutor
+where
+    Task: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, task: Task) {
+        // A channel that nothing uses anymore starts no task.
+        let Some(channel_tasks) = self.0.upgrade() else {
+            return;
+        };
+        let mut running = channel_tasks
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // hyper spawns tasks for every request, and they end with it.
+        running.retain(|handle| !handle.is_finished());
+        running.push(tokio::spawn(task).abort_handle());
     }
 }
 
@@ -496,17 +552,15 @@ impl Service<http::Request<Body>> for ObservedChannel {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        // The channel that `poll_ready` made ready takes the call.
-        let ready = self.channel.clone();
-        let mut channel = std::mem::replace(&mut self.channel, ready);
         let message = EncodedBody(self.message.clone().into_iter());
         let status_from_receiver = Arc::clone(&self.status_from_receiver);
+        // The body that tonic made holds no message, and nothing reads it.
+        let (head, _) = request.into_parts();
+        let answer = self
+            .channel
+            .call(http::Request::from_parts(head, Body::new(message)));
         Box::pin(async move {
-            // The body that tonic made holds no message, and nothing reads it.
-            let (head, _) = request.into_parts();
-            let response = channel
-                .call(http::Request::from_parts(head, Body::new(message)))
-                .await?;
+            let response = answer.await?;
             if response.headers().contains_key(GRPC_STATUS) {
                 status_from_receiver.store(true, Ordering::Relaxed);
             }
@@ -772,14 +826,14 @@ fn with_causes(head: String, mut source: Option<&(dyn StdError + 'static)>) -> S
     text
 }
 
-/// The one message of a gRPC call: its prefix, then its bytes, which are not copied.
+/// The one message of a gRPC call: its prefix, then its bytes, which are not copied. The
+/// prefix is one byte that says whether the message is compressed, and four bytes of its length.
 fn grpc_message(payload: Bytes, compressed: bool) -> Result<[Bytes; 2], ExportError> {
     let length = u32::try_from(payload.len())
         .map_err(|_| ExportError::Permanent("a gRPC message holds less than 4 GiB".to_owned()))?;
-    let mut prefix = BytesMut::with_capacity(GRPC_PREFIX_BYTES);
-    prefix.put_u8(u8::from(compressed));
-    prefix.put_u32(length);
-    Ok([prefix.freeze(), payload])
+    let [first, second, third, fourth] = length.to_be_bytes();
+    let prefix = [u8::from(compressed), first, second, third, fourth];
+    Ok([Bytes::copy_from_slice(&prefix), payload])
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1029,20 +1083,29 @@ mod tests {
         .await
     }
 
-    /// The address of an HTTP/2 receiver that allows no streams and answers no call, and a
-    /// signal for the end of its first connection.
-    async fn receiver_that_allows_no_streams() -> (SocketAddr, oneshot::Receiver<()>) {
+    /// An HTTP/2 receiver that answers no call, on its first connection.
+    struct UnansweringReceiver {
+        address: SocketAddr,
+        /// The client acknowledged the stream limit, which it does after it applies it.
+        limit_applied: oneshot::Receiver<()>,
+        closed: oneshot::Receiver<()>,
+    }
+
+    /// A receiver that allows `max_streams` streams at a time and answers no call.
+    async fn receiver_that_answers_no_call(max_streams: u8) -> UnansweringReceiver {
         const SETTINGS: u8 = 4;
         const PING: u8 = 6;
         const ACK: u8 = 1;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let (applied, limit_applied) = oneshot::channel();
+        let mut applied = Some(applied);
         let (closed, wait_for_close) = oneshot::channel();
         drop(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept");
-            // A SETTINGS frame of 6 bytes on stream 0: SETTINGS_MAX_CONCURRENT_STREAMS (3) = 0.
-            let no_streams = [0, 0, 6, SETTINGS, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
-            stream.write_all(&no_streams).await.expect("settings");
+            // A SETTINGS frame of 6 bytes on stream 0: SETTINGS_MAX_CONCURRENT_STREAMS (3).
+            let limit = [0, 0, 6, SETTINGS, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, max_streams];
+            stream.write_all(&limit).await.expect("settings");
             let mut preface = [0; 24];
             let mut open = stream.read_exact(&mut preface).await.is_ok();
             while open {
@@ -1056,6 +1119,11 @@ mod tests {
                     payload.resize(usize::from(length), 0);
                     open = stream.read_exact(&mut payload).await.is_ok();
                 }
+                if (header[3], header[4] & ACK) == (SETTINGS, ACK)
+                    && let Some(applied) = applied.take()
+                {
+                    let _: Option<()> = applied.send(()).ok();
+                }
                 // A live peer acknowledges the settings and every keep-alive ping.
                 let answer = match (header[3], header[4] & ACK) {
                     (SETTINGS, 0) => vec![0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0],
@@ -1066,7 +1134,11 @@ mod tests {
             }
             let _: Option<()> = closed.send(()).ok();
         }));
-        (address, wait_for_close)
+        UnansweringReceiver {
+            address,
+            limit_applied,
+            closed: wait_for_close,
+        }
     }
 
     /// The address of a receiver that accepts connections and never answers on them, and the
@@ -1425,9 +1497,13 @@ mod tests {
             exporter.export(encoded(&one_record())).await
         });
 
+        let Err(ExportError::Permanent(message)) = &result else {
+            panic!("the sink could not read the response: {result:?}");
+        };
+        // The receiver has the request, so the log must not read like a refusal of it.
         assert!(
-            matches!(result, Err(ExportError::Permanent(_))),
-            "{result:?}"
+            message.starts_with("gRPC OutOfRange, set by the client: "),
+            "{message}"
         );
     }
 
@@ -1476,22 +1552,17 @@ mod tests {
     }
 
     // tonic ends a call that got no response headers with the timeout of `export`, so either of
-    // them can come first. The receiver answers no call, with or without a stream for it, and
-    // hyper keeps the connection for as long as the channel is in use.
+    // them can come first. The receiver answers pings, so only the sink ends the connection.
     #[test]
     fn given_grpc_call_that_tonic_timed_out_should_close_its_connection() {
         let (result, generation, closed) = run(async {
-            let (address, closed) = receiver_that_allows_no_streams().await;
-            let exporter = grpc_exporter(address, false, &[]);
-            let CurrentChannel {
-                channel,
-                generation,
-            } = exporter.current();
+            let receiver = receiver_that_answers_no_call(1).await;
+            let exporter = grpc_exporter(receiver.address, false, &[]);
             // Without the timeout of `export`, so that tonic's ends the call.
             let result = exporter
-                .call(channel, generation, encoded(&one_record()))
+                .call(exporter.current(), encoded(&one_record()))
                 .await;
-            let closed = tokio::time::timeout(Duration::from_secs(2), closed).await;
+            let closed = tokio::time::timeout(Duration::from_secs(2), receiver.closed).await;
             (result, exporter.current().generation, closed)
         });
 
@@ -1501,6 +1572,52 @@ mod tests {
         );
         assert_eq!(generation, 1);
         assert!(closed.is_ok(), "the receiver still has the connection");
+    }
+
+    // hyper holds a request that got no stream, and does not see that its channel is gone.
+    #[test]
+    fn given_grpc_call_without_a_stream_should_close_its_connection_after_the_last_call() {
+        let (results, open_between_calls, closed) = run(async {
+            let mut receiver = receiver_that_answers_no_call(0).await;
+            let exporter = grpc_exporter(receiver.address, false, &[]);
+            let shared = exporter.current();
+            // The first call connects, and the exporter replaces the channel after it.
+            let first = exporter.call(shared.clone(), encoded(&one_record())).await;
+            receiver.limit_applied.await.expect("the client applies");
+            let open_between_calls = receiver.closed.try_recv().is_err();
+            // The limit applies by now, so this call gets no stream for certain.
+            let second = exporter.call(shared, encoded(&one_record())).await;
+            let closed = tokio::time::timeout(Duration::from_secs(2), receiver.closed).await;
+            ([first, second], open_between_calls, closed)
+        });
+
+        for result in results {
+            assert!(
+                matches!(result, Err(ExportError::Transient(_))),
+                "{result:?}"
+            );
+        }
+        assert!(open_between_calls, "a call still uses the channel");
+        assert!(closed.is_ok(), "the receiver still has the connection");
+    }
+
+    // A task that is in a poll when its channel goes away can still ask for another one.
+    #[test]
+    fn given_channel_that_nothing_uses_should_start_no_task() {
+        let held = Arc::new(());
+        let holders = run(async {
+            let tasks = Arc::new(ChannelTasks::default());
+            let executor = ChannelExecutor(Arc::downgrade(&tasks));
+            drop(tasks);
+            let held_by_task = Arc::clone(&held);
+            executor.execute(async move {
+                std::future::pending::<()>().await;
+                drop(held_by_task);
+            });
+            Arc::strong_count(&held)
+        });
+
+        assert_eq!(holders, 1, "the task was started");
     }
 
     /// A request body that notes whether it was read.

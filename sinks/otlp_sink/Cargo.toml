@@ -40,6 +40,7 @@ futures = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 humantime = { workspace = true }
+hyper = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"] }

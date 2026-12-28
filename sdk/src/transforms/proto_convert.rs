@@ -282,8 +282,8 @@ impl ProtoConvert {
         Ok(())
     }
 
-    /// Reads a float field. The cast rounds to single precision, and gives infinity for a
-    /// number out of the float range, which is an error here.
+    /// Reads a float field. The cast rounds to single precision. A finite number that it
+    /// rounds to infinity is an error here.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "A protobuf float field requires single precision"
@@ -932,7 +932,7 @@ mod tests {
                 .map(|message| message.expect("the message is kept").payload)
         };
 
-        for number in ["1e39", "-1e39", "3.4028236692093846e38"] {
+        for number in ["1e39", "-1e39", "3.4028236692093846e38", "3.4028236e38"] {
             let Err(Error::Serialization(reason)) = convert(number) else {
                 panic!("{number} would be delivered as infinity");
             };
@@ -944,7 +944,8 @@ mod tests {
                 "Field single: JSON number 1e300 is out of range for a protobuf float".to_owned()
             ))
         );
-        // A number in the range is rounded to single precision, up to the largest float.
+        // A number that rounds to a finite float is sent as that float. `3.4028235e38` is
+        // above the largest float and rounds down to it.
         for (number, single) in [
             ("1.5", 1.5_f32),
             ("0.1", 0.1_f32),

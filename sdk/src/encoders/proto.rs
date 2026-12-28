@@ -453,11 +453,10 @@ impl ProtoStreamEncoder {
 
             if let Some(json_value) = json_map.get(field_name) {
                 if Self::holds_packed_text(json_value, field_desc) {
-                    error!(
-                        "Failed to encode field {field_name}: text in a repeated field of type {:?}",
+                    return Err(Error::Serialization(format!(
+                        "Field {field_name}: text in a repeated field of type {:?}",
                         field_desc.r#type()
-                    );
-                    return Err(Error::InvalidJsonPayload);
+                    )));
                 }
                 let field_bytes = match Self::encode_field_value(json_value, field_desc) {
                     Ok(bytes) => bytes,
@@ -1703,14 +1702,19 @@ mod tests {
         let encode = |document: simd_json::OwnedValue| encoder.encode(Payload::Json(document));
 
         // The SDK's decoder gives the packed bytes `d7 6d 38` as the base64 text `1204`.
-        for document in [
-            simd_json::json!({"unsigned": "1204"}),
-            simd_json::json!({"flags": "AQ=="}),
+        for (document, reason) in [
+            (
+                simd_json::json!({"unsigned": "1204"}),
+                "Field unsigned: text in a repeated field of type Uint32",
+            ),
+            (
+                simd_json::json!({"flags": "AQ=="}),
+                "Field flags: text in a repeated field of type Bool",
+            ),
         ] {
             assert_eq!(
-                encode(document.clone()),
-                Err(Error::InvalidJsonPayload),
-                "{document}"
+                encode(document),
+                Err(Error::Serialization(reason.to_owned()))
             );
         }
         let mut names = Vec::new();

@@ -612,15 +612,14 @@ pub trait SinkMessages:
 
 /// Stores the offsets of checkpoints that the reads of a sink task yielded.
 pub trait SinkOffsets: Clone + Sync + Send + 'static {
+    /// Stores the offset of `checkpoint`. The caller bounds the store with
+    /// `with_binary_deadline`.
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send;
 }
 
 impl SinkOffsets for IggyConsumerState {
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send {
-        iggy_common::with_binary_deadline(
-            iggy_common::binary_operation_deadline(),
-            self.commit(checkpoint),
-        )
+        self.commit(checkpoint)
     }
 }
 

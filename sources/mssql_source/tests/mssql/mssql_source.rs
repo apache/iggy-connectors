@@ -2282,16 +2282,22 @@ async fn invalid_credentials_fail_source_initialization(
 ) {
     assert_stops_with(harness, LOGIN_FAILED_MARKER).await;
 
-    // The SDK keeps no instance whose open failed, so the stop of the runtime closes nothing in
-    // the plugin and it writes no close line. That is why the README's rotation steps treat a
-    // reader with saved state and no such line as a `wait`. This source has no saved state.
+    // Neither the runtime nor the SDK keeps an instance whose open failed, so stopping the runtime
+    // closes nothing in the plugin and writes neither close line. That is why the README's rotation
+    // steps treat a reader with saved state and no such line as a `wait`. This source has no saved
+    // state.
     harness
         .server_mut()
         .stop_dependents()
         .expect("stop connectors runtime");
     let runtime = harness.connectors_runtime().expect("connectors runtime");
-    assert_logs_contain(runtime, "Closed source connector with ID: 1 for plugin:");
+    assert_logs_contain(runtime, "All connectors closed. Runtime shutdown complete.");
     let (stdout, stderr) = runtime.collect_logs();
+    let runtime_close_line = "Closed source connector with ID: 1 for plugin:";
+    assert!(
+        !stdout.contains(runtime_close_line) && !stderr.contains(runtime_close_line),
+        "a source whose open failed should not be closed by the runtime\n{stdout}\n{stderr}"
+    );
     let close_line = "Closed MSSQL source connector";
     assert!(
         !stdout.contains(close_line) && !stderr.contains(close_line),

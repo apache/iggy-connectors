@@ -32,7 +32,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 const PLUGIN_CONFIG_FORMAT_ENV_SUFFIX: &str = "FORMAT";
@@ -137,11 +138,14 @@ impl ProviderState for Created {}
 #[derive(Default)]
 struct InitializedState {
     connectors_config: ImportedConfigurations,
-    /// Held inside `spawn_blocking` by every change of a stored config or of
-    /// `.active_versions.toml`, so that two API requests cannot pick the same
-    /// version, overwrite each other's file or drop each other's selection, and
-    /// cancelling the async caller cannot split the disk and cache updates.
-    changes: StdMutex<()>,
+    /// Held by every change of a stored config or of `.active_versions.toml`,
+    /// so that two API requests cannot pick the same version, overwrite each
+    /// other's file or drop each other's selection. A change takes it before
+    /// `spawn_blocking` and moves it into the blocking task, so a queued change
+    /// holds no blocking thread and cancelling the async caller cannot split
+    /// the disk and cache updates. A read of the active version holds it too,
+    /// so it never sees a selection that a failing change is about to restore.
+    changes: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -219,7 +223,7 @@ impl LocalConnectorsConfigProvider<Created> {
             state: Initialized {
                 inner: Arc::new(InitializedState {
                     connectors_config: ImportedConfigurations { sinks, sources },
-                    changes: StdMutex::new(()),
+                    changes: Arc::new(Mutex::new(())),
                 }),
             },
         })
@@ -346,9 +350,11 @@ impl LocalConnectorsConfigProvider<Initialized> {
     ) -> Result<T, RuntimeError> {
         let config_dir = self.config_dir.clone();
         let state = Arc::clone(&self.state.inner);
+        let change_guard = Arc::clone(&state.changes).lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let _change = state.changes.lock().unwrap_or_else(PoisonError::into_inner);
-            change(&config_dir, &state.connectors_config)
+            let result = change(&config_dir, &state.connectors_config);
+            drop(change_guard);
+            result
         })
         .await
         .map_err(|err| {
@@ -980,6 +986,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         version: Option<u64>,
     ) -> Result<Option<SinkConfig>, RuntimeError> {
         let sinks = self.state.inner.connectors_config.sinks();
+        let _change_guard = self.state.inner.changes.lock().await;
         let version = match version {
             Some(version) => Some(version),
             None => active_version(
@@ -1020,6 +1027,7 @@ impl ConnectorsConfigProvider for LocalConnectorsConfigProvider<Initialized> {
         version: Option<u64>,
     ) -> Result<Option<SourceConfig>, RuntimeError> {
         let sources = self.state.inner.connectors_config.sources();
+        let _change_guard = self.state.inner.changes.lock().await;
         let version = match version {
             Some(version) => Some(version),
             None => active_version(
@@ -1245,6 +1253,7 @@ impl Provider for ConnectorEnvProvider {
 mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier};
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
@@ -2414,5 +2423,179 @@ streams = []
             "the retry must delete the selected version, not its fallback"
         );
         assert_eq!(source.map(|config| config.version), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn given_delete_whose_selection_sync_fails_when_read_meanwhile_should_return_the_restored_version()
+     {
+        let dir = TempDir::new().expect("Config directory should be created");
+        let key = "restored_selection";
+        write_connector_versions(dir.path(), key, &[0, 1]);
+        let provider = Arc::new(init_provider(dir.path()).await);
+        provider
+            .set_active_sink_version(key, 1)
+            .await
+            .expect("Sink version 1 should be activated");
+        provider
+            .set_active_source_version(key, 1)
+            .await
+            .expect("Source version 1 should be activated");
+
+        let (sync, entered, release) = first_sync_blocks_then_fails();
+        let delete = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move { provider.delete_sink_config_with_sync(key, None, sync).await }
+        });
+        wait_for_blocked_sync(entered).await;
+        let read = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move { provider.get_sink_config(key, None).await }
+        });
+        let sink = read_after_release(read, release).await;
+        assert!(delete.await.expect("Delete task should finish").is_err());
+        assert_eq!(
+            sink.expect("Sink lookup should succeed")
+                .map(|config| config.version),
+            Some(1),
+            "a read during a failing delete must not see the fallback"
+        );
+
+        let (sync, entered, release) = first_sync_blocks_then_fails();
+        let delete = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move {
+                provider
+                    .delete_source_config_with_sync(key, None, sync)
+                    .await
+            }
+        });
+        wait_for_blocked_sync(entered).await;
+        let read = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move { provider.get_source_config(key, None).await }
+        });
+        let source = read_after_release(read, release).await;
+        assert!(delete.await.expect("Delete task should finish").is_err());
+        assert_eq!(
+            source
+                .expect("Source lookup should succeed")
+                .map(|config| config.version),
+            Some(1),
+            "a read during a failing delete must not see the fallback"
+        );
+    }
+
+    #[test]
+    fn given_queued_config_changes_when_storage_is_slow_should_leave_blocking_threads_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .expect("Test runtime should be created");
+        runtime.block_on(async {
+            let dir = TempDir::new().expect("Config directory should be created");
+            let provider = Arc::new(init_provider(dir.path()).await);
+            let key: ConnectorKey = "queued".parse().expect("Key should be valid");
+            let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let slow = tokio::spawn({
+                let provider = Arc::clone(&provider);
+                let key = key.clone();
+                async move {
+                    provider
+                        .create_sink_config_with_sync(
+                            &key,
+                            CreateSinkConfig::default(),
+                            move |_| {
+                                let _sent = entered_tx.send(());
+                                let _released = release_rx.recv_timeout(Duration::from_secs(10));
+                                Ok(())
+                            },
+                        )
+                        .await
+                }
+            });
+            entered_rx
+                .recv()
+                .await
+                .expect("The slow change should start");
+            let queued = tokio::spawn({
+                let provider = Arc::clone(&provider);
+                let key = key.clone();
+                async move {
+                    provider
+                        .create_sink_config(&key, CreateSinkConfig::default())
+                        .await
+                }
+            });
+            // Gives the queued change the time to reach the change lock.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let unrelated =
+                tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| true))
+                    .await;
+            let _released = release_tx.send(());
+            assert!(
+                matches!(unrelated, Ok(Ok(true))),
+                "an unrelated blocking call must not wait behind a queued config change"
+            );
+            slow.await
+                .expect("Slow change task should finish")
+                .expect("Slow change should succeed");
+            queued
+                .await
+                .expect("Queued change task should finish")
+                .expect("Queued change should succeed");
+        });
+    }
+
+    type BlockingSync = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync + 'static>;
+
+    /// A directory sync that blocks on its first call until released and fails every call, so a
+    /// test can act while a change holds the lock.
+    fn first_sync_blocks_then_fails() -> (
+        BlockingSync,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let blocked = std::sync::atomic::AtomicBool::new(false);
+        let sync = move |_: &Path| {
+            if !blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _sent = entered_tx.send(());
+                let _released = release_rx
+                    .lock()
+                    .expect("Release receiver should lock")
+                    .recv_timeout(Duration::from_secs(10));
+            }
+            Err(io::Error::other("injected dir sync failure"))
+        };
+        (Box::new(sync), entered_rx, release_tx)
+    }
+
+    async fn wait_for_blocked_sync(entered: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("Sync wait task should finish")
+            .expect("The directory sync should start");
+    }
+
+    /// Lets `read` finish early if it does not wait for the change, then releases the change and
+    /// returns what `read` got.
+    async fn read_after_release<T>(
+        mut read: tokio::task::JoinHandle<T>,
+        release: std::sync::mpsc::Sender<()>,
+    ) -> T {
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut read).await;
+        let _released = release.send(());
+        match early {
+            Ok(result) => result,
+            Err(_) => read.await,
+        }
+        .expect("Read task should finish")
     }
 }

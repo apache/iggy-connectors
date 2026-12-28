@@ -408,7 +408,8 @@ impl HttpStateProvider {
                 Ok(response) => TransientFailure::Status(response),
                 Err(send_error) => TransientFailure::Send(send_error.without_url()),
             };
-            pending.unsettled = true;
+            // Not reset on a failed connect: an earlier try of unknown outcome still counts.
+            pending.unsettled |= failure.may_have_reached_server();
             if attempt >= max_attempts {
                 return Err(Error::TransientState(failure.describe(
                     "save",
@@ -437,8 +438,8 @@ impl HttpStateProvider {
                 Ok(response)
             }
             Err(send_error) => {
-                pending.unsettled = true;
                 let failure = TransientFailure::Send(send_error.without_url());
+                pending.unsettled |= failure.may_have_reached_server();
                 Err(Error::TransientState(failure.describe(
                     "save",
                     &self.resource_label,
@@ -953,6 +954,15 @@ impl TransientFailure {
         }
     }
 
+    /// Whether the server may have received the request. A failed connect sent nothing, so a
+    /// refusal that follows it cannot come from this request.
+    fn may_have_reached_server(&self) -> bool {
+        match self {
+            Self::Send(send_error) => !send_error.is_connect(),
+            Self::Status(_) | Self::Read(_) => true,
+        }
+    }
+
     fn describe(&self, operation: &str, url: &str, attempts: u32) -> String {
         match self {
             Self::Status(response) => format!(
@@ -1090,7 +1100,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -2141,6 +2151,48 @@ mod tests {
         assert!(
             matches!(resolved, Err(Error::PermanentState(_))),
             "{resolved:?}"
+        );
+        assert!(storage.is_latched());
+    }
+
+    #[tokio::test]
+    async fn given_a_refused_connection_when_a_412_answers_the_next_try_with_the_same_bytes_should_latch()
+     {
+        // Bound but not listening, the port refuses connections without another test taking it.
+        let socket = TcpSocket::new_v4().expect("state server socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("loopback address"))
+            .expect("bind state server");
+        let address = socket.local_addr().expect("state server address");
+        let mut config = test_config(&format!("http://{address}"));
+        config.retry.enabled = false;
+        let storage = storage_for(&config);
+        let StateStorage::Http(provider) = &storage else {
+            panic!("http factory must build http storage");
+        };
+        provider.tracker.lock().await.version = TrackedVersion::Etag(etag_of(1));
+        let refused = storage.save(ConnectorState(vec![1])).await;
+        assert!(
+            matches!(refused, Err(Error::TransientState(_))),
+            "{refused:?}"
+        );
+
+        let listener = socket
+            .listen(16)
+            .and_then(TcpListener::into_std)
+            .expect("listen on the state server port");
+        let server = MockServer::builder().listener(listener).start().await;
+        let store = Arc::new(ScriptedStore::default());
+        store.seed(vec![0]);
+        // Another writer stored the same bytes over the version that this writer loaded.
+        store.seed(vec![1]);
+        mount_scripted_store(&server, &store).await;
+
+        let resolved = storage.resolve_pending().await;
+
+        assert!(
+            matches!(resolved, Err(Error::PermanentState(_))),
+            "the refused connection sent nothing, so the 412 is another writer's, got {resolved:?}"
         );
         assert!(storage.is_latched());
     }

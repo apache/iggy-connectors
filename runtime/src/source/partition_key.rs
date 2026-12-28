@@ -34,10 +34,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
 use tracing::warn;
 
-use super::send_with_failed_tail_retries;
+use super::{connects_in_time, is_disconnected, send_with_failed_tail_retries};
 use crate::RuntimeError;
 use crate::configs::connectors::StreamProducerConfig;
 
@@ -172,11 +171,8 @@ impl PartitionCount {
         // Without a last count the batch fails before a send that would connect, so connect here.
         // Otherwise the replays can reach the NACK limit first.
         if last.is_none()
-            && matches!(read, Err(IggyError::NotConnected | IggyError::Disconnected))
-            && matches!(
-                timeout(BINARY_OPERATION_TIMEOUT, client.connect()).await,
-                Ok(Ok(()))
-            )
+            && read.as_ref().is_err_and(is_disconnected)
+            && connects_in_time(client.connect()).await
         {
             read = client.topic_partition_count(stream, topic).await;
         }

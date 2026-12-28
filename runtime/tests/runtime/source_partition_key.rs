@@ -19,21 +19,22 @@
 //! that a messages-key send of the SDK picks, also after the partition count changes.
 
 use crate::benchmark::{parse_metric_value, scrape_metrics};
+use crate::http_state::{restart_source, wait_for_last_error, wait_for_status};
 use iggy::prelude::{IggyClient, PartitionClient, TopicClient};
 use iggy_common::{
     Consumer, Durability, HeaderKey, Identifier, IggyMessage, MessageClient, Partitioning,
     PollOptions, PollingStrategy, TopicCreateOptions,
 };
-use iggy_connector_sdk::api::{ConnectorStatus, SourceInfoResponse};
+use iggy_connector_sdk::api::ConnectorStatus;
 use integration::harness::seeds;
 use integration::iggy_harness;
-use reqwest::Client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 const KEYED_TOPIC: &str = "keyed_topic";
 const RESIZE_SOURCE: &str = "random_keyed_resize";
+const INVALID_SOURCE: &str = "random_keyed_invalid";
 const PARTITIONS: u32 = 3;
 const KEYS: usize = 12;
 const MESSAGES: usize = 120;
@@ -373,16 +374,7 @@ async fn given_partitions_added_by_another_client_when_restarting_source_should_
         .create_partitions(&stream, &topic, 1)
         .await
         .expect("add a partition");
-    let api = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let response = Client::new()
-        .post(format!("{api}/sources/{RESIZE_SOURCE}/restart"))
-        .send()
-        .await
-        .expect("restart request");
-    assert!(response.status().is_success(), "{}", response.status());
+    restart_source(harness, RESIZE_SOURCE).await;
 
     assert_next_messages_placed(&client, grown, &after).await;
 }
@@ -394,40 +386,8 @@ async fn given_partitions_added_by_another_client_when_restarting_source_should_
 async fn given_partition_id_and_partition_key_header_when_starting_should_fail_the_source(
     harness: &TestHarness,
 ) {
-    let api = harness
-        .connectors_runtime()
-        .expect("connectors runtime")
-        .http_url();
-    let http = Client::new();
-    let deadline = Instant::now() + WAIT_DEADLINE;
-    let source = loop {
-        let sources: Vec<SourceInfoResponse> = http
-            .get(format!("{api}/sources"))
-            .send()
-            .await
-            .expect("sources request")
-            .json()
-            .await
-            .expect("sources response");
-        let source = sources
-            .into_iter()
-            .find(|source| source.key == "random_keyed_invalid")
-            .expect("the invalid source should be reported");
-        if source.status == ConnectorStatus::Error {
-            break source;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "source should fail to start, status {:?}",
-            source.status
-        );
-        sleep(POLL_INTERVAL).await;
-    };
-
-    let message = source
-        .last_error
-        .expect("the source should report why")
-        .message;
-    assert!(message.contains("partition_id"), "{message}");
-    assert!(message.contains("partition_key_header"), "{message}");
+    wait_for_status(harness, INVALID_SOURCE, ConnectorStatus::Error).await;
+    for option in ["partition_id", "partition_key_header"] {
+        wait_for_last_error(harness, INVALID_SOURCE, option).await;
+    }
 }

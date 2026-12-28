@@ -310,7 +310,7 @@ async fn fetch_source(harness: &TestHarness, key: &str) -> SourceInfoResponse {
         .expect("HTTP-state source should be reported")
 }
 
-async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorStatus) {
+pub async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorStatus) {
     let deadline = Instant::now() + WAIT_DEADLINE;
     loop {
         let source = fetch_source(harness, key).await;
@@ -327,7 +327,7 @@ async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorSt
     }
 }
 
-async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
+pub async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
     let deadline = Instant::now() + WAIT_DEADLINE;
     loop {
         let source = fetch_source(harness, key).await;
@@ -347,7 +347,7 @@ async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
     }
 }
 
-async fn restart_source(harness: &TestHarness, key: &str) {
+pub async fn restart_source(harness: &TestHarness, key: &str) {
     let api_url = harness
         .connectors_runtime()
         .expect("connectors runtime handle should be available")

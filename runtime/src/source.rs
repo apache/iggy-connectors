@@ -1265,6 +1265,16 @@ fn process_messages(
     }
 }
 
+/// Whether a request failed because the client has no connection. A request never connects.
+const fn is_disconnected(error: &IggyError) -> bool {
+    matches!(error, IggyError::NotConnected | IggyError::Disconnected)
+}
+
+/// Whether `connect` succeeds within the operation timeout.
+async fn connects_in_time(connect: impl Future<Output = Result<(), IggyError>>) -> bool {
+    matches!(timeout(BINARY_OPERATION_TIMEOUT, connect).await, Ok(Ok(())))
+}
+
 /// Sends `messages`, then resends only the failed tail of a partial failure, at most
 /// [`MAX_FAILED_TAIL_RETRIES`] times.
 ///
@@ -1314,11 +1324,7 @@ where
                 if retry >= MAX_FAILED_TAIL_RETRIES
                     || failed.is_empty()
                     || give_up(&cause)
-                    || (matches!(*cause, IggyError::NotConnected | IggyError::Disconnected)
-                        && !matches!(
-                            timeout(BINARY_OPERATION_TIMEOUT, client.connect()).await,
-                            Ok(Ok(()))
-                        ))
+                    || (is_disconnected(&cause) && !connects_in_time(client.connect()).await)
                 {
                     return Err(IggyError::ProducerSendFailed {
                         cause,

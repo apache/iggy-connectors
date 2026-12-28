@@ -214,6 +214,12 @@ cargo install prek
 prek install
 ```
 
+Install cargo-deny for the Rust dependency policy pre-push hook:
+
+```bash
+cargo install cargo-deny --version 0.22.0 --locked
+```
+
 The hooks require **bash >= 4.2** and refuse to run on anything older. macOS ships bash 3.2, so it needs
 the [macOS steps](https://github.com/apache/iggy/blob/master/CONTRIBUTING.md#macos) of apache/iggy.
 

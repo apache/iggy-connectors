@@ -35,6 +35,7 @@ use gcloud_bigquery::storage_write::AppendRowsRequestBuilder;
 use gcloud_bigquery::storage_write::stream::default::DefaultStream;
 use gcloud_googleapis::cloud::bigquery::storage::v1::append_rows_response::Response;
 use iggy_connector_sdk::Error;
+use iggy_connector_sdk::retry::requested_retry_after;
 use reqwest::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
 use token_source::{TokenSource, TokenSourceProvider};
@@ -216,16 +217,22 @@ impl BigQueryClient {
             .await
             .map_err(|e| TableError::Transport(e.to_string()))?;
         let status = response.status();
+        if !status.is_success() {
+            let retry_after = requested_retry_after(response.headers());
+            let body = match response.bytes().await {
+                Ok(body) => error_message(&body),
+                Err(e) => format!("unreadable error body: {e}"),
+            };
+            return Err(TableError::Http {
+                status: status.as_u16(),
+                body,
+                retry_after,
+            });
+        }
         let body = response
             .bytes()
             .await
             .map_err(|e| TableError::Transport(e.to_string()))?;
-        if !status.is_success() {
-            return Err(TableError::Http {
-                status: status.as_u16(),
-                body: error_message(&body),
-            });
-        }
         Ok(body.to_vec())
     }
 

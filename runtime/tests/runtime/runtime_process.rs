@@ -116,6 +116,28 @@ impl RuntimeProcess {
         assert!(status.success(), "kill -{name} {pid} failed");
     }
 
+    pub async fn stop(&mut self, budget: Duration) {
+        #[cfg(unix)]
+        {
+            self.signal("TERM").await;
+            let status = self.wait_for_exit(budget).await;
+            assert!(
+                status.success(),
+                "the runtime should stop cleanly, got {status:?}: {}",
+                self.logs()
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.kill().await.expect("kill the runtime");
+            let _ = self.wait_for_exit(budget).await;
+        }
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "Used directly by unix signal tests")
+    )]
     pub async fn wait_for_exit(&mut self, budget: Duration) -> ExitStatus {
         let status = timeout(budget, self.child.wait())
             .await

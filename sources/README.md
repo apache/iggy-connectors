@@ -180,9 +180,8 @@ We can invoke the expected macro to expose the FFI interface and allow the conne
 source_connector!(RandomSource);
 ```
 
-At a bare minimum, we need to add the following dependencies to the `Cargo.toml` file to compile the plugin at all:
+At a bare minimum, we need to add the following dependency to the `Cargo.toml` file to compile the plugin at all, next to `iggy_connector_sdk`:
 
-- dashmap
 - tracing
 
 Before we make use of the `Source` trait, let's define the internal payload of the message that will be produced (e.g. as if it was pulled from some external database or so).

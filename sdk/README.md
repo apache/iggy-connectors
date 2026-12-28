@@ -135,7 +135,7 @@ Both types carry `(u32, Duration, Duration)` and the two delay roles cross over,
 
 `MessagesMetadata.schema` and `RawMessages.schema` now name the variant the `Payload` holds rather than the wire format the stream's decoder reads. `Schema::Proto` means a `Payload::Proto` string on the sink path where it meant protobuf wire bytes before, so a plugin built against 0.4.0 rebuilds the run as the wrong variant.
 
-A plugin now reports the `PLUGIN_INTERFACE_VERSION` of the SDK that built it, and the runtime refuses a plugin that reports another version. A plugin built before that, such as one against 0.4.0, reports nothing. The runtime still loads it and logs a warning that asks to rebuild it.
+A plugin now reports the `PLUGIN_INTERFACE_VERSION` of the SDK that built it, and the runtime refuses a plugin that reports another version. A plugin built before that, such as one against 0.4.0, reports nothing. The runtime still loads it and logs a warning that asks to rebuild it, as long as it exports every required FFI function. A source built before `iggy_source_handle_v2` and `iggy_source_batch_result` existed fails to load before the runtime checks the version.
 
 ## Protocol Buffers Support
 

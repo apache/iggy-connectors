@@ -766,7 +766,7 @@ async fn given_an_unsaved_batch_when_the_source_restarts_should_write_the_batch_
     // No save after a send lands, so the stored state names the first batch until the source
     // stops at its Nack limit.
     wait_for_last_error_at(
-        &first.http_url,
+        &first.http_url().await,
         EXACTLY_ONCE_KEY,
         "consecutive NACK limit reached",
     )

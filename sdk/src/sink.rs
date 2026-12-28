@@ -131,10 +131,11 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         }
     }
 
-    /// Whether an open of this container succeeded, as opposed to a reservation whose open still
-    /// runs.
+    /// Whether the container holds a sink instance. A reservation whose open still runs holds
+    /// none. An open that the plugin rejected can still leave its instance here, so this does not
+    /// tell whether the open succeeded.
     #[must_use]
-    pub const fn is_open(&self) -> bool {
+    pub const fn has_instance(&self) -> bool {
         self.sink.is_some()
     }
 
@@ -620,7 +621,7 @@ macro_rules! sink_connector {
                 $crate::connector_macro_support::close_instance(
                     &INSTANCES,
                     id,
-                    SinkContainer::is_open,
+                    SinkContainer::has_instance,
                     || {
                         tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
                         -1
@@ -655,6 +656,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Barrier, BarrierWaitResult, Mutex};
     use std::time::Duration;
 
@@ -1205,17 +1207,34 @@ mod tests {
             "every opened instance must be closed"
         );
     }
+    /// How long each side of an [`OpenGate`] waits for the other, so a test that no longer
+    /// reaches the gate fails instead of hanging.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Tells a test that the `open` of a [`GatedOpenSink`] runs, then holds that open until the
+    /// test releases it.
+    #[derive(Debug)]
+    struct OpenGate {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
     /// A sink whose `open` waits at `gate`, so a test can act while the open still runs.
     #[derive(Debug)]
     struct GatedOpenSink {
-        gate: Option<Arc<Barrier>>,
+        gate: Option<Arc<OpenGate>>,
     }
 
     #[async_trait]
     impl Sink for GatedOpenSink {
         async fn open(&mut self) -> Result<(), Error> {
             if let Some(gate) = &self.gate {
-                let _: BarrierWaitResult = gate.wait();
+                let _entered = gate.entered.send(());
+                let _released = gate
+                    .release
+                    .lock()
+                    .expect("the gate should lock")
+                    .recv_timeout(GATE_TIMEOUT);
             }
             Ok(())
         }
@@ -1237,7 +1256,7 @@ mod tests {
     fn open_gated(
         instances: &crate::connector_macro_support::Instances<SinkContainer<GatedOpenSink>>,
         id: u32,
-        gate: Option<Arc<Barrier>>,
+        gate: Option<Arc<OpenGate>>,
     ) -> i32 {
         let config = b"{}";
         open_instance(
@@ -1266,7 +1285,7 @@ mod tests {
         close_instance(
             instances,
             id,
-            SinkContainer::is_open,
+            SinkContainer::has_instance,
             || PANIC_FAILURE,
             |instance| unsafe { instance.close() },
         )
@@ -1278,19 +1297,25 @@ mod tests {
         let instances = Arc::new(crate::connector_macro_support::Instances::<
             SinkContainer<GatedOpenSink>,
         >::new());
-        let gate = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(OpenGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
         let first_open = {
             let instances = Arc::clone(&instances);
-            let gate = Arc::clone(&gate);
             std::thread::spawn(move || open_gated(&instances, ID, Some(gate)))
         };
-        while !instances.contains_key(&ID) {
-            std::thread::yield_now();
-        }
+        entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("the first open should start");
 
         let early_close = close_open(&instances, ID);
         let second_open = open_gated(&instances, ID, None);
-        let _: BarrierWaitResult = gate.wait();
+        release_tx
+            .send(())
+            .expect("the first open should wait at its gate");
         let first_open = first_open.join().expect("open thread panicked");
 
         assert_eq!(

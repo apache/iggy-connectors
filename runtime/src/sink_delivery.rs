@@ -224,6 +224,25 @@ struct Batch {
     messages: Vec<IggyMessage>,
 }
 
+/// The flush calls that cover the partitions with accepted messages.
+#[derive(Debug, Default)]
+struct FlushCalls {
+    /// The partitions that flush in one call.
+    joint: Vec<FlushPartition>,
+    /// The partitions that flush in a call each.
+    alone: Vec<FlushPartition>,
+}
+
+impl FlushCalls {
+    /// The partitions of each call, the joint call first.
+    fn iter(&self) -> impl Iterator<Item = &[FlushPartition]> {
+        (!self.joint.is_empty())
+            .then_some(self.joint.as_slice())
+            .into_iter()
+            .chain(self.alone.iter().map(std::slice::from_ref))
+    }
+}
+
 /// The checkpoints that one store sent, each with its result.
 type StoreOutcome = Vec<(Checkpoint, Result<(), IggyError>)>;
 
@@ -349,7 +368,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             .as_ref()
             .is_some_and(|batch| self.messages.generation(&batch.last) == generation);
         if !same_generation {
-            self.renew(message.partition_id, generation);
+            self.renew(message.partition_id, generation, offset);
         }
         let capacity = self.task.batch_size;
         let batch = self.batch.get_or_insert_with(|| Batch {
@@ -369,14 +388,27 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// than theirs without a seek of this delivery. A rebalance then moved the partition away
     /// and back, and the reads go on after the offset that its other owner stored. So neither
     /// the messages read before, nor the failures of their calls, nor an offset that their
-    /// generation can no longer store apply to it.
-    fn renew(&mut self, partition_id: u32, generation: Option<u64>) {
+    /// generation can no longer store apply to it. The first read after a seek, at `offset`,
+    /// has no notes to compare. A replay starts at or before the highest failed offset, so a
+    /// read past it means that the partition moved away and back before its replay.
+    fn renew(&mut self, partition_id: u32, generation: Option<u64>, offset: u64) {
         let Some(generation) = generation else {
             return;
         };
         let progress = self.partitions.entry(partition_id).or_default();
         let Some(known) = progress.generation else {
             progress.generation = Some(generation);
+            if self
+                .retries
+                .get(&partition_id)
+                .is_some_and(|retry| offset > retry.offset)
+            {
+                let _: Option<_> = self.retries.remove(&partition_id);
+                info!(
+                    "Partition: {partition_id} of sink connector with ID: {} was assigned to it again before its replay, so its failures before the move no longer count.",
+                    self.task.plugin_id
+                );
+            }
             return;
         };
         if known == generation {
@@ -475,10 +507,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
         let mut resume = Vec::new();
         let mut attempts = 0;
         let mut failure = None;
-        for partitions in self.flush_calls() {
-            let status = self.call_flush(&partitions).await;
+        let calls = self.flush_calls();
+        for partitions in calls.iter() {
+            let status = self.call_flush(partitions).await;
             if status.is_success() {
-                self.flushed(&partitions);
+                self.flushed(partitions);
                 continue;
             }
             self.task
@@ -487,7 +520,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
             for &FlushPartition {
                 partition_id,
                 offset,
-            } in &partitions
+            } in partitions
             {
                 attempts = attempts.max(self.count_failure(partition_id, offset));
                 if let Some(first) = self
@@ -521,9 +554,8 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// fails every partition it lists, so a partition whose delivery failed since its last
     /// flush goes in a call of its own until a flush proves it, and a destination that keeps
     /// refusing it does not hold the other partitions back.
-    fn flush_calls(&self) -> Vec<Vec<FlushPartition>> {
-        let mut joint = Vec::new();
-        let mut alone = Vec::new();
+    fn flush_calls(&self) -> FlushCalls {
+        let mut calls = FlushCalls::default();
         for (&partition_id, progress) in &self.partitions {
             let Some(last) = progress.last_unflushed else {
                 continue;
@@ -533,15 +565,12 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 offset: last.offset(),
             };
             if self.retries.contains_key(&partition_id) {
-                alone.push(vec![partition]);
+                calls.alone.push(partition);
             } else {
-                joint.push(partition);
+                calls.joint.push(partition);
             }
         }
-        if !joint.is_empty() {
-            alone.insert(0, joint);
-        }
-        alone
+        calls
     }
 
     /// Moves what a successful flush of `partitions` proved to the offsets waiting to be
@@ -586,7 +615,7 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     }
 
     fn spawn_store(&mut self, checkpoints: Vec<Checkpoint>) {
-        if self.storing.is_some() || checkpoints.is_empty() {
+        if checkpoints.is_empty() {
             return;
         }
         let offsets = self.offsets.clone();
@@ -690,6 +719,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 }
                 None
             }
+            Err(error) if !self.of_current_reads(&checkpoint) => {
+                warn!(
+                    "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, which was read before the partition was assigned to it again. The reads since then store their own offsets. {error}",
+                    checkpoint.offset()
+                );
+                self.task
+                    .metrics
+                    .inc_errors_with_labels(&self.task.labels.counter);
+                None
+            }
             Err(error) if store_stops_delivery(&error) => {
                 error!(
                     "Failed to store offset: {} of partition: {partition_id} for sink connector with ID: {plugin_id}, stopping delivery. {error}",
@@ -743,6 +782,16 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 None
             }
         }
+    }
+
+    /// Whether `checkpoint` comes from the current reads of its partition. The result of a
+    /// store from before a rebalance moved the partition away and back says nothing about the
+    /// offsets of the reads since then.
+    fn of_current_reads(&self, checkpoint: &Checkpoint) -> bool {
+        self.partitions
+            .get(&checkpoint.partition_id())
+            .and_then(|progress| progress.generation)
+            .is_none_or(|current| Some(current) == self.messages.generation(checkpoint))
     }
 
     fn store_failed(&mut self, partition_id: u32) {
@@ -863,6 +912,9 @@ impl<M: SinkMessages> Deliverer<'_, M> {
                 .map(|progress| progress.store_due)
                 .collect();
             if pending.is_empty() {
+                // Waiting for the store in flight did not start the next one, which may hold an
+                // offset that another partition flushed meanwhile.
+                self.store();
                 self.arm_store_timer();
                 return Ok(true);
             }
@@ -1127,10 +1179,11 @@ impl<M: SinkMessages> Deliverer<'_, M> {
     /// the flush does not prove stays above the stored offsets, so the next start delivers it
     /// again.
     async fn finish(&mut self) {
-        for partitions in self.flush_calls() {
-            let status = self.call_flush(&partitions).await;
+        let calls = self.flush_calls();
+        for partitions in calls.iter() {
+            let status = self.call_flush(partitions).await;
             if status.is_success() {
-                self.flushed(&partitions);
+                self.flushed(partitions);
             } else {
                 error!(
                     "Failed to flush sink connector with ID: {} before stopping, status: {}. The next start delivers again from the stored offsets.",
@@ -1354,6 +1407,13 @@ mod tests {
         /// position: the other member delivers up to the offset, stores it, and the reads go on
         /// after it in a new generation.
         reassignments: Vec<(u32, usize, u64)>,
+        /// Rebalances that move a partition to another member and back right after its next
+        /// seek, before any replay: the other member stores the offset, and the reads go on
+        /// after it in a new generation.
+        reassigned_on_seek: Vec<(u32, u64)>,
+        /// Read counts after which the reader yields once to the other tasks before it goes
+        /// on, as a read that waits for the network does.
+        yields: VecDeque<usize>,
         /// The partition history that every message is read under. Its owner generation grows
         /// with the generation of the reads, which the fake reports as their generation.
         context: PartitionContext,
@@ -1384,6 +1444,9 @@ mod tests {
         /// Partitions whose generation advances right after their first failed store, standing in
         /// for a rebalance that moves the partition away while a store retries.
         advance_after_failure: Arc<Mutex<Vec<u32>>>,
+        /// How long the reply to each store of a partition takes, standing in for a slow server.
+        /// The store counts as sent, stale or not, before the wait.
+        delays: Arc<Mutex<BTreeMap<u32, Duration>>>,
     }
 
     impl SinkOffsets for FakeOffsets {
@@ -1411,6 +1474,15 @@ mod tests {
                     .expect("the generations were poisoned")
                     .get(&partition_id)
                     .is_some_and(|&current| checkpoint.context().owner_generation < current);
+                let delay = offsets
+                    .delays
+                    .lock()
+                    .expect("the delays were poisoned")
+                    .get(&partition_id)
+                    .copied();
+                if let Some(delay) = delay {
+                    sleep(delay).await;
+                }
                 if stale {
                     return Ok(());
                 }
@@ -1483,6 +1555,8 @@ mod tests {
                 moved_on_seek: Vec::new(),
                 failing_seeks: Vec::new(),
                 reassignments: Vec::new(),
+                reassigned_on_seek: Vec::new(),
+                yields: VecDeque::new(),
                 context: PartitionContext::default(),
                 generations: BTreeMap::new(),
                 seeks: Vec::new(),
@@ -1582,7 +1656,7 @@ mod tests {
     impl Stream for FakeLog {
         type Item = Result<ReceivedMessage, ReadError>;
 
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             if let Some(error) = self.errors.pop_front() {
                 return Poll::Ready(Some(Err(error)));
             }
@@ -1593,6 +1667,11 @@ mod tests {
                 && let Some((_, error)) = self.scheduled_errors.pop_front()
             {
                 return Poll::Ready(Some(Err(error)));
+            }
+            if self.yields.front().is_some_and(|&after| after <= self.read) {
+                let _: Option<_> = self.yields.pop_front();
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
             let log = &mut *self;
             for partition_id in log.read_order() {
@@ -1675,6 +1754,21 @@ mod tests {
             };
             self.positions
                 .insert(partition_id, usize::try_from(position).unwrap());
+            if let Some(index) = self
+                .reassigned_on_seek
+                .iter()
+                .position(|&(partition, _)| partition == partition_id)
+            {
+                let (_, stored) = self.reassigned_on_seek.remove(index);
+                self.offsets
+                    .commits
+                    .lock()
+                    .expect("the commits were poisoned")
+                    .push((partition_id, stored));
+                self.next_generation(partition_id);
+                self.positions
+                    .insert(partition_id, usize::try_from(stored).unwrap() + 1);
+            }
             Ok(())
         }
 
@@ -2661,6 +2755,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_partition_assigned_again_before_its_replay_when_a_new_batch_fails_should_count_anew()
+     {
+        // Offsets 0 and 1 fail their flush. Before their replay the partition moves to another
+        // member, which stores offset 4, and back. Offsets 5 and 6 then fail once.
+        let plugin_id = plugin(&[0, 1], &[1]);
+        let mut log = FakeLog::json(&[(1, 7)]);
+        log.reassigned_on_seek = vec![(1, 4)];
+        let delivery = delivery(DeliveryOptions {
+            retry_max_attempts: NonZeroU32::new(2),
+            ..test_options()
+        });
+        let (_shutdown, shutdown_rx) = watch::channel(());
+
+        deliver(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+            .await
+            .expect("the failed flush before the move does not count after it");
+
+        assert_eq!(
+            consumed(plugin_id),
+            vec![(vec![0, 1], 0), (vec![5, 6], 1), (vec![5, 6], 0)]
+        );
+        assert_eq!(log.commits(), vec![(1, 4), (1, 6)]);
+    }
+
+    #[tokio::test]
     async fn given_a_held_batch_when_its_partition_is_assigned_again_should_not_mix_the_generations()
      {
         let plugin_id = plugin(&[], &[]);
@@ -2783,6 +2902,57 @@ mod tests {
             vec![(vec![0, 1, 2], 0)],
             "the seek reads on after the stored offset"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_flush_while_another_partition_stores_when_a_seek_collects_that_store_should_store_the_flush_on_an_idle_topic()
+     {
+        let plugin_id = plugin(&[], &[]);
+        let mut log = FakeLog::json(&[(0, 2), (1, 2)]);
+        log.endless = true;
+        // Partition 1 flushes while the store of partition 0 runs, and the reader then refuses
+        // partition 0, whose seek waits for that store.
+        log.offsets
+            .delays
+            .lock()
+            .expect("the delays were poisoned")
+            .insert(0, Duration::from_millis(100));
+        log.scheduled_errors
+            .push_back((4, ReadError::new(Some(0), IggyError::Unauthorized)));
+        let offsets = log.offsets();
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let stored_before_stop = tokio::spawn(async move {
+            sleep(Duration::from_millis(400)).await;
+            let commits = offsets
+                .commits
+                .lock()
+                .expect("the commits were poisoned")
+                .clone();
+            shutdown
+                .send(())
+                .expect("the delivery should hold a receiver");
+            (commits, shutdown)
+        });
+
+        deliver(
+            plugin_id,
+            &mut log,
+            test_delivery(),
+            Vec::new(),
+            BATCH_SIZE,
+            shutdown_rx,
+        )
+        .await
+        .expect("the delivery should stop cleanly");
+        let (commits, _shutdown) = stored_before_stop
+            .await
+            .expect("the stop task should finish");
+
+        assert!(
+            commits.contains(&(1, 1)),
+            "the idle topic must store the flushed offset of partition 1 before the stop, stored: {commits:?}"
+        );
+        assert_eq!(log.stored(0), Some(1));
     }
 
     #[tokio::test]
@@ -3197,6 +3367,71 @@ mod tests {
                 metrics.get_errors("test_sink", ConnectorType::Sink),
                 1,
                 "failed store must be counted once for {refusal:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_store_error_from_before_a_reassignment_when_it_arrives_should_count_it_and_store_the_new_offset()
+     {
+        for error in [
+            IggyError::TooManyConsumerOffsets,
+            IggyError::TransientNotCommitted,
+        ] {
+            // Offsets 0 and 1 flush, and their store waits for its reply while the partition
+            // moves to another member, which stores offset 4, and back. Offsets 5 and 6 flush
+            // before that store fails.
+            let plugin_id = plugin(&[], &[]);
+            let mut log = FakeLog::json(&[(1, 7)]);
+            log.endless = true;
+            log.yields = VecDeque::from([2]);
+            log.reassignments = vec![(1, 2, 4)];
+            log.fail_stores_of(1, [error.clone()]);
+            log.offsets
+                .delays
+                .lock()
+                .expect("the delays were poisoned")
+                .insert(1, Duration::from_millis(100));
+            let delivery = delivery(DeliveryOptions {
+                retry_initial_backoff: Duration::from_secs(10),
+                retry_max_backoff: Duration::from_secs(10),
+                ..test_options()
+            });
+            let offsets = log.offsets();
+            let (shutdown, shutdown_rx) = watch::channel(());
+            let stored_before_stop = tokio::spawn(async move {
+                sleep(Duration::from_millis(400)).await;
+                let commits = offsets
+                    .commits
+                    .lock()
+                    .expect("the commits were poisoned")
+                    .clone();
+                shutdown
+                    .send(())
+                    .expect("the delivery should hold a receiver");
+                (commits, shutdown)
+            });
+
+            let (result, metrics) =
+                deliver_with_metrics(plugin_id, &mut log, delivery, Vec::new(), 2, shutdown_rx)
+                    .await;
+
+            assert!(
+                result.is_ok(),
+                "a store error of the previous assignment must not stop the delivery, {error:?}: {result:?}"
+            );
+            let (commits, _shutdown) = stored_before_stop
+                .await
+                .expect("the stop task should finish");
+            assert_eq!(
+                commits,
+                vec![(1, 4), (1, 6)],
+                "the new assignment stores its first offset without a backoff, {error:?}"
+            );
+            assert_eq!(
+                metrics.get_errors("test_sink", ConnectorType::Sink),
+                1,
+                "the failed store still counts, {error:?}"
             );
         }
     }

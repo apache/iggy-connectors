@@ -278,7 +278,7 @@ cargo clippy -p iggy-connectors --all-targets -- -D warnings
 cargo nextest run -p iggy-connectors --bins
 
 # The runtime test targets launch target/debug/iggy-connectors and load these plugins:
-cargo build -p iggy-connectors -p iggy_connector_stdout_sink -p iggy_connector_random_source -p iggy_connector_test_plugin
+cargo build -p iggy-connectors -p iggy_connector_stdout_sink -p iggy_connector_random_source -p iggy_connector_test_plugin -p iggy_connector_http_sink
 
 # Unit + runtime integration tests (Docker, plus ./scripts/build-test-server.sh once per core pin):
 cargo nextest run -p iggy-connectors

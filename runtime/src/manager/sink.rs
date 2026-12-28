@@ -22,7 +22,7 @@ use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::sink::{self, ConsumeTask};
+use crate::sink::{self, ConsumeTask, StreamDecoders};
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use futures::future::join_all;
@@ -188,6 +188,7 @@ impl SinkManager {
         &self,
         key: &str,
         config: &SinkConfig,
+        decoders: StreamDecoders,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
@@ -245,7 +246,7 @@ impl SinkManager {
             }
         };
 
-        let consumers = match sink::setup_sink_consumers(key, config, &client).await {
+        let consumers = match sink::setup_sink_consumers(key, config, decoders, &client).await {
             Ok(consumers) => consumers,
             Err(error) => {
                 sink::release_sink_client(client, plugin_id).await;
@@ -272,6 +273,8 @@ impl SinkManager {
                 metrics,
                 context,
             );
+            details.info.name.clone_from(&config.name);
+            details.info.plugin_config_format = config.plugin_config_format;
             details.config = config.clone();
             details.info.enabled = true;
             details.record_running(plugin_id, shutdown_tx, task_handles, metrics);
@@ -326,31 +329,38 @@ impl SinkManager {
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
-        if config.enabled {
-            sink::check_sink_settings(
+        let decoders = if config.enabled {
+            let decoders = sink::check_sink_settings(
                 key,
                 &config.streams,
                 config.transforms.as_ref(),
                 &config.delivery,
-            )?;
+            )
+            .await?;
             // Without a plugin there is nothing to stop, and the status keeps the reason.
             if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-        }
+            Some(decoders)
+        } else {
+            None
+        };
 
         info!("Restarting sink connector: {key}");
         self.stop_connector(key, metrics).await?;
-        if !config.enabled {
+        let Some(decoders) = decoders else {
             self.keep_disabled(key, config).await;
             info!("Sink connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
-        }
+        };
         if context.is_shutting_down() {
             return Err(RuntimeError::ShuttingDown);
         }
 
-        if let Err(error) = self.start_connector(key, &config, metrics, context).await {
+        if let Err(error) = self
+            .start_connector(key, &config, decoders, metrics, context)
+            .await
+        {
             if matches!(error, RuntimeError::ShuttingDown) {
                 return Err(error);
             }

@@ -24,7 +24,7 @@ use super::{
 use crate::api::models::SourceConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSourceConfig};
 use crate::manager::run_detached;
-use crate::source::check_source_settings;
+use crate::source::{StreamEncoders, check_source_settings};
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -173,7 +173,8 @@ async fn create_source_config(
 ) -> Result<Json<SourceConfigResponse>, ApiError> {
     // A disabled configuration does not start, so it is checked once it enables the source.
     if config.enabled {
-        check_source_settings(&config.streams, config.transforms.as_ref())?;
+        let _: StreamEncoders =
+            check_source_settings(&config.streams, config.transforms.as_ref()).await?;
     }
     let created_config = context
         .config_provider
@@ -339,6 +340,7 @@ mod tests {
                 release.await.unwrap_or_default();
             })],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         }
     }

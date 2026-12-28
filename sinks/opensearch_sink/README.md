@@ -619,16 +619,20 @@ with a shard on that node read-only. Do setup steps 1 and 2, and check that
 `POST _index_template/_simulate_index/orders-000001` shows the template's
 mapping. Then:
 
-1. Stop the sink on every runtime that runs it. With the local config
-   provider, set `enabled = false` in the file of its active config version,
-   and in `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it
-   overrides the file. With the HTTP config provider, make a version with
-   `enabled = false` the active one on the config server. Then restart the
-   runtime process, stop the runtime, or publish a newest version with
-   `enabled = false` and call `POST /sinks/{key}/restart` so the sink stops
-   and stays disabled. Wait for the log line
-   `Sink: <name> is disabled (<key>)` or `GET /sinks/{key}` showing
-   `"status": "stopped"` on each runtime, or for the process to exit.
+1. Stop the sink on every runtime that runs it. With the local config provider,
+   set `enabled = false` in the file of its active config version, and in
+   `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it overrides the
+   file. With the HTTP config provider, make a version with `enabled = false`
+   the active one on the config server. Then restart the runtime process or stop
+   the runtime. To stop the sink without that, add a version with
+   `enabled = false` through `POST /sinks/{key}/configs`, select it with
+   `PUT /sinks/{key}/configs/active`, and call `POST /sinks/{key}/restart`. A
+   restart starts from the version that `PUT /sinks/{key}/configs/active`
+   selected last, and from the newest version only when none was ever selected,
+   so a newer version alone can leave the sink writing. Then check that
+   `GET /sinks/{key}` shows `"enabled": false` and `"status": "stopped"` on each
+   runtime, or wait for the log line `Sink: <name> is disabled (<key>)` or for
+   the process to exit.
 
    A sink still writing hits the write block set in migration step 2. With
    `at_most_once` it drops every batch until it stops, and logs their

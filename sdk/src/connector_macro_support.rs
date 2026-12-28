@@ -47,6 +47,7 @@ pub fn catch_panic(call: &str, id: u32, body: impl FnOnce() -> i32) -> i32 {
             "Connector with ID: {id} panicked in {call}: {}",
             panic_message(payload.as_ref())
         );
+        drop_panic_payload(payload);
         PANIC_FAILURE
     })
 }
@@ -99,6 +100,7 @@ pub fn open_instance<C>(
                 "Connector with ID: {id} panicked while opening: {}",
                 panic_message(payload.as_ref())
             );
+            drop_panic_payload(payload);
             PANIC_FAILURE
         }
     };
@@ -144,24 +146,35 @@ pub fn with_instance_mut<C>(
 /// Removes the instance `id` from `instances` and runs `close` on it once its running calls
 /// have returned, or returns `missing` when no such instance is open.
 ///
-/// An `id` whose open still runs holds only its reservation, which `is_open` refuses. Removing
+/// An `id` whose open still runs holds only its reservation, which `has_instance` refuses. Removing
 /// that reservation would let a second open of the `id` register an instance that the first
 /// open then overwrites without its close.
 pub fn close_instance<C>(
     instances: &Instances<C>,
     id: u32,
-    is_open: impl Fn(&C) -> bool,
+    has_instance: impl Fn(&C) -> bool,
     missing: impl FnOnce() -> i32,
     close: impl FnOnce(&mut C) -> i32,
 ) -> i32 {
     let Some((_, instance)) = instances.remove_if(&id, |_, instance| {
         let guard = instance.read().unwrap_or_else(PoisonError::into_inner);
-        is_open(&guard)
+        has_instance(&guard)
     }) else {
         return missing();
     };
     let mut instance = instance.write().unwrap_or_else(PoisonError::into_inner);
     close(&mut instance)
+}
+
+/// Drops the payload of a caught panic under a guard of its own.
+///
+/// A plugin can panic with a payload whose `Drop` panics, and that second panic would unwind
+/// past the guard that caught the first one. Its own payload is leaked rather than dropped,
+/// because its `Drop` can panic again.
+pub(crate) fn drop_panic_payload(payload: Box<dyn Any + Send>) {
+    if let Err(second_payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second_payload);
+    }
 }
 
 /// The text of a panic, which `panic!` and `assert!` give as `&str` or `String`.
@@ -171,4 +184,37 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("the panic carries no message")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::panic_any;
+
+    use super::*;
+
+    /// A panic payload whose `Drop` panics again.
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("the panic payload panics while it is dropped");
+        }
+    }
+
+    #[test]
+    fn given_panic_payload_that_panics_on_drop_when_caught_should_return_a_failure() {
+        let result = catch_panic("iggy_sink_consume", 5, || panic_any(PanicsOnDrop));
+
+        assert_eq!(result, PANIC_FAILURE);
+    }
+
+    #[test]
+    fn given_open_that_panics_with_payload_that_panics_on_drop_should_return_a_failure() {
+        let instances = DashMap::<u32, u32>::new();
+
+        let result = open_instance(&instances, 6, |id| id, |_| panic_any(PanicsOnDrop));
+
+        assert_eq!(result, PANIC_FAILURE);
+        assert!(instances.is_empty(), "the failed open must release its ID");
+    }
 }

@@ -49,18 +49,19 @@ async fn given_one_worker_when_a_restart_closes_and_opens_a_slow_source_should_k
         &[("TOKIO_WORKER_THREADS", OsStr::new("1"))],
     );
     runtime.wait_for_log(API_STARTED).await;
+    let http_url = runtime.http_url().await;
     let client = Client::new();
-    wait_for_running(&client, &runtime.http_url).await;
+    wait_for_running(&client, &http_url).await;
 
     let restart = tokio::spawn({
         let client = client.clone();
-        let url = format!("{}/sources/{SOURCE_KEY}/restart", runtime.http_url);
+        let url = format!("{http_url}/sources/{SOURCE_KEY}/restart");
         async move { client.post(url).send().await }
     });
     while !restart.is_finished() {
         let started = Instant::now();
         let health = client
-            .get(format!("{}/health", runtime.http_url))
+            .get(format!("{http_url}/health"))
             .timeout(HEALTH_TIMEOUT)
             .send()
             .await;

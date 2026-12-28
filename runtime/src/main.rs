@@ -877,6 +877,7 @@ mod tests {
             },
             handler_tasks: vec![source_task],
             container: None,
+            instance: None,
             restart_guard: Arc::new(Mutex::new(())),
         };
         let mut sink = SinkDetails::new(

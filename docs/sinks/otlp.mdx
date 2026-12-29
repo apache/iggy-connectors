@@ -1,0 +1,89 @@
+---
+title: OTLP Sink
+description: "Export logs from Iggy topics to an OpenTelemetry backend over OTLP/HTTP or OTLP/gRPC."
+---
+
+The OTLP sink exports logs from Iggy topics to any backend that speaks the OpenTelemetry Protocol, such as an OpenTelemetry Collector. It sends OTLP over HTTP with protobuf bodies, which is the default, or over gRPC.
+
+This page covers the transport settings. The [sink README](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md) is the full reference, with every key, the log record mapping and the delivery rules.
+
+## Configuration
+
+Run the broker and the runtime as in the [quick start](/docs/connectors/introduction#run-the-fat-image). The fat image holds this sink. Create the stream and the topic of the sample below before the runtime starts, because a sink does not start without them:
+
+```bash
+docker exec iggy-demo iggy -u iggy -p iggy stream create telemetry
+docker exec iggy-demo iggy -u iggy -p iggy topic create telemetry logs 1 none 1d
+```
+
+For a local build, follow [Build from source](https://github.com/apache/iggy-connectors#build-from-source) in the repository instead. Its broker publishes the port that a runtime on your machine connects to, and its container is named `iggy`. Build the sink with `cargo build --release -p iggy-connectors -p iggy_connector_otlp_sink`. The connector directory of that setup already holds `runtime/example_config/connectors/otlp_sink.toml`, a longer example with the same `key`, so edit that file and do not add the one below.
+
+With the quick start, save this connector file in the runtime's connector directory.
+
+```toml
+type = "sink"
+key = "otlp"
+enabled = true
+version = 0
+name = "OTLP sink"
+path = "libiggy_connector_otlp_sink"
+
+[[streams]]
+stream = "telemetry"
+topics = ["logs"]
+schema = "raw"
+batch_length = 500
+consumer_group = "otlp_sink_connector"
+
+[plugin_config]
+endpoint = "http://localhost:4318"
+```
+
+The stream uses `schema = "raw"`: with the default `encoding`, each message holds one OTLP logs request, and the sink drops a message that is not one. Only `endpoint` is required in `[plugin_config]`.
+
+`localhost` in `endpoint` is the network of the runtime. The quick start runs the runtime in the network of the `iggy-demo` container, which has only its own loopback, so start the receiver in that network too, with `--network container:iggy-demo`. The sink connects on the first export, so a receiver that it cannot reach shows up as failed exports in the runtime log, not as a failed start. With a local build, `localhost` is your machine.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `endpoint` | Required | Where the receiver listens. Its form depends on `protocol` |
+| `protocol` | `http/protobuf` | `http/protobuf` or `grpc` |
+| `encoding` | `otlp_proto` | `otlp_proto` forwards messages that hold an OTLP logs request. `log_record` wraps each message in one log record |
+| `compression` | `none` | `none` or `gzip` |
+| `timeout` | `10s` | Timeout of one attempt. At most `99999999h` with `grpc` |
+| `max_retries` | `8` | Total attempts per request, including the first |
+| `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request. A single message larger than this is sent on its own. At most `4294967295` with `grpc` |
+
+## Endpoint and protocol
+
+The two protocols take the endpoint in different forms, and a receiver usually serves them on different ports.
+
+With `http/protobuf`, the endpoint is the base URL. The sink appends `/v1/logs`, and rejects an endpoint that already ends with it:
+
+```toml
+[plugin_config]
+endpoint = "http://localhost:4318"
+```
+
+With `grpc`, the endpoint is the scheme, the host and the port only. The sink rejects a path, such as `/v1/logs`, a query string or credentials in it when the connector starts, because gRPC would send none of them:
+
+```toml
+[plugin_config]
+endpoint = "http://localhost:4317"
+protocol = "grpc"
+```
+
+An `https` endpoint uses TLS with the system's root certificates. Credentials go in `[plugin_config.headers]`, which the sink sends as HTTP headers or gRPC metadata.
+
+## Delivery
+
+The runtime commits offsets on read, so a batch that fails is not replayed. The sink retries inside `consume` instead:
+
+- HTTP: `429`, `502`, `503`, `504` and transport errors. The OTLP specification also retries `408`, which the sink does not.
+- gRPC: the statuses that the OTLP specification retries, a connection that breaks or a stream that the receiver resets during a call, and an attempt that gets no answer within `timeout`. A stream reset with `INADEQUATE_SECURITY` is not retried, and neither is a call that a connection close with it reports as not handled, although the gRPC specification retries that call.
+- gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which a proxy sends when it cannot reach the receiver.
+
+Every other answer ends the request after one attempt. The size of a request changes none of this: for a single message larger than `max_request_bytes`, `OUT_OF_RANGE` is retried like for any other request.
+
+A receiver can ask for a longer wait before the next attempt, with a `Retry-After` header in whole seconds over `http/protobuf` or a `RetryInfo` over gRPC. The sink follows it up to `max_retry_delay`, which defaults to `10s`, and holds the requests that follow for as long.
+
+The sink does not support at-least-once delivery yet, so a connector with `guarantee = "at_least_once"` in its `[delivery]` table does not start. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.

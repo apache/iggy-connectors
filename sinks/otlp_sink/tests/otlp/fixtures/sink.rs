@@ -28,6 +28,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 // Everything else, including the auth header, comes from the `otlp.toml` of the config
 // directory that a test names.
 const ENV_ENDPOINT: &str = "IGGY_CONNECTORS_SINK_OTLP_PLUGIN_CONFIG_ENDPOINT";
+const ENV_PROTOCOL: &str = "IGGY_CONNECTORS_SINK_OTLP_PLUGIN_CONFIG_PROTOCOL";
 const ENV_COMPRESSION: &str = "IGGY_CONNECTORS_SINK_OTLP_PLUGIN_CONFIG_COMPRESSION";
 const ENV_MAX_REQUEST_BYTES: &str = "IGGY_CONNECTORS_SINK_OTLP_PLUGIN_CONFIG_MAX_REQUEST_BYTES";
 
@@ -37,12 +38,14 @@ const MOCK_POLL_INTERVAL_MS: u64 = 50;
 /// How a fixture configures the sink on top of the shared connector file.
 #[derive(Debug, Clone, Copy)]
 pub struct OtlpSinkSetup {
+    pub protocol: &'static str,
     pub compression: &'static str,
     pub max_request_bytes: Option<usize>,
 }
 
 impl OtlpSinkSetup {
     const DEFAULT: Self = Self {
+        protocol: "http/protobuf",
         compression: "none",
         max_request_bytes: None,
     };
@@ -50,6 +53,7 @@ impl OtlpSinkSetup {
     fn envs(self, endpoint: &str) -> HashMap<String, String> {
         let mut envs = HashMap::from([
             (ENV_ENDPOINT.to_string(), endpoint.to_string()),
+            (ENV_PROTOCOL.to_string(), self.protocol.to_string()),
             (ENV_COMPRESSION.to_string(), self.compression.to_string()),
         ]);
         if let Some(limit) = self.max_request_bytes {
@@ -85,7 +89,12 @@ impl<V: OtlpSinkVariant> TestFixture for OtlpCollectorFixture<V> {
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        V::SETUP.envs(&self.collector.http_endpoint)
+        let endpoint = if V::SETUP.protocol == "grpc" {
+            &self.collector.grpc_endpoint
+        } else {
+            &self.collector.http_endpoint
+        };
+        V::SETUP.envs(endpoint)
     }
 }
 
@@ -97,6 +106,23 @@ impl OtlpSinkVariant for HttpProtoLogs {
 pub struct HttpProtoLogsGzip;
 impl OtlpSinkVariant for HttpProtoLogsGzip {
     const SETUP: OtlpSinkSetup = OtlpSinkSetup {
+        compression: "gzip",
+        ..OtlpSinkSetup::DEFAULT
+    };
+}
+
+pub struct GrpcProtoLogs;
+impl OtlpSinkVariant for GrpcProtoLogs {
+    const SETUP: OtlpSinkSetup = OtlpSinkSetup {
+        protocol: "grpc",
+        ..OtlpSinkSetup::DEFAULT
+    };
+}
+
+pub struct GrpcProtoLogsGzip;
+impl OtlpSinkVariant for GrpcProtoLogsGzip {
+    const SETUP: OtlpSinkSetup = OtlpSinkSetup {
+        protocol: "grpc",
         compression: "gzip",
         ..OtlpSinkSetup::DEFAULT
     };
@@ -115,6 +141,8 @@ impl OtlpSinkVariant for HttpProtoLogsSmallRequests {
 
 pub type OtlpHttpProtoLogsFixture = OtlpCollectorFixture<HttpProtoLogs>;
 pub type OtlpHttpGzipFixture = OtlpCollectorFixture<HttpProtoLogsGzip>;
+pub type OtlpGrpcProtoLogsFixture = OtlpCollectorFixture<GrpcProtoLogs>;
+pub type OtlpGrpcGzipFixture = OtlpCollectorFixture<GrpcProtoLogsGzip>;
 pub type OtlpHttpSmallRequestsFixture = OtlpCollectorFixture<HttpProtoLogsSmallRequests>;
 
 /// The sink exporting over OTLP/HTTP to a local mock, configured by `V`, for responses a

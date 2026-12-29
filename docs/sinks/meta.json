@@ -12,6 +12,7 @@
     "meilisearch",
     "mongodb",
     "opensearch",
+    "otlp",
     "postgres",
     "questdb",
     "quickwit",

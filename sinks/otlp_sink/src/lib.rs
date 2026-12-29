@@ -15,16 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Exports protobuf log batches to an OTLP/HTTP collector with bounded retries.
+//! Exports protobuf log batches to an OTLP receiver over gRPC or HTTP with bounded retries.
 
 mod batch;
 mod exporter;
+#[cfg(test)]
+mod grpc_receiver;
 mod log_record;
 mod logs;
 
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
-use exporter::{ExportError, ExporterSettings, HttpExporter};
+use exporter::{ExportError, Exporter, ExporterSettings};
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async_with_retry_after};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
@@ -51,10 +53,34 @@ const DEFAULT_MAX_RETRY_DELAY: &str = "10s";
 /// Just under the 4 MiB gRPC receive limit that collectors and most OTLP backends default to.
 const DEFAULT_MAX_REQUEST_BYTES: usize = 4_000_000;
 /// The OTLP/HTTP path of the logs signal, appended to the endpoint.
-const LOGS_PATH: &str = "/v1/logs";
+const HTTP_LOGS_PATH: &str = "/v1/logs";
+/// The gRPC method of the logs signal.
+const GRPC_LOGS_METHOD: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 /// Set by the exporter for every request. A configured `content-encoding` would label an
 /// uncompressed body as compressed, and a configured `content-type` would be overwritten.
-const RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
+const HTTP_RESERVED_HEADERS: [&str; 2] = ["content-type", "content-encoding"];
+/// tonic sets `content-type` and `te` for every call and drops a configured value without an
+/// error. A call has no `content-length`, and a configured one fails every export. A `host`
+/// goes out next to the `:authority` of the endpoint, and a receiver can refuse a call whose
+/// two names differ. The rest belong to one HTTP/1 connection, and hyper drops them from an
+/// HTTP/2 request.
+const GRPC_RESERVED_HEADERS: [&str; 9] = [
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+];
+/// gRPC keeps every name with this prefix for itself. The exporter sets `grpc-timeout` and
+/// `grpc-encoding`, and tonic drops a configured `grpc-status` in the same way.
+const GRPC_RESERVED_PREFIX: &str = "grpc-";
+/// A gRPC call states its timeout in at most eight digits, of hours at the longest. tonic
+/// panics on a longer one.
+const MAX_GRPC_TIMEOUT_HOURS: u64 = 99_999_999;
 /// The resource attribute that most backends name and group logs by.
 const SERVICE_NAME: &str = "service.name";
 
@@ -64,6 +90,50 @@ enum Compression {
     #[default]
     None,
     Gzip,
+}
+
+/// OTLP transport, named as `OTEL_EXPORTER_OTLP_PROTOCOL` names them, with `http` as a
+/// second name for `http/protobuf`. The default is the one that the OpenTelemetry
+/// specification recommends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+enum Protocol {
+    #[serde(rename = "grpc")]
+    Grpc,
+    #[default]
+    #[serde(rename = "http/protobuf", alias = "http")]
+    HttpProtobuf,
+}
+
+impl Protocol {
+    /// The gRPC method of the logs signal, or its OTLP/HTTP path.
+    const fn logs_path(self) -> &'static str {
+        match self {
+            Self::Grpc => GRPC_LOGS_METHOD,
+            Self::HttpProtobuf => HTTP_LOGS_PATH,
+        }
+    }
+
+    /// Whether a configured value of this header would be overwritten or dropped, or would
+    /// fail the export.
+    fn reserves(self, header: &str) -> bool {
+        let header = header.to_ascii_lowercase();
+        match self {
+            Self::Grpc => {
+                GRPC_RESERVED_HEADERS.contains(&header.as_str())
+                    || header.starts_with(GRPC_RESERVED_PREFIX)
+            }
+            Self::HttpProtobuf => HTTP_RESERVED_HEADERS.contains(&header.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Grpc => "grpc",
+            Self::HttpProtobuf => "http/protobuf",
+        })
+    }
 }
 
 /// What a message on the consumed topics holds.
@@ -92,20 +162,23 @@ impl fmt::Display for Encoding {
 // Every key but `endpoint` is optional, so a misspelled one would take its default in silence.
 #[serde(deny_unknown_fields)]
 struct OtlpSinkConfig {
-    /// The base URL, `http(s)://host:4318`, to which `/v1/logs` is appended.
+    /// HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended.
+    /// gRPC: `http(s)://host:4317`.
     pub endpoint: String,
+    pub protocol: Option<Protocol>,
     pub encoding: Option<Encoding>,
     pub compression: Option<Compression>,
-    /// Sent with every export as HTTP headers. Values are secrets.
+    /// Sent with every export as gRPC metadata or HTTP headers. Values are secrets.
     pub headers: Option<HashMap<String, SecretString>>,
-    /// Per-attempt timeout, e.g. "10s". Must be greater than zero.
+    /// Per-attempt timeout, e.g. "10s". Must be greater than zero, and at most 99999999h
+    /// with grpc.
     pub timeout: Option<String>,
     /// Total attempts per request, including the first. `0` and `1` disable retries.
     pub max_retries: Option<u32>,
     pub retry_delay: Option<String>,
     pub max_retry_delay: Option<String>,
     /// Upper bound on one export request's encoded size. Messages are never split, so a
-    /// single message above it is still sent, on its own.
+    /// single message above it is still sent, on its own. At most 4294967295 with grpc.
     pub max_request_bytes: Option<usize>,
     /// `log_record` only. Attributes of the resource that every record is exported under.
     pub resource_attributes: Option<BTreeMap<String, String>>,
@@ -119,6 +192,7 @@ struct OtlpSinkConfig {
 #[derive(Debug)]
 struct Settings {
     endpoint: Url,
+    protocol: Protocol,
     gzip: bool,
     timeout: Duration,
     retry: RetryPolicy,
@@ -136,30 +210,19 @@ enum Packing {
 
 impl Settings {
     fn resolve(id: u32, config: &OtlpSinkConfig) -> Result<Self, Error> {
-        let endpoint = Url::parse(&config.endpoint).map_err(|error| {
-            Error::InvalidConfigValue(format!("endpoint is not a URL: {error}"))
-        })?;
-        // `localhost:4318` parses as a URL with the scheme `localhost`.
-        if !matches!(endpoint.scheme(), "http" | "https") {
-            return Err(Error::InvalidConfigValue(format!(
-                "endpoint must start with http:// or https://, not \"{}:\"",
-                endpoint.scheme()
-            )));
-        }
-        // The per-signal endpoint variable of OTLP exporters, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
-        // holds the full URL. Copied here, it would get the path a second time and every
-        // export would fail with a 404.
-        if endpoint.path().trim_end_matches('/').ends_with(LOGS_PATH) {
-            return Err(Error::InvalidConfigValue(format!(
-                "endpoint must be the base URL without \"{LOGS_PATH}\", which the sink appends"
-            )));
-        }
+        let protocol = config.protocol.unwrap_or_default();
+        let endpoint = parse_endpoint(&config.endpoint, protocol)?;
 
         let timeout = parse_duration(config.timeout.as_deref(), DEFAULT_TIMEOUT, "timeout")?;
         if timeout.is_zero() {
             return Err(Error::InvalidConfigValue(
                 "timeout must be greater than 0".to_owned(),
             ));
+        }
+        if protocol == Protocol::Grpc && timeout > Duration::from_hours(MAX_GRPC_TIMEOUT_HOURS) {
+            return Err(Error::InvalidConfigValue(format!(
+                "timeout must be at most {MAX_GRPC_TIMEOUT_HOURS}h for grpc, the longest that a gRPC call can state"
+            )));
         }
         let retry_delay = parse_duration(
             config.retry_delay.as_deref(),
@@ -173,7 +236,7 @@ impl Settings {
         )?;
         if retry_delay > max_retry_delay {
             warn!(
-                "OTLP sink ID: {id} retry_delay ({retry_delay:?}) exceeds max_retry_delay ({max_retry_delay:?}), so every backoff is max_retry_delay"
+                "OTLP sink ID: {id} retry_delay ({retry_delay:?}) exceeds max_retry_delay ({max_retry_delay:?}), so every backoff is within 20% below max_retry_delay"
             );
         }
 
@@ -185,17 +248,28 @@ impl Settings {
                 "max_request_bytes must be greater than 0".to_owned(),
             ));
         }
+        if protocol == Protocol::Grpc && u32::try_from(max_request_bytes).is_err() {
+            return Err(Error::InvalidConfigValue(format!(
+                "max_request_bytes must be at most {} for grpc, the longest message that gRPC can frame",
+                u32::MAX
+            )));
+        }
 
         let packing = Packing::resolve(id, config, max_request_bytes)?;
 
         let mut header_names = HashSet::new();
         for name in config.headers.iter().flatten().map(|(name, _)| name) {
-            if RESERVED_HEADERS
-                .iter()
-                .any(|reserved| name.eq_ignore_ascii_case(reserved))
-            {
+            if protocol.reserves(name) {
+                // `transfer-encoding` frames an HTTP/1 body, which `compression` does not set.
+                let lowercase = name.to_ascii_lowercase();
+                let advice = if lowercase.ends_with("encoding") && lowercase != "transfer-encoding"
+                {
+                    ": use compression to choose the encoding"
+                } else {
+                    ""
+                };
                 return Err(Error::InvalidConfigValue(format!(
-                    "header \"{name}\" is set by the sink and cannot be configured: use compression to choose the encoding"
+                    "header \"{name}\" is reserved for {protocol} and cannot be configured{advice}"
                 )));
             }
             if !header_names.insert(name.to_ascii_lowercase()) {
@@ -207,6 +281,7 @@ impl Settings {
 
         Ok(Self {
             endpoint,
+            protocol,
             gzip: config.compression.unwrap_or_default() == Compression::Gzip,
             timeout,
             retry: RetryPolicy {
@@ -274,7 +349,7 @@ impl Packing {
 #[derive(Debug)]
 struct Opened {
     settings: Settings,
-    exporter: HttpExporter,
+    exporter: Exporter,
 }
 
 impl Opened {
@@ -286,13 +361,18 @@ impl Opened {
             .flatten()
             .map(|(key, value)| (key.clone(), value.expose_secret().to_owned()))
             .collect();
-        let exporter = HttpExporter::new(&ExporterSettings {
+        let exporter_settings = ExporterSettings {
             endpoint: &settings.endpoint,
-            path: LOGS_PATH,
+            path: settings.protocol.logs_path(),
             gzip: settings.gzip,
             timeout: settings.timeout,
+            max_retry_delay: settings.retry.max_delay,
             headers,
-        })?;
+        };
+        let exporter = match settings.protocol {
+            Protocol::Grpc => Exporter::grpc(&exporter_settings),
+            Protocol::HttpProtobuf => Exporter::http(&exporter_settings),
+        }?;
         Ok(Self { settings, exporter })
     }
 }
@@ -483,10 +563,16 @@ impl OtlpSink {
             packed.last_offset
         );
         let exporter = &opened.exporter;
-        let body = exporter.prepare_body(packed.body)?;
+        let body = exporter
+            .prepare_body(packed.body)
+            .inspect_err(|error| error!("{context} failed before its first attempt: {error}"))?;
 
         let mut attempts = 0u32;
         let started = Instant::now();
+        // The exporter holds every attempt for a delay that a receiver asked for, a retry
+        // included. The loop takes the delay too, so that its log names the wait. For a delay
+        // above `max_retry_delay`, the loop and the exporter each draw a wait just below it,
+        // so the exporter can add a short second wait. The two together stay within the cap.
         let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
@@ -494,6 +580,9 @@ impl OtlpSink {
             ExportError::retry_after,
             || {
                 attempts += 1;
+                if let Some(wait) = exporter.held_for() {
+                    info!("{context} waits {wait:?} or longer, as the receiver asked");
+                }
                 exporter.export(body.clone())
             },
         )
@@ -526,9 +615,10 @@ impl Sink for OtlpSink {
     async fn open(&mut self) -> Result<(), Error> {
         let opened = Opened::new(self.id, &self.config)?;
         info!(
-            "Opened OTLP sink connector ID: {}, endpoint: {}, encoding: {}",
+            "Opened OTLP sink connector ID: {}, endpoint: {}, protocol: {}, encoding: {}",
             self.id,
             endpoint_for_log(&opened.settings.endpoint),
+            opened.settings.protocol,
             self.config.encoding.unwrap_or_default()
         );
         self.opened = Some(opened);
@@ -587,13 +677,57 @@ impl Sink for OtlpSink {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        self.opened = None;
+        if let Some(opened) = self.opened.take() {
+            opened.exporter.close().await;
+        }
         info!(
             "Closed OTLP sink connector ID: {}. {}",
             self.id, self.counters
         );
         Ok(())
     }
+}
+
+fn parse_endpoint(endpoint: &str, protocol: Protocol) -> Result<Url, Error> {
+    let endpoint = Url::parse(endpoint)
+        .map_err(|error| Error::InvalidConfigValue(format!("endpoint is not a URL: {error}")))?;
+    // `localhost:4318` parses as a URL with the scheme `localhost`.
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        return Err(Error::InvalidConfigValue(format!(
+            "endpoint must start with http:// or https://, not \"{}:\"",
+            endpoint.scheme()
+        )));
+    }
+    match protocol {
+        // gRPC takes the scheme, the host and the port from the endpoint and sends the method
+        // as the path, so anything else in the URL would be left out without an error.
+        Protocol::Grpc => {
+            let has_credentials = !endpoint.username().is_empty() || endpoint.password().is_some();
+            let has_more = endpoint.path() != "/"
+                || endpoint.query().is_some()
+                || endpoint.fragment().is_some();
+            if has_more || has_credentials {
+                return Err(Error::InvalidConfigValue(
+                    "endpoint must be http(s)://host:port for grpc, which sends no path, query, fragment or credentials from it: set credentials in headers".to_owned(),
+                ));
+            }
+        }
+        // The per-signal endpoint variable of OTLP exporters, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+        // holds the full URL. Copied here, it would get the path a second time and every
+        // export would fail with a 404.
+        Protocol::HttpProtobuf => {
+            if endpoint
+                .path()
+                .trim_end_matches('/')
+                .ends_with(HTTP_LOGS_PATH)
+            {
+                return Err(Error::InvalidConfigValue(format!(
+                    "endpoint must be the base URL without \"{HTTP_LOGS_PATH}\", which the sink appends"
+                )));
+            }
+        }
+    }
+    Ok(endpoint)
 }
 
 fn parse_duration(value: Option<&str>, default: &str, field: &str) -> Result<Duration, Error> {
@@ -618,8 +752,13 @@ fn endpoint_for_log(endpoint: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc_receiver::{
+        Received, Reply, ScriptedReceiver, refusal, refusal_with_retry_info,
+    };
     use iggy_connector_sdk::Schema;
-    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    };
     use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use prost::Message;
@@ -629,6 +768,7 @@ mod tests {
     fn test_config() -> OtlpSinkConfig {
         OtlpSinkConfig {
             endpoint: "http://localhost:4318".to_owned(),
+            protocol: None,
             encoding: None,
             compression: None,
             headers: None,
@@ -700,6 +840,7 @@ mod tests {
     fn given_minimal_config_should_apply_defaults() {
         let settings = Settings::resolve(1, &test_config()).expect("valid config");
 
+        assert_eq!(settings.protocol, Protocol::HttpProtobuf);
         assert!(!settings.gzip);
         assert_eq!(settings.timeout, Duration::from_secs(10));
         assert_eq!(settings.retry.max_attempts, DEFAULT_MAX_RETRIES);
@@ -722,7 +863,8 @@ mod tests {
     fn given_toml_config_should_parse_every_field() {
         let config: OtlpSinkConfig = toml::from_str(
             r#"
-            endpoint = "https://otlp.example.com:4318"
+            endpoint = "https://otlp.example.com:4317"
+            protocol = "grpc"
             encoding = "log_record"
             compression = "gzip"
             timeout = "5s"
@@ -742,6 +884,7 @@ mod tests {
         )
         .expect("valid config");
 
+        assert_eq!(config.protocol, Some(Protocol::Grpc));
         assert_eq!(config.encoding, Some(Encoding::LogRecord));
         assert_eq!(config.include_metadata, Some(false));
         assert_eq!(
@@ -778,22 +921,46 @@ mod tests {
     }
 
     #[test]
+    fn given_protocol_names_should_parse_as_the_otlp_exporter_variable_names_them() {
+        #[derive(Deserialize)]
+        struct Named {
+            protocol: Protocol,
+        }
+        let parse = |name: &str| {
+            toml::from_str::<Named>(&format!("protocol = \"{name}\"")).map(|named| named.protocol)
+        };
+
+        assert_eq!(parse("grpc"), Ok(Protocol::Grpc));
+        assert_eq!(parse("http/protobuf"), Ok(Protocol::HttpProtobuf));
+        assert_eq!(parse("http"), Ok(Protocol::HttpProtobuf));
+        // The sink has no OTLP/JSON transport.
+        assert!(parse("http/json").is_err());
+        assert!(parse("GRPC").is_err());
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            assert_eq!(parse(&protocol.to_string()), Ok(protocol));
+        }
+    }
+
+    #[test]
     fn given_header_secret_should_not_appear_in_debug_output() {
-        let mut config = test_config();
-        config.headers = Some(HashMap::from([(
-            "authorization".to_owned(),
-            SecretString::from("Bearer secret-token"),
-        )]));
-        let mut sink = OtlpSink::new(1, config);
-        assert!(!format!("{sink:?}").contains("secret-token"));
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.headers = Some(HashMap::from([(
+                "authorization".to_owned(),
+                SecretString::from("Bearer secret-token"),
+            )]));
+            let mut sink = OtlpSink::new(1, config);
+            assert!(!format!("{sink:?}").contains("secret-token"));
 
-        open(&mut sink).expect("valid config");
+            open(&mut sink).expect("valid config");
 
-        assert!(sink.opened.is_some());
-        assert!(
-            !format!("{sink:?}").contains("secret-token"),
-            "the exporter shows the header value"
-        );
+            assert!(sink.opened.is_some());
+            assert!(
+                !format!("{sink:?}").contains("secret-token"),
+                "the {protocol} exporter shows the header value"
+            );
+        }
     }
 
     #[test]
@@ -816,6 +983,36 @@ mod tests {
         let mut sink = OtlpSink::new(1, config);
 
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+    }
+
+    // A gRPC message states its length in four bytes.
+    #[test]
+    fn given_grpc_max_request_bytes_above_the_longest_grpc_message_should_fail_open() {
+        let longest = usize::try_from(u32::MAX).expect("a usize of 32 bits or more");
+        for (protocol, max_request_bytes, opens) in [
+            (Protocol::Grpc, longest, true),
+            (Protocol::Grpc, longest + 1, false),
+            (Protocol::HttpProtobuf, longest + 1, true),
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.max_request_bytes = Some(max_request_bytes);
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            if opens {
+                assert!(
+                    result.is_ok(),
+                    "{protocol:?} {max_request_bytes}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Error::InvalidConfigValue(_))),
+                    "{protocol:?} {max_request_bytes}: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -870,13 +1067,66 @@ mod tests {
 
     #[test]
     fn given_unreachable_endpoint_should_open_without_contacting_it() {
-        let mut config = test_config();
-        // Port 9 (discard) is closed on test hosts, so a connect would be refused.
-        config.endpoint = "http://127.0.0.1:9".to_owned();
-        let mut sink = OtlpSink::new(1, config);
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            // Port 9 (discard) is closed on test hosts, so a connect would be refused.
+            config.endpoint = "http://127.0.0.1:9".to_owned();
+            let mut sink = OtlpSink::new(1, config);
 
-        assert!(open(&mut sink).is_ok());
-        assert!(sink.opened.is_some());
+            assert!(open(&mut sink).is_ok(), "{protocol}");
+            let exporter = sink.opened.as_ref().map(|opened| &opened.exporter);
+            assert_eq!(
+                exporter.is_some_and(Exporter::is_grpc),
+                protocol == Protocol::Grpc,
+                "{protocol} opened {exporter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_grpc_endpoint_with_more_than_host_and_port_should_fail_open() {
+        for endpoint in [
+            "http://localhost:4317/v1/logs",
+            "https://otlp.example.com/otlp",
+            "https://otlp.example.com:4317/?key=abc",
+            "https://user:secret@otlp.example.com:4317",
+            "https://token@otlp.example.com:4317",
+            "https://:secret@otlp.example.com:4317",
+            "http://localhost:4317/#logs",
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(Protocol::Grpc);
+            config.endpoint = endpoint.to_owned();
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            assert!(
+                matches!(result, Err(Error::InvalidConfigValue(_))),
+                "gRPC would send no path, query, fragment or credentials of {endpoint}"
+            );
+            assert!(
+                !format!("{result:?}").contains("secret"),
+                "the error shows the credentials"
+            );
+        }
+    }
+
+    #[test]
+    fn given_grpc_endpoint_of_host_and_port_should_open() {
+        for endpoint in [
+            "http://localhost:4317",
+            "http://localhost:4317/",
+            "https://otlp.example.com",
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(Protocol::Grpc);
+            config.endpoint = endpoint.to_owned();
+            let mut sink = OtlpSink::new(1, config);
+
+            assert!(open(&mut sink).is_ok(), "{endpoint}");
+        }
     }
 
     #[test]
@@ -918,30 +1168,404 @@ mod tests {
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
     }
 
+    /// Open a sink of `protocol` with the header `name`.
+    fn open_with_header(protocol: Protocol, name: &str) -> Result<(), Error> {
+        let mut config = test_config();
+        config.protocol = Some(protocol);
+        config.headers = Some(HashMap::from([(
+            name.to_owned(),
+            SecretString::from("gzip"),
+        )]));
+        open(&mut OtlpSink::new(1, config))
+    }
+
+    #[test]
+    fn given_reserved_header_should_point_to_compression_only_for_an_encoding() {
+        for (protocol, name, names_compression) in [
+            (Protocol::HttpProtobuf, "Content-Encoding", true),
+            (Protocol::HttpProtobuf, "content-type", false),
+            (Protocol::Grpc, "grpc-encoding", true),
+            (Protocol::Grpc, "grpc-accept-encoding", true),
+            // `compression` chooses the content encoding, and not the framing of HTTP/1.
+            (Protocol::Grpc, "Transfer-Encoding", false),
+            (Protocol::Grpc, "content-length", false),
+            (Protocol::Grpc, "grpc-status", false),
+        ] {
+            let result = open_with_header(protocol, name);
+            let Err(Error::InvalidConfigValue(message)) = result else {
+                panic!("{name} must fail open, got {result:?}");
+            };
+            assert!(message.contains(name), "{message}");
+            assert_eq!(
+                message.contains("compression"),
+                names_compression,
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn given_header_that_the_sink_sets_itself_should_fail_open() {
         for name in ["Content-Type", "content-encoding"] {
-            let mut config = test_config();
-            config.headers = Some(HashMap::from([(
-                name.to_owned(),
-                SecretString::from("gzip"),
-            )]));
-            let mut sink = OtlpSink::new(1, config);
-
             assert!(
-                matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))),
+                matches!(
+                    open_with_header(Protocol::HttpProtobuf, name),
+                    Err(Error::InvalidConfigValue(_))
+                ),
                 "{name} would contradict what the sink sends"
+            );
+        }
+        for name in [
+            "Content-Type",
+            "content-length",
+            "Connection",
+            "Host",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "TE",
+            "grpc-timeout",
+            "Grpc-Encoding",
+            "grpc-status",
+        ] {
+            assert!(
+                matches!(
+                    open_with_header(Protocol::Grpc, name),
+                    Err(Error::InvalidConfigValue(_))
+                ),
+                "gRPC sets or drops {name}, or fails the call for it"
+            );
+        }
+        // A name that only one transport sets is an ordinary header for the other.
+        for (protocol, name) in [
+            (Protocol::HttpProtobuf, "grpc-timeout"),
+            (Protocol::HttpProtobuf, "te"),
+            (Protocol::HttpProtobuf, "host"),
+            (Protocol::Grpc, "content-encoding"),
+            (Protocol::Grpc, "x-grpc-tenant"),
+        ] {
+            assert!(
+                open_with_header(protocol, name).is_ok(),
+                "{protocol} leaves {name} to the config"
             );
         }
     }
 
     #[test]
     fn given_endpoint_without_scheme_should_fail_open() {
-        let mut config = test_config();
-        config.endpoint = "localhost:4318".to_owned();
-        let mut sink = OtlpSink::new(1, config);
+        for protocol in [Protocol::HttpProtobuf, Protocol::Grpc] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.endpoint = "localhost:4318".to_owned();
+            let mut sink = OtlpSink::new(1, config);
 
-        assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+            assert!(
+                matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))),
+                "{protocol}"
+            );
+        }
+    }
+
+    /// Consume `messages` with a gRPC sink of `configure`'s config, against a receiver that
+    /// gives `replies`. Returns the result, the requests received and the sink.
+    fn consume_over_grpc(
+        replies: impl IntoIterator<Item = Reply>,
+        configure: impl FnOnce(&mut OtlpSinkConfig),
+        messages: Vec<ConsumedMessage>,
+    ) -> (Result<(), Error>, Vec<ExportLogsServiceRequest>, OtlpSink) {
+        let (result, received, sink) = receive_over_grpc(replies, configure, messages);
+        let requests = received
+            .into_iter()
+            .map(|received| received.request)
+            .collect();
+        (result, requests, sink)
+    }
+
+    /// The time from the first export that the receiver got to the second, which no setup of
+    /// the test is part of.
+    fn time_between_two_exports(received: &[Received]) -> Duration {
+        let [first, second] = received else {
+            panic!("the receiver got {} exports, not two", received.len());
+        };
+        second.at.duration_since(first.at)
+    }
+
+    /// Like `consume_over_grpc`, with the metadata and the time of each export.
+    fn receive_over_grpc(
+        replies: impl IntoIterator<Item = Reply>,
+        configure: impl FnOnce(&mut OtlpSinkConfig),
+        messages: Vec<ConsumedMessage>,
+    ) -> (Result<(), Error>, Vec<Received>, OtlpSink) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let receiver = ScriptedReceiver::new(replies);
+                let running = receiver.start().await;
+                let mut config = test_config();
+                config.protocol = Some(Protocol::Grpc);
+                config.endpoint = running.endpoint();
+                config.max_retries = Some(3);
+                config.retry_delay = Some("1ms".to_owned());
+                config.max_retry_delay = Some("2ms".to_owned());
+                configure(&mut config);
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let result = sink.consume(&topic(), raw_metadata(), messages).await;
+                (result, receiver.take_received(), sink)
+            })
+    }
+
+    fn decoded(request: &[u8]) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest::decode(request).expect("valid request")
+    }
+
+    #[test]
+    fn given_grpc_protocol_should_export_the_messages_of_a_batch() {
+        let first = request_with_body("first");
+        let second = request_with_body("second");
+        let mut both = decoded(&first);
+        both.resource_logs.extend(decoded(&second).resource_logs);
+
+        let (result, received, sink) =
+            consume_over_grpc([], |_| {}, vec![raw_message(first), raw_message(second)]);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received, [both]);
+        assert_eq!(sink.counters.messages_sent.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+    }
+
+    // The sink compresses the gRPC message and tonic names its encoding, so the two must agree.
+    // The receiver reads a request with or without compression, so the encoding is checked too.
+    #[test]
+    fn given_grpc_protocol_with_gzip_should_export_a_compressed_request_the_receiver_can_read() {
+        let request = request_with_body("compressed");
+
+        let (result, received, _) = receive_over_grpc(
+            [],
+            |config| config.compression = Some(Compression::Gzip),
+            vec![raw_message(request.clone())],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let [received] = received.as_slice() else {
+            panic!("expected one export, got {}", received.len());
+        };
+        assert_eq!(received.request, decoded(&request));
+        let encoding = received.metadata.get("grpc-encoding");
+        assert_eq!(encoding.and_then(|value| value.to_str().ok()), Some("gzip"));
+    }
+
+    #[test]
+    fn given_grpc_receiver_out_of_resources_that_asks_for_a_retry_should_send_the_same_request() {
+        let request = request_with_body("retried");
+
+        let (result, received, sink) = consume_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::ResourceExhausted, Duration::ZERO),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |_| {},
+            vec![raw_message(request.clone())],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received, [decoded(&request), decoded(&request)]);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 1);
+    }
+
+    // The specification retries `RESOURCE_EXHAUSTED` only when the receiver says that it can
+    // recover. grpc-go receivers send it without a `RetryInfo` for a request above their size
+    // limit, which they would refuse again.
+    #[test]
+    fn given_grpc_receiver_out_of_resources_that_asks_for_no_retry_should_not_retry() {
+        let (result, received, sink) = consume_over_grpc(
+            [refusal(tonic::Code::ResourceExhausted)],
+            |_| {},
+            vec![raw_message(request_with_body("refused"))],
+        );
+
+        assert!(
+            matches!(result, Err(Error::PermanentHttpError(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 1);
+        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+    }
+
+    // The runtime has committed the offsets, so giving up here loses the export. A receiver
+    // that sends a `RetryInfo` has said that the request itself is fine.
+    #[test]
+    fn given_grpc_retry_info_for_a_message_above_max_request_bytes_should_retry() {
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::OutOfRange] {
+            let request = request_with_body("larger than the limit");
+            let limit = request.len() - 1;
+
+            let (result, received, _) = consume_over_grpc(
+                [
+                    refusal_with_retry_info(code, Duration::ZERO),
+                    Ok(ExportLogsServiceResponse::default()),
+                ],
+                |config| config.max_request_bytes = Some(limit),
+                vec![raw_message(request)],
+            );
+
+            assert!(result.is_ok(), "{code:?}: {result:?}");
+            assert_eq!(received.len(), 2, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn given_grpc_retry_info_should_wait_for_the_delay_it_asks_for() {
+        let asked = Duration::from_millis(300);
+
+        let (result, received, _) = receive_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, asked),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_retry_delay = Some("1s".to_owned()),
+            vec![raw_message(request_with_body("throttled"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let waited = time_between_two_exports(&received);
+        assert!(waited >= asked, "{waited:?}");
+    }
+
+    // `consume` does not return while it waits, so a receiver must not hold it for longer
+    // than the operator allowed for one backoff.
+    #[test]
+    fn given_grpc_retry_info_above_max_retry_delay_should_retry_under_that_cap() {
+        let (result, received, _) = receive_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, Duration::from_secs(30)),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_retry_delay = Some("100ms".to_owned()),
+            vec![raw_message(request_with_body("throttled"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let waited = time_between_two_exports(&received);
+        // Past the cap the wait is drawn from the jitter window just below it.
+        assert!(
+            waited >= Duration::from_millis(80),
+            "the RetryInfo must lengthen the 1ms backoff, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "a RetryInfo of 30s must be capped at the 100ms max_retry_delay, waited {waited:?}"
+        );
+    }
+
+    // The specification retries `OUT_OF_RANGE`. A tonic receiver sends it for a request above
+    // its size limit, and the sink does not guess that from the size of its own request.
+    #[test]
+    fn given_grpc_out_of_range_should_use_every_attempt_whatever_the_size_of_the_request() {
+        let request = request_with_body("refused");
+        for limit in [request.len(), request.len() - 1] {
+            let (result, received, sink) = consume_over_grpc(
+                [refusal(tonic::Code::OutOfRange)],
+                |config| config.max_request_bytes = Some(limit),
+                vec![raw_message(request.clone())],
+            );
+
+            assert!(
+                matches!(result, Err(Error::CannotStoreData(_))),
+                "limit {limit}: {result:?}"
+            );
+            assert_eq!(received.len(), 3, "limit {limit}");
+            assert_eq!(sink.counters.messages_failed.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    // The request that got the `RetryInfo` has no attempt left to wait before, so the next
+    // request would reach a receiver that asked for a pause.
+    #[test]
+    fn given_grpc_retry_info_on_the_last_attempt_should_hold_the_next_request() {
+        let asked = Duration::from_millis(300);
+        let refused = request_with_body("to refuse");
+        let accepted = request_with_body("to accept");
+        // Room for one of the two messages, so each is a request of its own.
+        let limit = refused.len();
+
+        let (result, received, _) = receive_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, asked),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| {
+                config.max_retries = Some(1);
+                config.max_retry_delay = Some("1s".to_owned());
+                config.max_request_bytes = Some(limit);
+            },
+            vec![raw_message(refused.clone()), raw_message(accepted.clone())],
+        );
+
+        assert!(
+            matches!(result, Err(Error::CannotStoreData(_))),
+            "{result:?}"
+        );
+        let waited = time_between_two_exports(&received);
+        assert!(waited >= asked, "{waited:?}");
+        let requests: Vec<_> = received.into_iter().map(|export| export.request).collect();
+        assert_eq!(requests, [decoded(&refused), decoded(&accepted)]);
+    }
+
+    #[test]
+    fn given_grpc_outage_during_a_message_above_max_request_bytes_should_retry() {
+        let request = request_with_body("larger than the limit");
+        let limit = request.len() - 1;
+
+        let (result, received, _) = consume_over_grpc(
+            [
+                refusal(tonic::Code::Unavailable),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| config.max_request_bytes = Some(limit),
+            vec![raw_message(request)],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 2);
+    }
+
+    #[test]
+    fn given_grpc_status_that_a_retry_cannot_fix_should_not_retry() {
+        let (result, received, _) = consume_over_grpc(
+            [refusal(tonic::Code::InvalidArgument)],
+            |_| {},
+            vec![raw_message(request_with_body("refused"))],
+        );
+
+        assert!(
+            matches!(result, Err(Error::PermanentHttpError(_))),
+            "{result:?}"
+        );
+        assert_eq!(received.len(), 1);
+    }
+
+    #[test]
+    fn given_grpc_partial_success_should_count_the_rejected_records() {
+        let partial = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2,
+                error_message: "dropped".to_owned(),
+            }),
+        };
+
+        let (result, received, sink) = consume_over_grpc(
+            [Ok(partial)],
+            |_| {},
+            vec![raw_message(request_with_body("partly rejected"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(received.len(), 1);
+        assert_eq!(sink.counters.items_rejected.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -951,6 +1575,86 @@ mod tests {
         let mut sink = OtlpSink::new(1, config);
 
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+    }
+
+    #[test]
+    fn given_grpc_timeout_longer_than_a_call_can_state_should_fail_open() {
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.timeout = Some("99999999h 1s".to_owned());
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            match protocol {
+                Protocol::Grpc => assert!(
+                    matches!(result, Err(Error::InvalidConfigValue(_))),
+                    "{result:?}"
+                ),
+                Protocol::HttpProtobuf => assert!(result.is_ok(), "{result:?}"),
+            }
+        }
+    }
+
+    // tonic panics on a timeout that takes more than eight digits of hours.
+    #[test]
+    fn given_longest_grpc_timeout_should_export_and_state_it_in_hours() {
+        let (result, received, _) = receive_over_grpc(
+            [Ok(ExportLogsServiceResponse::default())],
+            |config| config.timeout = Some("99999999h".to_owned()),
+            vec![raw_message(request_with_body("exported"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let timeouts: Vec<_> = received
+            .iter()
+            .map(|received| received.metadata.get("grpc-timeout"))
+            .collect();
+        assert_eq!(timeouts.len(), 1);
+        assert_eq!(
+            timeouts[0].and_then(|timeout| timeout.to_str().ok()),
+            Some("99999999H")
+        );
+    }
+
+    // On one thread a cancelled task stops only when the runtime gets to run it, which it
+    // cannot do before `close` returns unless `close` waits.
+    #[test]
+    fn given_close_should_return_after_the_tasks_of_the_grpc_channel_have_stopped() {
+        let (unanswered, alive_before, alive_after) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                // It accepts no connection, so the export connects and gets no answer.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let mut config = test_config();
+                config.protocol = Some(Protocol::Grpc);
+                config.endpoint = format!("http://{}", listener.local_addr().expect("address"));
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+                let topic = topic();
+                let export = sink.consume(
+                    &topic,
+                    raw_metadata(),
+                    vec![raw_message(request_with_body("unanswered"))],
+                );
+                let unanswered = tokio::time::timeout(Duration::from_millis(200), export)
+                    .await
+                    .is_err();
+                let metrics = tokio::runtime::Handle::current().metrics();
+                let alive_before = metrics.num_alive_tasks();
+
+                sink.close().await.expect("close");
+                (unanswered, alive_before, metrics.num_alive_tasks())
+            });
+
+        assert!(unanswered, "the export ended");
+        assert!(alive_before > 0, "the channel has no task");
+        assert_eq!(alive_after, 0, "a task of the channel still runs");
     }
 
     #[test]
@@ -1082,6 +1786,58 @@ mod tests {
                     .expect("the retry should succeed");
                 started.elapsed()
             })
+    }
+
+    // As over gRPC: the request that got the `Retry-After` has no attempt left to wait before.
+    #[test]
+    fn given_retry_after_on_the_last_attempt_should_hold_the_next_request() {
+        let refused = request_with_body("to refuse");
+        let accepted = request_with_body("to accept");
+
+        let (result, elapsed, received) = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(body_bytes(refused.clone()))
+                    .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+                    .mount(&server)
+                    .await;
+                Mock::given(body_bytes(accepted.clone()))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let mut config = test_config();
+                config.endpoint = server.uri();
+                config.max_retries = Some(1);
+                config.max_retry_delay = Some("5s".to_owned());
+                // Room for one of the two messages, so each is a request of its own.
+                config.max_request_bytes = Some(refused.len());
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let started = Instant::now();
+                let result = sink
+                    .consume(
+                        &topic(),
+                        raw_metadata(),
+                        vec![raw_message(refused.clone()), raw_message(accepted.clone())],
+                    )
+                    .await;
+                let elapsed = started.elapsed();
+                (
+                    result,
+                    elapsed,
+                    server.received_requests().await.unwrap_or_default(),
+                )
+            });
+
+        assert!(
+            matches!(result, Err(Error::CannotStoreData(_))),
+            "{result:?}"
+        );
+        let bodies: Vec<_> = received.iter().map(|request| &request.body).collect();
+        assert_eq!(bodies, [&refused, &accepted]);
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]

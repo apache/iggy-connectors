@@ -20,6 +20,7 @@ mod sink;
 
 pub use container::{OtelCollectorContainer, log_record_count};
 pub use sink::{
-    OtlpHttpGzipFixture, OtlpHttpMockFixture, OtlpHttpMockSmallRequestsFixture,
-    OtlpHttpProtoLogsFixture, OtlpHttpSmallRequestsFixture, SMALL_MAX_REQUEST_BYTES,
+    OtlpGrpcGzipFixture, OtlpGrpcProtoLogsFixture, OtlpHttpGzipFixture, OtlpHttpMockFixture,
+    OtlpHttpMockSmallRequestsFixture, OtlpHttpProtoLogsFixture, OtlpHttpSmallRequestsFixture,
+    SMALL_MAX_REQUEST_BYTES,
 };

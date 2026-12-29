@@ -235,7 +235,7 @@ impl Settings {
         )?;
         if retry_delay > max_retry_delay {
             warn!(
-                "OTLP sink ID: {id} retry_delay ({retry_delay:?}) exceeds max_retry_delay ({max_retry_delay:?}), so every backoff is max_retry_delay"
+                "OTLP sink ID: {id} retry_delay ({retry_delay:?}) exceeds max_retry_delay ({max_retry_delay:?}), so every backoff is within 20% below max_retry_delay"
             );
         }
 
@@ -562,9 +562,10 @@ impl OtlpSink {
 
         let mut attempts = 0u32;
         let started = Instant::now();
-        // The exporter holds an attempt for a delay that a receiver asked for, a retry
-        // included. The loop takes the delay too, so that it sleeps it in one wait and its
-        // log names it.
+        // The exporter holds every attempt for a delay that a receiver asked for, a retry
+        // included. The loop takes the delay too, so that its log names the wait. For a delay
+        // above `max_retry_delay`, the loop and the exporter each draw a wait just below it,
+        // so the exporter can add a short second wait. The two together stay within the cap.
         let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,

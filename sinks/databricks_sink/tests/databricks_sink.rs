@@ -25,7 +25,8 @@
 )]
 mod common;
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{CLIENT_ID, CLIENT_SECRET, FakeDatabricks};
@@ -35,6 +36,7 @@ use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Payload, Schema, Sink, TopicMetadata,
 };
 use tonic::Code;
+use tracing::subscriber::DefaultGuard;
 
 const TABLE: &str = "main.iggy.events";
 const METADATA_COLUMNS: [&str; 6] = [
@@ -108,6 +110,37 @@ fn message(offset: u64, payload: Payload) -> ConsumedMessage {
     }
 }
 
+/// Log lines of the current thread, which is the one a `#[tokio::test]` runs
+/// the sink on.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn capture() -> (Self, DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("logs are UTF-8")
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn all_columns(payload_columns: &[&'static str]) -> Vec<&'static str> {
     payload_columns
         .iter()
@@ -135,10 +168,7 @@ async fn given_json_messages_when_consumed_should_insert_rows_with_metadata() {
     let inserts = fake.inserts();
     assert_eq!(inserts.len(), 1);
     assert_eq!(inserts[0].table_name.as_deref(), Some(TABLE));
-    assert_eq!(
-        inserts[0].authorization.as_deref(),
-        Some("Bearer fake-token")
-    );
+    assert_eq!(inserts[0].authorization, Some(fake.newest_authorization()));
     let rows = fake.stored_rows();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["user"], "ada");
@@ -189,7 +219,10 @@ async fn given_rejected_token_when_consumed_should_replace_it_and_insert() {
     .await
     .expect("a fresh token should succeed");
 
-    assert_eq!(fake.inserts().len(), 2);
+    let inserts = fake.inserts();
+    assert_eq!(inserts.len(), 2);
+    assert_ne!(inserts[1].authorization, inserts[0].authorization);
+    assert_eq!(inserts[1].authorization, Some(fake.newest_authorization()));
     assert_eq!(fake.stored_rows().len(), 1);
 }
 
@@ -342,6 +375,7 @@ async fn given_at_least_once_and_a_payload_that_is_not_json_when_consumed_should
     let mut sink = open_sink(&fake, "").await;
     sink.enable_at_least_once()
         .expect("the sink supports at-least-once");
+    let (logs, _guard) = Logs::capture();
 
     let error = sink
         .consume(
@@ -359,12 +393,46 @@ async fn given_at_least_once_and_a_payload_that_is_not_json_when_consumed_should
     assert!(matches!(error, Error::InvalidRecordValue(_)), "{error}");
     assert!(error.is_permanent());
     assert!(error.to_string().contains("offset 2"), "{error}");
+    let text = logs.text();
+    assert!(
+        text.contains("rejected message stream=orders topic=created partition=3 offset=2"),
+        "{text}"
+    );
     let offsets: Vec<u64> = fake
         .stored_rows()
         .iter()
         .map(|row| row["iggy_offset"].as_u64().expect("offset is a number"))
         .collect();
     assert_eq!(offsets, vec![1]);
+}
+
+#[tokio::test]
+async fn given_at_least_once_and_a_failed_write_when_a_later_message_is_rejected_should_not_log_the_rejection()
+ {
+    let fake = FakeDatabricks::start(&all_columns(&["user"])).await;
+    let mut sink = open_sink(&fake, "").await;
+    sink.enable_at_least_once()
+        .expect("the sink supports at-least-once");
+    fake.fail_next_inserts(&[Code::InvalidArgument]);
+    let (logs, _guard) = Logs::capture();
+
+    let error = sink
+        .consume(
+            &topic(),
+            messages_metadata(),
+            vec![
+                json_message(10, r#"{"user":"ada"}"#),
+                message(11, Payload::Raw(vec![1, 2, 3])),
+            ],
+        )
+        .await
+        .expect_err("the write in front of the rejected message fails");
+
+    assert!(matches!(error, Error::SchemaMismatch(_)), "{error}");
+    assert_eq!(fake.stored_rows().len(), 0);
+    let text = logs.text();
+    assert!(text.contains("offsets 10..=10"), "{text}");
+    assert!(!text.contains("rejected message"), "{text}");
 }
 
 #[tokio::test]

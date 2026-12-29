@@ -40,8 +40,7 @@ const OPEN_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// apart.
 const APPLICATION_NAME: &str = "apache-iggy-connectors";
 /// Unity Catalog answers a table read with 403 when the principal has the
-/// grants but none of the workspace entitlements, which Zerobus itself does
-/// not need.
+/// grants but none of the workspace entitlements.
 const HTTP_FORBIDDEN: u16 = 403;
 
 #[async_trait]
@@ -128,6 +127,14 @@ impl Sink for DatabricksSink {
             );
         }
 
+        // Zerobus did not take every row in front of the rejected message.
+        // Naming that message now could lead an operator to store its offset,
+        // which skips those rows too.
+        if self.at_least_once
+            && let Some(error) = write_error
+        {
+            return Err(error);
+        }
         let rejected_result =
             self.handle_rejected(&rejected, received, topic_metadata, &messages_metadata);
         write_error.map_or(rejected_result, Err)

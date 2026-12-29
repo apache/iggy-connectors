@@ -30,10 +30,10 @@ client_id = "00000000-0000-0000-0000-000000000000"
 
 Set the secret through `IGGY_CONNECTORS_SINK_DATABRICKS_PLUGIN_CONFIG_CLIENT_SECRET` rather than in the file. `DATABRICKS` is the connector `key` in upper case, and only the local configuration provider reads the variable.
 
-The table must exist before the sink starts, and the service principal needs `USE CATALOG`, `USE SCHEMA`, and `MODIFY` and `SELECT` directly on the table. With `include_metadata = true` (the default) the table also needs the `iggy_*` columns. The sink checks for them at startup when the service principal can read table metadata, which takes a workspace entitlement such as `workspace-access`. Without one, it logs a warning and a missing column fails the first write.
+The table must exist before the sink starts. The service principal needs the Workspace access entitlement, `USE CATALOG`, `USE SCHEMA`, and `MODIFY` and `SELECT` directly on the table. With `include_metadata = true` (the default) the table also needs the `iggy_*` columns. The sink checks for them at startup. If Unity Catalog refuses to show the table, the sink logs a warning, skips the check, and a missing column fails the first write.
 
 Without the `[delivery]` table the runtime delivers at most once, and a failed batch is lost. With `guarantee = "at_least_once"`, as above, it hands a failed batch over again. Zerobus itself writes at least once, so a retried call can write duplicate rows. Deduplicate downstream on `iggy_stream`, `iggy_topic`, `iggy_partition_id` and `iggy_offset`. The docs have the query.
 
-At least once, a message that cannot become a row stops the delivery after the rows in front of it are written. Delivery stays stopped until the offset of the message is stored for the sink's consumer group.
+At least once, a message that cannot become a row stops the delivery of its topic, for all partitions that this sink instance reads, after the rows in front of it are written. The other topics keep delivering. The topic stays stopped until the offset of the message is stored for the sink's consumer group.
 
 The [Databricks sink docs](https://iggy.apache.org/docs/connectors/sinks/databricks/) cover every option, the table layout, the limits of managed tables, deduplication and the failure handling.

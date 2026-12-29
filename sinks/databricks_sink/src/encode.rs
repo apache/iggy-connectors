@@ -22,8 +22,9 @@
 //! and header fields are written only when the configuration asks for them.
 
 use iggy_connector_sdk::{ConsumedMessage, JsonHeaders, MessagesMetadata, Payload, TopicMetadata};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use simd_json::OwnedValue;
 use simd_json::owned::Object;
-use simd_json::{OwnedValue, StaticNode};
 
 use crate::Settings;
 
@@ -34,6 +35,14 @@ pub const OFFSET_COLUMN: &str = "iggy_offset";
 pub const TIMESTAMP_COLUMN: &str = "iggy_timestamp";
 pub const ID_COLUMN: &str = "iggy_id";
 pub const HEADERS_COLUMN: &str = "iggy_headers";
+const METADATA_COLUMNS: [&str; 6] = [
+    STREAM_COLUMN,
+    TOPIC_COLUMN,
+    PARTITION_COLUMN,
+    OFFSET_COLUMN,
+    TIMESTAMP_COLUMN,
+    ID_COLUMN,
+];
 
 /// Everything `encode` needs besides the messages.
 pub struct RowContext<'a> {
@@ -70,16 +79,9 @@ pub struct Encoded {
 
 /// The columns the table must have for the configured fields.
 pub fn required_columns(settings: &Settings) -> Vec<&'static str> {
-    let mut columns = Vec::with_capacity(7);
+    let mut columns = Vec::with_capacity(METADATA_COLUMNS.len() + 1);
     if settings.include_metadata {
-        columns.extend([
-            STREAM_COLUMN,
-            TOPIC_COLUMN,
-            PARTITION_COLUMN,
-            OFFSET_COLUMN,
-            TIMESTAMP_COLUMN,
-            ID_COLUMN,
-        ]);
+        columns.extend(METADATA_COLUMNS);
     }
     if settings.include_headers {
         columns.push(HEADERS_COLUMN);
@@ -156,42 +158,67 @@ fn row(ctx: &RowContext<'_>, message: ConsumedMessage) -> Result<String, String>
         payload,
         ..
     } = message;
-    let mut object = json_object(payload)?;
+    let payload = json_object(payload)?;
+    let headers = headers
+        .filter(|headers| ctx.settings.include_headers && !headers.is_empty())
+        .map(|headers| serde_json::to_string(&JsonHeaders(&headers)))
+        .transpose()
+        .map_err(|e| format!("cannot encode the headers: {e}"))?;
+    let row = Row {
+        ctx,
+        payload: &payload,
+        id,
+        offset,
+        timestamp,
+        headers,
+    };
+    simd_json::to_string(&row).map_err(|e| format!("cannot serialize the row: {e}"))
+}
 
-    if ctx.settings.include_metadata {
-        // Connector provenance wins over a payload field of the same name.
-        let fields = [
-            (STREAM_COLUMN, OwnedValue::from(ctx.topic.stream.as_str())),
-            (TOPIC_COLUMN, OwnedValue::from(ctx.topic.topic.as_str())),
-            (
-                PARTITION_COLUMN,
-                OwnedValue::from(u64::from(ctx.messages.partition_id)),
-            ),
-            (OFFSET_COLUMN, OwnedValue::from(offset)),
+/// Serializes one row from borrowed parts, so that a row copies neither the
+/// column names nor the stream and topic.
+struct Row<'a> {
+    ctx: &'a RowContext<'a>,
+    payload: &'a Object,
+    id: u128,
+    offset: u64,
+    timestamp: u64,
+    /// JSON text, or `None` for a message without headers.
+    headers: Option<String>,
+}
+
+impl Row<'_> {
+    /// Connector provenance wins over a payload field of the same name.
+    fn overrides(&self, field: &str) -> bool {
+        let settings = self.ctx.settings;
+        (settings.include_metadata && METADATA_COLUMNS.contains(&field))
+            || (settings.include_headers && field == HEADERS_COLUMN)
+    }
+}
+
+impl Serialize for Row<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_map(None)?;
+        for (field, value) in self.payload {
+            if !self.overrides(field) {
+                row.serialize_entry(field, value)?;
+            }
+        }
+        if self.ctx.settings.include_metadata {
+            row.serialize_entry(STREAM_COLUMN, &self.ctx.topic.stream)?;
+            row.serialize_entry(TOPIC_COLUMN, &self.ctx.topic.topic)?;
+            row.serialize_entry(PARTITION_COLUMN, &self.ctx.messages.partition_id)?;
+            row.serialize_entry(OFFSET_COLUMN, &self.offset)?;
             // Zerobus takes TIMESTAMP columns as epoch microseconds, which is
             // what Iggy stores.
-            (TIMESTAMP_COLUMN, OwnedValue::from(timestamp)),
-            (ID_COLUMN, OwnedValue::from(id.to_string())),
-        ];
-        for (name, value) in fields {
-            let _: Option<OwnedValue> = object.insert(name.to_owned(), value);
+            row.serialize_entry(TIMESTAMP_COLUMN, &self.timestamp)?;
+            row.serialize_entry(ID_COLUMN, &self.id.to_string())?;
         }
+        if self.ctx.settings.include_headers {
+            row.serialize_entry(HEADERS_COLUMN, &self.headers)?;
+        }
+        row.end()
     }
-
-    if ctx.settings.include_headers {
-        // A message without headers writes null, so a payload field of the
-        // same name never lands in the headers column.
-        let value = match headers.as_ref().filter(|headers| !headers.is_empty()) {
-            Some(headers) => serde_json::to_string(&JsonHeaders(headers))
-                .map(OwnedValue::from)
-                .map_err(|e| format!("cannot encode the headers: {e}"))?,
-            None => OwnedValue::Static(StaticNode::Null),
-        };
-        let _: Option<OwnedValue> = object.insert(HEADERS_COLUMN.to_owned(), value);
-    }
-
-    simd_json::to_string(&OwnedValue::Object(object))
-        .map_err(|e| format!("cannot serialize the row: {e}"))
 }
 
 fn json_object(payload: Payload) -> Result<Box<Object>, String> {
@@ -322,6 +349,41 @@ mod tests {
         let encoded = encode_with(&settings, vec![message(5, json(r#"{"iggy_offset":999}"#))]);
         let row = parse(&encoded.chunks[0].rows[0]);
         assert_eq!(row["iggy_offset"], 5);
+    }
+
+    #[test]
+    fn given_payload_fields_named_like_every_iggy_column_should_write_each_column_once() {
+        let settings = settings(true, true);
+        let columns = required_columns(&settings);
+        let fields: Vec<String> = columns
+            .iter()
+            .map(|column| format!(r#""{column}":"from the payload""#))
+            .collect();
+        let payload = format!(r#"{{"user":"ada",{}}}"#, fields.join(","));
+        let encoded = encode_with(&settings, vec![message(5, json(&payload))]);
+
+        let row = &encoded.chunks[0].rows[0];
+        assert!(!row.contains("from the payload"), "{row}");
+        // A parsed object hides a repeated key, so count them in the text.
+        for column in &columns {
+            assert_eq!(row.matches(&format!(r#""{column}":"#)).count(), 1, "{row}");
+        }
+        assert_eq!(parse(row).len(), columns.len() + 1);
+    }
+
+    #[test]
+    fn given_metadata_and_headers_disabled_should_keep_payload_fields_named_like_them() {
+        let settings = settings(false, false);
+        let encoded = encode_with(
+            &settings,
+            vec![message(
+                5,
+                json(r#"{"iggy_offset":999,"iggy_headers":"mine"}"#),
+            )],
+        );
+        let row = parse(&encoded.chunks[0].rows[0]);
+        assert_eq!(row["iggy_offset"], 999);
+        assert_eq!(row["iggy_headers"], "mine");
     }
 
     #[test]

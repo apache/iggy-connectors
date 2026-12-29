@@ -12,7 +12,7 @@ Zerobus writes only into a table that already exists, and it never creates or ch
 - A workspace in a region that supports Zerobus Ingest. See [Ingestion availability](https://docs.databricks.com/aws/en/resources/feature-region-support#ingestion).
 - The Zerobus endpoint of the workspace, `https://<workspace-id>.zerobus.<region>.cloud.databricks.com` on AWS. Azure uses `azuredatabricks.net` and GCP uses `gcp.databricks.com`. The workspace ID is the number after `?o=` in the workspace URL.
 - A managed Delta table whose columns match the rows the sink writes. See [Table layout](#table-layout) and [Managed table limits](#managed-table-limits).
-- A service principal with an OAuth client ID and secret.
+- A service principal with an OAuth client ID and secret, and with the **Workspace access** entitlement on its **Configurations** tab. Zerobus Ingest [requires this entitlement](https://docs.databricks.com/aws/en/ingestion/zerobus-ingest#configure-authentication).
 - Grants to that service principal: `USE CATALOG` on the catalog, `USE SCHEMA` on the schema, and `MODIFY` and `SELECT` directly on the table. `ALL PRIVILEGES` and grants inherited from the schema are not enough.
 - Outbound HTTPS (port 443) from the runtime to the workspace URL and to the Zerobus endpoint.
 
@@ -74,15 +74,15 @@ export IGGY_CONNECTORS_SINK_DATABRICKS_PLUGIN_CONFIG_CLIENT_SECRET='<oauth secre
 | `include_headers` | bool | `false` | Write the message headers as JSON text into `iggy_headers`. |
 | `max_request_bytes` | integer | 10,420,224 | Largest body of one `InsertRecords` call. A value below 64 KiB or above the default is clamped to that range. The default is the Zerobus SDK limit. |
 | `max_retries` | integer | `3` | Attempts per call, including the first. A value below 2 is raised to 2, so that a rejected access token can be replaced once. Also the number of attempts of each startup request. |
-| `retry_delay` | duration string | `"1s"` | Base wait before a retry. A write waits between one and two times this value, or longer when Zerobus asks for it. The startup check doubles the wait after each attempt, and waits longer when the token endpoint sends `Retry-After`, up to 30 seconds or this value, whichever is larger. |
-| `timeout` | duration string | `"30s"` | Time one attempt may take until the rows are durable. Also bounds each request of the startup check. |
+| `retry_delay` | duration string | `"1s"` | Base wait before a retry, at least `1ms`. A write waits between one and two times this value, or longer when Zerobus asks for it. The startup check doubles the wait after each attempt, and waits longer when the token endpoint sends `Retry-After`, up to 30 seconds or this value, whichever is larger. |
+| `timeout` | duration string | `"30s"` | Time one attempt may take until the rows are durable, at least `1ms`. Also bounds each request of the startup check. |
 | `verbose_logging` | bool | `false` | Log every batch at info level instead of debug. |
 
 ## Table layout
 
 Each payload must be a JSON object. Its top-level fields map to table columns by name. Zerobus validates every row against the table: a field the table has no column for, a missing `NOT NULL` column or a value of the wrong type makes it reject the whole call. Nullable columns that a row leaves out are written as `NULL`. Table and column names can use ASCII letters, digits and underscores only. The sink checks the table name when it starts.
 
-With `include_metadata = true`, the table also needs these columns. The sink checks for them, and for `iggy_headers` with `include_headers = true`, when it starts and fails with the names of the missing ones. The check reads the table through Unity Catalog, which also needs one of the `workspace-access`, `databricks-sql-access` or `workspace-consume` entitlements on the service principal. Zerobus does not need them. Without one, the sink logs a warning and skips the check, and a missing column fails the first write instead.
+With `include_metadata = true`, the table also needs these columns. The sink checks for them, and for `iggy_headers` with `include_headers = true`, when it starts and fails with the names of the missing ones. The check reads the table through Unity Catalog. If Unity Catalog refuses that read with a 403, which it does for a service principal without a workspace entitlement, the sink logs a warning and starts without the check. A missing column then fails the first write instead. The fallback covers only the check and does not replace the Workspace access entitlement.
 
 | Column | Type | Value |
 | ------ | ---- | ----- |
@@ -95,10 +95,15 @@ With `include_metadata = true`, the table also needs these columns. The sink che
 
 With `include_headers = true`, add `iggy_headers STRING`. Each header becomes a key of a JSON object, with the value as `{"data": ..., "data_encoding": "utf8" | "base64"}`. A message without headers leaves the column `NULL`.
 
+This table fits the example configuration above together with the [Random source](/docs/connectors/sources/random). The source sends `id`, `title`, `name` and `text` to `example_topic`, and its example configuration adds `test_field`. For your own topic, replace these five columns with the fields of your messages.
+
 ```sql
 CREATE TABLE main.iggy.events (
-  user_id STRING,
-  amount DOUBLE,
+  id STRING,
+  title STRING,
+  name STRING,
+  text STRING,
+  test_field STRING,
   iggy_stream STRING,
   iggy_topic STRING,
   iggy_partition_id BIGINT,
@@ -124,7 +129,7 @@ These limits come from Zerobus, not from the sink. The Databricks pages on [tabl
 
 ## Delivery and failures
 
-Use `[delivery].guarantee = "at_least_once"` for a table that must not lose rows. The sink returns from a batch only after Zerobus confirmed every row of it durable, so the runtime stores offsets only for written rows and hands a failed batch over again. A message that cannot become a row stops the delivery. See [Rejected messages](#rejected-messages).
+Use `[delivery].guarantee = "at_least_once"` for a table that must not lose rows. The sink returns from a batch only after Zerobus confirmed every row of it durable, so the runtime stores offsets only for written rows and hands a failed batch over again. A message that cannot become a row stops the delivery of its topic. See [Rejected messages](#rejected-messages).
 
 Without the `[delivery]` table, the runtime delivers at most once. The sink then skips a message that cannot become a row, logs its offset and writes the others. Zerobus itself rejects a whole call when one of its rows does not match the table, so one such row loses every row of its call, up to `max_request_bytes`. A batch that still fails after the retries is lost.
 
@@ -134,7 +139,11 @@ The runtime hands the sink the next batch only after the calls for the current o
 
 Zerobus delivers at least once. A retried call, or a batch handed over again, can write rows that already landed, so the table can hold duplicates. See [Deduplicate replayed rows](#deduplicate-replayed-rows).
 
-The sink retries network failures, timeouts and server errors. When Zerobus rejects the access token, the sink gets a new token and tries once more. A second rejection stops the delivery. A rejected row, a missing table, a missing grant or a rejected secret fails at once, because retrying cannot fix it. When the sink starts, it requests a token for the table with the service principal's credentials, so a wrong secret or workspace URL stops it before any message is consumed.
+The sink retries network failures, timeouts and server errors. When Zerobus rejects the access token, the sink gets a new token and tries once more. A second rejection fails the batch. A rejected row, a missing table, a missing grant or a rejected secret fails it at once, because retrying cannot fix it.
+
+What such a failure does depends on the guarantee. At least once, it stops the delivery of the topic, and the runtime stores no offset for the batch. At most once, which is the default, the runtime logs the error and goes on with the next batch, so the rows that were not written are lost.
+
+When the sink starts, it requests a token for the table with the service principal's credentials, so a wrong secret or workspace URL stops it before any message is consumed.
 
 ### Deduplicate replayed rows
 
@@ -158,6 +167,8 @@ This needs the metadata columns. With `include_metadata = false`, no column iden
 
 ### Rejected messages
 
-At least once, a message that cannot become a row stops the delivery of its partition. The sink first writes the rows in front of the message. Then it fails the batch and logs a `rejected message` line with the partition and the offset. `invalid_messages` in `[delivery]` covers only the runtime's own decode and transform errors, so `invalid_messages = "skip"` does not skip a message that the sink rejects.
+At least once, a message that cannot become a row stops the delivery of its topic in this sink instance. That stalls every partition of the topic that the instance reads, not only the one with the message. The other topics of the sink keep delivering, so watch the sink's status and errors for a stopped topic.
+
+The sink first writes the rows in front of the message. Then it fails the batch and logs a `rejected message` line with the partition and the offset. If writing those rows fails, the sink logs the failed write with its range of offsets and no `rejected message` line. Do not store an offset from that range, because its rows may not be in the table. Fix the cause of the failed write and restart the sink, which delivers them again. `invalid_messages` in `[delivery]` covers only the runtime's own decode and transform errors, so `invalid_messages = "skip"` does not skip a message that the sink rejects.
 
 A restart alone does not get past the message. The runtime stored no offset for its batch, so it hands the same batch over again, the rows in front of the message are written a second time, and the message is rejected again. Delivery stays stopped until the offset of the message is stored for the sink's consumer group, which is the `consumer_group` of the stream, or `iggy-connect-sink-<key>` when that is not set. The rows in front of the message are already written, so storing its offset skips the message alone. The `iggy` CLI cannot store a consumer group offset yet, which [apache/iggy#4447](https://github.com/apache/iggy/issues/4447) tracks. The [runtime README](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md) describes how the runtime stops and resumes a delivery.

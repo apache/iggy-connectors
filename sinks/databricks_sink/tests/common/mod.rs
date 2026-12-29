@@ -29,7 +29,7 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -49,7 +49,6 @@ use tonic_prost::ProstCodec;
 
 pub const CLIENT_ID: &str = "fake-client";
 pub const CLIENT_SECRET: &str = "fake-secret";
-const ACCESS_TOKEN: &str = "fake-token";
 const INSERT_RECORDS: &str = "/databricks.zerobus.Zerobus/InsertRecords";
 
 /// `InsertRecordsRequest` of `zerobus_service.proto`.
@@ -79,6 +78,7 @@ pub struct ReceivedInsert {
 struct FakeState {
     columns: Mutex<Vec<String>>,
     hide_columns: AtomicBool,
+    tokens_issued: AtomicU64,
     token_retry_after: Mutex<Option<u64>>,
     script: Mutex<VecDeque<Code>>,
     inserts: Mutex<Vec<ReceivedInsert>>,
@@ -137,6 +137,11 @@ impl FakeDatabricks {
         *self.state.token_retry_after.lock().unwrap() = Some(retry_after_secs);
     }
 
+    /// The `authorization` header of a call with the newest access token.
+    pub fn newest_authorization(&self) -> String {
+        authorization(self.state.tokens_issued.load(Ordering::Relaxed))
+    }
+
     /// Fail the next `InsertRecords` calls with these codes, in order.
     pub fn fail_next_inserts(&self, codes: &[Code]) {
         self.state.script.lock().unwrap().extend(codes);
@@ -155,6 +160,13 @@ impl FakeDatabricks {
             .flat_map(|insert| insert.rows)
             .collect()
     }
+}
+
+/// The header that carries the access token with this number. Each token
+/// request gets its own token, so a test can tell a fresh one from a reused
+/// one.
+fn authorization(token: u64) -> String {
+    format!("Bearer fake-token-{token}")
 }
 
 async fn token(State(state): State<Arc<FakeState>>, headers: HeaderMap) -> Response {
@@ -181,8 +193,9 @@ async fn token(State(state): State<Arc<FakeState>>, headers: HeaderMap) -> Respo
         )
             .into_response();
     }
+    let issued = state.tokens_issued.fetch_add(1, Ordering::Relaxed) + 1;
     axum::Json(json!({
-        "access_token": ACCESS_TOKEN,
+        "access_token": format!("fake-token-{issued}"),
         "token_type": "Bearer",
         "expires_in": 3600
     }))
@@ -194,11 +207,11 @@ async fn table(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let bearer = format!("Bearer {ACCESS_TOKEN}");
+    let newest = authorization(state.tokens_issued.load(Ordering::Relaxed));
     if headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        != Some(bearer.as_str())
+        != Some(newest.as_str())
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }

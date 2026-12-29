@@ -48,10 +48,13 @@ sink_connector!(DatabricksSink);
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
 /// The SDK replaces a rejected access token only when the call has a retry
-/// left. With one attempt, an expired token would stop the delivery.
+/// left. With one attempt, an expired token would fail the batch.
 const MIN_MAX_RETRIES: u32 = 2;
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The Zerobus client takes whole milliseconds, so a shorter duration would
+/// reach it as zero.
+const MIN_DURATION: Duration = Duration::from_millis(1);
 /// Smallest accepted request budget. Anything lower makes most real rows
 /// unwritable.
 const MIN_REQUEST_BYTES: usize = 64 * 1024;
@@ -190,22 +193,18 @@ impl Settings {
             );
         }
 
-        let mut timeout = parse_duration(id, config.timeout.as_deref(), DEFAULT_TIMEOUT);
-        if timeout.is_zero() {
-            warn!(
-                "Databricks sink ID: {id}: timeout must be greater than zero, using default '{}'",
-                HumanDuration::from(DEFAULT_TIMEOUT)
-            );
-            timeout = DEFAULT_TIMEOUT;
-        }
-
         Self {
             include_metadata: config.include_metadata.unwrap_or(true),
             include_headers: config.include_headers.unwrap_or(false),
             max_request_bytes,
             max_retries,
-            retry_delay: parse_duration(id, config.retry_delay.as_deref(), DEFAULT_RETRY_DELAY),
-            timeout,
+            retry_delay: parse_duration(
+                id,
+                "retry_delay",
+                config.retry_delay.as_deref(),
+                DEFAULT_RETRY_DELAY,
+            ),
+            timeout: parse_duration(id, "timeout", config.timeout.as_deref(), DEFAULT_TIMEOUT),
             verbose: config.verbose_logging.unwrap_or(false),
         }
     }
@@ -274,20 +273,20 @@ fn check_workspace_url(url: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn parse_duration(id: u32, input: Option<&str>, default: Duration) -> Duration {
+fn parse_duration(id: u32, name: &str, input: Option<&str>, default: Duration) -> Duration {
     let Some(raw) = input else {
         return default;
     };
-    HumanDuration::from_str(raw).map_or_else(
-        |e| {
-            warn!(
-                "Databricks sink ID: {id}: invalid duration '{raw}': {e}, using default '{}'",
-                HumanDuration::from(default)
-            );
-            default
-        },
-        |d| *d,
-    )
+    let reason = match HumanDuration::from_str(raw) {
+        Ok(duration) if *duration >= MIN_DURATION => return *duration,
+        Ok(_) => format!("it is below {}", HumanDuration::from(MIN_DURATION)),
+        Err(e) => e.to_string(),
+    };
+    warn!(
+        "Databricks sink ID: {id}: invalid {name} '{raw}': {reason}, using default '{}'",
+        HumanDuration::from(default)
+    );
+    default
 }
 
 #[cfg(test)]
@@ -495,11 +494,25 @@ mod tests {
     }
 
     #[test]
-    fn given_zero_timeout_should_fall_back_to_default() {
+    fn given_durations_below_one_millisecond_should_fall_back_to_default() {
+        for duration in ["0s", "500us", "999999ns"] {
+            let mut config = test_config();
+            config.timeout = Some(duration.into());
+            config.retry_delay = Some(duration.into());
+            let settings = Settings::from_config(1, &config);
+            assert_eq!(settings.timeout, DEFAULT_TIMEOUT, "{duration}");
+            assert_eq!(settings.retry_delay, DEFAULT_RETRY_DELAY, "{duration}");
+        }
+    }
+
+    #[test]
+    fn given_durations_of_one_millisecond_should_keep_them() {
         let mut config = test_config();
-        config.timeout = Some("0s".into());
+        config.timeout = Some("1ms".into());
+        config.retry_delay = Some("1ms".into());
         let settings = Settings::from_config(1, &config);
-        assert_eq!(settings.timeout, Duration::from_secs(30));
+        assert_eq!(settings.timeout, Duration::from_millis(1));
+        assert_eq!(settings.retry_delay, Duration::from_millis(1));
     }
 
     #[test]

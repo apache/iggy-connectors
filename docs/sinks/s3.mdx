@@ -63,9 +63,9 @@ compression = "none" # none | gzip | zstd
 | `include_metadata` | bool | `true` | Include stream/topic/partition/offset/timestamp in JSON output |
 | `include_headers` | bool | `false` | Include available headers in JSON output, independently of metadata |
 
-Further options cover credentials (`access_key_id` / `secret_access_key`), retries (`max_attempts` defaults to `3`, `retry_delay` to `1s`), and `path_style` addressing (auto-enabled when `endpoint` is set, overridable with `false`). `max_retries` is an alias for `max_attempts`. `0` and `1` both make one outer upload attempt. Invalid retry durations prevent startup. `0s` is allowed. Output format names are case-insensitive, with `jsonl` and `jsonlines` aliases for `json_lines`. See the [s3_sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/s3_sink) for the full reference.
+Further options cover credentials (`access_key_id` / `secret_access_key`), retries (`max_attempts` defaults to `3`, `retry_delay` to `1s`), and `path_style` addressing (auto-enabled when `endpoint` is set, overridable with `false`). `max_retries` is an alias for `max_attempts`. `0` and `1` both make one upload attempt, and an attempt is one request. Invalid retry durations prevent startup. `0s` is allowed. Output format names are case-insensitive, with `jsonl` and `jsonlines` aliases for `json_lines`. See the [s3_sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/s3_sink) for the full reference.
 
-Each stream/topic/partition has its own buffer, retained across polls. Rotation is checked after appending a complete formatted record. Size mode counts record bytes but excludes JSON newlines, commas and array brackets, so an object can exceed `max_file_size`. Message-count mode does not also enforce the size threshold. Uploads use one `PutObject`, with no multipart upload. Choose thresholds and message sizes that fit the [store's single-upload limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html). There is no timer flush: a partial buffer waits until its threshold is reached or the connector closes.
+Each stream/topic/partition has its own buffer, retained across polls. Rotation is checked after appending a complete formatted record. Size mode counts record bytes but excludes JSON newlines, commas and array brackets, so an object can exceed `max_file_size`. Message-count mode does not also enforce the size threshold. Uploads use one `PutObject`, with no multipart upload. Choose thresholds and message sizes that fit the [store's single-upload limit](https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html). At most once there is no timer flush: a partial buffer waits until its threshold is reached or the connector closes. At least once the runtime's flushes upload it, see [At least once](#at-least-once).
 
 Path templates support `{stream}`, `{topic}`, `{partition}`, `{date}`, `{hour}`, and `{timestamp}`. The time-based variables derive from the first message timestamp in each buffer: date/hour use UTC, and `{timestamp}` is epoch milliseconds. File names embed the partition (zero-padded to 5 digits, to prevent cross-partition collisions) and the offset range (zero-padded to 20 digits), e.g. `application_logs/api_requests/2026-03-16/14/00000-00000000000000000000-00000000000000000999.jsonl` before adding the configured prefix.
 
@@ -73,7 +73,7 @@ Stream/topic substitutions preserve ASCII letters, digits, `.`, `_` and `-`, rep
 
 ### Compression
 
-Set `compression = "gzip"` or `compression = "zstd"` to compress each finalized file, including a partial file flushed on close. The default `none` preserves the existing bytes and keys. Compression values are lowercase; unsupported values prevent startup.
+Set `compression = "gzip"` or `compression = "zstd"` to compress each finalized file, including a partial file uploaded by a flush or on close. The default `none` preserves the existing bytes and keys. Compression values are lowercase; unsupported values prevent startup.
 
 | Compression | Object extensions |
 | ----------- | ----------------- |
@@ -83,7 +83,7 @@ Set `compression = "gzip"` or `compression = "zstd"` to compress each finalized 
 
 The extension names the codec. The sink sets no `Content-Encoding` header, so HTTP clients download the compressed bytes unchanged. File rotation still uses the uncompressed record size or message count. The sink compresses once per file using the libraries' default levels and reuses the same bytes for upload retries. zstd frames include a content checksum and the decompressed size. Small or incompressible files can grow. Choose a codec supported by your downstream reader. Loss markers remain uncompressed text, for example an object named `.jsonl.gz.lost`.
 
-Compression runs inside the `consume` or `close` call that flushes the file and temporarily holds both finalized and encoded bytes. Choose file sizes that fit your CPU and memory budget, with room for format and compression overhead within the single-upload limit. A change of codec changes object keys, so replayed offsets can produce additional objects.
+Compression runs inside the `consume`, `flush` or `close` call that uploads the file and temporarily holds both finalized and encoded bytes. Choose file sizes that fit your CPU and memory budget, with room for format and compression overhead within the single-upload limit. A change of codec changes object keys, so replayed offsets can produce additional objects.
 
 ## Credentials
 
@@ -91,7 +91,11 @@ Credentials resolve in order of precedence: explicit `access_key_id` + `secret_a
 
 Environment credentials use `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, with optional `AWS_SESSION_TOKEN` / `AWS_SECURITY_TOKEN`. The file path is `AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`. This plugin reads its `[default]` section and does not select `AWS_PROFILE`. Web identity uses `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`. The container path uses `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. Explicit config credentials have no session-token option. Use the environment or credentials file for a temporary key pair and token.
 
-Startup writes an empty object at the bucket-root key `.iggy-sink-probe`, then attempts to delete it. The probe ignores `prefix`, needs `PutObject` on that key, and rejects non-success HTTP statuses. `ListBucket` is not required. Failed probe cleanup does not prevent startup. Reserve this key: an existing object at that name is overwritten, and deleted if the credentials permit cleanup.
+Startup initiates a multipart upload at `<prefix>/.iggy-sink-probe` (bucket root when the prefix is empty) and aborts it before consuming messages. No parts are uploaded and no object is published or deleted. Both steps must succeed: missing buckets, denied writes or failed cleanup prevent startup. The credentials need `s3:PutObject` and `s3:AbortMultipartUpload` on the probe key, plus `s3:PutObject` on data and loss-marker keys. Neither `ListBucket` nor `DeleteObject` is required.
+
+Each probe step retries HTTP 408, 429 and 5xx failures with `max_attempts` and `retry_delay`. A crash or lost response can leave an incomplete upload, so configure an `AbortIncompleteMultipartUpload` lifecycle rule.
+
+A probe that fails leaves the sink in status `error`, also when S3 was only unreachable for a moment. The runtime does not open it again by itself, so restart the sink once S3 answers, for example with `POST /sinks/{key}/restart`.
 
 ### MinIO example
 
@@ -139,7 +143,7 @@ docker run --rm --network host -e MC_HOST_iggy=http://minioadmin:minioadmin@loca
 
 ## Output Formats
 
-JSON Lines and JSON Array contain wrapper objects with the decoded/transformed payload under `payload`. JSON payloads retain their JSON value. Text and Proto variants become strings. Raw bytes containing valid JSON are parsed, while other raw bytes, Avro and FlatBuffer variants become base64 strings. Those strings do not carry an encoding tag.
+JSON Lines and JSON Array contain wrapper objects with the decoded/transformed payload under `payload`. JSON payloads retain their JSON value. Text variants become strings, and Proto variants become the JSON document they hold when the text parses as JSON (the descriptor-less `proto_convert` fallback) or a string otherwise. Raw bytes containing valid JSON are parsed, while other raw bytes, Avro and FlatBuffer variants become base64 strings. Those strings do not carry an encoding tag.
 
 With metadata enabled, each wrapper also contains `offset`, a UTC timestamp at second precision, `stream`, `topic` and `partition_id`. Message IDs, checksums and origin timestamps are not included. Headers are a separate optional object: string values remain strings, raw values become base64, booleans become booleans and supported numeric types become JSON numbers. Other values use strings.
 
@@ -147,13 +151,44 @@ Raw output concatenates payload bytes without delimiters and ignores both inclus
 
 ## Delivery Semantics
 
-The runtime auto-commits while polling. It logs/counts a failed plugin callback and continues without replaying that batch. A successful callback can mean only that messages were buffered, so runtime processed counts do not establish delivery to S3. A crash loses unflushed buffers. There is no write-ahead log or dead-letter queue.
+The sink delivers at most once by default, and at least once when the connector asks for it.
 
-The sink retries HTTP 408, 429, 5xx and client errors. Other HTTP statuses stop the upload immediately. Its exponential backoff includes jitter and a 60-second cap, without handling `Retry-After`. The S3 library also retries transport errors once internally and uses a 60-second request timeout, so `max_attempts` counts outer `PutObject` calls rather than individual network requests or a total time budget. The startup probe does not use the sink's upload retry loop.
+In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors. It also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. Other HTTP statuses stop the upload immediately, and the error names the S3 error code. Its exponential backoff includes jitter and a 60-second cap, without handling `Retry-After`. Each attempt is one `PutObject` request with a 60-second timeout. The S3 library does not retry it, so `max_attempts` counts network requests, not a total time budget.
+
+The key of an object holds only the rendered path, the partition and the offsets. A topic that is deleted and created again under the same name starts at offset 0, so its files can replace the earlier ones without a warning. Use a new `prefix` for it, or turn on bucket versioning.
+
+### At most once
+
+The runtime auto-commits while polling. It logs/counts a failed plugin callback and continues without replaying that batch. A successful callback can mean only that messages were buffered, so runtime processed counts do not establish delivery to S3. A crash loses unflushed buffers. There is no write-ahead log or dead-letter queue.
 
 Buffers are cleared before upload. A failed upload loses those messages and stops processing the remainder of that poll. The sink tries to write an additional `.lost` object containing the offset range, message count and error, using the same retry policy. This marker contains no payload and may also fail. Graceful close attempts to flush remaining buffers, logs failures, and still returns success. Neither runtime counters nor shutdown success prove that every message was stored, and the sink provides no end-to-end delivery or deduplication guarantee.
 
 Size your rotation thresholds accordingly: smaller files bound the loss window, larger files upload more efficiently.
+
+### At least once
+
+A `[delivery]` table with `guarantee = "at_least_once"` makes the runtime store an offset only after the file that holds the message is in S3. See the runtime's [sink delivery guarantees](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#sink-delivery-guarantees).
+
+```toml
+[delivery]
+guarantee = "at_least_once"
+flush_interval = "1m"
+flush_max_messages = 100000
+```
+
+The delivery settings size the files. Every flush uploads what each partition holds, before the file reaches its rotation size. Without `flush_interval` the runtime flushes after every batch, so the sink writes one object per batch. Set `flush_interval` and `flush_max_messages` to the file size you want. Rotation still uploads a file that fills up before a flush is due. Messages since the last flush are delivered again after a failure or a crash, so larger files mean more redelivery. A file must upload within 60 seconds. A larger file times out on every attempt and is built again from the same messages, so the topic does not advance. Keep `max_file_size` and the delivery settings below what your uplink sends in that time. A flush uploads its partitions one after another and the topic waits for it, so a flush after every batch costs one upload per partition with new messages.
+
+A redelivery can write an overlapping object. When the process stops after an upload and before the offset is stored, or an upload succeeds and its response is lost, the sink writes those messages again. The same happens when another upload since the last flush fails, including one of another partition in the same flush. The new file starts at the same offset and can end at another one, so its key differs and both objects stay. With `include_metadata = true` each record carries its `offset` and `partition_id`, so a reader can drop the copies. With `include_metadata = false` or `output_format = "raw"`, which never writes metadata, a reader cannot tell them apart, and the sink logs a warning at startup.
+
+A failed upload loses nothing. The sink returns the error, writes no `.lost` marker, and the runtime hands the messages over again after its own backoff. That happens after the sink's `max_attempts`, so `max_attempts = 1` leaves the waiting to the runtime, whose backoff stops at once on shutdown. A transient failure is delivered again until it succeeds, or until `retry_max_attempts` stops the topic when it is set.
+
+A status that a retry cannot fix, such as 403 or 404, stops the delivery of that topic with an error, and so does a message that does not serialize or whose timestamp is out of range. A restart delivers the messages again, which helps once the bucket accepts the upload. A message the sink cannot write stops the topic again at the same place, until its offset is stored for the consumer group of the sink. The server accepts that offset only from a member of the consumer group, so stop the runtime, join the group with a client SDK, store the offset, and start the runtime again. The sink's error names the offset. Messages before that offset that no flush covered are not in S3 yet, and storing the offset skips them too. Deliver them first, for example with a restart without `flush_interval` and with `batch_length = 1`, which uploads each message before the next one.
+
+The key of a file takes its `{date}`, `{hour}` and `{timestamp}` from the first message of the file, so a timestamp out of range stops the topic only there, and the error names the partition and the first offset of that file.
+
+Close uploads nothing. The runtime flushes before it closes the sink, and what no flush covered is delivered again at the next start. The closing log line counts a message in `received` each time the runtime delivers it, and in `uploaded` each time the sink uploads it, so neither is the number of distinct messages in S3.
+
+A partition that moves away and back can leave stale records in a file. When a rebalance gives a partition to another runtime and back before a flush, the sink still holds the messages it buffered before the move, and the other runtime delivered them meanwhile. The next file then starts with those copies, and its key takes its first offset, `{date}`, `{hour}` and `{timestamp}` from them, so new messages can land under an older path. The key of such a file names its first and last offset, and the file can lack offsets between them, which are in the other runtime's file. Nothing is lost.
 
 ## Transforms
 

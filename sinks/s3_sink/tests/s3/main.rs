@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Checks file rotation, object keys and compressed uploads against S3 storage.
+//! Checks file rotation, object keys, compressed uploads and at-least-once delivery against
+//! S3 storage.
 
 #![expect(
     clippy::unwrap_used,
@@ -26,5 +27,6 @@
 
 mod fixtures;
 mod s3_sink;
+mod s3_sink_delivery;
 
 integration::install_log_capture!();

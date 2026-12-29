@@ -200,6 +200,7 @@ struct S3Sink {
     buffers: DashMap<BufferKey, Arc<tokio::sync::Mutex<buffer::FileBuffer>>>,
     resolved: Option<ResolvedConfig>,
     state: tokio::sync::Mutex<SinkState>,
+    at_least_once: bool,
 }
 
 impl fmt::Debug for S3Sink {
@@ -241,6 +242,7 @@ impl S3Sink {
                 uploaded: 0,
                 lost: 0,
             }),
+            at_least_once: false,
         }
     }
 

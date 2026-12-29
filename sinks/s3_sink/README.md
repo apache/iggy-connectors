@@ -12,6 +12,7 @@ Writes messages from Iggy streams to Amazon S3 and S3-compatible object stores (
 - Optional metadata and header inclusion in output
 - Support for custom endpoints (MinIO, R2) and path-style addressing
 - Retry with exponential backoff and jitter on transient upload failures
+- At-least-once delivery with the runtime's `[delivery]` table
 
 ## Configuration
 
@@ -76,18 +77,20 @@ retry_delay = "1s"
 | `compression` | String | `none` | File compression: `none`, `gzip`, or `zstd` |
 | `include_metadata` | Boolean | `true` | Include stream/topic/partition/offset/timestamp in JSON output |
 | `include_headers` | Boolean | `false` | Include available headers in JSON output, independently of metadata |
-| `max_attempts` | Integer | `3` | Outer upload attempts; `0` and `1` both allow one (alias: `max_retries`) |
+| `max_attempts` | Integer | `3` | Upload attempts, one request each; `0` and `1` both allow one (alias: `max_retries`) |
 | `retry_delay` | String | `1s` | Base exponential delay (humantime format); zero allowed, invalid values reject startup |
 | `path_style` | Boolean | auto | Force path-style S3 addressing; auto-enabled when `endpoint` is set |
 
-Each stream/topic/partition has its own buffer across polls. Rotation checks run after appending a record. Size mode counts formatted record bytes without JSON delimiters/brackets, so the threshold is not a hard object-size limit. Message-count mode does not also enforce the size threshold. There is no timer flush: partial buffers wait for the threshold or close. Uploads use one `PutObject`, not multipart upload, and must fit the destination's single-upload limit.
+Each stream/topic/partition has its own buffer across polls. Rotation checks run after appending a record. Size mode counts formatted record bytes without JSON delimiters/brackets, so the threshold is not a hard object-size limit. Message-count mode does not also enforce the size threshold.
+
+At most once there is no timer flush: partial buffers wait for the threshold or close. At least once the runtime's flushes upload them, see [At least once](#at-least-once). Uploads use one `PutObject`, not multipart upload, and must fit the destination's single-upload limit.
 
 Format names are case-insensitive; `jsonl` and `jsonlines` alias `json_lines`.
 
 ### Compression
 
 Set `compression = "gzip"` or `compression = "zstd"` to compress each finalized file before upload.
-The setting applies to JSON Lines, JSON Array, and Raw output, including partial files flushed on close.
+The setting applies to JSON Lines, JSON Array, and Raw output, including partial files uploaded by a flush or on close.
 Values are lowercase; unsupported values prevent the connector from opening.
 Omitting the setting or using `none` preserves uncompressed output and its existing object keys.
 
@@ -105,7 +108,7 @@ Small or incompressible files can grow. Readers must support the selected codec.
 Loss markers remain uncompressed text, even though their keys follow the data object's suffix,
 for example `.jsonl.gz.lost`.
 
-Compression runs inside the `consume` or `close` call that flushes the file and temporarily holds both the finalized and encoded bytes.
+Compression runs inside the `consume`, `flush` or `close` call that uploads the file and temporarily holds both the finalized and encoded bytes.
 Choose file sizes that fit your CPU and memory budget and leave room for format and compression overhead within
 the single-upload limit. Changing compression changes object keys; replaying the same offsets after a change
 can create additional objects.
@@ -119,7 +122,7 @@ can create additional objects.
 | `{partition}` | Partition ID | `1` |
 | `{date}` | UTC date from first message in buffer | `2026-03-16` |
 | `{hour}` | UTC hour from first message in buffer | `14` |
-| `{timestamp}` | Epoch millis derived from first message timestamp in buffer (deterministic) | `1710597600000` |
+| `{timestamp}` | Epoch millis derived from first message timestamp in buffer (deterministic) | `1773669600000` |
 
 **Note:** `{timestamp}`, `{date}`, and `{hour}` are all derived from the first message timestamp in each buffer. They are deterministic across retries within the same process. However, a process restart resets in-memory buffers, so batch boundaries (and therefore timestamps in the key) may differ after recovery.
 
@@ -141,7 +144,9 @@ For temporary key pairs, supply the token through the environment or shared cred
 
 Startup initiates a multipart upload at `<prefix>/.iggy-sink-probe` (bucket root when the prefix is empty) and aborts it before consuming messages. No parts are uploaded and no object is published or deleted. Both steps must succeed: missing buckets, denied writes or failed cleanup prevent startup. The credentials need `s3:PutObject` and `s3:AbortMultipartUpload` on the probe key, plus `s3:PutObject` on data and loss-marker keys. Neither `ListBucket` nor `DeleteObject` is required.
 
-Each probe step uses `max_attempts` and `retry_delay` for HTTP 408, 429 and 5xx failures. Abort also retries transport failures. Initiation does not add retries for an ambiguous transport failure because the upload ID may be lost; rust-s3 can still retry internally. A crash or lost response can leave an incomplete upload, so configure an `AbortIncompleteMultipartUpload` lifecycle rule. Failed aborts report the upload ID for cleanup.
+Each probe step uses `max_attempts` and `retry_delay` for HTTP 408, 429 and 5xx failures. Abort also retries transport failures. Initiation does not retry an ambiguous transport failure because the upload ID may be lost. A crash or lost response can leave an incomplete upload, so configure an `AbortIncompleteMultipartUpload` lifecycle rule. Failed aborts report the upload ID for cleanup.
+
+A probe that fails leaves the sink in status `error`, also when S3 was only unreachable for a moment. The runtime does not open it again by itself, so restart the sink once S3 answers, for example with `POST /sinks/{key}/restart`.
 
 ## Output Example
 
@@ -192,11 +197,47 @@ secret_access_key = "..."
 
 ## Delivery Semantics
 
+The sink delivers at most once by default, and at least once when the connector asks for it.
+
+In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds. It also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. Other HTTP statuses stop that upload, and the error names the S3 error code. `Retry-After` is not parsed.
+
+Each attempt is one `PutObject` request with a 60-second timeout. The S3 library does not retry it, so `max_attempts` counts network requests, not a total time budget.
+
+### At most once
+
 The runtime auto-commits while polling, logs/counts a failed plugin callback, and continues without replaying that batch. A successful callback may only mean that messages were buffered; processed counts do not establish S3 delivery. A crash loses unflushed buffers.
 
-The sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds. Other HTTP statuses stop that upload. `Retry-After` is not parsed. The S3 library also retries transport errors once internally and has a 60-second request timeout, so `max_attempts` counts outer `PutObject` calls, not individual network requests or a total time budget.
+### At least once
+
+A `[delivery]` table with `guarantee = "at_least_once"` makes the runtime store an offset only after the file that holds the message is in S3. See the runtime's [sink delivery guarantees](../../runtime/README.md#sink-delivery-guarantees).
+
+```toml
+[delivery]
+guarantee = "at_least_once"
+flush_interval = "1m"
+flush_max_messages = 100000
+```
+
+- **The delivery settings size the files.** Every flush uploads what each partition holds, before the file reaches its rotation size. Without `flush_interval` the runtime flushes after every batch, so the sink writes one object per batch. Set `flush_interval` and `flush_max_messages` to the file size you want. Rotation still uploads a file that fills up before a flush is due.
+- **Larger files mean more redelivery.** Messages since the last flush are delivered again after a failure or a crash.
+- **A file must upload within 60 seconds.** A larger file times out on every attempt and is built again from the same messages, so the topic does not advance. Keep `max_file_size` and the delivery settings below what your uplink sends in that time.
+- **A flush uploads its partitions one after another.** The topic waits for it, so a flush after every batch costs one upload per partition with new messages.
+- **A redelivery can write an overlapping object.** When the process stops after an upload and before the offset is stored, or an upload succeeds and its response is lost, the sink writes those messages again. The same happens when another upload since the last flush fails, including one of another partition in the same flush. The new file starts at the same offset and can end at another one, so its key differs and both objects stay.
+- **Only records with metadata can be deduplicated.** With `include_metadata = true` each record carries its `offset` and `partition_id`, so a reader can drop the copies. With `include_metadata = false` or `output_format = "raw"`, which never writes metadata, a reader cannot tell them apart, and the sink logs a warning at startup.
+- **A failed upload loses nothing.** The sink returns the error, writes no `.lost` marker, and the runtime hands the messages over again after its own backoff. That happens after the sink's `max_attempts`, so `max_attempts = 1` leaves the waiting to the runtime, whose backoff stops at once on shutdown.
+- **A refused upload or a message the sink cannot write stops the topic.** A status that a retry cannot fix, such as 403 or 404, is a permanent failure, and so is a message that does not serialize or whose timestamp is out of range. The runtime stops the delivery of that topic with an error.
+- **A restart helps once the bucket accepts the upload.** It delivers the messages again. A message the sink cannot write stops the topic again at the same place, until its offset is stored for the consumer group of the sink. The server accepts that offset only from a member of the consumer group, so stop the runtime, join the group with a client SDK, store the offset, and start the runtime again. The sink's error names the offset.
+- **Storing an offset skips everything before it.** Messages before that offset that no flush covered are not in S3 yet, and storing the offset skips them too. Deliver them first, for example with a restart without `flush_interval` and with `batch_length = 1`, which uploads each message before the next one.
+- **A transient failure is delivered again until it succeeds,** or until `retry_max_attempts` stops the topic when it is set.
+- **A timestamp out of range stops the topic only in the first message of a file.** The key of a file takes its `{date}`, `{hour}` and `{timestamp}` from the first message of the file, so a later message with such a timestamp is written, and the error names the partition and the first offset of that file.
+- **Close uploads nothing.** The runtime flushes before it closes the sink. What no flush covered is delivered again at the next start.
+- **A partition that moves away and back can leave stale records in a file.** When a rebalance gives a partition to another runtime and back before a flush, the sink still holds the messages it buffered before the move, and the other runtime delivered them meanwhile. The next file then starts with those copies, and its key takes its first offset, `{date}`, `{hour}` and `{timestamp}` from them, so new messages can land under an older path. Nothing is lost.
+- **Such a file can lack offsets that its key names.** The key names the first and last offset of the file, and the offsets missing between them are in the other runtime's file.
+- **The closing log counts redeliveries.** `received` counts a message again each time the runtime delivers it, and `uploaded` each time the sink uploads it, so neither is the number of distinct messages in S3.
 
 ## Known Limitations
+
+Limitations 1 to 4 apply to at-most-once delivery. Limitation 5 applies to both modes.
 
 1. **No runtime replay**: Auto-commit happens while polling, before the plugin finishes delivery. Callback failures are counted, but the runtime continues polling. There is no end-to-end delivery or deduplication guarantee.
 
@@ -205,6 +246,8 @@ The sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, u
 3. **Loss markers are best effort**: After an upload failure the sink tries to write `<object-key>.lost` with offset range, message count and error. The marker has no message payload, is not a dead-letter queue, and can also fail. Its upload uses the same retry policy.
 
 4. **Close does not report flush failures**: Graceful close attempts remaining uploads, logs errors and returns success. Shutdown success does not establish that every message was stored.
+
+5. **A re-created topic can replace earlier objects**: The key of an object holds only the rendered path, the partition and the offsets. A topic that is deleted and created again under the same name starts at offset 0, so its files can replace the earlier ones without a warning. Use a new `prefix` for it, or turn on bucket versioning.
 
 ## Building
 

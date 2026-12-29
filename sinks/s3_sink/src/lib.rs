@@ -156,10 +156,10 @@ pub(crate) enum OutputFormat {
     Raw,
 }
 
-impl TryFrom<&str> for OutputFormat {
-    type Error = Error;
+impl FromStr for OutputFormat {
+    type Err = Error;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "json_lines" | "jsonl" | "jsonlines" => Ok(Self::JsonLines),
             "json_array" => Ok(Self::JsonArray),
@@ -261,7 +261,7 @@ impl S3Sink {
             ));
         }
 
-        let output_format = OutputFormat::try_from(self.config.output_format.as_str())?;
+        let output_format = self.config.output_format.parse()?;
         let max_file_size_bytes = parse_file_size(&self.config.max_file_size)?;
 
         if max_file_size_bytes == 0 {
@@ -366,15 +366,15 @@ mod tests {
     #[test]
     fn output_format_json_lines_variants() {
         assert_eq!(
-            OutputFormat::try_from("json_lines").unwrap(),
+            OutputFormat::from_str("json_lines").unwrap(),
             OutputFormat::JsonLines
         );
         assert_eq!(
-            OutputFormat::try_from("jsonl").unwrap(),
+            OutputFormat::from_str("jsonl").unwrap(),
             OutputFormat::JsonLines
         );
         assert_eq!(
-            OutputFormat::try_from("JSONLINES").unwrap(),
+            OutputFormat::from_str("JSONLINES").unwrap(),
             OutputFormat::JsonLines
         );
     }
@@ -382,24 +382,24 @@ mod tests {
     #[test]
     fn output_format_json_array() {
         assert_eq!(
-            OutputFormat::try_from("json_array").unwrap(),
+            OutputFormat::from_str("json_array").unwrap(),
             OutputFormat::JsonArray
         );
     }
 
     #[test]
     fn output_format_json_alias_removed() {
-        assert!(OutputFormat::try_from("json").is_err());
+        assert!(OutputFormat::from_str("json").is_err());
     }
 
     #[test]
     fn output_format_raw() {
-        assert_eq!(OutputFormat::try_from("raw").unwrap(), OutputFormat::Raw);
+        assert_eq!(OutputFormat::from_str("raw").unwrap(), OutputFormat::Raw);
     }
 
     #[test]
     fn output_format_invalid() {
-        assert!(OutputFormat::try_from("xml").is_err());
+        assert!(OutputFormat::from_str("xml").is_err());
     }
 
     #[test]

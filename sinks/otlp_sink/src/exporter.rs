@@ -257,7 +257,8 @@ pub struct ExportBody {
 #[derive(Debug)]
 struct Throttle {
     longest: Duration,
-    /// No attempt starts before this time. Locked only to read or set it.
+    /// No attempt starts before this time. Locked only to read or set it, never across an
+    /// await.
     until: Mutex<Option<Instant>>,
 }
 
@@ -275,20 +276,11 @@ impl Exporter {
     /// Prepare the bytes sent on every attempt of one request, compressed here, once.
     /// OTLP/HTTP sends them as the body, and gRPC as the one message of the call.
     pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<ExportBody, Error> {
-        let compress = match &self.transport {
-            Transport::Grpc(grpc) => grpc.gzip,
-            Transport::Http(http) => http.gzip,
-        };
-        let payload = if compress {
-            Bytes::from(gzip(&encoded)?)
-        } else {
-            Bytes::from(encoded)
-        };
         match &self.transport {
-            Transport::Grpc(_) => ExportBody::grpc(payload, compress),
-            Transport::Http(_) => Ok(ExportBody {
+            Transport::Grpc(grpc) => ExportBody::grpc(payload(encoded, grpc.gzip)?, grpc.gzip),
+            Transport::Http(http) => Ok(ExportBody {
                 prefix: Bytes::new(),
-                payload,
+                payload: payload(encoded, http.gzip)?,
             }),
         }
     }
@@ -306,6 +298,12 @@ impl Exporter {
             self.throttle.hold(requested);
         }
         result
+    }
+
+    /// How long the next attempt waits at least, when a receiver asked for a wait that is not
+    /// over yet.
+    pub fn held_for(&self) -> Option<Duration> {
+        self.throttle.remaining()
     }
 
     #[cfg(test)]
@@ -349,11 +347,24 @@ impl ExportBody {
 }
 
 impl Throttle {
+    /// Returns once no wait is in force. The exports of several topics share the exporter, so
+    /// an answer to another of them can ask for a longer wait during the sleep. The time is
+    /// therefore read again after it.
     async fn wait(&self) {
-        let until = *self.until.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(until) = until {
+        while let Some(until) = self.in_force() {
             tokio::time::sleep_until(until).await;
         }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.in_force()
+            .map(|until| until.saturating_duration_since(Instant::now()))
+    }
+
+    /// The time that attempts wait for, while it is ahead.
+    fn in_force(&self) -> Option<Instant> {
+        let until = *self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        until.filter(|until| *until > Instant::now())
     }
 
     /// Hold the attempts that follow for `requested`, capped the way the SDK caps the wait
@@ -372,7 +383,7 @@ impl Throttle {
 }
 
 #[derive(Debug)]
-pub struct GrpcExporter {
+struct GrpcExporter {
     endpoint: Endpoint,
     /// Locked only to read or replace the channel, never across an await.
     current: Mutex<CurrentChannel>,
@@ -383,14 +394,12 @@ pub struct GrpcExporter {
     timeout: Duration,
 }
 
-/// The channel that exports use, and how many times it was replaced.
+/// The channel that exports use.
 #[derive(Debug, Clone)]
 struct CurrentChannel {
     channel: Channel,
-    generation: u64,
     /// Held by the exporter and by every call on the channel, so the tasks of the channel
     /// are cancelled after the last of them.
-    #[expect(dead_code, reason = "Held for its drop, never read")]
     in_use: Arc<ChannelUse>,
 }
 
@@ -423,7 +432,7 @@ struct ChannelExecutor(Weak<ChannelUse>);
 impl GrpcExporter {
     /// Build the channel without connecting it. It connects on the first export and again
     /// after a connection drops, so a collector that starts after the sink is still reached.
-    pub fn new(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
+    fn new(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
         let metadata = metadata(&settings.headers)?;
 
         let mut endpoint = Endpoint::from_shared(settings.endpoint.to_string())
@@ -468,7 +477,7 @@ impl GrpcExporter {
 
     async fn export(&self, body: ExportBody) -> Result<ExportLogsServiceResponse, ExportError> {
         let current = self.current();
-        let generation = current.generation;
+        let generation = current.in_use.generation;
         // tonic reads the status details of a response with an `expect`. A panic that leaves
         // `consume` ends the runtime with every connector in it, so it stops here. The panic
         // hides the status, so the failure is permanent, even when the receiver refused the
@@ -508,8 +517,8 @@ impl GrpcExporter {
     /// channel that another one already replaced leaves the new channel alone.
     fn replace_channel(&self, timed_out: u64) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.generation == timed_out {
-            let next = current.generation.wrapping_add(1);
+        if current.in_use.generation == timed_out {
+            let next = timed_out.wrapping_add(1);
             *current = CurrentChannel::new(&self.endpoint, next, &self.tasks);
         }
     }
@@ -552,7 +561,7 @@ impl GrpcExporter {
                 // tonic ends a call without response headers at the timeout it was given,
                 // which is the one of `export`, so either of the two can come first.
                 if ended_by_tonic_timeout(&status) {
-                    self.replace_channel(current.generation);
+                    self.replace_channel(current.in_use.generation);
                 }
                 ExportError::from_status(&status, status_from_receiver.load(Ordering::Relaxed))
             })
@@ -569,7 +578,6 @@ impl CurrentChannel {
         let executor = ChannelExecutor(Arc::downgrade(&in_use));
         Self {
             channel: endpoint.clone().executor(executor).connect_lazy(),
-            generation,
             in_use,
         }
     }
@@ -689,8 +697,8 @@ fn metadata(headers: &[(String, String)]) -> Result<MetadataMap, Error> {
 }
 
 /// The channel of one call. It sends the message that `prepare_body` made, so that a retry
-/// does not build it again. It notes whether the receiver sent a status, and keeps tonic
-/// from reading a response that is not gRPC.
+/// does not build it again. It notes whether the receiver refused the call with a status, and
+/// keeps tonic from reading a response that is not gRPC.
 struct ObservedChannel {
     channel: Channel,
     /// The prefix of the message, then its bytes.
@@ -717,7 +725,7 @@ impl Service<http::Request<Body>> for ObservedChannel {
             .call(http::Request::from_parts(head, Body::new(message)));
         Box::pin(async move {
             let response = answer.await?;
-            if response.headers().contains_key(GRPC_STATUS) {
+            if refuses(response.headers()) {
                 status_from_receiver.store(true, Ordering::Relaxed);
             }
             // A gRPC response has the HTTP status 200. Any other comes from a proxy or a load
@@ -735,6 +743,15 @@ impl Service<http::Request<Body>> for ObservedChannel {
             }))
         })
     }
+}
+
+/// Whether the receiver refused the call in these headers or trailers. After a `grpc-status`
+/// of `0`, which is `OK`, a status of the call is one that tonic built, as for a response
+/// above the size that it reads.
+fn refuses(headers: &HeaderMap) -> bool {
+    headers
+        .get(GRPC_STATUS)
+        .is_some_and(|status| status.as_bytes() != b"0")
 }
 
 /// A request body of one gRPC message that is encoded already.
@@ -773,7 +790,7 @@ impl http_body::Body for ObservedBody {
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
         if let Some(Ok(frame)) = &frame
             && let Some(trailers) = frame.trailers_ref()
-            && trailers.contains_key(GRPC_STATUS)
+            && refuses(trailers)
         {
             self.status_from_receiver.store(true, Ordering::Relaxed);
         }
@@ -821,14 +838,14 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
 }
 
 #[derive(Debug)]
-pub struct HttpExporter {
+struct HttpExporter {
     client: reqwest::Client,
     url: Url,
     gzip: bool,
 }
 
 impl HttpExporter {
-    pub fn new(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
+    fn new(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
         let mut headers = HeaderMap::with_capacity(settings.headers.len() + 2);
         for (key, value) in &settings.headers {
             let name = HeaderName::from_bytes(key.as_bytes())
@@ -982,6 +999,15 @@ fn with_causes(head: String, mut source: Option<&(dyn StdError + 'static)>) -> S
         source = cause.source();
     }
     text
+}
+
+/// The bytes of a request as they go out.
+fn payload(encoded: Vec<u8>, compress: bool) -> Result<Bytes, Error> {
+    if compress {
+        gzip(&encoded).map(Bytes::from)
+    } else {
+        Ok(Bytes::from(encoded))
+    }
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1219,13 +1245,33 @@ mod tests {
     /// The address of a receiver that accepts every export and announces a response of 5 MiB,
     /// which is above what the client reads.
     async fn receiver_with_a_response_above_the_limit() -> SocketAddr {
+        serve(
+            axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/grpc")], message_of_5_mib()) }),
+        )
+        .await
+    }
+
+    /// Like `receiver_with_a_response_above_the_limit`, with the status `OK` in the response
+    /// headers, where the gRPC specification allows a status only without a message.
+    async fn receiver_with_ok_before_a_response_above_the_limit() -> SocketAddr {
         serve(axum::Router::new().fallback(|| async {
-            // One gRPC message: not compressed, then its length.
-            let mut message = vec![0];
-            message.extend_from_slice(&(5_u32 * 1024 * 1024).to_be_bytes());
-            ([(CONTENT_TYPE, "application/grpc")], message)
+            (
+                [
+                    (CONTENT_TYPE.as_str(), "application/grpc"),
+                    (GRPC_STATUS, "0"),
+                ],
+                message_of_5_mib(),
+            )
         }))
         .await
+    }
+
+    /// The prefix of one gRPC message: not compressed, then its length.
+    fn message_of_5_mib() -> Vec<u8> {
+        let mut message = vec![0];
+        message.extend_from_slice(&(5_u32 * 1024 * 1024).to_be_bytes());
+        message
     }
 
     /// A response body without a message that ends with a status in its trailers, which is
@@ -1662,6 +1708,26 @@ mod tests {
         );
     }
 
+    // The receiver has the request here as well, and `OUT_OF_RANGE` is the code that tonic
+    // gives the response, not an answer to the request.
+    #[test]
+    fn given_grpc_response_above_the_size_limit_after_an_ok_status_should_be_permanent() {
+        let result = run(async {
+            let address = receiver_with_ok_before_a_response_above_the_limit().await;
+            let exporter = grpc_exporter(address, false, &[]);
+
+            exporter.export(encoded(&one_record())).await
+        });
+
+        let Err(ExportError::Permanent(message)) = &result else {
+            panic!("the sink could not read the response: {result:?}");
+        };
+        assert!(
+            message.starts_with("gRPC OutOfRange, set by the client: "),
+            "{message}"
+        );
+    }
+
     #[test]
     fn given_grpc_refusal_with_a_long_message_should_keep_the_status_of_the_receiver() {
         let result = run(async {
@@ -1718,7 +1784,7 @@ mod tests {
                 .call(exporter.current(), encoded(&one_record()))
                 .await;
             let closed = tokio::time::timeout(Duration::from_secs(2), receiver.closed).await;
-            (result, exporter.current().generation, closed)
+            (result, exporter.current().in_use.generation, closed)
         });
 
         assert!(
@@ -1964,6 +2030,41 @@ mod tests {
         assert_eq!(waited, Duration::from_secs(5));
     }
 
+    // The exports of several topics share the throttle, so the answer to one can ask for a
+    // longer wait while the attempt of another sleeps.
+    #[test]
+    fn given_longer_requested_delay_during_a_wait_should_hold_the_waiting_attempt_too() {
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::from_secs(10));
+            throttle.hold(Duration::from_secs(2));
+            let started = Instant::now();
+            tokio::join!(throttle.wait(), async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                throttle.hold(Duration::from_secs(8));
+            });
+            started.elapsed()
+        });
+
+        assert_eq!(waited, Duration::from_secs(9));
+    }
+
+    #[test]
+    fn given_wait_in_force_should_report_what_is_left_of_it_and_nothing_once_it_is_over() {
+        let (at_first, later, over) = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::from_secs(10));
+            let at_first = throttle.remaining();
+            throttle.hold(Duration::from_secs(4));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let later = throttle.remaining();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            (at_first, later, throttle.remaining())
+        });
+
+        assert_eq!(at_first, None);
+        assert_eq!(later, Some(Duration::from_secs(3)));
+        assert_eq!(over, None);
+    }
+
     #[test]
     fn given_requested_delay_that_no_instant_can_hold_should_start_the_attempt_at_once() {
         let waited = run_on_a_paused_clock(async {
@@ -2194,7 +2295,7 @@ mod tests {
                 matches!(second, Err(ExportError::Transient { .. })),
                 "{second:?}"
             );
-            exporter.current().generation
+            exporter.current().in_use.generation
         });
 
         assert_eq!(generation, 1);

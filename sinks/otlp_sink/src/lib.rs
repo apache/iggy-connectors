@@ -556,10 +556,15 @@ impl OtlpSink {
             packed.last_offset
         );
         let exporter = &opened.exporter;
-        let body = exporter.prepare_body(packed.body)?;
+        let body = exporter
+            .prepare_body(packed.body)
+            .inspect_err(|error| error!("{context} failed before its first attempt: {error}"))?;
 
         let mut attempts = 0u32;
         let started = Instant::now();
+        // The exporter holds an attempt for a delay that a receiver asked for, a retry
+        // included. The loop takes the delay too, so that it sleeps it in one wait and its
+        // log names it.
         let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
@@ -567,6 +572,9 @@ impl OtlpSink {
             ExportError::retry_after,
             || {
                 attempts += 1;
+                if let Some(wait) = exporter.held_for() {
+                    info!("{context} waits {wait:?} or longer, as the receiver asked");
+                }
                 exporter.export(body.clone())
             },
         )
@@ -1236,7 +1244,16 @@ mod tests {
         (result, requests, sink)
     }
 
-    /// Like `consume_over_grpc`, with the metadata of each export.
+    /// The time from the first export that the receiver got to the second, which no setup of
+    /// the test is part of.
+    fn time_between_two_exports(received: &[Received]) -> Duration {
+        let [first, second] = received else {
+            panic!("the receiver got {} exports, not two", received.len());
+        };
+        second.at.duration_since(first.at)
+    }
+
+    /// Like `consume_over_grpc`, with the metadata and the time of each export.
     fn receive_over_grpc(
         replies: impl IntoIterator<Item = Reply>,
         configure: impl FnOnce(&mut OtlpSinkConfig),
@@ -1365,9 +1382,8 @@ mod tests {
     #[test]
     fn given_grpc_retry_info_should_wait_for_the_delay_it_asks_for() {
         let asked = Duration::from_millis(300);
-        let started = Instant::now();
 
-        let (result, received, _) = consume_over_grpc(
+        let (result, received, _) = receive_over_grpc(
             [
                 refusal_with_retry_info(tonic::Code::Unavailable, asked),
                 Ok(ExportLogsServiceResponse::default()),
@@ -1377,28 +1393,34 @@ mod tests {
         );
 
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(received.len(), 2);
-        assert!(started.elapsed() >= asked, "{:?}", started.elapsed());
+        let waited = time_between_two_exports(&received);
+        assert!(waited >= asked, "{waited:?}");
     }
 
     // `consume` does not return while it waits, so a receiver must not hold it for longer
-    // than the operator allowed for one backoff. The SDK caps the wait at the `max_delay` of
-    // the policy and tests that on a paused clock.
+    // than the operator allowed for one backoff.
     #[test]
     fn given_grpc_retry_info_above_max_retry_delay_should_retry_under_that_cap() {
-        let (result, received, sink) = consume_over_grpc(
+        let (result, received, _) = receive_over_grpc(
             [
                 refusal_with_retry_info(tonic::Code::Unavailable, Duration::from_secs(30)),
                 Ok(ExportLogsServiceResponse::default()),
             ],
-            |config| config.max_retry_delay = Some("2ms".to_owned()),
+            |config| config.max_retry_delay = Some("100ms".to_owned()),
             vec![raw_message(request_with_body("throttled"))],
         );
 
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(received.len(), 2);
-        let opened = sink.opened.as_ref().expect("the sink is open");
-        assert_eq!(opened.settings.retry.max_delay, Duration::from_millis(2));
+        let waited = time_between_two_exports(&received);
+        // Past the cap the wait is drawn from the jitter window just below it.
+        assert!(
+            waited >= Duration::from_millis(80),
+            "the RetryInfo must lengthen the 1ms backoff, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "a RetryInfo of 30s must be capped at the 100ms max_retry_delay, waited {waited:?}"
+        );
     }
 
     // The specification retries `OUT_OF_RANGE`. A tonic receiver sends it for a request above
@@ -1431,9 +1453,8 @@ mod tests {
         let accepted = request_with_body("to accept");
         // Room for one of the two messages, so each is a request of its own.
         let limit = refused.len();
-        let started = Instant::now();
 
-        let (result, received, _) = consume_over_grpc(
+        let (result, received, _) = receive_over_grpc(
             [
                 refusal_with_retry_info(tonic::Code::Unavailable, asked),
                 Ok(ExportLogsServiceResponse::default()),
@@ -1450,8 +1471,10 @@ mod tests {
             matches!(result, Err(Error::CannotStoreData(_))),
             "{result:?}"
         );
-        assert_eq!(received, [decoded(&refused), decoded(&accepted)]);
-        assert!(started.elapsed() >= asked, "{:?}", started.elapsed());
+        let waited = time_between_two_exports(&received);
+        assert!(waited >= asked, "{waited:?}");
+        let requests: Vec<_> = received.into_iter().map(|export| export.request).collect();
+        assert_eq!(requests, [decoded(&refused), decoded(&accepted)]);
     }
 
     #[test]

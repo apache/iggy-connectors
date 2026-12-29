@@ -28,7 +28,7 @@ use prost::bytes::Bytes;
 use prost::encoding;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -90,6 +90,7 @@ pub fn status_with_detail(code: Code, type_url: &str, value: &[u8]) -> Status {
 pub struct Received {
     pub request: ExportLogsServiceRequest,
     pub metadata: MetadataMap,
+    pub at: Instant,
 }
 
 /// Answers the first exports with the scripted replies in order, then every later one with
@@ -161,7 +162,11 @@ impl LogsService for ScriptedReceiver {
                 .get(received.len())
                 .or_else(|| self.replies.last())
                 .cloned();
-            received.push(Received { request, metadata });
+            received.push(Received {
+                request,
+                metadata,
+                at: Instant::now(),
+            });
             reply
         };
         match reply {

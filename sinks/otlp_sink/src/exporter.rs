@@ -25,7 +25,7 @@ use http::uri::PathAndQuery;
 use http_body::Frame;
 use hyper::rt::Executor;
 use iggy_connector_sdk::Error;
-use iggy_connector_sdk::retry::requested_retry_after;
+use iggy_connector_sdk::retry::{requested_retry_after, retry_after_delay};
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
@@ -42,7 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::Service;
@@ -71,41 +72,19 @@ pub enum ExportError {
         retry_after: Option<Duration>,
     },
     Permanent(String),
-    /// A tonic receiver answers a request above the size it accepts with `OutOfRange`, which
-    /// the specification retries.
-    LimitExceeded(String),
 }
 
 impl ExportError {
-    /// Whether another attempt can succeed. A request above `max_request_bytes` that hits
-    /// a limit has most likely hit the size limit, so it would fail the same way again.
-    pub const fn is_retryable(&self, oversized: bool) -> bool {
-        match self {
-            Self::Transient { .. } => true,
-            Self::LimitExceeded(_) => !oversized,
-            Self::Permanent(_) => false,
-        }
-    }
-
-    /// The error that `consume` returns once the attempts end: permanent when another
-    /// attempt could not succeed.
-    pub fn into_sdk_error(self, oversized: bool) -> Error {
-        let retryable = self.is_retryable(oversized);
-        let (Self::Transient { message, .. }
-        | Self::Permanent(message)
-        | Self::LimitExceeded(message)) = self;
-        if retryable {
-            Error::CannotStoreData(message)
-        } else {
-            Error::PermanentHttpError(message)
-        }
+    /// Whether another attempt can succeed.
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::Transient { .. })
     }
 
     /// The delay that the receiver asked for before the next attempt.
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Transient { retry_after, .. } => *retry_after,
-            Self::LimitExceeded(_) | Self::Permanent(_) => None,
+            Self::Permanent(_) => None,
         }
     }
 
@@ -128,8 +107,8 @@ impl ExportError {
         };
         let message = with_causes(head, status.source());
         match (status.code(), requested_retry_delay(status)) {
-            // The codes that the specification retries. With a `RetryInfo` the receiver has
-            // said that the request itself is fine, whatever its size.
+            // The codes that the specification retries, `ResourceExhausted` only with a
+            // `RetryInfo`.
             (
                 tonic::Code::Cancelled
                 | tonic::Code::DeadlineExceeded
@@ -138,12 +117,17 @@ impl ExportError {
                 | tonic::Code::DataLoss,
                 retry_after,
             )
-            | (tonic::Code::ResourceExhausted | tonic::Code::OutOfRange, retry_after @ Some(_)) => {
-                Self::Transient {
-                    message,
-                    retry_after,
-                }
-            }
+            | (tonic::Code::ResourceExhausted, retry_after @ Some(_)) => Self::Transient {
+                message,
+                retry_after,
+            },
+            // The specification retries this one as well. tonic builds a status with the same
+            // code for a response above the size that it reads, and that receiver has the
+            // request.
+            (tonic::Code::OutOfRange, retry_after) if from_receiver => Self::Transient {
+                message,
+                retry_after,
+            },
             // tonic reports a connection that breaks during a call with one of these, built on
             // the client with the cause as its source. `ResourceExhausted` is its code for a
             // peer that resets the stream with `ENHANCE_YOUR_CALM`. A status the server sent
@@ -158,11 +142,8 @@ impl ExportError {
                     retry_after: None,
                 }
             }
-            (tonic::Code::OutOfRange, None) if from_receiver => Self::LimitExceeded(message),
-            // The specification retries `ResourceExhausted` only with a `RetryInfo`. Without
-            // one it is what grpc-go receivers, the Collector among them, answer to a request
-            // above their size limit. tonic builds `OutOfRange` for a response above the size
-            // that it reads, and that receiver has the request.
+            // `ResourceExhausted` without a `RetryInfo` is what grpc-go receivers, the
+            // Collector among them, answer to a request above their size limit.
             (
                 tonic::Code::Ok
                 | tonic::Code::Unknown
@@ -222,10 +203,17 @@ impl ExportError {
 
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Transient { message, .. }
-        | Self::Permanent(message)
-        | Self::LimitExceeded(message)) = self;
+        let (Self::Transient { message, .. } | Self::Permanent(message)) = self;
         f.write_str(message)
+    }
+}
+
+impl From<ExportError> for Error {
+    fn from(error: ExportError) -> Self {
+        match error {
+            ExportError::Permanent(message) => Self::PermanentHttpError(message),
+            ExportError::Transient { message, .. } => Self::CannotStoreData(message),
+        }
     }
 }
 
@@ -238,35 +226,147 @@ pub struct ExporterSettings<'a> {
     pub path: &'static str,
     pub gzip: bool,
     pub timeout: Duration,
+    /// The longest wait that a receiver can ask for.
+    pub max_retry_delay: Duration,
     pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
-pub enum Exporter {
+pub struct Exporter {
+    transport: Transport,
+    throttle: Throttle,
+}
+
+#[derive(Debug)]
+enum Transport {
     /// Boxed because the endpoint that it keeps is several times the size of the HTTP client.
     Grpc(Box<GrpcExporter>),
     Http(HttpExporter),
 }
 
+/// The bytes of one request, made once and sent on every attempt. A clone copies none of them.
+#[derive(Debug, Clone)]
+pub struct ExportBody {
+    /// The prefix of a gRPC message. Empty with OTLP/HTTP, which sends the payload alone.
+    prefix: Bytes,
+    payload: Bytes,
+}
+
+/// The wait that a receiver asked for, kept for the requests that come after the one it
+/// answered. The retries of that one wait in their own loop, which ends with the request.
+#[derive(Debug)]
+struct Throttle {
+    longest: Duration,
+    /// No attempt starts before this time. Locked only to read or set it.
+    until: Mutex<Option<Instant>>,
+}
+
 impl Exporter {
+    pub fn grpc(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
+        let transport = Transport::Grpc(Box::new(GrpcExporter::new(settings)?));
+        Ok(Self::new(transport, settings))
+    }
+
+    pub fn http(settings: &ExporterSettings<'_>) -> Result<Self, Error> {
+        let transport = Transport::Http(HttpExporter::new(settings)?);
+        Ok(Self::new(transport, settings))
+    }
+
     /// Prepare the bytes sent on every attempt of one request, compressed here, once.
     /// OTLP/HTTP sends them as the body, and gRPC as the one message of the call.
-    pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<Bytes, Error> {
-        let compress = match self {
-            Self::Grpc(grpc) => grpc.gzip,
-            Self::Http(http) => http.gzip,
+    pub fn prepare_body(&self, encoded: Vec<u8>) -> Result<ExportBody, Error> {
+        let compress = match &self.transport {
+            Transport::Grpc(grpc) => grpc.gzip,
+            Transport::Http(http) => http.gzip,
         };
-        if compress {
-            gzip(&encoded).map(Bytes::from)
+        let payload = if compress {
+            Bytes::from(gzip(&encoded)?)
         } else {
-            Ok(Bytes::from(encoded))
+            Bytes::from(encoded)
+        };
+        match &self.transport {
+            Transport::Grpc(_) => ExportBody::grpc(payload, compress),
+            Transport::Http(_) => Ok(ExportBody {
+                prefix: Bytes::new(),
+                payload,
+            }),
         }
     }
 
-    pub async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
-        match self {
-            Self::Grpc(grpc) => grpc.export(body).await,
-            Self::Http(http) => http.export(body).await,
+    /// One attempt. It starts once the wait that the receiver last asked for is over.
+    pub async fn export(&self, body: ExportBody) -> Result<ExportLogsServiceResponse, ExportError> {
+        self.throttle.wait().await;
+        let result = match &self.transport {
+            Transport::Grpc(grpc) => grpc.export(body).await,
+            Transport::Http(http) => http.export(body.payload).await,
+        };
+        if let Err(error) = &result
+            && let Some(requested) = error.retry_after()
+        {
+            self.throttle.hold(requested);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub const fn is_grpc(&self) -> bool {
+        matches!(self.transport, Transport::Grpc(_))
+    }
+
+    /// Stop the transport. A gRPC connection is closed when this returns.
+    pub async fn close(&self) {
+        match &self.transport {
+            Transport::Grpc(grpc) => grpc.tasks.close().await,
+            Transport::Http(_) => {}
+        }
+    }
+
+    fn new(transport: Transport, settings: &ExporterSettings<'_>) -> Self {
+        Self {
+            transport,
+            throttle: Throttle {
+                longest: settings.max_retry_delay,
+                until: Mutex::default(),
+            },
+        }
+    }
+}
+
+impl ExportBody {
+    /// One gRPC message: its prefix, then its bytes, which are not copied. The prefix is one
+    /// byte that says whether the message is compressed, and four bytes of its length.
+    fn grpc(payload: Bytes, compressed: bool) -> Result<Self, Error> {
+        let length = u32::try_from(payload.len()).map_err(|_| {
+            Error::PermanentHttpError("a gRPC message holds less than 4 GiB".to_owned())
+        })?;
+        let [first, second, third, fourth] = length.to_be_bytes();
+        let prefix = [u8::from(compressed), first, second, third, fourth];
+        Ok(Self {
+            prefix: Bytes::copy_from_slice(&prefix),
+            payload,
+        })
+    }
+}
+
+impl Throttle {
+    async fn wait(&self) {
+        let until = *self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(until) = until {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    /// Hold the attempts that follow for `requested`, capped the way the SDK caps the wait
+    /// before a retry. A wait that is in force already is never shortened.
+    fn hold(&self, requested: Duration) {
+        let delay = retry_after_delay(Some(requested), Duration::ZERO, self.longest);
+        // No `Instant` is that far ahead on some platforms.
+        let Some(until) = Instant::now().checked_add(delay) else {
+            return;
+        };
+        let mut current = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.is_none_or(|current| current < until) {
+            *current = Some(until);
         }
     }
 }
@@ -276,6 +376,7 @@ pub struct GrpcExporter {
     endpoint: Endpoint,
     /// Locked only to read or replace the channel, never across an await.
     current: Mutex<CurrentChannel>,
+    tasks: Arc<Tasks>,
     path: PathAndQuery,
     metadata: MetadataMap,
     gzip: bool,
@@ -287,22 +388,37 @@ pub struct GrpcExporter {
 struct CurrentChannel {
     channel: Channel,
     generation: u64,
-    /// Held by the exporter and by every call on the channel, so the tasks end with the last
-    /// of them.
+    /// Held by the exporter and by every call on the channel, so the tasks of the channel
+    /// are cancelled after the last of them.
     #[expect(dead_code, reason = "Held for its drop, never read")]
-    tasks: Arc<ChannelTasks>,
+    in_use: Arc<ChannelUse>,
 }
 
-/// The tasks that tonic and hyper spawned for one channel. They are detached, and hyper keeps
-/// a request that the receiver gave no stream, with its connection, after the channel is
-/// gone. The drop of this list ends them all, and the connection with them.
+/// The tasks that tonic and hyper spawned for the channels of one exporter. They are
+/// detached, and hyper keeps a request that the receiver gave no stream, with its connection,
+/// after the channel is gone. A cancelled task holds its connection until it has stopped.
 #[derive(Debug, Default)]
-struct ChannelTasks(Mutex<Vec<AbortHandle>>);
+struct Tasks(Mutex<TaskList>);
 
-/// Spawns the tasks of one channel and adds them to its list. The tasks own a copy of it, so
-/// it must not keep the list alive.
+#[derive(Debug, Default)]
+struct TaskList {
+    /// Set by `close`, after which no task starts.
+    closed: bool,
+    /// Each task with the generation of its channel, until it has stopped.
+    running: Vec<(u64, JoinHandle<()>)>,
+}
+
+/// Its drop cancels the tasks of one channel.
+#[derive(Debug)]
+struct ChannelUse {
+    generation: u64,
+    tasks: Arc<Tasks>,
+}
+
+/// Spawns the tasks of one channel. The tasks own a copy of it, so it must not keep the
+/// channel in use.
 #[derive(Debug, Clone)]
-struct ChannelExecutor(Weak<ChannelTasks>);
+struct ChannelExecutor(Weak<ChannelUse>);
 
 impl GrpcExporter {
     /// Build the channel without connecting it. It connects on the first export and again
@@ -338,8 +454,10 @@ impl GrpcExporter {
             })?;
         }
 
+        let tasks = Arc::new(Tasks::default());
         Ok(Self {
-            current: Mutex::new(CurrentChannel::new(&endpoint, 0)),
+            current: Mutex::new(CurrentChannel::new(&endpoint, 0, &tasks)),
+            tasks,
             endpoint,
             path: PathAndQuery::from_static(settings.path),
             metadata,
@@ -348,7 +466,7 @@ impl GrpcExporter {
         })
     }
 
-    async fn export(&self, body: Bytes) -> Result<ExportLogsServiceResponse, ExportError> {
+    async fn export(&self, body: ExportBody) -> Result<ExportLogsServiceResponse, ExportError> {
         let current = self.current();
         let generation = current.generation;
         // tonic reads the status details of a response with an `expect`. A panic that leaves
@@ -384,14 +502,15 @@ impl GrpcExporter {
     /// Replace the channel that an attempt timed out on. tonic keeps a connect that the
     /// attempt left behind, and nothing polls it until the next export, which would get its
     /// failure at once without a connect of its own. A new channel starts from nothing, and
-    /// the old one ends its tasks when its last call is over.
+    /// the tasks of the old one are cancelled when its last call is over.
     ///
     /// Exports of several topics share the exporter, so an attempt that timed out on a
     /// channel that another one already replaced leaves the new channel alone.
     fn replace_channel(&self, timed_out: u64) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if current.generation == timed_out {
-            *current = CurrentChannel::new(&self.endpoint, current.generation.wrapping_add(1));
+            let next = current.generation.wrapping_add(1);
+            *current = CurrentChannel::new(&self.endpoint, next, &self.tasks);
         }
     }
 
@@ -399,12 +518,12 @@ impl GrpcExporter {
     async fn call(
         &self,
         current: CurrentChannel,
-        body: Bytes,
+        body: ExportBody,
     ) -> Result<ExportLogsServiceResponse, ExportError> {
         let status_from_receiver = Arc::new(AtomicBool::new(false));
         let mut grpc = tonic::client::Grpc::new(ObservedChannel {
             channel: current.channel,
-            message: grpc_message(body, self.gzip)?,
+            message: [body.prefix, body.payload],
             status_from_receiver: Arc::clone(&status_from_receiver),
         });
         // tonic compresses no request here. It names the encoding of the message in
@@ -441,27 +560,59 @@ impl GrpcExporter {
 }
 
 impl CurrentChannel {
-    /// A channel that is not connected yet, with a task list of its own.
-    fn new(endpoint: &Endpoint, generation: u64) -> Self {
-        let tasks = Arc::new(ChannelTasks::default());
-        let channel = endpoint
-            .clone()
-            .executor(ChannelExecutor(Arc::downgrade(&tasks)))
-            .connect_lazy();
-        Self {
-            channel,
+    /// A channel that is not connected yet.
+    fn new(endpoint: &Endpoint, generation: u64, tasks: &Arc<Tasks>) -> Self {
+        let in_use = Arc::new(ChannelUse {
             generation,
-            tasks,
+            tasks: Arc::clone(tasks),
+        });
+        let executor = ChannelExecutor(Arc::downgrade(&in_use));
+        Self {
+            channel: endpoint.clone().executor(executor).connect_lazy(),
+            generation,
+            in_use,
         }
     }
 }
 
-impl Drop for ChannelTasks {
-    fn drop(&mut self) {
-        let tasks = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for task in tasks.drain(..) {
+impl Tasks {
+    fn spawn(&self, generation: u64, task: impl Future<Output = ()> + Send + 'static) {
+        let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if list.closed {
+            return;
+        }
+        // hyper spawns tasks for every request, and they end with it.
+        list.running.retain(|(_, started)| !started.is_finished());
+        list.running.push((generation, tokio::spawn(task)));
+    }
+
+    fn cancel(&self, generation: u64) {
+        let list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, task) in list.running.iter().filter(|(of, _)| *of == generation) {
             task.abort();
         }
+    }
+
+    /// Cancel every task and wait until each has stopped. tokio cancels a task the next time
+    /// that it runs it, so the connections are still open when `abort` returns.
+    async fn close(&self) {
+        let running = {
+            let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            list.closed = true;
+            std::mem::take(&mut list.running)
+        };
+        for (_, task) in &running {
+            task.abort();
+        }
+        for (_, task) in running {
+            let _: Option<()> = task.await.ok();
+        }
+    }
+}
+
+impl Drop for ChannelUse {
+    fn drop(&mut self) {
+        self.tasks.cancel(self.generation);
     }
 }
 
@@ -470,17 +621,12 @@ where
     Task: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, task: Task) {
-        // A channel that nothing uses anymore starts no task.
-        let Some(channel_tasks) = self.0.upgrade() else {
+        // A channel that nothing uses anymore starts no task. This one stays in use until the
+        // task is listed, so that the cancellation of the channel finds it.
+        let Some(in_use) = self.0.upgrade() else {
             return;
         };
-        let mut running = channel_tasks
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // hyper spawns tasks for every request, and they end with it.
-        running.retain(|handle| !handle.is_finished());
-        running.push(tokio::spawn(task).abort_handle());
+        in_use.tasks.spawn(in_use.generation, task);
     }
 }
 
@@ -543,7 +689,7 @@ fn metadata(headers: &[(String, String)]) -> Result<MetadataMap, Error> {
 }
 
 /// The channel of one call. It sends the message that `prepare_body` made, so that a retry
-/// does not compress it again. It notes whether the receiver sent a status, and keeps tonic
+/// does not build it again. It notes whether the receiver sent a status, and keeps tonic
 /// from reading a response that is not gRPC.
 struct ObservedChannel {
     channel: Channel,
@@ -838,16 +984,6 @@ fn with_causes(head: String, mut source: Option<&(dyn StdError + 'static)>) -> S
     text
 }
 
-/// The one message of a gRPC call: its prefix, then its bytes, which are not copied. The
-/// prefix is one byte that says whether the message is compressed, and four bytes of its length.
-fn grpc_message(payload: Bytes, compressed: bool) -> Result<[Bytes; 2], ExportError> {
-    let length = u32::try_from(payload.len())
-        .map_err(|_| ExportError::Permanent("a gRPC message holds less than 4 GiB".to_owned()))?;
-    let [first, second, third, fourth] = length.to_be_bytes();
-    let prefix = [u8::from(compressed), first, second, third, fourth];
-    Ok([Bytes::copy_from_slice(&prefix), payload])
-}
-
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::default());
     encoder
@@ -881,6 +1017,32 @@ mod tests {
             .block_on(future)
     }
 
+    /// Where a task runs only when the future of the test waits.
+    fn run_on_one_thread<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    /// Where a wait takes no time and the clock still moves by its length.
+    fn run_on_a_paused_clock<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    fn throttle(longest: Duration) -> Throttle {
+        Throttle {
+            longest,
+            until: Mutex::default(),
+        }
+    }
+
     fn read_body(body: Vec<u8>) -> Result<Vec<u8>, ExportError> {
         let response = reqwest::Response::from(http::Response::new(body));
         run(success_body(response))
@@ -899,8 +1061,9 @@ mod tests {
         }
     }
 
-    fn encoded(request: &ExportLogsServiceRequest) -> Bytes {
-        Bytes::from(request.encode_to_vec())
+    /// The uncompressed gRPC message of `request`.
+    fn encoded(request: &ExportLogsServiceRequest) -> ExportBody {
+        ExportBody::grpc(Bytes::from(request.encode_to_vec()), false).expect("a short message")
     }
 
     fn gunzip(compressed: &[u8]) -> Vec<u8> {
@@ -920,6 +1083,7 @@ mod tests {
             path: GRPC_LOGS_METHOD,
             gzip,
             timeout: Duration::from_millis(500),
+            max_retry_delay: Duration::from_secs(10),
             headers: headers
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
@@ -1194,27 +1358,25 @@ mod tests {
             tonic::Code::DataLoss,
         ] {
             let error = ExportError::from_status(&tonic::Status::new(code, "x"), true);
-            assert!(error.is_retryable(false), "{code:?} should be retried");
-            assert!(error.is_retryable(true), "{code:?} is not about the size");
-            assert!(matches!(
-                error.into_sdk_error(false),
-                Error::CannotStoreData(_)
-            ));
+            assert!(error.is_retryable(), "{code:?} should be retried");
+            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
         }
     }
 
     #[test]
-    fn given_out_of_range_from_the_receiver_should_be_retried_unless_the_request_is_oversized() {
-        let status = tonic::Status::new(tonic::Code::OutOfRange, "x");
+    fn given_out_of_range_from_the_receiver_should_be_transient_with_or_without_a_retry_info() {
+        let code = tonic::Code::OutOfRange;
+        let asked = Duration::from_millis(1_500);
+        let with = refusal_with_retry_info(code, asked).expect_err("a failure");
+        let without = tonic::Status::new(code, "x");
 
-        let error = ExportError::from_status(&status, true);
+        for (status, retry_after) in [(with, Some(asked)), (without, None)] {
+            let error = ExportError::from_status(&status, true);
 
-        assert!(error.is_retryable(false));
-        assert!(!error.is_retryable(true), "a tonic receiver's size limit");
-        assert!(matches!(
-            error.into_sdk_error(false),
-            Error::CannotStoreData(_)
-        ));
+            assert!(error.is_retryable(), "{status:?}");
+            assert_eq!(error.retry_after(), retry_after);
+            assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
+        }
     }
 
     // tonic gives its own `OutOfRange` to a response above the size that it reads.
@@ -1224,11 +1386,8 @@ mod tests {
 
         let error = ExportError::from_status(&status, false);
 
-        assert!(!error.is_retryable(false));
-        assert!(matches!(
-            error.into_sdk_error(false),
-            Error::PermanentHttpError(_)
-        ));
+        assert!(!error.is_retryable());
+        assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
     }
 
     #[test]
@@ -1241,21 +1400,15 @@ mod tests {
         let unreadable = tonic::Status::with_details(code, "x", Bytes::from_static(&[0xff; 4]));
 
         let throttled = ExportError::from_status(&with, true);
-        assert!(throttled.is_retryable(true));
+        assert!(throttled.is_retryable());
         assert_eq!(throttled.retry_after(), Some(asked));
-        assert!(matches!(
-            throttled.into_sdk_error(false),
-            Error::CannotStoreData(_)
-        ));
+        assert!(matches!(Error::from(throttled), Error::CannotStoreData(_)));
 
         for status in [without, other, unreadable] {
             let error = ExportError::from_status(&status, true);
-            assert!(!error.is_retryable(false), "{status:?}");
+            assert!(!error.is_retryable(), "{status:?}");
             assert_eq!(error.retry_after(), None);
-            assert!(matches!(
-                error.into_sdk_error(false),
-                Error::PermanentHttpError(_)
-            ));
+            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
     }
 
@@ -1271,7 +1424,7 @@ mod tests {
 
             let error = ExportError::from_status(&status, true);
 
-            assert!(error.is_retryable(true));
+            assert!(error.is_retryable());
             assert_eq!(error.retry_after(), Some(Duration::ZERO), "{retry_info:?}");
         }
     }
@@ -1283,7 +1436,7 @@ mod tests {
 
         let error = ExportError::from_status(&status, true);
 
-        assert!(!error.is_retryable(false));
+        assert!(!error.is_retryable());
         assert_eq!(error.retry_after(), None);
     }
 
@@ -1301,25 +1454,22 @@ mod tests {
             tonic::Code::Unauthenticated,
         ] {
             let error = ExportError::from_status(&tonic::Status::new(code, "x"), true);
-            assert!(!error.is_retryable(false), "{code:?} should not be retried");
-            assert!(matches!(
-                error.into_sdk_error(false),
-                Error::PermanentHttpError(_)
-            ));
+            assert!(!error.is_retryable(), "{code:?} should not be retried");
+            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
     }
 
     // tonic gives `ResourceExhausted` to a stream that the peer resets with
-    // `ENHANCE_YOUR_CALM`. That is about the rate of the sender, not the size of the request.
+    // `ENHANCE_YOUR_CALM`, which no receiver sent as the status of the call.
     #[test]
-    fn given_limit_status_from_a_broken_connection_should_retry_an_oversized_request() {
+    fn given_resource_exhausted_from_a_broken_connection_should_be_transient() {
         let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "stream reset");
         let mut status = tonic::Status::new(tonic::Code::ResourceExhausted, "stream reset");
         let _: &mut tonic::Status = status.set_source(Arc::new(reset));
 
         let error = ExportError::from_status(&status, false);
 
-        assert!(error.is_retryable(true), "{error:?}");
+        assert!(error.is_retryable(), "{error:?}");
     }
 
     #[test]
@@ -1330,15 +1480,8 @@ mod tests {
 
         let error = ExportError::from_status(&status, false);
 
-        assert!(error.is_retryable(false));
+        assert!(error.is_retryable());
         assert_eq!(error.to_string().matches("connection reset").count(), 1);
-    }
-
-    #[test]
-    fn given_oversized_request_should_still_retry_an_http_failure() {
-        let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, None, b"");
-
-        assert!(error.is_retryable(true));
     }
 
     #[test]
@@ -1549,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn given_out_of_range_in_the_trailers_should_be_the_limit_of_the_receiver() {
+    fn given_out_of_range_in_the_trailers_should_be_read_as_sent_by_the_receiver() {
         let result = run(async {
             let address = receiver_with_status_in_trailers(tonic::Code::OutOfRange).await;
             let exporter = grpc_exporter(address, false, &[]);
@@ -1558,7 +1701,7 @@ mod tests {
         });
 
         assert!(
-            matches!(result, Err(ExportError::LimitExceeded(_))),
+            matches!(result, Err(ExportError::Transient { .. })),
             "{result:?}"
         );
     }
@@ -1583,7 +1726,10 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(generation, 1);
-        assert!(closed.is_ok(), "the receiver still has the connection");
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "the receiver did not see the connection close: {closed:?}"
+        );
     }
 
     // hyper holds a request that got no stream, and does not see that its channel is gone.
@@ -1610,7 +1756,29 @@ mod tests {
             );
         }
         assert!(open_between_calls, "a call still uses the channel");
-        assert!(closed.is_ok(), "the receiver still has the connection");
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "the receiver did not see the connection close: {closed:?}"
+        );
+    }
+
+    /// A channel of `generation` that is in use, and the executor of its tasks.
+    fn channel_in_use(tasks: &Arc<Tasks>, generation: u64) -> (Arc<ChannelUse>, ChannelExecutor) {
+        let in_use = Arc::new(ChannelUse {
+            generation,
+            tasks: Arc::clone(tasks),
+        });
+        let executor = ChannelExecutor(Arc::downgrade(&in_use));
+        (in_use, executor)
+    }
+
+    /// Start a task that never ends and holds `held` for as long as it exists.
+    fn start_endless_task(executor: &ChannelExecutor, held: &Arc<()>) {
+        let held_by_task = Arc::clone(held);
+        executor.execute(async move {
+            std::future::pending::<()>().await;
+            drop(held_by_task);
+        });
     }
 
     // A task that is in a poll when its channel goes away can still ask for another one.
@@ -1618,18 +1786,195 @@ mod tests {
     fn given_channel_that_nothing_uses_should_start_no_task() {
         let held = Arc::new(());
         let holders = run(async {
-            let tasks = Arc::new(ChannelTasks::default());
-            let executor = ChannelExecutor(Arc::downgrade(&tasks));
-            drop(tasks);
-            let held_by_task = Arc::clone(&held);
-            executor.execute(async move {
-                std::future::pending::<()>().await;
-                drop(held_by_task);
-            });
+            let (in_use, executor) = channel_in_use(&Arc::default(), 0);
+            drop(in_use);
+            start_endless_task(&executor, &held);
             Arc::strong_count(&held)
         });
 
         assert_eq!(holders, 1, "the task was started");
+    }
+
+    // On one thread a cancelled task stops only when the runtime gets to run it, which it
+    // cannot do before `close` returns unless `close` waits.
+    #[test]
+    fn given_close_should_return_after_every_task_has_stopped() {
+        let held = Arc::new(());
+        let (holders_before, holders_after, listed) = run_on_one_thread(async {
+            let tasks = Arc::new(Tasks::default());
+            let (_first_in_use, first) = channel_in_use(&tasks, 0);
+            let (second_in_use, second) = channel_in_use(&tasks, 1);
+            start_endless_task(&first, &held);
+            start_endless_task(&second, &held);
+            // The tasks of a channel whose last call is over are cancelled already.
+            drop(second_in_use);
+            let holders_before = Arc::strong_count(&held);
+
+            tasks.close().await;
+            let listed = tasks.0.lock().expect("lock").running.len();
+            (holders_before, Arc::strong_count(&held), listed)
+        });
+
+        assert_eq!(
+            holders_before, 3,
+            "a cancelled task stops when it runs next"
+        );
+        assert_eq!(holders_after, 1, "a task still holds what it owns");
+        assert_eq!(listed, 0);
+    }
+
+    #[test]
+    fn given_closed_exporter_should_start_no_task() {
+        let held = Arc::new(());
+        let holders = run(async {
+            let tasks = Arc::new(Tasks::default());
+            let (_in_use, executor) = channel_in_use(&tasks, 0);
+            tasks.close().await;
+            start_endless_task(&executor, &held);
+            Arc::strong_count(&held)
+        });
+
+        assert_eq!(holders, 1, "the task was started");
+    }
+
+    #[test]
+    fn given_channel_whose_last_call_is_over_should_cancel_its_own_tasks_only() {
+        let (old, current) = (Arc::new(()), Arc::new(()));
+        let (old_holders, current_holders) = run_on_one_thread(async {
+            let tasks = Arc::new(Tasks::default());
+            let (old_in_use, old_executor) = channel_in_use(&tasks, 0);
+            let (_current_in_use, current_executor) = channel_in_use(&tasks, 1);
+            start_endless_task(&old_executor, &old);
+            start_endless_task(&current_executor, &current);
+
+            drop(old_in_use);
+            let stopped = async {
+                while Arc::strong_count(&old) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let _: Option<()> = tokio::time::timeout(Duration::from_secs(2), stopped)
+                .await
+                .ok();
+            (Arc::strong_count(&old), Arc::strong_count(&current))
+        });
+
+        assert_eq!(old_holders, 1, "the task of the old channel still runs");
+        assert_eq!(
+            current_holders, 2,
+            "the task of the current channel was cancelled"
+        );
+    }
+
+    // The receiver answers pings and no call, so only the sink ends the connection.
+    #[test]
+    fn given_grpc_exporter_that_closes_should_close_the_connection_of_its_channel() {
+        let (open_before, closed) = run(async {
+            let mut receiver = receiver_that_answers_no_call(1).await;
+            let endpoint = Url::parse(&format!("http://{}", receiver.address)).expect("endpoint");
+            let exporter = Exporter::grpc(&ExporterSettings {
+                endpoint: &endpoint,
+                path: GRPC_LOGS_METHOD,
+                gzip: false,
+                timeout: Duration::from_secs(30),
+                max_retry_delay: Duration::from_secs(10),
+                headers: vec![],
+            })
+            .expect("valid settings");
+            {
+                let export = exporter.export(encoded(&one_record()));
+                tokio::pin!(export);
+                tokio::select! {
+                    result = &mut export => panic!("the receiver answers no call: {result:?}"),
+                    applied = &mut receiver.limit_applied => applied.expect("the client connects"),
+                }
+            }
+            let open_before = receiver.closed.try_recv().is_err();
+
+            exporter.close().await;
+            let closed = tokio::time::timeout(Duration::from_secs(2), receiver.closed).await;
+            (open_before, closed)
+        });
+
+        assert!(open_before, "the exporter still uses the channel");
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "the receiver did not see the connection close: {closed:?}"
+        );
+    }
+
+    #[test]
+    fn given_requested_delay_should_hold_the_next_attempt_until_it_is_over() {
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::from_secs(10));
+            throttle.hold(Duration::from_secs(3));
+            let started = Instant::now();
+            throttle.wait().await;
+            let first = started.elapsed();
+            throttle.wait().await;
+            (first, started.elapsed())
+        });
+
+        assert_eq!(waited, (Duration::from_secs(3), Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn given_no_requested_delay_should_start_the_attempt_at_once() {
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::from_secs(10));
+            let started = Instant::now();
+            throttle.wait().await;
+            throttle.hold(Duration::ZERO);
+            throttle.wait().await;
+            started.elapsed()
+        });
+
+        assert_eq!(waited, Duration::ZERO);
+    }
+
+    // `consume` does not return while it waits, so a receiver must not hold it for longer
+    // than the operator allowed. Past the cap the SDK draws the wait from the window of
+    // 20 % below it.
+    #[test]
+    fn given_requested_delay_above_max_retry_delay_should_hold_no_longer_than_it() {
+        let cap = Duration::from_secs(10);
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(cap);
+            throttle.hold(Duration::from_secs(3_600));
+            let started = Instant::now();
+            throttle.wait().await;
+            started.elapsed()
+        });
+
+        assert!(waited <= cap, "{waited:?}");
+        assert!(waited >= cap * 4 / 5, "{waited:?}");
+    }
+
+    #[test]
+    fn given_shorter_requested_delay_should_not_shorten_a_wait_in_force() {
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::from_secs(10));
+            throttle.hold(Duration::from_secs(5));
+            throttle.hold(Duration::from_secs(1));
+            let started = Instant::now();
+            throttle.wait().await;
+            started.elapsed()
+        });
+
+        assert_eq!(waited, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn given_requested_delay_that_no_instant_can_hold_should_start_the_attempt_at_once() {
+        let waited = run_on_a_paused_clock(async {
+            let throttle = throttle(Duration::MAX);
+            throttle.hold(Duration::MAX);
+            let started = Instant::now();
+            throttle.wait().await;
+            started.elapsed()
+        });
+
+        assert_eq!(waited, Duration::ZERO);
     }
 
     /// A request body that notes whether it was read.
@@ -1666,9 +2011,10 @@ mod tests {
                     read: Arc::clone(&read),
                 }))
                 .expect("valid request");
+            let message = encoded(&request);
             let mut channel = ObservedChannel {
                 channel: exporter.current().channel,
-                message: grpc_message(encoded(&request), false).expect("a short message"),
+                message: [message.prefix, message.payload],
                 status_from_receiver: Arc::default(),
             };
 
@@ -1746,6 +2092,7 @@ mod tests {
                 path: GRPC_LOGS_METHOD,
                 gzip: false,
                 timeout: Duration::from_secs(1),
+                max_retry_delay: Duration::from_secs(10),
                 headers: vec![(name.to_owned(), value.to_owned())],
             };
 
@@ -1802,6 +2149,7 @@ mod tests {
                 path: GRPC_LOGS_METHOD,
                 gzip: false,
                 timeout: Duration::from_millis(300),
+                max_retry_delay: Duration::from_secs(10),
                 headers: vec![],
             })
             .expect("valid settings");
@@ -1868,6 +2216,7 @@ mod tests {
                 path: GRPC_LOGS_METHOD,
                 gzip: false,
                 timeout: Duration::from_millis(500),
+                max_retry_delay: Duration::from_secs(10),
                 headers: vec![],
             })
             .expect("valid settings");
@@ -1887,7 +2236,7 @@ mod tests {
     fn given_retryable_http_statuses_should_be_transient() {
         for status in [429, 502, 503, 504] {
             let status = StatusCode::from_u16(status).expect("valid status");
-            assert!(ExportError::from_http_status(status, None, b"").is_retryable(false));
+            assert!(ExportError::from_http_status(status, None, b"").is_retryable());
         }
     }
 
@@ -1896,11 +2245,8 @@ mod tests {
         for status in [400, 401, 403, 404, 413, 500, 501] {
             let status = StatusCode::from_u16(status).expect("valid status");
             let error = ExportError::from_http_status(status, None, b"bad request");
-            assert!(!error.is_retryable(false), "{status} should not be retried");
-            assert!(matches!(
-                error.into_sdk_error(false),
-                Error::PermanentHttpError(_)
-            ));
+            assert!(!error.is_retryable(), "{status} should not be retried");
+            assert!(matches!(Error::from(error), Error::PermanentHttpError(_)));
         }
     }
 
@@ -1920,10 +2266,7 @@ mod tests {
     #[test]
     fn given_transient_error_should_map_to_retryable_sdk_error() {
         let error = ExportError::from_http_status(StatusCode::SERVICE_UNAVAILABLE, None, b"");
-        assert!(matches!(
-            error.into_sdk_error(false),
-            Error::CannotStoreData(_)
-        ));
+        assert!(matches!(Error::from(error), Error::CannotStoreData(_)));
     }
 
     #[test]
@@ -1961,7 +2304,7 @@ mod tests {
             .expect_err("the partial-success report is lost");
 
         assert!(
-            !error.is_retryable(false),
+            !error.is_retryable(),
             "a retry would export the request twice"
         );
     }
@@ -2003,50 +2346,77 @@ mod tests {
         let error = read_body(vec![1u8; MAX_RESPONSE_BYTES + 1]).expect_err("above the limit");
 
         assert!(
-            !error.is_retryable(false),
+            !error.is_retryable(),
             "a retry would export the request twice"
         );
     }
 
-    #[test]
-    fn given_gzip_should_compress_the_body_once_for_http_and_for_grpc() {
+    /// The body that an exporter of this transport prepares for `encoded`.
+    fn prepared(grpc: bool, gzip: bool, encoded: &[u8]) -> ExportBody {
         let endpoint = Url::parse("http://localhost:4318").expect("valid endpoint");
-        let settings = |gzip| ExporterSettings {
+        let settings = ExporterSettings {
             endpoint: &endpoint,
             path: "/v1/logs",
             gzip,
             timeout: Duration::from_secs(1),
+            max_retry_delay: Duration::from_secs(10),
             headers: vec![],
         };
-        let body = b"otlp payload".to_vec();
-        let prepared = |exporter: Exporter| exporter.prepare_body(body.clone()).expect("body");
-        let http = |gzip| Exporter::Http(HttpExporter::new(&settings(gzip)).expect("settings"));
-        let grpc = |gzip| {
-            Exporter::Grpc(Box::new(
-                GrpcExporter::new(&settings(gzip)).expect("settings"),
-            ))
-        };
-
-        assert_eq!(prepared(http(false)), body);
-        assert_eq!(gunzip(&prepared(http(true))), body);
+        // A gRPC exporter starts the task of its channel.
         run(async {
-            assert_eq!(prepared(grpc(false)), body);
-            assert_eq!(gunzip(&prepared(grpc(true))), body);
-        });
+            let exporter = if grpc {
+                Exporter::grpc(&settings)
+            } else {
+                Exporter::http(&settings)
+            };
+            exporter
+                .expect("valid settings")
+                .prepare_body(encoded.to_vec())
+                .expect("body")
+        })
     }
 
     #[test]
-    fn given_grpc_message_should_start_with_its_flag_and_its_length() {
-        let payload = Bytes::from_static(b"otlp payload");
+    fn given_gzip_should_compress_the_body_once_for_http_and_for_grpc() {
+        let body = b"otlp payload";
 
-        let plain = grpc_message(payload.clone(), false).expect("a short message");
-        let compressed = grpc_message(payload.clone(), true).expect("a short message");
+        for grpc in [false, true] {
+            assert_eq!(
+                prepared(grpc, false, body).payload,
+                body[..],
+                "grpc: {grpc}"
+            );
+            assert_eq!(
+                gunzip(&prepared(grpc, true, body).payload),
+                body,
+                "grpc: {grpc}"
+            );
+        }
+    }
 
-        assert_eq!(
-            plain,
-            [Bytes::from_static(&[0, 0, 0, 0, 12]), payload.clone()]
-        );
-        assert_eq!(compressed, [Bytes::from_static(&[1, 0, 0, 0, 12]), payload]);
+    #[test]
+    fn given_prepared_body_should_hold_the_prefix_of_a_grpc_message_and_none_for_http() {
+        let body = b"otlp payload";
+
+        let plain = prepared(true, false, body);
+        let compressed = prepared(true, true, body);
+        let http = prepared(false, false, body);
+
+        assert_eq!(plain.prefix[..], [0, 0, 0, 0, 12]);
+        let compressed_len = u8::try_from(compressed.payload.len()).expect("a short message");
+        assert_eq!(compressed.prefix[..], [1, 0, 0, 0, compressed_len]);
+        assert!(http.prefix.is_empty());
+    }
+
+    // The retry loop clones the body for every attempt.
+    #[test]
+    fn given_prepared_body_should_share_its_bytes_with_every_clone() {
+        let body = prepared(true, false, b"otlp payload");
+
+        let again = body.clone();
+
+        assert_eq!(again.prefix.as_ptr(), body.prefix.as_ptr());
+        assert_eq!(again.payload.as_ptr(), body.payload.as_ptr());
     }
 
     #[test]
@@ -2064,6 +2434,7 @@ mod tests {
             path: "/v1/logs",
             gzip: false,
             timeout: Duration::from_secs(1),
+            max_retry_delay: Duration::from_secs(10),
             headers: vec![("bad header".to_owned(), "v".to_owned())],
         };
 
@@ -2081,6 +2452,7 @@ mod tests {
             path: "/v1/logs",
             gzip: true,
             timeout: Duration::from_secs(1),
+            max_retry_delay: Duration::from_secs(10),
             headers: vec![],
         };
 

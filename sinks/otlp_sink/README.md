@@ -51,15 +51,15 @@ Every record is exported under one resource, which holds the `resource_attribute
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `endpoint` | Required | Must start with `http://` or `https://`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string, a fragment or credentials in it are rejected, because gRPC would not send them. |
+| `endpoint` | Required | Must start with `http://` or `https://`. Without a port, the sink uses 80 for `http` and 443 for `https`. HTTP: the base URL, `http(s)://host:4318`, to which `/v1/logs` is appended after any path it has. A query string is kept. An endpoint that already ends with `/v1/logs` is rejected. gRPC: `http(s)://host:4317`. A path, a query string, a fragment or credentials in it are rejected, because gRPC would not send them. |
 | `protocol` | `http/protobuf` | `http/protobuf` or `grpc`. `http` is another name for `http/protobuf`. |
 | `encoding` | `otlp_proto` | `otlp_proto` or `log_record`. See [What a message holds](#what-a-message-holds). |
 | `compression` | `none` | `none` or `gzip`. The sink compresses a request once, before the first attempt. |
 | `headers` | none | Sent with every export as HTTP headers or gRPC metadata. Values are treated as secrets and never logged. Names are case-insensitive, so two names that differ only in case are rejected. Some names are rejected, as listed below the table. Set them in the connector's TOML file or through the HTTP config provider: a map cannot come from an environment variable. |
-| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, and a connection is closed when its keep-alive ping gets no answer within half of it. |
+| `timeout` | `10s` | Timeout of one attempt. Must be greater than zero. Over gRPC, the receiver also gets it as the deadline of the call, so it is at most `99999999h`, the longest that a gRPC call can state. A gRPC connection is closed when its keep-alive ping gets no answer within half of the timeout. |
 | `max_retries` | `8` | Total attempts per request, including the first. `0` and `1` both mean a single attempt. With the default delays, 8 attempts wait about 45 s in total between them, or up to about 70 s when every answer carries a long `Retry-After` or `RetryInfo` delay. A higher value holds a batch longer instead of losing it, for retryable failures only. See [Delivery](#delivery). |
 | `retry_delay` | `1s` | Backoff before the first retry. It doubles per retry, with ±20% jitter. |
-| `max_retry_delay` | `10s` | Upper bound on one wait between attempts. When `retry_delay` is larger, every backoff is `max_retry_delay`. A `Retry-After` header with `http/protobuf` or a `RetryInfo` with gRPC can lengthen a wait up to this bound, never past it. |
+| `max_retry_delay` | `10s` | Upper bound on one wait between attempts. When `retry_delay` is larger, every backoff is `max_retry_delay`. A `Retry-After` header with `http/protobuf` or a `RetryInfo` with gRPC can lengthen a wait up to this bound, never past it, and holds the requests that follow for as long. |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request, below the 4 MiB limit most receivers use. Messages are packed whole into requests, so a single message larger than this is sent on its own. With `log_record`, a value that the resource and the scope fill before the first record is rejected. |
 | `resource_attributes` | none | `log_record` only. The attributes of the resource that every record is exported under, as strings. A key must not be empty. Set them where `headers` are set: a map cannot come from an environment variable. |
 | `include_metadata` | `true` | `log_record` only. Add the `iggy.*` attributes to each record. |
@@ -75,7 +75,7 @@ These header names are rejected:
 - gRPC: `content-length`, which fails every call, and a name that ends with `-bin`, which gRPC keeps for binary values.
 - gRPC: `host`, which would go out next to the `:authority` of the endpoint. A receiver can refuse a call whose two names differ.
 
-Over gRPC the headers also have to fit the grammar of gRPC metadata, or the connector does not start. A name holds only letters, digits, `_`, `.` and `-`. A value holds only printable ASCII, is not empty, and does not start or end with a space.
+Over gRPC the headers also have to fit the grammar of gRPC metadata, or the connector does not start. A name holds only letters, digits, `_`, `.` and `-`. A value holds only printable ASCII, is not empty, and does not start or end with a space. A configured `user-agent` goes out with the name of the gRPC client, `tonic/<version>`, appended.
 
 TLS is used when the endpoint scheme is `https`, verified against the system's root certificates. Client certificates (mTLS) are not supported.
 
@@ -142,14 +142,15 @@ Without a `RetryInfo`, `RESOURCE_EXHAUSTED` is permanent, as the specification s
 
 When a retried response carries a `Retry-After` header in whole seconds with `http/protobuf`, or a `RetryInfo` with gRPC, the sink waits at least that long before the next attempt, up to `max_retry_delay`. A delay shorter than the computed backoff keeps the backoff. To follow longer server windows, raise `max_retry_delay`. Over gRPC the sink does not read `Retry-After`, so the HTTP answer of a proxy gets the computed backoff.
 
+That wait holds every request of the connector, not only the one that was answered. When the answered request has no attempt left, as with `max_retries = 1`, the next request starts only once the wait is over.
+
 A gRPC response whose status the sink cannot read is permanent, whatever code the receiver sent, `UNAVAILABLE` included. That is a `grpc-status-details-bin` header that is not base64, a `grpc-message` that is not UTF-8, and an HTTP `200` response that ends without a `grpc-status`. The gRPC specification allows none of them.
 
-A tonic receiver refuses a request above its size limit in one of two ways:
+The sink does not guess from the size of a request whether a receiver finds it too large. It follows the status, for a single message larger than `max_request_bytes` as for any other request:
 
-- `OUT_OF_RANGE`, when the bytes of the request on the wire are above the limit. It would refuse the same request again, so a request that holds one message larger than `max_request_bytes` is not retried after `OUT_OF_RANGE`, unless the status carries a `RetryInfo`. A smaller request is retried.
-- `RESOURCE_EXHAUSTED` without a `RetryInfo`, when a gzip request passes the limit only once the receiver expands it. That is permanent, whatever the request holds.
-
-Other retryable failures of a large request, such as a refused connection, are retried as usual. Over HTTP the answer to a request that is too large is `413`, which is permanent.
+- `OUT_OF_RANGE` is the answer of a tonic receiver when the bytes of the request on the wire are above its limit. The specification retries it, so the sink sends the request again until the attempts run out, and the receiver refuses each of them.
+- `RESOURCE_EXHAUSTED` without a `RetryInfo` is the answer of a tonic receiver when a gzip request passes the limit only once the receiver expands it. That is permanent.
+- Over HTTP the answer is `413`, which is permanent.
 
 When the receiver accepts a request but reports a `partial_success` with rejected log records, those records are logged and counted, and are not retried, as the specification requires.
 
@@ -166,11 +167,12 @@ Some limits of this approach:
 - A `Retry-After` or `RetryInfo` delay longer than `max_retry_delay` is not followed. The wait is then just under `max_retry_delay`, within 20% below it. The retry arrives before the receiver asked for it and is likely refused again, which spends an attempt, and the request is lost once the attempts run out. Raise `max_retry_delay`, `max_retries` or both to cover the windows you expect. The date form of `Retry-After` is not read.
 - A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
 - While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff, or up to about 70 s when the receiver keeps asking for long waits, plus up to `timeout` per attempt. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`. A connector stop waits for it.
+- A request can wait up to `max_retry_delay` before its first attempt, when the receiver asked for that wait in its answer to an earlier request.
 - A permanent failure has no such wait. The SDK logs it as a `Permanent HTTP error`, over gRPC too. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.
 - The requests of one batch are sent one after another, each with its own retries, so a batch that needs several requests can wait that long once per request. Lower `batch_length` to bound how many requests a batch needs.
 - A batch with a dropped message counts as one error, and as zero processed messages, in the runtime's metrics, although its other messages were exported. When an export of the batch also failed, the error the runtime logs is the export failure.
 
-The sink does not contact the endpoint when it opens, so it starts even when the receiver is down. Over gRPC it connects on the first export, and connects again after a connection drops or an attempt runs into `timeout`.
+The sink does not contact the endpoint when it opens, so it starts even when the receiver is down. Over gRPC it connects on the first export, and connects again after a connection drops or an attempt runs into `timeout`. When the connector stops, its gRPC connections are closed before `close` returns.
 
 The warning for dropped messages names the stream, the topic, the partition and the offset of the first dropped message. The error for a failed request names the stream, the topic, the partition and the offsets of its first and last message, so the messages can be found in Iggy.
 

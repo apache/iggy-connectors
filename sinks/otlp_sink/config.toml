@@ -48,7 +48,8 @@ encoding = "otlp_proto"
 # "none" (default) or "gzip".
 compression = "none"
 
-# Per-attempt timeout (default: 10s). Must be greater than zero.
+# Per-attempt timeout (default: 10s). Must be greater than zero, and at most
+# 99999999h with grpc.
 timeout = "10s"
 
 # Total attempts per request, including the first (default: 8, about 45 s of

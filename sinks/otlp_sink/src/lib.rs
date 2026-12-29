@@ -26,7 +26,7 @@ mod logs;
 
 use async_trait::async_trait;
 use batch::{Packed, Prepared};
-use exporter::{ExportError, Exporter, ExporterSettings, GrpcExporter, HttpExporter};
+use exporter::{ExportError, Exporter, ExporterSettings};
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async_with_retry_after};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
@@ -78,6 +78,9 @@ const GRPC_RESERVED_HEADERS: [&str; 9] = [
 /// gRPC keeps every name with this prefix for itself. The exporter sets `grpc-timeout` and
 /// `grpc-encoding`, and tonic drops a configured `grpc-status` in the same way.
 const GRPC_RESERVED_PREFIX: &str = "grpc-";
+/// A gRPC call states its timeout in at most eight digits, of hours at the longest. tonic
+/// panics on a longer one.
+const MAX_GRPC_TIMEOUT_HOURS: u64 = 99_999_999;
 /// The resource attribute that most backends name and group logs by.
 const SERVICE_NAME: &str = "service.name";
 
@@ -215,6 +218,11 @@ impl Settings {
                 "timeout must be greater than 0".to_owned(),
             ));
         }
+        if protocol == Protocol::Grpc && timeout.as_secs() / 3600 > MAX_GRPC_TIMEOUT_HOURS {
+            return Err(Error::InvalidConfigValue(format!(
+                "timeout must be at most {MAX_GRPC_TIMEOUT_HOURS}h for grpc, the longest that a gRPC call can state"
+            )));
+        }
         let retry_delay = parse_duration(
             config.retry_delay.as_deref(),
             DEFAULT_RETRY_DELAY,
@@ -351,12 +359,12 @@ impl Opened {
             path: settings.protocol.logs_path(),
             gzip: settings.gzip,
             timeout: settings.timeout,
+            max_retry_delay: settings.retry.max_delay,
             headers,
         };
         let exporter = match settings.protocol {
-            Protocol::Grpc => GrpcExporter::new(&exporter_settings)
-                .map(|exporter| Exporter::Grpc(Box::new(exporter))),
-            Protocol::HttpProtobuf => HttpExporter::new(&exporter_settings).map(Exporter::Http),
+            Protocol::Grpc => Exporter::grpc(&exporter_settings),
+            Protocol::HttpProtobuf => Exporter::http(&exporter_settings),
         }?;
         Ok(Self { settings, exporter })
     }
@@ -547,7 +555,6 @@ impl OtlpSink {
             packed.first_offset,
             packed.last_offset
         );
-        let oversized = packed.oversized;
         let exporter = &opened.exporter;
         let body = exporter.prepare_body(packed.body)?;
 
@@ -556,7 +563,7 @@ impl OtlpSink {
         let result = retry_async_with_retry_after(
             opened.settings.retry,
             &context,
-            |error: &ExportError| error.is_retryable(oversized),
+            ExportError::is_retryable,
             ExportError::retry_after,
             || {
                 attempts += 1;
@@ -581,7 +588,7 @@ impl OtlpSink {
             }
             Err(failure) => {
                 error!("{context} {failure}");
-                Err(failure.into_error().into_sdk_error(oversized))
+                Err(failure.into_error().into())
             }
         }
     }
@@ -654,7 +661,9 @@ impl Sink for OtlpSink {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        self.opened = None;
+        if let Some(opened) = self.opened.take() {
+            opened.exporter.close().await;
+        }
         info!(
             "Closed OTLP sink connector ID: {}. {}",
             self.id, self.counters
@@ -1022,7 +1031,7 @@ mod tests {
             assert!(open(&mut sink).is_ok(), "{protocol}");
             let exporter = sink.opened.as_ref().map(|opened| &opened.exporter);
             assert_eq!(
-                matches!(exporter, Some(Exporter::Grpc(_))),
+                exporter.is_some_and(Exporter::is_grpc),
                 protocol == Protocol::Grpc,
                 "{protocol} opened {exporter:?}"
             );
@@ -1392,41 +1401,57 @@ mod tests {
         assert_eq!(opened.settings.retry.max_delay, Duration::from_millis(2));
     }
 
+    // The specification retries `OUT_OF_RANGE`. A tonic receiver sends it for a request above
+    // its size limit, and the sink does not guess that from the size of its own request.
     #[test]
-    fn given_grpc_limit_rejection_of_a_request_within_the_limit_should_use_every_attempt() {
+    fn given_grpc_out_of_range_should_use_every_attempt_whatever_the_size_of_the_request() {
         let request = request_with_body("refused");
+        for limit in [request.len(), request.len() - 1] {
+            let (result, received, sink) = consume_over_grpc(
+                [refusal(tonic::Code::OutOfRange)],
+                |config| config.max_request_bytes = Some(limit),
+                vec![raw_message(request.clone())],
+            );
 
-        let (result, received, sink) = consume_over_grpc(
-            [refusal(tonic::Code::OutOfRange)],
-            |_| {},
-            vec![raw_message(request)],
+            assert!(
+                matches!(result, Err(Error::CannotStoreData(_))),
+                "limit {limit}: {result:?}"
+            );
+            assert_eq!(received.len(), 3, "limit {limit}");
+            assert_eq!(sink.counters.messages_failed.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    // The request that got the `RetryInfo` has no attempt left to wait before, so the next
+    // request would reach a receiver that asked for a pause.
+    #[test]
+    fn given_grpc_retry_info_on_the_last_attempt_should_hold_the_next_request() {
+        let asked = Duration::from_millis(300);
+        let refused = request_with_body("to refuse");
+        let accepted = request_with_body("to accept");
+        // Room for one of the two messages, so each is a request of its own.
+        let limit = refused.len();
+        let started = Instant::now();
+
+        let (result, received, _) = consume_over_grpc(
+            [
+                refusal_with_retry_info(tonic::Code::Unavailable, asked),
+                Ok(ExportLogsServiceResponse::default()),
+            ],
+            |config| {
+                config.max_retries = Some(1);
+                config.max_retry_delay = Some("1s".to_owned());
+                config.max_request_bytes = Some(limit);
+            },
+            vec![raw_message(refused.clone()), raw_message(accepted.clone())],
         );
 
         assert!(
             matches!(result, Err(Error::CannotStoreData(_))),
             "{result:?}"
         );
-        assert_eq!(received.len(), 3);
-        assert_eq!(sink.counters.messages_failed.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn given_grpc_limit_rejection_of_a_message_above_max_request_bytes_should_not_retry() {
-        let request = request_with_body("larger than the limit");
-        let limit = request.len() - 1;
-
-        let (result, received, sink) = consume_over_grpc(
-            [refusal(tonic::Code::OutOfRange)],
-            |config| config.max_request_bytes = Some(limit),
-            vec![raw_message(request)],
-        );
-
-        assert!(
-            matches!(result, Err(Error::PermanentHttpError(_))),
-            "{result:?}"
-        );
-        assert_eq!(received.len(), 1, "the same bytes would be refused again");
-        assert_eq!(sink.counters.retries.load(Ordering::Relaxed), 0);
+        assert_eq!(received, [decoded(&refused), decoded(&accepted)]);
+        assert!(started.elapsed() >= asked, "{:?}", started.elapsed());
     }
 
     #[test]
@@ -1489,6 +1514,86 @@ mod tests {
         let mut sink = OtlpSink::new(1, config);
 
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+    }
+
+    #[test]
+    fn given_grpc_timeout_longer_than_a_call_can_state_should_fail_open() {
+        for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.timeout = Some("100000000h".to_owned());
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            match protocol {
+                Protocol::Grpc => assert!(
+                    matches!(result, Err(Error::InvalidConfigValue(_))),
+                    "{result:?}"
+                ),
+                Protocol::HttpProtobuf => assert!(result.is_ok(), "{result:?}"),
+            }
+        }
+    }
+
+    // tonic panics on a timeout that takes more than eight digits of hours.
+    #[test]
+    fn given_longest_grpc_timeout_should_export_and_state_it_in_hours() {
+        let (result, received, _) = receive_over_grpc(
+            [Ok(ExportLogsServiceResponse::default())],
+            |config| config.timeout = Some("99999999h 59m".to_owned()),
+            vec![raw_message(request_with_body("exported"))],
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let timeouts: Vec<_> = received
+            .iter()
+            .map(|received| received.metadata.get("grpc-timeout"))
+            .collect();
+        assert_eq!(timeouts.len(), 1);
+        assert_eq!(
+            timeouts[0].and_then(|timeout| timeout.to_str().ok()),
+            Some("99999999H")
+        );
+    }
+
+    // On one thread a cancelled task stops only when the runtime gets to run it, which it
+    // cannot do before `close` returns unless `close` waits.
+    #[test]
+    fn given_close_should_return_after_the_tasks_of_the_grpc_channel_have_stopped() {
+        let (unanswered, alive_before, alive_after) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                // It accepts no connection, so the export connects and gets no answer.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let mut config = test_config();
+                config.protocol = Some(Protocol::Grpc);
+                config.endpoint = format!("http://{}", listener.local_addr().expect("address"));
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+                let topic = topic();
+                let export = sink.consume(
+                    &topic,
+                    raw_metadata(),
+                    vec![raw_message(request_with_body("unanswered"))],
+                );
+                let unanswered = tokio::time::timeout(Duration::from_millis(200), export)
+                    .await
+                    .is_err();
+                let metrics = tokio::runtime::Handle::current().metrics();
+                let alive_before = metrics.num_alive_tasks();
+
+                sink.close().await.expect("close");
+                (unanswered, alive_before, metrics.num_alive_tasks())
+            });
+
+        assert!(unanswered, "the export ended");
+        assert!(alive_before > 0, "the channel has no task");
+        assert_eq!(alive_after, 0, "a task of the channel still runs");
     }
 
     #[test]
@@ -1620,6 +1725,58 @@ mod tests {
                     .expect("the retry should succeed");
                 started.elapsed()
             })
+    }
+
+    // As over gRPC: the request that got the `Retry-After` has no attempt left to wait before.
+    #[test]
+    fn given_retry_after_on_the_last_attempt_should_hold_the_next_request() {
+        let refused = request_with_body("to refuse");
+        let accepted = request_with_body("to accept");
+
+        let (result, elapsed, received) = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(body_bytes(refused.clone()))
+                    .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+                    .mount(&server)
+                    .await;
+                Mock::given(body_bytes(accepted.clone()))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let mut config = test_config();
+                config.endpoint = server.uri();
+                config.max_retries = Some(1);
+                config.max_retry_delay = Some("5s".to_owned());
+                // Room for one of the two messages, so each is a request of its own.
+                config.max_request_bytes = Some(refused.len());
+                let mut sink = OtlpSink::new(1, config);
+                sink.open().await.expect("valid config");
+
+                let started = Instant::now();
+                let result = sink
+                    .consume(
+                        &topic(),
+                        raw_metadata(),
+                        vec![raw_message(refused.clone()), raw_message(accepted.clone())],
+                    )
+                    .await;
+                let elapsed = started.elapsed();
+                (
+                    result,
+                    elapsed,
+                    server.received_requests().await.unwrap_or_default(),
+                )
+            });
+
+        assert!(
+            matches!(result, Err(Error::CannotStoreData(_))),
+            "{result:?}"
+        );
+        let bodies: Vec<_> = received.iter().map(|request| &request.body).collect();
+        assert_eq!(bodies, [&refused, &accepted]);
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]

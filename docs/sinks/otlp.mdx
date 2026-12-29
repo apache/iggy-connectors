@@ -49,7 +49,7 @@ The stream uses `schema = "raw"`: with the default `encoding`, each message hold
 | `protocol` | `http/protobuf` | `http/protobuf` or `grpc` |
 | `encoding` | `otlp_proto` | `otlp_proto` forwards messages that hold an OTLP logs request. `log_record` wraps each message in one log record |
 | `compression` | `none` | `none` or `gzip` |
-| `timeout` | `10s` | Timeout of one attempt |
+| `timeout` | `10s` | Timeout of one attempt. At most `99999999h` with `grpc` |
 | `max_retries` | `8` | Total attempts per request, including the first |
 | `max_request_bytes` | `4000000` | Upper bound on the encoded size of one request. A single message larger than this is sent on its own |
 
@@ -82,8 +82,8 @@ The runtime commits offsets on read, so a batch that fails is not replayed. The 
 - gRPC: the statuses that the OTLP specification retries, a connection that breaks during a call and an attempt that gets no answer within `timeout`.
 - gRPC: an HTTP `429`, `502`, `503` or `504` without a gRPC status, which a proxy sends when it cannot reach the receiver.
 
-Every other answer ends the request after one attempt. So does `OUT_OF_RANGE` without a `RetryInfo` when the request holds one message larger than `max_request_bytes`, because the receiver would refuse the same request again.
+Every other answer ends the request after one attempt. The size of a request changes none of this: for a single message larger than `max_request_bytes`, `OUT_OF_RANGE` is retried like for any other request.
 
-A receiver can ask for a longer wait before the next attempt, with a `Retry-After` header in whole seconds over `http/protobuf` or a `RetryInfo` over gRPC. The sink follows it up to `max_retry_delay`, which defaults to `10s`.
+A receiver can ask for a longer wait before the next attempt, with a `Retry-After` header in whole seconds over `http/protobuf` or a `RetryInfo` over gRPC. The sink follows it up to `max_retry_delay`, which defaults to `10s`, and holds the requests that follow for as long.
 
 The sink does not support at-least-once delivery yet, so a connector with `guarantee = "at_least_once"` in its `[delivery]` table does not start. See [Delivery](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md#delivery) in the README for the rules of each protocol.

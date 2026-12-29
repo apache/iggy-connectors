@@ -73,6 +73,8 @@ opentelemetry-proto = { workspace = true, features = [
 serde_json = { workspace = true }
 serial_test = { workspace = true }
 testcontainers-modules = { workspace = true }
+# `test-util` is the paused clock of the tests of a wait.
+tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 wiremock = { workspace = true }
 

@@ -170,14 +170,15 @@ struct OtlpSinkConfig {
     pub compression: Option<Compression>,
     /// Sent with every export as gRPC metadata or HTTP headers. Values are secrets.
     pub headers: Option<HashMap<String, SecretString>>,
-    /// Per-attempt timeout, e.g. "10s". Must be greater than zero.
+    /// Per-attempt timeout, e.g. "10s". Must be greater than zero, and at most 99999999h
+    /// with grpc.
     pub timeout: Option<String>,
     /// Total attempts per request, including the first. `0` and `1` disable retries.
     pub max_retries: Option<u32>,
     pub retry_delay: Option<String>,
     pub max_retry_delay: Option<String>,
     /// Upper bound on one export request's encoded size. Messages are never split, so a
-    /// single message above it is still sent, on its own.
+    /// single message above it is still sent, on its own. At most 4294967295 with grpc.
     pub max_request_bytes: Option<usize>,
     /// `log_record` only. Attributes of the resource that every record is exported under.
     pub resource_attributes: Option<BTreeMap<String, String>>,
@@ -218,9 +219,7 @@ impl Settings {
                 "timeout must be greater than 0".to_owned(),
             ));
         }
-        if protocol == Protocol::Grpc
-            && timeout > Duration::from_secs(MAX_GRPC_TIMEOUT_HOURS * 3600)
-        {
+        if protocol == Protocol::Grpc && timeout > Duration::from_hours(MAX_GRPC_TIMEOUT_HOURS) {
             return Err(Error::InvalidConfigValue(format!(
                 "timeout must be at most {MAX_GRPC_TIMEOUT_HOURS}h for grpc, the longest that a gRPC call can state"
             )));
@@ -248,6 +247,12 @@ impl Settings {
             return Err(Error::InvalidConfigValue(
                 "max_request_bytes must be greater than 0".to_owned(),
             ));
+        }
+        if protocol == Protocol::Grpc && u32::try_from(max_request_bytes).is_err() {
+            return Err(Error::InvalidConfigValue(format!(
+                "max_request_bytes must be at most {} for grpc, the longest message that gRPC can frame",
+                u32::MAX
+            )));
         }
 
         let packing = Packing::resolve(id, config, max_request_bytes)?;
@@ -978,6 +983,36 @@ mod tests {
         let mut sink = OtlpSink::new(1, config);
 
         assert!(matches!(open(&mut sink), Err(Error::InvalidConfigValue(_))));
+    }
+
+    // A gRPC message states its length in four bytes.
+    #[test]
+    fn given_grpc_max_request_bytes_above_the_longest_grpc_message_should_fail_open() {
+        let longest = usize::try_from(u32::MAX).expect("a usize of 32 bits or more");
+        for (protocol, max_request_bytes, opens) in [
+            (Protocol::Grpc, longest, true),
+            (Protocol::Grpc, longest + 1, false),
+            (Protocol::HttpProtobuf, longest + 1, true),
+        ] {
+            let mut config = test_config();
+            config.protocol = Some(protocol);
+            config.max_request_bytes = Some(max_request_bytes);
+            let mut sink = OtlpSink::new(1, config);
+
+            let result = open(&mut sink);
+
+            if opens {
+                assert!(
+                    result.is_ok(),
+                    "{protocol:?} {max_request_bytes}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Error::InvalidConfigValue(_))),
+                    "{protocol:?} {max_request_bytes}: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]

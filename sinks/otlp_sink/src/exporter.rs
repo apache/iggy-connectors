@@ -57,7 +57,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// The header or trailer that holds the status of a gRPC call.
 const GRPC_STATUS: &str = "grpc-status";
 /// The most that the response headers of a gRPC call can hold, the status and its details
-/// among them.
+/// among them. The trailers have the same limit, and h2 drops their fields above it.
 const MAX_GRPC_HEADER_BYTES: u32 = 1024 * 1024;
 
 /// Why one export attempt failed, and whether trying again could help.
@@ -235,7 +235,7 @@ pub struct ExporterSettings<'a> {
     pub path: &'static str,
     pub gzip: bool,
     pub timeout: Duration,
-    /// The longest wait that a receiver can ask for.
+    /// The longest wait that the exporter follows when a receiver asks for one.
     pub max_retry_delay: Duration,
     pub headers: Vec<(String, String)>,
 }
@@ -344,7 +344,10 @@ impl ExportBody {
     /// byte that says whether the message is compressed, and four bytes of its length.
     fn grpc(payload: Bytes, compressed: bool) -> Result<Self, Error> {
         let length = u32::try_from(payload.len()).map_err(|_| {
-            Error::PermanentHttpError("a gRPC message holds less than 4 GiB".to_owned())
+            Error::PermanentHttpError(format!(
+                "the request of {} bytes is above the 4 GiB limit of a gRPC message",
+                payload.len()
+            ))
         })?;
         let [first, second, third, fourth] = length.to_be_bytes();
         let prefix = [u8::from(compressed), first, second, third, fourth];
@@ -1629,8 +1632,8 @@ mod tests {
         assert!(message.starts_with(head), "{message}");
     }
 
-    // The gRPC specification gives `INTERNAL` to a response that ends inside a message,
-    // whatever status follows it, and that receiver can have the request.
+    // tonic gives `INTERNAL` to a response that ends inside a message, whatever status
+    // follows it, and that receiver can have the request.
     #[test]
     fn given_grpc_response_that_ends_inside_a_message_should_be_permanent_whatever_the_trailers() {
         let result = run(async {
@@ -1649,8 +1652,9 @@ mod tests {
         assert!(message.starts_with(head), "{message}");
     }
 
-    // tonic reports a stream that the receiver resets, and a connection that it closes, with
-    // the code that the gRPC specification maps the HTTP/2 error to.
+    // tonic reports a stream that the receiver resets with the code that the gRPC
+    // specification maps the HTTP/2 error to. It uses the same mapping for a connection that
+    // the receiver closes, where the specification says `UNAVAILABLE`.
     #[test]
     fn given_grpc_call_that_the_receiver_ends_should_be_transient_but_for_inadequate_security() {
         const NO_ERROR: u8 = 0x0;
@@ -1961,9 +1965,12 @@ mod tests {
             exporter.export(encoded(&one_record())).await
         });
 
+        let Err(ExportError::Permanent(message)) = &result else {
+            panic!("expected a permanent failure, got {result:?}");
+        };
         assert!(
-            matches!(result, Err(ExportError::Permanent(_))),
-            "{result:?}"
+            message.starts_with("gRPC Internal, set by the client: "),
+            "{message}"
         );
     }
 
@@ -2464,9 +2471,13 @@ mod tests {
             .expect("the attempt ends at its own timeout")
         });
 
+        let Err(ExportError::Transient { message, .. }) = &result else {
+            panic!("expected a transient failure, got {result:?}");
+        };
+        // Only the timeout of the exporter ends a call that has its response headers.
         assert!(
-            matches!(result, Err(ExportError::Transient { .. })),
-            "{result:?}"
+            message.starts_with("gRPC export timed out after"),
+            "{message}"
         );
     }
 

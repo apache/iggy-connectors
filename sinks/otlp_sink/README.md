@@ -65,7 +65,7 @@ Every record is exported under one resource, which holds the `resource_attribute
 | `include_metadata` | `true` | `log_record` only. Add the `iggy.*` attributes to each record. |
 | `verbose_logging` | `false` | Log each batch at `info` with the running counters, instead of at `debug`. |
 
-A key that is not in this table is rejected, so a misspelled key stops the connector at start instead of taking its default. `resource_attributes` and `include_metadata` do nothing with `otlp_proto`, and the sink logs a warning when one of them is set.
+A key that is not in this table is rejected, so a misspelled key stops the connector at start instead of taking its default. `resource_attributes` and `include_metadata` do nothing with `otlp_proto`, and the sink logs a warning when one of them is set. With `grpc`, `max_request_bytes` is at most `4294967295`, the longest message that gRPC can frame.
 
 These header names are rejected:
 
@@ -138,7 +138,9 @@ The sink delivers at most once: the connectors runtime commits a batch's offsets
 
 Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. Over HTTP, the OTLP specification also retries `408`, which the sink does not. A request is encoded and compressed once, so every retry sends the same bytes.
 
-A stream reset is retried because tonic reports it like a connection that broke. The gRPC specification maps most resets to `INTERNAL`, and a reset with `ENHANCE_YOUR_CALM` to `RESOURCE_EXHAUSTED`. The OTLP specification does not retry `INTERNAL`, and retries `RESOURCE_EXHAUSTED` only with a `RetryInfo`, so the sink departs from it for a reset. A stream reset with `INADEQUATE_SECURITY` is permanent. So is a connection close with it, for a call that the close reports as not handled.
+A stream reset is retried because tonic reports it like a connection that broke. The gRPC specification maps most resets to `INTERNAL`, and a reset with `ENHANCE_YOUR_CALM` to `RESOURCE_EXHAUSTED`. The OTLP specification does not retry `INTERNAL`, and retries `RESOURCE_EXHAUSTED` only with a `RetryInfo`, so the sink departs from it for a reset.
+
+A stream reset with `INADEQUATE_SECURITY` is permanent. So is a connection close with it, for a call that the close reports as not handled. The gRPC specification gives `UNAVAILABLE` to such a call, and the sink follows tonic instead.
 
 Without a `RetryInfo`, a `RESOURCE_EXHAUSTED` that the receiver sends is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit. A `RetryInfo` in status details that name another code than the status is not followed.
 
@@ -158,7 +160,7 @@ A gRPC response whose status tonic cannot read is permanent, whatever code the r
 
 The gRPC specification tells a client not to fail on a `grpc-message` that it cannot decode. tonic does, and the sink follows tonic.
 
-A response with headers above 1 MiB is not in this list. The client resets that stream itself, so the request is retried like any reset.
+The retry rules above hold for a response whose headers and whose trailers each fit in 1 MiB. Above that, the HTTP/2 client resets the stream, closes the connection or drops the last fields of the trailers. A reset stream and a closed connection are retried, although the receiver can have the request. Dropped fields can take the `grpc-status` with them, which makes the failure permanent, or the details with their `RetryInfo`, without which `RESOURCE_EXHAUSTED` is not retried.
 
 The sink does not guess from the size of a request whether a receiver finds it too large. It follows the status, for a single message larger than `max_request_bytes` as for any other request:
 
@@ -171,7 +173,7 @@ When the receiver accepts a request but reports a `partial_success` with rejecte
 A success response that the sink cannot use counts as a failed request. Whether it is retried depends on the transport:
 
 - HTTP: a response that cannot be read, that is larger than 64 KiB, or whose `application/x-protobuf` body is not an `ExportLogsServiceResponse` is not retried, because the receiver already has the request. A body of another content type is read under the same limit but not decoded, and the request then counts as accepted.
-- gRPC: a response that does not decode, or that is larger than 4 MiB before or after it is expanded, is not retried, for the same reason.
+- gRPC: a response that does not decode, that holds no message, or that is larger than 4 MiB before or after it is expanded, is not retried, for the same reason.
 - gRPC: a response that stalls until `timeout`, whose connection breaks or whose stream the receiver resets is retried, although the receiver can have the request.
 
 The sink does not support the runtime's [at-least-once delivery](../../runtime/README.md#sink-delivery-guarantees) yet, so a connector with `[delivery] guarantee = "at_least_once"` does not start.

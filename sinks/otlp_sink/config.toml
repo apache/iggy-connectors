@@ -61,7 +61,8 @@ retry_delay = "1s"
 max_retry_delay = "10s"
 
 # Upper bound on one request's encoded size (default: 4000000, under the 4 MiB
-# limit most receivers use). Messages are never split across requests.
+# limit most receivers use). Messages are never split across requests. At most
+# 4294967295 with grpc.
 max_request_bytes = 4000000
 
 # With encoding = "log_record": add the stream, topic, partition, offset and

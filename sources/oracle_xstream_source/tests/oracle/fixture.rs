@@ -142,8 +142,20 @@ impl OracleFixture {
     }
 
     /// Hides the PDBs from the login user in `CDB_TAB_COLUMNS` only, so that the support view still shows them. The
-    /// attribute is removed when the guard drops.
+    /// attribute is removed when the guard drops, which resets it to the default. A setting that the user already has
+    /// for that view would be lost with it, so the fixture stops when it finds one.
     pub fn hide_pdbs_in_columns_view(&self) -> ColumnsViewGuard<'_> {
+        let existing = self.query_root(&format!(
+            "SELECT all_containers || ' ' || NVL(container_name, '-') FROM dba_container_data \
+             WHERE username = UPPER('{}') AND owner = 'SYS' AND object_name = 'CDB_TAB_COLUMNS' AND default_attr = 'N';\n",
+            self.env.user
+        ));
+        assert!(
+            existing.trim().is_empty(),
+            "CONTAINER_DATA of {} already has an entry for {COLUMNS_VIEW}, and the test would reset it: {}",
+            self.env.user,
+            existing.trim()
+        );
         self.query_root(&format!(
             "ALTER USER {} SET CONTAINER_DATA = (CDB$ROOT) FOR {COLUMNS_VIEW} CONTAINER = CURRENT;\n",
             self.env.user

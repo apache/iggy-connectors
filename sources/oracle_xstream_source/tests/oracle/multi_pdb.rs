@@ -118,7 +118,6 @@ async fn given_a_killed_session_before_the_first_acknowledgement_when_the_other_
                 delivered.extend(batch.messages);
                 stop = source.on_batch_result(SourceBatchResult::Ack).await.err();
             }
-            Err(error @ Error::SchemaMismatch(_)) => stop = Some(error),
             Err(_) => failed_polls += 1,
         }
     }

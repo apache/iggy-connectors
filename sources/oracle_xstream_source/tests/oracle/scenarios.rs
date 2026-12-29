@@ -324,7 +324,7 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
 
 /// With the checkpoint of the first commit, saved after the first commit was acknowledged, a restart after the second
 /// commit finds that position below the server's processed low position. It must fail unless `allow_position_reset` is
-/// set, and then it must attach.
+/// set, and then it must attach, also when a named table has a column that the first open would refuse.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -333,8 +333,14 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
-    let table = fixture.table("T");
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("T", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let (table, with_clob) = (fixture.table("T"), fixture.table("WITH_CLOB"));
     fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
@@ -361,7 +367,7 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
         "{error}"
     );
 
-    let mut allowed_config = fixture.config(None, None);
+    let mut allowed_config = fixture.config(None, Some(&[&table, &with_clob]));
     allowed_config.allow_position_reset = Some(true);
     let mut allowed = OracleSource::new(1, allowed_config, saved());
     allowed
@@ -514,7 +520,7 @@ async fn open_refused(mut config: OracleSourceConfig) -> Error {
     config.reattach_backoff = Some(REFUSAL_BACKOFF.to_owned());
     tokio::time::timeout(DEFAULT_DEADLINE, OracleSource::new(1, config, None).open())
         .await
-        .expect("the refusal was retried: open waited for the reattach backoff")
+        .expect("open did not return within the deadline: a retried refusal or a slow login")
         .expect_err("open must fail")
 }
 

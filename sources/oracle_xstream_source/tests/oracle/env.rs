@@ -56,6 +56,7 @@ pub struct OracleEnv {
 impl OracleEnv {
     /// Returns `None` and prints the missing setting, so a run without Oracle skips and does not fail.
     pub fn require() -> Option<Self> {
+        let _: bool = require_all();
         match Self::read() {
             Ok(env) => {
                 env.validate();

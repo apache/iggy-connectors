@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
+use tracing::warn;
 
 use super::checks;
 use super::connection::{
@@ -184,17 +185,24 @@ impl Session {
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
         if let Attach::Open { saved_position } = attach {
-            let server_database = checks::outbound_server(&connection, &config.outbound_server)?;
+            let server = checks::outbound_server(&connection, &config.outbound_server)?;
             if source_database.is_empty() {
-                source_database = server_database.unwrap_or_default();
+                source_database = server.source_database.unwrap_or_default();
             }
-            checks::tables(
-                &connection,
-                config.tables.as_deref().unwrap_or(&[]),
-                &source_database,
-                !saved_position,
-                connector,
-            )?;
+            if let Some(root) = server.remote_root {
+                warn!(
+                    "outbound server {} captures from another CDB ({root}), so the `tables` entries are not checked at open: the dictionary of the connected CDB does not describe its tables ({connector})",
+                    config.outbound_server
+                );
+            } else {
+                checks::tables(
+                    &connection,
+                    config.tables.as_deref().unwrap_or(&[]),
+                    &source_database,
+                    !saved_position,
+                    connector,
+                )?;
+            }
         }
         let session = Self {
             connection,

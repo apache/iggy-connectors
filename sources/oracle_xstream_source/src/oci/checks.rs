@@ -32,13 +32,13 @@ const MAX_LISTED_ITEMS: usize = 20;
 const OUTBOUND_VIEW: &str = "DBA_XSTREAM_OUTBOUND";
 const STATUS_ABORTED: &str = "ABORTED";
 const OUTBOUND_SERVER: Select = Select::new(
-    c"SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER') \
+    c"SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER'), \
+     source_root_name, SYS_CONTEXT('USERENV', 'CDB_NAME') \
      FROM dba_xstream_outbound WHERE UPPER(server_name) = UPPER(:1)",
-    4,
+    6,
 );
 
-const SUPPORT_VIEW: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
-const COLUMNS_VIEW: &str = "CDB_TAB_COLUMNS, CDB_XSTREAM_OUT_SUPPORT_MODE and CDB_PDBS";
+const CHECK_VIEWS: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE, CDB_TAB_COLUMNS and CDB_PDBS";
 const SUPPORT_MODE_FULL: &str = "FULL";
 const TIMESTAMP_PREFIX: &str = "TIMESTAMP(";
 const LOCAL_TIME_ZONE_SUFFIX: &str = "WITH LOCAL TIME ZONE";
@@ -56,25 +56,26 @@ const DECODED_TYPES: [&str; 10] = [
     "BINARY_DOUBLE",
     "FLOAT",
 ];
+/// A column longer than the standard limit of its type (`MAX_STRING_SIZE = EXTENDED`) can arrive in chunks, which
+/// the connector does not retrieve.
+const STANDARD_MAX_TEXT_BYTES: u32 = 4000;
+const STANDARD_MAX_RAW_BYTES: u32 = 2000;
 // The views are read from the CDB root, so they are filtered to the container of the captured database. A
 // database without PDBs has no such container, and no rows then means that nothing is refused. Owner and name are
 // compared in upper case, as `TableFilter` does, so that an entry also covers a quoted mixed-case name.
-const SUPPORT_MODE: Select = Select::new(
-    c"SELECT owner, object_name, support_mode FROM cdb_xstream_out_support_mode \
-     WHERE con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
-     AND UPPER(owner) = :2 AND (:3 = '*' OR UPPER(object_name) = :4)",
-    3,
-);
 // `CDB_TAB_COLUMNS` also lists the columns of views, so it is joined to the support view, which lists tables only, on
 // the exact container, owner and name. A view that has the name of a table in other letters must not count as it.
-const TABLE_COLUMNS: Select = Select::new(
-    c"SELECT c.owner, c.table_name, c.column_name, c.data_type FROM cdb_tab_columns c \
-     JOIN cdb_xstream_out_support_mode s \
-     ON s.con_id = c.con_id AND s.owner = c.owner AND s.object_name = c.table_name \
-     WHERE c.con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
-     AND UPPER(c.owner) = :2 AND (:3 = '*' OR UPPER(c.table_name) = :4) \
-     ORDER BY c.owner, c.table_name, c.column_id",
-    4,
+// One statement reads both views, so a table renamed between two reads cannot look like a table without columns, and a
+// table whose columns the login user cannot see comes back as one row with no column.
+const TABLE_CHECK: Select = Select::new(
+    c"SELECT s.owner, s.object_name, s.support_mode, c.column_name, c.data_type, c.data_length \
+     FROM cdb_xstream_out_support_mode s \
+     LEFT JOIN cdb_tab_columns c \
+     ON c.con_id = s.con_id AND c.owner = s.owner AND c.table_name = s.object_name \
+     WHERE s.con_id = (SELECT con_id FROM cdb_pdbs WHERE pdb_name = UPPER(:1)) \
+     AND UPPER(s.owner) = :2 AND (:3 = '*' OR UPPER(s.object_name) = :4) \
+     ORDER BY s.owner, s.object_name, c.column_id",
+    6,
 );
 
 /// What the check read about the outbound server.
@@ -83,17 +84,28 @@ struct OutboundRow {
     source_database: Option<String>,
     connect_user: Option<String>,
     login_user: String,
+    source_root: Option<String>,
+    connected_root: Option<String>,
 }
 
-/// Refuses an outbound server that does not exist, is aborted, or belongs to another connect user. Returns the
-/// database that the server captures from, which the connector expects in every LCR.
+/// What `outbound_server` accepted.
+#[derive(Debug)]
+pub(super) struct OutboundServer {
+    /// The database that the server captures from, which the connector expects in every LCR.
+    pub source_database: Option<String>,
+    /// The root of another CDB that the server captures from (downstream capture). The dictionary of the connected
+    /// CDB then says nothing about the captured tables.
+    pub remote_root: Option<String>,
+}
+
+/// Refuses an outbound server that does not exist, is aborted, or belongs to another connect user.
 ///
 /// An `ATTACHED` server is not refused: after a killed runtime Oracle still shows the old client as attached until it
 /// notices the dead connection, and the attach retry handles that.
 pub(super) fn outbound_server(
     connection: &Connection,
     name: &str,
-) -> Result<Option<String>, StreamError> {
+) -> Result<OutboundServer, StreamError> {
     let mut rows = connection
         .query(OUTBOUND_SERVER, &[name])
         .map_err(|error| error.or_missing_privilege(OUTBOUND_VIEW))?;
@@ -108,6 +120,8 @@ pub(super) fn outbound_server(
                 source_database: next(),
                 connect_user: next(),
                 login_user: next().unwrap_or_default(),
+                source_root: next(),
+                connected_root: next(),
             }
         });
     judge_outbound(name, row).map_err(StreamError::Setup)
@@ -138,6 +152,7 @@ pub(super) fn tables(
     }
     let pdb = pdb_name(source_database);
     let mut undecoded = Findings::default();
+    let mut chunked = Findings::default();
     let mut unsupported = Findings::default();
     let mut seen = HashSet::new();
     for entry in entries
@@ -150,54 +165,50 @@ pub(super) fn tables(
         };
         let binds = [pdb, owner, table, table];
         let warn_only = !refuse_named || table == SCHEMA_WILDCARD;
-        let mut first_refused = None;
-        let found = read_rows(
-            connection
-                .query(SUPPORT_MODE, &binds)
-                .map_err(|error| error.or_missing_privilege(SUPPORT_VIEW))?,
-            SUPPORT_VIEW,
-            |row| {
-                if let Some((listed, mode)) = unsupported_table(row) {
-                    if warn_only {
-                        unsupported.add(format!("{listed} ({mode})"));
-                    } else if first_refused.is_none() {
-                        first_refused = Some((listed, mode));
-                    }
-                }
-            },
-        )?;
-        if found == 0 {
-            warn!(
-                "tables entry {entry} matches no table of PDB {pdb} at open, or {pdb} is no PDB of this CDB, so its columns are not checked ({connector})"
-            );
-        }
-        if let Some((refused, mode)) = first_refused {
-            return Err(StreamError::Setup(SetupError::UnsupportedTable {
-                table: refused,
-                mode,
-            }));
-        }
         let mut entry_undecoded = Findings::default();
         let columns = if warn_only {
             &mut undecoded
         } else {
             &mut entry_undecoded
         };
-        let columns_read = read_rows(
+        let mut tables = EntryTables::default();
+        read_rows(
             connection
-                .query(TABLE_COLUMNS, &binds)
-                .map_err(|error| error.or_missing_privilege(COLUMNS_VIEW))?,
-            COLUMNS_VIEW,
+                .query(TABLE_CHECK, &binds)
+                .map_err(|error| error.or_missing_privilege(CHECK_VIEWS))?,
             |row| {
+                if tables.note(row)
+                    && let Some((listed, mode)) = unsupported_table(row)
+                {
+                    if warn_only {
+                        unsupported.add(format!("{listed} ({mode})"));
+                    } else if tables.first_refused.is_none() {
+                        tables.first_refused = Some((listed, mode));
+                    }
+                }
                 if let Some(column) = undecoded_column(row) {
                     columns.add(column);
+                } else if let Some(column) = chunked_column(row) {
+                    chunked.add(column);
                 }
             },
         )?;
-        if found > 0 && columns_read == 0 {
+        if tables.found == 0 {
+            warn!(
+                "tables entry {entry} matches no table of PDB {pdb} at open, or {pdb} is no PDB of this CDB, so its columns are not checked ({connector})"
+            );
+        }
+        if let Some((refused, mode)) = tables.first_refused {
+            return Err(StreamError::Setup(SetupError::UnsupportedTable {
+                table: refused,
+                mode,
+            }));
+        }
+        if tables.hidden > 0 {
             if warn_only {
                 warn!(
-                    "tables entry {entry} matches {found} table(s) in CDB_XSTREAM_OUT_SUPPORT_MODE, but CDB_TAB_COLUMNS shows no column of them, so their column types are not checked ({connector})"
+                    "tables entry {entry} matches {} table(s) in CDB_XSTREAM_OUT_SUPPORT_MODE, but CDB_TAB_COLUMNS shows no column of them, so their column types are not checked ({connector})",
+                    tables.hidden
                 );
             } else {
                 return Err(StreamError::Setup(SetupError::HiddenColumns {
@@ -205,17 +216,20 @@ pub(super) fn tables(
                 }));
             }
         }
-        if entry_undecoded.total > 0 {
+        if entry_undecoded.total() > 0 {
             return Err(StreamError::Setup(SetupError::UnsupportedColumns {
                 columns: entry_undecoded.list(),
             }));
         }
     }
-    if unsupported.total > 0 {
+    if unsupported.total() > 0 {
         warn!("{} ({connector})", unsupported_warning(&unsupported));
     }
-    if undecoded.total > 0 {
+    if undecoded.total() > 0 {
         warn!("{} ({connector})", undecoded_warning(&undecoded));
+    }
+    if chunked.total() > 0 {
+        warn!("{} ({connector})", chunked_warning(&chunked));
     }
     Ok(())
 }
@@ -228,42 +242,73 @@ fn pdb_name(source_database: &str) -> &str {
         .map_or(source_database, |(name, _)| name)
 }
 
-/// Hands each row to `on_row` as it arrives and returns how many there were. A schema with many columns must not be
-/// held in memory to name the first few of them.
+/// Hands each row to `on_row` as it arrives. A schema with many columns must not be held in memory to name the first
+/// few of them.
 fn read_rows(
     mut statement: Statement<'_>,
-    view: &'static str,
     mut on_row: impl FnMut(&[Option<String>]),
-) -> Result<usize, StreamError> {
-    let mut count = 0;
+) -> Result<(), StreamError> {
     while let Some(row) = statement
         .fetch()
-        .map_err(|error| error.or_missing_privilege(view))?
+        .map_err(|error| error.or_missing_privilege(CHECK_VIEWS))?
     {
         on_row(&row);
-        count += 1;
     }
-    Ok(count)
+    Ok(())
 }
 
-/// What a check found: the number of items and the first `MAX_LISTED_ITEMS` of them for the log.
+/// The tables that one `tables` entry matched. The rows of a table are adjacent, so a new table starts where the
+/// owner or the name changes.
+#[derive(Default)]
+struct EntryTables {
+    found: usize,
+    /// Tables that came back without a column, because the login user does not see their PDB in `CDB_TAB_COLUMNS`.
+    hidden: usize,
+    first_refused: Option<(String, String)>,
+    current: Option<String>,
+}
+
+impl EntryTables {
+    /// Counts the table of `row` and returns whether the row starts a new table.
+    fn note(&mut self, row: &[Option<String>]) -> bool {
+        let [Some(owner), Some(name), _, column, ..] = row else {
+            return false;
+        };
+        let table = format!("{owner}.{name}");
+        if self.current.as_deref() == Some(&table) {
+            return false;
+        }
+        self.found += 1;
+        if column.is_none() {
+            self.hidden += 1;
+        }
+        self.current = Some(table);
+        true
+    }
+}
+
+/// What a check found, each item once: the number of items and the first `MAX_LISTED_ITEMS` of them for the log. An
+/// entry `OWNER.T` and an entry `OWNER.*` match the same table, and its columns must not be counted twice.
 #[derive(Default)]
 struct Findings {
-    total: usize,
+    items: HashSet<String>,
     listed: Vec<String>,
 }
 
 impl Findings {
     fn add(&mut self, item: String) {
-        self.total += 1;
-        if self.listed.len() < MAX_LISTED_ITEMS {
+        if self.items.insert(item.clone()) && self.listed.len() < MAX_LISTED_ITEMS {
             self.listed.push(item);
         }
     }
 
+    fn total(&self) -> usize {
+        self.items.len()
+    }
+
     fn list(&self) -> String {
         let listed = self.listed.join(", ");
-        match self.total - self.listed.len() {
+        match self.total() - self.listed.len() {
             0 => listed,
             more => format!("{listed} and {more} more"),
         }
@@ -272,7 +317,7 @@ impl Findings {
 
 fn unsupported_table(row: &[Option<String>]) -> Option<(String, String)> {
     match row {
-        [Some(owner), Some(name), Some(mode)] if mode != SUPPORT_MODE_FULL => {
+        [Some(owner), Some(name), Some(mode), ..] if mode != SUPPORT_MODE_FULL => {
             Some((format!("{owner}.{name}"), mode.clone()))
         }
         _ => None,
@@ -286,15 +331,36 @@ fn unsupported_warning(tables: &Findings) -> String {
          change that made a table unsupported. Changes of a table with support mode NONE are not retrieved, and what \
          XStream sends for an ID KEY table was not tested. To stop this warning for a wildcard entry, list the other \
          tables by name.",
-        tables.total,
+        tables.total(),
         tables.list()
     )
 }
 
 fn undecoded_column(row: &[Option<String>]) -> Option<String> {
     match row {
-        [Some(owner), Some(table), Some(column), Some(data_type)] if !is_decoded(data_type) => {
-            Some(format!("{owner}.{table}.{column} ({data_type})"))
+        [
+            Some(owner),
+            Some(table),
+            _,
+            Some(column),
+            Some(data_type),
+            _,
+        ] if !is_decoded(data_type) => Some(format!("{owner}.{table}.{column} ({data_type})")),
+        _ => None,
+    }
+}
+
+fn chunked_column(row: &[Option<String>]) -> Option<String> {
+    match row {
+        [
+            Some(owner),
+            Some(table),
+            _,
+            Some(column),
+            Some(data_type),
+            Some(length),
+        ] if is_chunked(data_type, length) => {
+            Some(format!("{owner}.{table}.{column} ({data_type}({length}))"))
         }
         _ => None,
     }
@@ -312,7 +378,21 @@ fn undecoded_warning(columns: &Findings) -> String {
          them arrives, the connector delivers the commits before it and then stops with an error that names the \
          column. To avoid that, list the other tables by name, and keep that list non-empty, because an empty list forwards every \
          captured table.",
-        columns.total,
+        columns.total(),
+        columns.list()
+    )
+}
+
+/// A column above the standard length does not stop `open`, because `XStream` sends a value of it in chunks only when
+/// the value is long, and a short value arrives like any other.
+fn chunked_warning(columns: &Findings) -> String {
+    format!(
+        "POSSIBLY CHUNKED COLUMNS: {} column(s) of tables of `tables` are longer than the standard limit (VARCHAR2 and \
+         NVARCHAR2 above {STANDARD_MAX_TEXT_BYTES} bytes, RAW above {STANDARD_MAX_RAW_BYTES} bytes): {}. XStream can \
+         send a long value of such a column in chunks, which the connector does not retrieve: it then delivers the \
+         commits before that row and stops with an error that names the column. If that happens, leave the table out \
+         of `tables`.",
+        columns.total(),
         columns.list()
     )
 }
@@ -322,7 +402,18 @@ fn is_decoded(data_type: &str) -> bool {
         || (data_type.starts_with(TIMESTAMP_PREFIX) && !data_type.ends_with(LOCAL_TIME_ZONE_SUFFIX))
 }
 
-fn judge_outbound(name: &str, row: Option<OutboundRow>) -> Result<Option<String>, SetupError> {
+fn is_chunked(data_type: &str, data_length: &str) -> bool {
+    let Ok(length) = data_length.parse::<u32>() else {
+        return false;
+    };
+    match data_type {
+        "VARCHAR2" | "NVARCHAR2" => length > STANDARD_MAX_TEXT_BYTES,
+        "RAW" => length > STANDARD_MAX_RAW_BYTES,
+        _ => false,
+    }
+}
+
+fn judge_outbound(name: &str, row: Option<OutboundRow>) -> Result<OutboundServer, SetupError> {
     let name = name.to_owned();
     let Some(row) = row else {
         return Err(SetupError::MissingServer { name });
@@ -339,7 +430,18 @@ fn judge_outbound(name: &str, row: Option<OutboundRow>) -> Result<Option<String>
             connect_user,
         });
     }
-    Ok(row.source_database)
+    Ok(OutboundServer {
+        source_database: row.source_database,
+        remote_root: remote_root(row.source_root, row.connected_root.as_deref()),
+    })
+}
+
+/// The source root of a local capture is the connected CDB. Either name can carry a domain, and a missing name, as on
+/// a database without PDBs, means that nothing speaks for a remote source.
+fn remote_root(source_root: Option<String>, connected_root: Option<&str>) -> Option<String> {
+    let source = source_root?;
+    let connected = connected_root?;
+    (!pdb_name(&source).eq_ignore_ascii_case(pdb_name(connected))).then_some(source)
 }
 
 #[cfg(test)]
@@ -352,6 +454,8 @@ mod tests {
             source_database: Some("ORCLPDB1".to_owned()),
             connect_user: connect_user.map(str::to_owned),
             login_user: "C##XSTRMADMIN".to_owned(),
+            source_root: Some("ORCLCDB".to_owned()),
+            connected_root: Some("ORCLCDB".to_owned()),
         }
     }
 
@@ -362,12 +466,16 @@ mod tests {
             .collect()
     }
 
+    fn column_row(data_type: &str, data_length: &str) -> Vec<Option<String>> {
+        texts(&["APP", "T", "FULL", "C", data_type, data_length])
+    }
+
     #[test]
     fn given_support_modes_when_listing_should_name_every_table_that_is_not_full() {
         let rows = [
-            texts(&["APP", "ORDERS", "FULL"]),
-            texts(&["APP", "T", "NONE"]),
-            texts(&["APP", "U", "ID KEY"]),
+            texts(&["APP", "ORDERS", "FULL", "ID", "NUMBER", "22"]),
+            texts(&["APP", "T", "NONE", "ID", "NUMBER", "22"]),
+            texts(&["APP", "U", "ID KEY", "ID", "NUMBER", "22"]),
         ];
         assert_eq!(
             rows.iter()
@@ -378,6 +486,29 @@ mod tests {
                 ("APP.U".to_owned(), "ID KEY".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn given_rows_of_several_tables_when_noting_should_count_each_table_once_and_the_hidden_ones() {
+        let mut tables = EntryTables::default();
+        let starts: Vec<bool> = [
+            texts(&["APP", "ORDERS", "FULL", "ID", "NUMBER", "22"]),
+            texts(&["APP", "ORDERS", "FULL", "NAME", "VARCHAR2", "100"]),
+            vec![
+                Some("APP".to_owned()),
+                Some("T".to_owned()),
+                Some("FULL".to_owned()),
+                None,
+                None,
+                None,
+            ],
+            texts(&["APP", "U", "NONE", "ID", "NUMBER", "22"]),
+        ]
+        .iter()
+        .map(|row| tables.note(row))
+        .collect();
+        assert_eq!(starts, vec![true, false, true, true]);
+        assert_eq!((tables.found, tables.hidden), (3, 1));
     }
 
     #[test]
@@ -410,7 +541,16 @@ mod tests {
             "{columns_warning}"
         );
         assert!(columns_warning.contains("and 5 more"), "{columns_warning}");
-        assert_eq!(columns.total, MAX_LISTED_ITEMS + 5);
+        assert_eq!(columns.total(), MAX_LISTED_ITEMS + 5);
+    }
+
+    #[test]
+    fn given_the_same_item_twice_when_adding_should_count_it_once() {
+        let mut columns = Findings::default();
+        columns.add("APP.T.C (BLOB)".to_owned());
+        columns.add("APP.T.C (BLOB)".to_owned());
+        assert_eq!(columns.total(), 1);
+        assert_eq!(columns.list(), "APP.T.C (BLOB)");
     }
 
     #[test]
@@ -424,7 +564,7 @@ mod tests {
             "RAW",
         ]
         .iter()
-        .map(|data_type| texts(&["APP", "T", "C", data_type]))
+        .map(|data_type| column_row(data_type, "22"))
         .collect();
         assert!(rows.iter().all(|row| undecoded_column(row).is_none()));
     }
@@ -443,9 +583,34 @@ mod tests {
             "SDO_GEOMETRY",
         ] {
             assert_eq!(
-                undecoded_column(&texts(&["APP", "T", "C", data_type])),
+                undecoded_column(&column_row(data_type, "0")),
                 Some(format!("APP.T.C ({data_type})")),
                 "{data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_column_above_the_standard_length_when_listing_should_name_it_with_its_length() {
+        assert_eq!(
+            chunked_column(&column_row("VARCHAR2", "32767")),
+            Some("APP.T.C (VARCHAR2(32767))".to_owned())
+        );
+        assert_eq!(
+            chunked_column(&column_row("RAW", "2001")),
+            Some("APP.T.C (RAW(2001))".to_owned())
+        );
+        for (data_type, length) in [
+            ("VARCHAR2", "4000"),
+            ("NVARCHAR2", "4000"),
+            ("RAW", "2000"),
+            ("CLOB", "4000"),
+            ("NUMBER", "22"),
+        ] {
+            assert_eq!(
+                chunked_column(&column_row(data_type, length)),
+                None,
+                "{data_type}({length})"
             );
         }
     }
@@ -475,15 +640,26 @@ mod tests {
     #[test]
     fn given_an_outbound_row_that_can_work_when_judging_should_return_the_database() {
         for status in ["ATTACHED", "DISABLED", "DETACHED"] {
-            assert_eq!(
-                judge_outbound("IGGY", Some(row(status, Some("C##XSTRMADMIN")))),
-                Ok(Some("ORCLPDB1".to_owned())),
-                "{status}"
-            );
+            let accepted = judge_outbound("IGGY", Some(row(status, Some("C##XSTRMADMIN"))))
+                .unwrap_or_else(|error| panic!("{status}: {error}"));
+            assert_eq!(accepted.source_database.as_deref(), Some("ORCLPDB1"));
+            assert_eq!(accepted.remote_root, None, "{status}");
         }
         assert!(
             judge_outbound("IGGY", Some(row("DETACHED", None))).is_ok(),
             "no connect user restricts nothing"
+        );
+    }
+
+    #[test]
+    fn given_a_source_root_when_comparing_with_the_connected_root_should_name_only_another_cdb() {
+        let local = Some("ORCLCDB.EXAMPLE.COM".to_owned());
+        assert_eq!(remote_root(local, Some("orclcdb")), None);
+        assert_eq!(remote_root(None, Some("ORCLCDB")), None);
+        assert_eq!(remote_root(Some("UPSTREAM".to_owned()), None), None);
+        assert_eq!(
+            remote_root(Some("UPSTREAM".to_owned()), Some("ORCLCDB")),
+            Some("UPSTREAM".to_owned())
         );
     }
 }

@@ -92,7 +92,7 @@ impl OracleSourceConfig {
             .as_ref()
             .map_or("", |password| password.expose_secret());
         if self.uses_external_auth() {
-            if !username.trim().is_empty() || !password.trim().is_empty() {
+            if !username.is_empty() || !password.is_empty() {
                 return Err(invalid(
                     "external_auth = true needs username and password to be absent or empty, the client takes the identity \
                      from the wallet",
@@ -285,7 +285,18 @@ mod tests {
         absent.password = None;
         let _: Settings = absent.settings().expect("valid external_auth settings");
 
-        let mutations: [Mutation; 2] = [|c| c.password = None, |c| c.username = None];
+        let mutations: [Mutation; 4] = [
+            |c| c.password = None,
+            |c| c.username = None,
+            |c| {
+                c.username = None;
+                c.password = Some(SecretString::from(" ".to_owned()));
+            },
+            |c| {
+                c.password = None;
+                c.username = Some(" ".to_owned());
+            },
+        ];
         for mutate in mutations {
             let mut config = config();
             config.external_auth = Some(true);

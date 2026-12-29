@@ -270,8 +270,9 @@ pub struct Drained {
 pub enum Unsupported {
     #[error(
         "unsupported column type in {table}.{column}: the column cannot be retrieved, and Oracle replays this row from \
-         its redo, so a column dropped later does not help. Leave the table out of `tables` and keep a list of the \
-         tables that you want, because an empty list forwards every captured table, or keep the source stopped"
+         its redo, so a column dropped later does not help. Leave the table out of `tables`, which also skips every \
+         supported change of that table, and keep a list of the tables that you want, because an empty list forwards \
+         every captured table, or keep the source stopped"
     )]
     Column { table: String, column: String },
     #[error(
@@ -682,13 +683,15 @@ mod tests {
                 commit(2),
                 ddl("APP.T", "SOMETHING NEW", "3.3.3"),
                 commit(3),
+                ddl("APP.T", "RENAME", "4.4.4"),
+                commit(4),
             ],
             100,
             &TableFilter::default(),
         )
         .expect("drain");
-        assert_eq!(drained.changes.len(), 3);
-        assert_eq!(drained.last_commit, Some(vec![3]));
+        assert_eq!(drained.changes.len(), 4);
+        assert_eq!(drained.last_commit, Some(vec![4]));
     }
 
     #[test]

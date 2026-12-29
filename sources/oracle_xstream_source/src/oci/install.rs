@@ -186,8 +186,9 @@ mod tests {
     fn given_no_data_library_that_the_loader_finds_when_checking_should_name_the_library() {
         let layout = Layout::new("flat-outside-the-loader-path");
         let library = layout.file("libclntsh.so");
-        let _: PathBuf = layout.file(DATA_LIBRARIES[0]);
-        let error = check_client_install(&library, None, NOT_LOADABLE).unwrap_err();
+        let data_library = layout.file(DATA_LIBRARIES[0]);
+        let error = check_client_install(&library, None, |name| Path::new(name) == data_library)
+            .unwrap_err();
         assert_eq!(
             error,
             SetupError::ClientWithoutData {

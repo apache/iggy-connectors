@@ -65,6 +65,8 @@ retain = false
 # To select it, comment the active static topic and topic_mode lines above.
 # topic_mode = "dynamic"
 # fallback_topic = "{stream}/{topic}"
+# For MQTT 5 envelopes, change schema to "json" in each [[streams]] entry
+# that carries envelopes.
 
 # Connection, publication, and retry settings.
 keep_alive = "30s"

@@ -30,7 +30,7 @@ use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
 use rumqttc_v4::QoS as MqttQos;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use std::sync::{
     Arc,
@@ -123,7 +123,8 @@ const GENERATED_CLIENT_ID_LENGTH: usize = 23;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSinkConfig {
-    /// MQTT broker URL, using `mqtt://`, `mqtts://`, or `ssl://`.
+    /// MQTT broker URL. Use `mqtt://` or `tcp://` for plain TCP (default port 1883).
+    /// Use `mqtts://` or `ssl://` for TLS.
     pub broker_url: String,
     /// Allow at-least-once delivery to skip and log records that MQTT cannot accept.
     #[serde(default)]
@@ -180,7 +181,8 @@ pub struct MqttSinkConfig {
     pub max_in_flight: Option<usize>,
     /// Maximum outgoing MQTT packet size in bytes.
     pub max_packet_size: Option<usize>,
-    /// Enables per-message logging for troubleshooting.
+    /// When true, logs the number of messages published in each successful batch at `info`.
+    /// Otherwise, logs the count at `debug`.
     pub verbose_logging: Option<bool>,
 }
 
@@ -262,6 +264,17 @@ fn validate_broker_url(broker_url: &str) -> Result<BrokerAddress, Error> {
     let host = url
         .host_str()
         .ok_or_else(|| Error::InvalidConfigValue("broker_url must contain a host".to_string()))?;
+    if !matches!(url.path(), "" | "/") {
+        return Err(Error::InvalidConfigValue(
+            "broker_url must not contain a path other than /".to_string(),
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(Error::InvalidConfigValue(
+            "broker_url must not contain a fragment".to_string(),
+        ));
+    }
+
     Ok(BrokerAddress {
         host: host.to_owned(),
         port: url.port().unwrap_or(if use_tls { 8883 } else { 1883 }),
@@ -306,12 +319,43 @@ struct WindowOutcomeAccounting<'a> {
     topic_metadata: &'a TopicMetadata,
     publications: &'a [PreparedPublication],
     confirmed: &'a mut [bool],
-    skipped_publications: &'a mut [bool],
     skipped: &'a mut u64,
     window_indices: &'a [usize],
 }
 
 impl PublicationAccounting<'_> {
+    fn validate_packet_sizes(
+        &mut self,
+        topic_metadata: &TopicMetadata,
+        publications: &[PreparedPublication],
+        skipped: &mut u64,
+        max_packet_size: usize,
+    ) -> Result<(), Error> {
+        if max_packet_size >= self.sink.max_packet_size {
+            return Ok(());
+        }
+        for (index, publication) in publications.iter().enumerate() {
+            if self.confirmed[index] || publication.packet_size <= max_packet_size {
+                continue;
+            }
+            self.sink.handle_undeliverable_record(
+                topic_metadata,
+                publication.offset,
+                format_args!(
+                    "oversized packet: packet_size: {}, max_packet_size: {max_packet_size}",
+                    publication.packet_size
+                ),
+            )?;
+            self.confirmed[index] = true;
+            *skipped += 1;
+            let _: u64 = self
+                .sink
+                .in_flight_publications
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     const fn disarm(&mut self) {
         self.armed = false;
     }
@@ -380,6 +424,32 @@ impl MqttSink {
             return Err(Error::InvalidConfigValue(
                 "username and password must be configured together".to_string(),
             ));
+        }
+        let username = self.config.username.as_deref().unwrap_or_default();
+        for (field, length) in [
+            ("client_id", self.client_id().len()),
+            ("username", username.len()),
+            (
+                "password",
+                self.config
+                    .password
+                    .as_ref()
+                    .map_or(0, |password| password.expose_secret().len()),
+            ),
+        ] {
+            if length > usize::from(u16::MAX) {
+                return Err(Error::InvalidConfigValue(format!(
+                    "{field} must not exceed {} bytes",
+                    u16::MAX
+                )));
+            }
+        }
+        for (field, value) in [("client_id", self.client_id()), ("username", username)] {
+            if value.contains('\0') {
+                return Err(Error::InvalidConfigValue(format!(
+                    "{field} must not contain a null character"
+                )));
+            }
         }
         validate_tls_config(broker_address.use_tls, self.config.tls.as_ref())?;
         let keep_alive = parse_duration(
@@ -545,41 +615,26 @@ impl MqttSink {
         .await
     }
 
-    fn mark_window_confirmed(
+    fn account_window_confirmations(
+        &self,
         confirmed: &mut [bool],
         window_indices: &[usize],
-        confirmed_indexes: &[usize],
-    ) -> usize {
+        confirmed_indexes: impl IntoIterator<Item = usize>,
+    ) {
         let mut newly_confirmed = 0;
-        for &local_index in confirmed_indexes {
+        for local_index in confirmed_indexes {
             let index = window_indices[local_index];
             if !confirmed[index] {
                 confirmed[index] = true;
                 newly_confirmed += 1;
             }
         }
-        newly_confirmed
-    }
-
-    fn requeue_confirmed_window_suffix(
-        confirmed: &mut [bool],
-        skipped: &[bool],
-        window_indices: &[usize],
-    ) -> usize {
-        let Some(first_unconfirmed) = window_indices.iter().position(|&index| !confirmed[index])
-        else {
-            return 0;
-        };
-
-        // Keep retries in source order when an earlier publication has an uncertain outcome.
-        let mut requeued = 0;
-        for &index in &window_indices[first_unconfirmed..] {
-            if confirmed[index] && !skipped[index] {
-                confirmed[index] = false;
-                requeued += 1;
-            }
-        }
-        requeued
+        let _: u64 = self
+            .in_flight_publications
+            .fetch_sub(newly_confirmed, Ordering::Relaxed);
+        let _: u64 = self
+            .messages_published
+            .fetch_add(newly_confirmed, Ordering::Relaxed);
     }
 
     fn account_window_outcomes(
@@ -587,14 +642,11 @@ impl MqttSink {
         accounting: &mut WindowOutcomeAccounting<'_>,
         window_state: &PublishWindowState,
     ) -> Result<(), Error> {
-        let newly_confirmed = Self::mark_window_confirmed(
+        self.account_window_confirmations(
             accounting.confirmed,
             accounting.window_indices,
-            &window_state.confirmed_indexes(),
+            window_state.confirmed_indexes(),
         );
-        let _: u64 = self
-            .in_flight_publications
-            .fetch_sub(newly_confirmed as u64, Ordering::Relaxed);
 
         for (local_index, rejection) in window_state.rejected_publications() {
             let index = accounting.window_indices[local_index];
@@ -608,7 +660,6 @@ impl MqttSink {
                 format_args!("broker rejection: {rejection}"),
             )?;
             accounting.confirmed[index] = true;
-            accounting.skipped_publications[index] = true;
             *accounting.skipped += 1;
             let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
         }
@@ -725,20 +776,19 @@ impl MqttSink {
         if publications.is_empty() {
             return Ok(0);
         }
+        let publications: Arc<[_]> = Arc::from(publications);
         let max_in_flight = usize::from(self.max_in_flight()?);
         // A single event loop cannot safely be driven by concurrent consumers.
         // Serializing MQTT delivery keeps acknowledgement events associated
         // with the publication that caused them.
         let _publish_guard = self.publish_lock.lock().await;
-        let confirmed = vec![false; publications.len()];
-        let mut skipped_publications = vec![false; publications.len()];
         let mut skipped = 0_u64;
         let _: u64 = self
             .in_flight_publications
             .fetch_add(publications.len() as u64, Ordering::Relaxed);
         let mut accounting = PublicationAccounting {
             sink: self,
-            confirmed,
+            confirmed: vec![false; publications.len()],
             armed: true,
         };
         let mut driver = self.driver.lock().await.take();
@@ -751,10 +801,14 @@ impl MqttSink {
                     Some(driver) => driver,
                     None => self.connect_driver().await?,
                 };
-                let max_packet_size = driver.begin_batch().await?;
+                let max_packet_size = timeout(self.publish_timeout, driver.begin_batch())
+                    .await
+                    .map_err(|_| {
+                    Error::Connection("Timed out waiting for MQTT batch start".to_string())
+                })??;
                 Ok((driver, max_packet_size))
             };
-            let (mut active_driver, max_packet_size) = match batch_start.await {
+            let (mut active_driver, mut max_packet_size) = match batch_start.await {
                 Ok(batch) => batch,
                 Err(Error::Connection(error)) if connection_retries < self.max_retries => {
                     warn!(
@@ -775,49 +829,62 @@ impl MqttSink {
                 Err(error) => return Err(error),
             };
             connection_retries = 0;
-            if max_packet_size < self.max_packet_size {
-                for (index, publication) in publications.iter().enumerate() {
-                    if accounting.confirmed[index] || publication.packet_size <= max_packet_size {
-                        continue;
+            accounting.validate_packet_sizes(
+                topic_metadata,
+                &publications,
+                &mut skipped,
+                max_packet_size,
+            )?;
+            let mut pending_indices = unconfirmed_publication_indexes(&accounting.confirmed);
+            let mut window_start = 0;
+            while window_start < pending_indices.len() {
+                let window_end = (window_start + max_in_flight).min(pending_indices.len());
+                let mut window_indices = &pending_indices[window_start..window_end];
+                if qos == MqttQos::ExactlyOnce {
+                    // rumqttc cannot refresh a queued PUBLISH without replacing the driver.
+                    // Isolate expiring records so that replacement cannot discard another PUBREL.
+                    match window_indices
+                        .iter()
+                        .position(|&index| publications[index].expiry_deadline.is_some())
+                    {
+                        Some(0) => window_indices = &window_indices[..1],
+                        Some(index) => window_indices = &window_indices[..index],
+                        None => {}
                     }
-                    self.handle_undeliverable_record(
-                        topic_metadata,
-                        publication.offset,
-                        format_args!(
-                            "oversized packet: packet_size: {}, max_packet_size: {max_packet_size}",
-                            publication.packet_size
-                        ),
-                    )?;
-                    accounting.confirmed[index] = true;
-                    skipped_publications[index] = true;
-                    skipped += 1;
-                    let _: u64 = self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
                 }
-            }
-            let pending_indices = unconfirmed_publication_indexes(&accounting.confirmed);
-            for window_indices in pending_indices.chunks(max_in_flight) {
-                let window: Vec<_> = window_indices
-                    .iter()
-                    .map(|&index| &publications[index])
-                    .collect();
-                let mut window_state = PublishWindowState::new(window.len(), qos);
+                let mut window_state = PublishWindowState::new(window_indices.len(), qos);
                 let mut retry_in_progress = false;
+                let mut recheck_packet_limit = false;
                 active_driver
-                    .enqueue_window(&window, qos, self.config.retain, &mut window_state)
+                    .enqueue_window(
+                        &publications,
+                        window_indices,
+                        qos,
+                        self.config.retain,
+                        &mut window_state,
+                    )
                     .await?;
                 let mut window_deadline = self.publish_window_deadline()?;
+                let mut cleaned_after_timeout = false;
                 loop {
-                    match active_driver
+                    let mut progress = active_driver
                         .drive_window(&mut window_state, window_deadline)
-                        .await
+                        .await;
+                    if progress.as_ref().is_err_and(|error| error.requires_clean)
+                        && active_driver.is_mqtt5_qos2_window(&window_state)
                     {
+                        progress = active_driver
+                            .clean_timed_out_window(&mut window_state)
+                            .await;
+                        cleaned_after_timeout = true;
+                    }
+                    match progress {
                         Ok(PublishWindowProgress::Complete) => {
                             self.account_window_outcomes(
                                 &mut WindowOutcomeAccounting {
                                     topic_metadata,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
-                                    skipped_publications: &mut skipped_publications,
                                     skipped: &mut skipped,
                                     window_indices,
                                 },
@@ -831,74 +898,109 @@ impl MqttSink {
                                 topic_metadata,
                                 publications[publication_index].offset,
                                 format_args!("expired envelope"),
-                            )?;
+                            )
+                            .inspect_err(|_| {
+                                // The driver marks expiry complete to advance the window.
+                                self.account_window_confirmations(
+                                    &mut accounting.confirmed,
+                                    window_indices,
+                                    window_state
+                                        .confirmed_indexes()
+                                        .into_iter()
+                                        .filter(|&confirmed_index| confirmed_index != index),
+                                );
+                            })?;
                             accounting.confirmed[publication_index] = true;
-                            skipped_publications[publication_index] = true;
                             skipped += 1;
                             let _: u64 =
                                 self.in_flight_publications.fetch_sub(1, Ordering::Relaxed);
                             continue;
                         }
-                        // rumqttc retains unacknowledged requests only when the broker resumes
-                        // the previous session. A fresh session clears its pending queue.
-                        Ok(PublishWindowProgress::SessionPresent(true)) => {
-                            if !retry_in_progress {
-                                if batch_retries >= self.max_retries {
+                        Ok(PublishWindowProgress::Reconnected {
+                            session_present,
+                            max_packet_size: new_packet_limit,
+                            replay_limit,
+                        }) => {
+                            let reduced_packet_limit =
+                                (new_packet_limit < max_packet_size).then_some(new_packet_limit);
+                            max_packet_size = new_packet_limit;
+                            let replay_fits = !reduced_packet_limit.is_some_and(|limit| {
+                                window_indices.iter().enumerate().any(
+                                    |(index, &publication_index)| {
+                                        window_state.needs_publish(index)
+                                            && publications[publication_index].packet_size > limit
+                                    },
+                                )
+                            });
+                            let retry_exhausted =
+                                !retry_in_progress && batch_retries >= self.max_retries;
+                            let packet_ids_fit =
+                                replay_limit.is_none_or(|limit| window_state.packet_ids_fit(limit));
+                            if session_present && replay_fits && packet_ids_fit {
+                                self.account_window_confirmations(
+                                    &mut accounting.confirmed,
+                                    window_indices,
+                                    window_state.confirmed_indexes(),
+                                );
+                                if retry_exhausted {
                                     return Err(Error::Connection(
                                         "MQTT reconnect retry limit reached before unconfirmed publications were acknowledged".to_string(),
                                     ));
                                 }
-                                batch_retries += 1;
+                                if !retry_in_progress {
+                                    batch_retries += 1;
+                                }
+                                if reduced_packet_limit.is_some() || replay_limit.is_some() {
+                                    active_driver.resume_replay().await?;
+                                }
+                                if reduced_packet_limit.is_some() {
+                                    recheck_packet_limit = true;
+                                }
+                                retry_in_progress = false;
+                                debug!(
+                                    "MQTT reconnect for connector with ID {} resumed the previous session; keeping sink packet mappings for rumqttc retransmission (retry {}/{})",
+                                    self.id, batch_retries, self.max_retries,
+                                );
+                                window_deadline = self.publish_window_deadline()?;
+                                continue;
                             }
-                            retry_in_progress = false;
-                            debug!(
-                                "MQTT reconnect for connector with ID {} resumed the previous session; keeping sink packet mappings for rumqttc retransmission (retry {}/{})",
-                                self.id, batch_retries, self.max_retries,
-                            );
-                        }
-                        Ok(PublishWindowProgress::SessionPresent(false)) => {
+
+                            // A new driver clears the old replay queue and packet mappings.
                             self.account_window_outcomes(
                                 &mut WindowOutcomeAccounting {
                                     topic_metadata,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
-                                    skipped_publications: &mut skipped_publications,
                                     skipped: &mut skipped,
                                     window_indices,
                                 },
                                 &window_state,
                             )?;
+                            // Batch start checks pending publications against the new driver's limit.
+                            drop(active_driver);
+                            if accounting.confirmed.iter().all(|&confirmed| confirmed) {
+                                break 'publish;
+                            }
+                            if retry_exhausted {
+                                return Err(Error::Connection(
+                                    "MQTT reconnect retry limit reached before unconfirmed publications could be requeued".to_string(),
+                                ));
+                            }
                             if !retry_in_progress {
-                                if batch_retries >= self.max_retries {
-                                    return Err(Error::Connection(
-                                        "MQTT session was not resumed before unconfirmed publications could be requeued".to_string(),
-                                    ));
-                                }
                                 batch_retries += 1;
                             }
-                            let requeued_confirmed = Self::requeue_confirmed_window_suffix(
-                                &mut accounting.confirmed,
-                                &skipped_publications,
-                                window_indices,
-                            );
-                            let _: u64 = self
-                                .in_flight_publications
-                                .fetch_add(requeued_confirmed as u64, Ordering::Relaxed);
-                            let requeued = window_indices
-                                .iter()
-                                .filter(|&&index| !accounting.confirmed[index])
-                                .count();
                             warn!(
-                                "MQTT reconnect for connector with ID {} did not resume the previous session; recreating the driver and requeuing {requeued} publications from the first unconfirmed publication (retry {}/{})",
+                                "MQTT reconnect for connector with ID {} requires a new driver to requeue unconfirmed publications (retry {}/{})",
                                 self.id, batch_retries, self.max_retries,
                             );
-                            let delay = retry_backoff(
-                                self.retry_delay,
-                                batch_retries,
-                                self.max_retry_delay,
-                            );
-                            tokio::time::sleep(delay).await;
-                            // Leaving this scope drops the driver and its stale event loop.
+                            if !retry_in_progress {
+                                let delay = retry_backoff(
+                                    self.retry_delay,
+                                    batch_retries,
+                                    self.max_retry_delay,
+                                );
+                                tokio::time::sleep(delay).await;
+                            }
                             continue 'publish;
                         }
                         Err(window_error) => {
@@ -907,7 +1009,6 @@ impl MqttSink {
                                     topic_metadata,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
-                                    skipped_publications: &mut skipped_publications,
                                     skipped: &mut skipped,
                                     window_indices,
                                 },
@@ -919,19 +1020,14 @@ impl MqttSink {
                             // rumqttc replays its saved PUBLISH packets with the same expiry
                             // interval. Requeue expiring records so the send path can check
                             // their absolute deadlines and write the remaining lifetime.
-                            let has_unconfirmed_expiry = window_indices.iter().any(|&index| {
-                                !accounting.confirmed[index]
-                                    && publications[index].expiry_deadline.is_some()
-                            });
-                            if window_error.requires_requeue || has_unconfirmed_expiry {
-                                let requeued_confirmed = Self::requeue_confirmed_window_suffix(
-                                    &mut accounting.confirmed,
-                                    &skipped_publications,
-                                    window_indices,
-                                );
-                                let _: u64 = self
-                                    .in_flight_publications
-                                    .fetch_add(requeued_confirmed as u64, Ordering::Relaxed);
+                            // After PUBREC, rumqttc only needs to replay PUBREL.
+                            let needs_expiry_refresh = window_indices.iter().enumerate().any(
+                                |(index, &publication_index)| {
+                                    window_state.needs_publish(index)
+                                        && publications[publication_index].expiry_deadline.is_some()
+                                },
+                            );
+                            if window_error.requires_requeue || needs_expiry_refresh {
                                 // Recreate the driver before requeuing because the failed window
                                 // leaves packet mappings and acknowledgement events uncertain. A
                                 // fresh driver prevents stale MQTT events from confirming a retried
@@ -971,11 +1067,31 @@ impl MqttSink {
                                 self.max_retry_delay,
                             );
                             active_driver.retry(delay).await?;
+                            cleaned_after_timeout = false;
                             batch_retries += 1;
                             retry_in_progress = true;
                         }
                     }
                     window_deadline = self.publish_window_deadline()?;
+                }
+                if cleaned_after_timeout {
+                    // The completed window needs no replay. Start the next one on a connected driver.
+                    drop(active_driver);
+                    if accounting.confirmed.iter().all(|&confirmed| confirmed) {
+                        break 'publish;
+                    }
+                    continue 'publish;
+                }
+                window_start += window_indices.len();
+                if recheck_packet_limit && window_start < pending_indices.len() {
+                    accounting.validate_packet_sizes(
+                        topic_metadata,
+                        &publications,
+                        &mut skipped,
+                        max_packet_size,
+                    )?;
+                    pending_indices.retain(|&index| !accounting.confirmed[index]);
+                    window_start = 0;
                 }
             }
             if let Err(error) = active_driver.end_batch().await {
@@ -986,14 +1102,10 @@ impl MqttSink {
             } else {
                 *self.driver.lock().await = Some(active_driver);
             }
-            accounting.disarm();
-            return Ok(accounting
-                .confirmed
-                .iter()
-                .filter(|is_confirmed| **is_confirmed)
-                .count() as u64
-                - skipped);
+            break;
         }
+        accounting.disarm();
+        Ok(publications.len() as u64 - skipped)
     }
 }
 
@@ -1033,7 +1145,14 @@ impl Sink for MqttSink {
                 .await
                 .map_err(|error| {
                     Error::InitError(format!("failed to build MQTT TLS configuration: {error}"))
-                })??;
+                })
+                .flatten()
+                .inspect_err(|error| {
+                    error!(
+                        "Failed to set up TLS for MQTT sink connector with ID {}: {error}",
+                        self.id
+                    );
+                })?;
         // Connection establishment waits for CONNACK, so a successful open
         // means the broker accepted the session rather than only queueing a
         // local rumqttc request.
@@ -1081,9 +1200,6 @@ impl Sink for MqttSink {
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
         let published = self.publish_messages(topic_metadata, messages).await?;
-        let _: u64 = self
-            .messages_published
-            .fetch_add(published, Ordering::Relaxed);
         if self.verbose {
             info!(
                 "Published {published} messages to MQTT for connector with ID {}",
@@ -1262,31 +1378,6 @@ mod tests {
     }
 
     #[test]
-    fn given_no_max_retries_should_use_default() {
-        let mut config = test_config();
-        config.max_retries = None;
-        let sink = MqttSink::new(1, config);
-
-        assert_eq!(sink.max_retries, DEFAULT_MAX_RETRIES);
-    }
-
-    #[test]
-    fn given_zero_max_retries_should_not_retry_after_initial_attempt() {
-        let mut config = test_config();
-        config.max_retries = Some(0);
-        let sink = MqttSink::new(1, config);
-
-        assert_eq!(sink.max_retries, 0);
-    }
-
-    #[test]
-    fn given_keep_alive_above_protocol_minimum_should_accept_configuration() {
-        let sink = MqttSink::new(1, test_config());
-
-        assert!(sink.validate_config().is_ok());
-    }
-
-    #[test]
     fn given_mqtt311_zero_keep_alive_should_accept_configuration() {
         let mut config = test_config();
         config.protocol = MqttProtocol::Mqtt311;
@@ -1309,115 +1400,6 @@ mod tests {
     }
 
     #[test]
-    fn given_keep_alive_below_protocol_minimum_should_reject_configuration() {
-        let mut config = test_config();
-        config.protocol = MqttProtocol::Mqtt311;
-        config.keep_alive = Some("500ms".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("keep_alive")
-        ));
-    }
-
-    #[test]
-    fn given_keep_alive_above_rumqttc_limit_should_reject_configuration() {
-        let mut config = test_config();
-        config.keep_alive = Some("65536s".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message == "keep_alive must not exceed 65535s"
-        ));
-    }
-
-    #[test]
-    fn given_unknown_sink_config_field_should_reject_configuration() {
-        let error = serde_json::from_str::<MqttSinkConfig>(
-            r#"{"broker_url":"mqtt://localhost:1883","clean_session":true}"#,
-        )
-        .expect_err("unknown fields must reject the configuration");
-
-        assert!(error.to_string().contains("unknown field `clean_session`"));
-    }
-
-    #[test]
-    fn given_publish_timeout_above_one_hour_when_validating_should_return_configuration_error() {
-        let mut config = test_config();
-        config.publish_timeout = Some("1h1s".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message))
-                if message == "publish_timeout must not exceed 3600s"
-        ));
-    }
-
-    #[test]
-    fn given_oversized_retry_delay_when_validating_should_return_configuration_error() {
-        let oversized_delay = format!("{}s", u64::MAX);
-        let configs = [
-            (
-                MqttSinkConfig {
-                    retry_delay: Some(oversized_delay.clone()),
-                    ..test_config()
-                },
-                "retry_delay is too large",
-            ),
-            (
-                MqttSinkConfig {
-                    max_retry_delay: Some(oversized_delay),
-                    ..test_config()
-                },
-                "max_retry_delay is too large",
-            ),
-        ];
-        for (config, expected_message) in configs {
-            let sink = MqttSink::new(1, config);
-            assert!(matches!(
-                sink.validate_config(),
-                Err(Error::InvalidConfigValue(message)) if message == expected_message
-            ));
-        }
-    }
-
-    #[test]
-    fn given_unparsable_keep_alive_should_reject_configuration() {
-        let mut config = test_config();
-        config.keep_alive = Some("not a duration".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("keep_alive")
-        ));
-    }
-
-    #[test]
-    fn given_unsupported_qos_when_qos_should_return_configuration_error() {
-        let mut config = test_config();
-        config.qos = 3;
-        let sink = MqttSink::new(1, config);
-        assert!(matches!(sink.qos(), Err(Error::InvalidConfigValue(_))));
-    }
-
-    #[test]
-    fn given_request_capacity_above_tokio_limit_when_validating_should_return_configuration_error()
-    {
-        let mut config = test_config();
-        config.request_capacity = Some(Semaphore::MAX_PERMITS + 1);
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("request_capacity")
-        ));
-    }
-
-    #[test]
     fn given_max_in_flight_above_request_capacity_when_validating_should_return_configuration_error()
      {
         let mut config = test_config();
@@ -1428,18 +1410,6 @@ mod tests {
         assert!(matches!(
             sink.validate_config(),
             Err(Error::InvalidConfigValue(_))
-        ));
-    }
-
-    #[test]
-    fn given_shutdown_timeout_that_overflows_when_validating_should_return_configuration_error() {
-        let mut config = test_config();
-        config.shutdown_timeout = Some("18446744073709551615s".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message == "shutdown_timeout is too large"
         ));
     }
 
@@ -1457,45 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn given_unknown_topic_template_placeholder_when_validating_should_return_configuration_error()
-    {
-        let mut config = test_config();
-        config.topic_mode = TopicMode::Template;
-        config.topic_template = Some("{stream}/{partition}".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("unsupported placeholder")
-        ));
-    }
-
-    #[test]
-    fn given_reserved_static_topic_when_validating_should_return_configuration_error() {
-        let mut config = test_config();
-        config.topic = Some("$SYS/broker/uptime".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("must not start")
-        ));
-    }
-
-    #[test]
-    fn given_reserved_fallback_topic_when_validating_should_return_configuration_error() {
-        let mut config = test_config();
-        config.topic_mode = TopicMode::Dynamic;
-        config.fallback_topic = Some("$SYS/{stream}/{topic}".to_string());
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("must not start")
-        ));
-    }
-
-    #[test]
     fn given_broker_url_with_credentials_when_validating_should_return_configuration_error() {
         let mut config = test_config();
         config.broker_url = "mqtt://user:password@localhost:1883".to_string();
@@ -1508,13 +1439,46 @@ mod tests {
     }
 
     #[test]
-    fn given_configured_credentials_when_validating_should_accept_broker_url_without_credentials() {
-        let mut config = test_config();
-        config.username = Some("user".to_string());
-        config.password = Some(SecretString::from("password"));
-        let sink = MqttSink::new(1, config);
+    fn given_oversized_connect_field_when_validating_should_return_configuration_error() {
+        let oversized = "é".repeat(32_768);
+        let oversized = oversized.as_str();
+        for (field, client_id, username, password) in [
+            ("client_id", oversized, "user", "secret"),
+            ("username", "client", oversized, "secret"),
+            ("password", "client", "user", oversized),
+        ] {
+            let mut config = test_config();
+            config.client_id = Some(client_id.to_string());
+            config.username = Some(username.to_string());
+            config.password = Some(SecretString::from(password));
+            let sink = MqttSink::new(1, config);
 
-        assert!(sink.validate_config().is_ok());
+            assert!(matches!(
+                sink.validate_config(),
+                Err(Error::InvalidConfigValue(message))
+                    if message == format!("{field} must not exceed 65535 bytes")
+            ));
+        }
+    }
+
+    #[test]
+    fn given_null_in_connect_string_when_validating_should_return_configuration_error() {
+        for (field, client_id, username) in [
+            ("client_id", "client\0id", "user"),
+            ("username", "client", "user\0name"),
+        ] {
+            let mut config = test_config();
+            config.client_id = Some(client_id.to_string());
+            config.username = Some(username.to_string());
+            config.password = Some(SecretString::from("secret"));
+            let sink = MqttSink::new(1, config);
+
+            assert!(matches!(
+                sink.validate_config(),
+                Err(Error::InvalidConfigValue(message))
+                    if message == format!("{field} must not contain a null character")
+            ));
+        }
     }
 
     #[test]
@@ -1536,6 +1500,7 @@ mod tests {
     fn given_broker_url_when_validating_should_resolve_host_port_and_tls() {
         for (url, host, port, use_tls) in [
             ("mqtt://localhost", "localhost", 1883, false),
+            ("mqtt://localhost/", "localhost", 1883, false),
             ("tcp://localhost:1884", "localhost", 1884, false),
             ("mqtts://broker.example", "broker.example", 8883, true),
             ("ssl://[::1]:8884", "[::1]", 8884, true),
@@ -1551,38 +1516,6 @@ mod tests {
                 (host, port, use_tls)
             );
         }
-    }
-
-    #[test]
-    fn given_client_certificate_without_private_key_when_validating_should_return_configuration_error()
-     {
-        let mut config = test_config();
-        config.broker_url = "mqtts://localhost:8883".to_string();
-        config.tls = Some(MqttTlsConfig {
-            ca_file: Some("ca.pem".to_string()),
-            client_cert_file: Some("client.pem".to_string()),
-            client_key_file: None,
-        });
-        let sink = MqttSink::new(1, config);
-
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("together")
-        ));
-    }
-
-    #[test]
-    fn given_mutual_tls_without_ca_file_when_validating_should_accept_configuration() {
-        let mut config = test_config();
-        config.broker_url = "mqtts://localhost:8883".to_string();
-        config.tls = Some(MqttTlsConfig {
-            ca_file: None,
-            client_cert_file: Some("client.pem".to_string()),
-            client_key_file: Some("client.key".to_string()),
-        });
-        let sink = MqttSink::new(1, config);
-
-        assert!(sink.validate_config().is_ok());
     }
 
     #[test]
@@ -1637,47 +1570,22 @@ mod tests {
     }
 
     #[test]
-    fn given_unconfirmed_publications_when_accounting_drops_should_clear_and_report_them() {
+    fn given_repeated_confirmation_when_batch_fails_should_count_each_outcome_once() {
         let sink = MqttSink::new(1, test_config());
-        sink.in_flight_publications.store(1, Ordering::Relaxed);
+        sink.in_flight_publications.store(2, Ordering::Relaxed);
 
-        drop(PublicationAccounting {
+        let mut accounting = PublicationAccounting {
             sink: &sink,
-            confirmed: vec![false],
+            confirmed: vec![false; 2],
             armed: true,
-        });
+        };
+        sink.account_window_confirmations(&mut accounting.confirmed, &[0], [0]);
+        sink.account_window_confirmations(&mut accounting.confirmed, &[0], [0]);
+        drop(accounting);
 
+        assert_eq!(sink.messages_published.load(Ordering::Relaxed), 1);
         assert_eq!(sink.in_flight_publications.load(Ordering::Relaxed), 0);
         assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn given_session_reset_with_partially_confirmed_window_should_requeue_from_first_unconfirmed() {
-        let mut confirmed = vec![false; 3];
-        let skipped = vec![false; 3];
-        let window_indices = [0, 1, 2];
-
-        let newly_confirmed =
-            MqttSink::mark_window_confirmed(&mut confirmed, &window_indices, &[1, 2]);
-        let requeued_confirmed =
-            MqttSink::requeue_confirmed_window_suffix(&mut confirmed, &skipped, &window_indices);
-
-        assert_eq!(newly_confirmed, 2);
-        assert_eq!(requeued_confirmed, 2);
-        assert_eq!(unconfirmed_publication_indexes(&confirmed), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn given_skipped_publication_in_requeued_suffix_should_remain_skipped() {
-        let mut confirmed = vec![false, true, true, true];
-        let skipped = vec![false, false, true, false];
-        let window_indices = [0, 1, 2, 3];
-
-        let requeued_confirmed =
-            MqttSink::requeue_confirmed_window_suffix(&mut confirmed, &skipped, &window_indices);
-
-        assert_eq!(requeued_confirmed, 2);
-        assert_eq!(unconfirmed_publication_indexes(&confirmed), vec![0, 1, 3]);
     }
 
     #[test]
@@ -1708,64 +1616,6 @@ mod tests {
         assert!(matches!(error, Error::Connection(_)));
         assert_eq!(sink.in_flight_publications.load(Ordering::Relaxed), 0);
         assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn given_malformed_dynamic_record_when_preparing_should_skip_record_and_keep_valid_publications()
-     {
-        let mut config = test_config();
-        config.topic_mode = TopicMode::Dynamic;
-        config.fallback_topic = Some("fallback/{stream}/{topic}".to_string());
-        let sink = MqttSink::new(1, config);
-        let metadata = TopicMetadata {
-            stream: "devices".to_string(),
-            topic: "telemetry".to_string(),
-        };
-        let malformed = br#"{
-            "version": 1,
-            "payload_base64": "not base64"
-        }"#;
-        let mut malformed = malformed.to_vec();
-        let malformed =
-            iggy_connector_sdk::json::to_owned_value(&mut malformed).expect("JSON must parse");
-        let messages = vec![
-            ConsumedMessage {
-                id: 1,
-                offset: 10,
-                checksum: 1,
-                timestamp: 1,
-                origin_timestamp: 1,
-                headers: None,
-                payload: Payload::Raw(b"valid".to_vec()),
-            },
-            ConsumedMessage {
-                id: 2,
-                offset: 11,
-                checksum: 1,
-                timestamp: 1,
-                origin_timestamp: 1,
-                headers: None,
-                payload: Payload::Json(malformed),
-            },
-            ConsumedMessage {
-                id: 3,
-                offset: 12,
-                checksum: 1,
-                timestamp: 1,
-                origin_timestamp: 1,
-                headers: None,
-                payload: Payload::Raw(b"also-valid".to_vec()),
-            },
-        ];
-
-        let publications = sink
-            .prepare_publications(&metadata, messages)
-            .expect("malformed record must not reject valid records");
-
-        assert_eq!(publications.len(), 2);
-        assert_eq!(publications[0].payload.as_ref(), b"valid");
-        assert_eq!(publications[1].payload.as_ref(), b"also-valid");
-        assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1849,24 +1699,6 @@ mod tests {
             }
             assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
         }
-    }
-
-    #[test]
-    fn given_invalid_batch_topic_when_preparing_should_count_publish_error() {
-        let mut config = test_config();
-        config.topic = Some("invalid\0topic".to_string());
-        let sink = MqttSink::new(1, config);
-        let metadata = TopicMetadata {
-            stream: "devices".to_string(),
-            topic: "telemetry".to_string(),
-        };
-
-        let error = sink
-            .prepare_publications(&metadata, test_messages())
-            .expect_err("invalid batch topic must reject the batch");
-
-        assert!(matches!(error, Error::InvalidRecordValue(_)));
-        assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]

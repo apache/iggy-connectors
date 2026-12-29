@@ -16,6 +16,7 @@
 // under the License.
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use iggy::prelude::Consumer;
 use iggy_common::{ConsumerOffsetClient, Identifier};
 use iggy_connector_sdk::Schema;
@@ -33,7 +34,10 @@ use rumqttc_v5::{
     AsyncClient as Mqtt5Client, Broker as Mqtt5Broker, BrokerSessionResumePolicy,
     Event as Mqtt5Event, EventLoop as Mqtt5EventLoop, Incoming as Mqtt5Incoming,
     MqttOptions as Mqtt5Options, Outgoing as Mqtt5Outgoing,
-    mqttbytes::{QoS as Mqtt5Qos, v5::PublishProperties},
+    mqttbytes::{
+        FixedHeader, QoS as Mqtt5Qos,
+        v5::{Publish, PublishProperties},
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -324,6 +328,18 @@ impl TestFixture for MqttSinkFixture {
 
 pub struct MqttSinkIdleFixture {
     inner: MqttSinkFixture,
+    proxy_url: String,
+    idle_ping: Mutex<oneshot::Receiver<()>>,
+    proxy_task: JoinHandle<io::Result<()>>,
+}
+
+impl MqttSinkIdleFixture {
+    pub async fn wait_for_idle_ping(&self) {
+        let result = timeout(RECEIVE_TIMEOUT, &mut *self.idle_ping.lock().await).await;
+        result
+            .expect("the sink must send an idle PINGREQ before the deadline")
+            .expect("the original MQTT connection must complete the idle ping");
+    }
 }
 
 impl std::ops::Deref for MqttSinkIdleFixture {
@@ -334,23 +350,68 @@ impl std::ops::Deref for MqttSinkIdleFixture {
     }
 }
 
+impl Drop for MqttSinkIdleFixture {
+    fn drop(&mut self) {
+        self.proxy_task.abort();
+    }
+}
+
 #[async_trait]
 impl TestFixture for MqttSinkIdleFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
+        let inner = MqttSinkFixture::start_with_keep_alive(
+            MqttProtocol::Mqtt5,
+            1,
+            Schema::Json,
+            Duration::from_secs(5),
+            0,
+        )
+        .await?;
+        let broker_url = Url::parse(&inner.broker.broker_url).expect("broker URL must parse");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("MQTT test proxy must bind");
+        let proxy_url = format!(
+            "mqtt://{}",
+            listener
+                .local_addr()
+                .expect("proxy listener must have a local address")
+        );
+        let (idle_ping_tx, idle_ping) = oneshot::channel();
+        let proxy_task = tokio::spawn(async move {
+            let (mut sink, _) = listener.accept().await?;
+            // The subscriber can only receive publications from this connection.
+            drop(listener);
+            let mut broker = TcpStream::connect((
+                broker_url.host_str().expect("broker URL must have a host"),
+                broker_url.port().expect("broker URL must have a port"),
+            ))
+            .await?;
+            let _: bool = forward_mqtt_handshake(&mut sink, &mut broker).await?;
+
+            let (ping, _) = read_mqtt_packet(&mut sink).await?;
+            assert_eq!(ping, [0xc0, 0], "the sink must send PINGREQ while idle");
+            broker.write_all(&ping).await?;
+            let (response, _) = read_mqtt_packet(&mut broker).await?;
+            assert_eq!(response, [0xd0, 0], "the broker must reply with PINGRESP");
+            sink.write_all(&response).await?;
+            let _: Option<()> = idle_ping_tx.send(()).ok();
+
+            let _: (u64, u64) = tokio::io::copy_bidirectional(&mut sink, &mut broker).await?;
+            Ok(())
+        });
         Ok(Self {
-            inner: MqttSinkFixture::start_with_keep_alive(
-                MqttProtocol::Mqtt5,
-                1,
-                Schema::Json,
-                Duration::from_secs(5),
-                0,
-            )
-            .await?,
+            inner,
+            proxy_url,
+            idle_ping: Mutex::new(idle_ping),
+            proxy_task,
         })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        self.inner.connectors_runtime_envs()
+        let mut envs = self.inner.connectors_runtime_envs();
+        let _: Option<String> = envs.insert(ENV_SINK_BROKER_URL.to_owned(), self.proxy_url.clone());
+        envs
     }
 }
 
@@ -479,8 +540,8 @@ impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64>
         assert_eq!(
             timeout(RECEIVE_TIMEOUT, session_present)
                 .await
-                .expect("the sink must reconnect")
-                .expect("the broker must send CONNACK on the next connection"),
+                .expect("the sink must reconnect and retransmit if the session resumed")
+                .expect("the proxy must observe CONNACK and any required retransmission"),
             RESUME
         );
         self.inner
@@ -568,22 +629,13 @@ impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> TestFixtur
         let (session_tx, session_rx) = oneshot::channel();
         let proxy_task = tokio::spawn(async move {
             let mut interrupted_tx = Some(interrupted_tx);
+            let mut interrupted_publish = None;
             let mut session_tx = Some(session_tx);
             loop {
                 let (mut sink, _) = listener.accept().await?;
                 let mut broker_stream =
                     TcpStream::connect((broker_address.0.as_str(), broker_address.1)).await?;
-                let (connect, _) = read_mqtt_packet(&mut sink).await?;
-                assert_eq!(connect[0], 0x10, "the first MQTT packet must be CONNECT");
-                broker_stream.write_all(&connect).await?;
-                let (connack, body) = read_mqtt_packet(&mut broker_stream).await?;
-                assert_eq!(connack[0], 0x20, "the broker must send CONNACK");
-                assert_eq!(
-                    connack[body + 1],
-                    0,
-                    "the broker must accept the connection"
-                );
-                sink.write_all(&connack).await?;
+                let session_present = forward_mqtt_handshake(&mut sink, &mut broker_stream).await?;
                 if let Some(interrupted_tx) = interrupted_tx.take() {
                     if RESTART {
                         // Let the runtime save an offset before interrupting the next batch.
@@ -594,8 +646,11 @@ impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> TestFixtur
                         assert_eq!(ack[0], 0x40, "the broker must acknowledge the baseline");
                         sink.write_all(&ack).await?;
                     }
-                    let (packet, _) = read_mqtt_packet(&mut sink).await?;
+                    let (packet, body) = read_mqtt_packet(&mut sink).await?;
                     assert_eq!(packet[0] >> 4, 3, "the sink must send a PUBLISH");
+                    if RESUME {
+                        interrupted_publish = Some(decode_publish(&packet, body));
+                    }
                     let _: Option<()> = interrupted_tx.send(()).ok();
                     if RESTART {
                         // Keep the connection open without forwarding any PUBLISH until
@@ -607,7 +662,31 @@ impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> TestFixtur
                     }
                 } else {
                     if let Some(session_tx) = session_tx.take() {
-                        let _: Option<()> = session_tx.send(connack[body] & 1 != 0).ok();
+                        if RESUME && session_present {
+                            let original = interrupted_publish
+                                .take()
+                                .expect("the proxy must capture the interrupted PUBLISH");
+                            // Inspect this connection before the proxy can accept another one.
+                            let (packet, body) = loop {
+                                let (packet, body) = read_mqtt_packet(&mut sink)
+                                    .await
+                                    .expect("the sink must retransmit on the resumed connection");
+                                if packet[0] >> 4 == 3 {
+                                    break (packet, body);
+                                }
+                                broker_stream.write_all(&packet).await?;
+                            };
+                            let retransmitted = decode_publish(&packet, body);
+                            assert_eq!(retransmitted.pkid, original.pkid, "packet ID must match");
+                            assert!(retransmitted.dup, "retransmitted PUBLISH must set DUP");
+                            assert_eq!(retransmitted.topic, original.topic, "topic must match");
+                            assert_eq!(
+                                retransmitted.payload, original.payload,
+                                "payload must match the interrupted PUBLISH"
+                            );
+                            broker_stream.write_all(&packet).await?;
+                        }
+                        let _: Option<()> = session_tx.send(session_present).ok();
                     }
                     let _: (u64, u64) =
                         tokio::io::copy_bidirectional(&mut sink, &mut broker_stream).await?;
@@ -660,6 +739,26 @@ impl<const RESTART: bool, const RESUME: bool, const EXPIRY_SECS: u64> TestFixtur
         }
         envs
     }
+}
+
+async fn forward_mqtt_handshake(sink: &mut TcpStream, broker: &mut TcpStream) -> io::Result<bool> {
+    let (connect, _) = read_mqtt_packet(sink).await?;
+    assert_eq!(connect[0], 0x10, "the first MQTT packet must be CONNECT");
+    broker.write_all(&connect).await?;
+    let (connack, body) = read_mqtt_packet(broker).await?;
+    assert_eq!(connack[0], 0x20, "the broker must send CONNACK");
+    assert_eq!(
+        connack[body + 1],
+        0,
+        "the broker must accept the connection"
+    );
+    sink.write_all(&connack).await?;
+    Ok(connack[body] & 1 != 0)
+}
+
+fn decode_publish(packet: &[u8], body: usize) -> Publish {
+    let header = FixedHeader::new(packet[0], body - 1, packet.len() - body);
+    Publish::read(header, Bytes::copy_from_slice(packet)).expect("PUBLISH must decode")
 }
 
 async fn read_mqtt_packet(stream: &mut TcpStream) -> io::Result<(Vec<u8>, usize)> {

@@ -54,6 +54,7 @@ topic_mode = "static"
 # topic_template = "{stream}/{topic}"
 
 # Dynamic routing reads mqtt.topic from Iggy headers or an MQTT 5 envelope.
+# To decode MQTT 5 envelopes, set schema = "json" in each [[streams]] entry that carries them.
 # It uses fallback_topic when the record topic is absent or blank.
 # In at-most-once mode, the sink skips records with invalid MQTT topics.
 # In at-least-once mode, an invalid MQTT topic fails the batch by default.

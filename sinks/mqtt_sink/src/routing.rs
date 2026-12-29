@@ -39,7 +39,7 @@ const MAX_MQTT_STRING_BYTES: usize = u16::MAX as usize;
 const MAX_MQTT_PROPERTIES_BYTES: usize = 268_435_455;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PreparedPublication {
     pub offset: u64,
     pub topic: PublicationTopic,
@@ -61,7 +61,7 @@ pub struct PublicationOptions {
     pub(crate) qos: u8,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum PublicationTopic {
     Shared(Arc<str>),
     Owned(String),
@@ -320,8 +320,9 @@ fn prepare_dynamic(
     let header_topic = headers
         .as_ref()
         .and_then(|headers| headers.get(&MQTT_TOPIC_HEADER_KEY))
-        .map(iggy_common::HeaderField::to_string_value)
-        .filter(|topic| !topic.trim().is_empty());
+        .and_then(|value| value.as_str().ok())
+        .filter(|topic| !topic.trim().is_empty())
+        .map(str::to_owned);
     match payload {
         Payload::Json(value)
             if matches!(
@@ -368,7 +369,7 @@ fn prepare_dynamic(
             });
             let properties = envelope
                 .properties
-                .map(prepare_publish_properties)
+                .map(|properties| prepare_publish_properties(properties, &decoded_payload))
                 .transpose()?;
             Ok((topic, decoded_payload, properties, expiry_deadline))
         }
@@ -386,27 +387,42 @@ fn prepare_dynamic(
 
 impl PreparedPublication {
     pub(crate) fn remaining_expiry(&self) -> ExpiryStatus {
-        let Some(deadline) = self.expiry_deadline else {
+        let (Some(deadline), Some(interval)) = (
+            self.expiry_deadline,
+            self.properties
+                .as_ref()
+                .and_then(|properties| properties.message_expiry_interval),
+        ) else {
             return ExpiryStatus::NoExpiry;
         };
         let now = IggyTimestamp::now().as_micros();
-        let remaining = deadline.saturating_sub(u128::from(now));
+        let micros_per_second = u128::from(MICROS_PER_SECOND);
+        let remaining = deadline
+            .saturating_sub(u128::from(now))
+            .min(u128::from(interval) * micros_per_second);
         if remaining == 0 {
             return ExpiryStatus::Expired;
         }
-        let seconds = remaining.div_ceil(u128::from(MICROS_PER_SECOND));
+        let seconds = remaining.div_ceil(micros_per_second);
         ExpiryStatus::ExpiresIn(u32::try_from(seconds).unwrap_or(u32::MAX))
     }
 }
 
 fn prepare_publish_properties(
     properties: MqttEnvelopeProperties,
+    payload: &[u8],
 ) -> Result<PublishProperties, Error> {
     if let Some(value) = properties.payload_format_indicator
         && !matches!(value, 0 | 1)
     {
         return Err(Error::InvalidRecordValue(
             "MQTT envelope payload_format_indicator must be 0 or 1".to_string(),
+        ));
+    }
+    if properties.payload_format_indicator == Some(1) && std::str::from_utf8(payload).is_err() {
+        return Err(Error::InvalidRecordValue(
+            "MQTT envelope payload must be valid UTF-8 when payload_format_indicator is 1"
+                .to_string(),
         ));
     }
     if let Some(response_topic) = properties.response_topic.as_deref() {
@@ -568,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn given_boolean_topic_header_when_preparing_should_use_fallback() {
+        let mut message = message(Payload::Raw(vec![1]));
+        message.headers = Some(BTreeMap::from([(
+            HeaderKey::try_from(MQTT_TOPIC_HEADER).unwrap(),
+            HeaderValue::from(true),
+        )]));
+        let publication = prepare_publication(
+            message,
+            &metadata(),
+            TopicMode::Dynamic,
+            None,
+            None,
+            Some("fallback/{stream}/{topic}"),
+            MqttProtocol::Mqtt5,
+        )
+        .unwrap();
+
+        assert_eq!(publication.topic.as_str(), "fallback/devices/telemetry");
+    }
+
+    #[test]
     fn dynamic_json_without_envelope_uses_header() {
         let payload = serde_json::json!({"value": 1});
         let mut bytes = serde_json::to_vec(&payload).unwrap();
@@ -693,6 +730,36 @@ mod tests {
     }
 
     #[test]
+    fn given_future_record_timestamp_when_calculating_expiry_should_cap_at_original_interval() {
+        let remaining_expiry = |interval: u32| {
+            let payload = serde_json::json!({
+                "version": 1,
+                "payload_base64": "AQID",
+                "properties": {"message_expiry_interval": interval}
+            });
+            let mut bytes = serde_json::to_vec(&payload).unwrap();
+            let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
+            let mut message = message(Payload::Json(json));
+            message.timestamp = u64::MAX;
+
+            prepare_publication(
+                message,
+                &metadata(),
+                TopicMode::Dynamic,
+                None,
+                None,
+                None,
+                MqttProtocol::Mqtt5,
+            )
+            .unwrap()
+            .remaining_expiry()
+        };
+
+        assert!(matches!(remaining_expiry(30), ExpiryStatus::ExpiresIn(30)));
+        assert!(matches!(remaining_expiry(0), ExpiryStatus::Expired));
+    }
+
+    #[test]
     fn given_topic_alias_when_preparing_envelope_should_strip_alias() {
         let payload = serde_json::json!({
             "version": 1,
@@ -737,6 +804,54 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, Error::InvalidRecordValue(_)));
+    }
+
+    #[test]
+    fn given_mqtt5_envelope_when_preparing_publication_should_validate_payload_format() {
+        for (properties, payload_base64, expected_payload) in [
+            (
+                serde_json::json!({"payload_format_indicator": 1}),
+                "/w==",
+                None,
+            ),
+            (
+                serde_json::json!({"payload_format_indicator": 1}),
+                "w6k=",
+                Some("é".as_bytes()),
+            ),
+            (
+                serde_json::json!({"payload_format_indicator": 0}),
+                "/w==",
+                Some(&[0xff][..]),
+            ),
+            (serde_json::json!({}), "/w==", Some(&[0xff][..])),
+        ] {
+            let payload = serde_json::json!({
+                "version": 1,
+                "payload_base64": payload_base64,
+                "properties": properties,
+            });
+            let mut bytes = serde_json::to_vec(&payload).unwrap();
+            let json = iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap();
+
+            let result = prepare_publication(
+                message(Payload::Json(json)),
+                &metadata(),
+                TopicMode::Dynamic,
+                None,
+                None,
+                None,
+                MqttProtocol::Mqtt5,
+            );
+
+            if let Some(expected_payload) = expected_payload {
+                assert_eq!(result.unwrap().payload.as_ref(), expected_payload);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::InvalidRecordValue(reason)) if reason.contains("valid UTF-8"))
+                );
+            }
+        }
     }
 
     #[test]

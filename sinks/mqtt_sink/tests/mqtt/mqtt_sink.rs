@@ -86,7 +86,7 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
     fixture: MqttSinkFixture,
 ) {
     let _: Value = wait_for_sink_status(harness, "running").await;
-    let messages_consumed_before_rejection = sink_messages_consumed(harness).await;
+    let messages_processed_before_rejection = sink_messages_processed(harness).await;
     let errors_before_rejection = sink_errors(harness).await;
     fixture
         .deny_sink_publications()
@@ -94,7 +94,7 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
         .expect("EMQX must deny the sink publication topic");
     send_json_messages(harness, vec![serde_json::json!({"rejected": true})]).await;
 
-    wait_for_sink_messages_consumed(harness, messages_consumed_before_rejection + 1).await;
+    wait_for_sink_messages_processed(harness, messages_processed_before_rejection + 1).await;
 
     assert!(
         timeout(Duration::from_secs(1), fixture.receive_messages(1))
@@ -119,7 +119,7 @@ async fn mqtt5_sink_keeps_idle_connection_alive(
     fixture: MqttSinkIdleFixture,
 ) {
     let _: Value = wait_for_sink_status(harness, "running").await;
-    sleep(Duration::from_secs(8)).await;
+    fixture.wait_for_idle_ping().await;
 
     let payload = serde_json::json!({"after_idle": true});
     send_json_messages(harness, vec![payload.clone()]).await;
@@ -127,7 +127,7 @@ async fn mqtt5_sink_keeps_idle_connection_alive(
     let received = fixture
         .receive_messages(1)
         .await
-        .expect("an idle MQTT connection must publish without a retry");
+        .expect("the original MQTT connection must deliver the record after the idle ping");
     let received: Value =
         serde_json::from_slice(&received[0]).expect("MQTT payload must be valid JSON");
 
@@ -142,21 +142,13 @@ async fn raw_schema_messages_including_payload_larger_than_ten_kib_preserve_payl
     harness: &TestHarness,
     fixture: MqttSinkRawSchemaFixture,
 ) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
     let payloads = vec![
         b"plain text message".to_vec(),
         vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0xFD],
         vec![0xDE, 0xAD, 0xBE, 0xEF],
         vec![0xA5; 16 * 1024],
     ];
-    let mut messages = payloads
+    let messages = payloads
         .iter()
         .enumerate()
         .map(|(index, payload)| {
@@ -166,17 +158,8 @@ async fn raw_schema_messages_including_payload_larger_than_ten_kib_preserve_payl
                 .build()
                 .expect("test message must build")
         })
-        .collect::<Vec<_>>();
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("messages must send to Iggy");
+        .collect();
+    send_messages(harness, messages).await;
 
     let received = fixture
         .receive_messages(payloads.len())
@@ -194,40 +177,10 @@ async fn mqtt5_qos2_pipelined_messages_are_published_to_mqtt(
     harness: &TestHarness,
     fixture: MqttSinkQosTwoFixture,
 ) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
     let payloads = (0..10)
         .map(|sequence| serde_json::json!({"sequence": sequence}))
         .collect::<Vec<_>>();
-    let mut messages = payloads
-        .iter()
-        .enumerate()
-        .map(|(index, payload)| {
-            IggyMessage::builder()
-                .id((index + 1) as u128)
-                .payload(Bytes::from(
-                    serde_json::to_vec(payload).expect("test payload must serialize"),
-                ))
-                .build()
-                .expect("test message must build")
-        })
-        .collect::<Vec<_>>();
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("messages must send to Iggy");
+    send_json_messages(harness, payloads.clone()).await;
 
     let received = fixture
         .receive_messages(payloads.len())
@@ -250,43 +203,9 @@ async fn mqtt5_qos0_messages_are_published_to_mqtt(
     harness: &TestHarness,
     fixture: MqttSinkQosZeroFixture,
 ) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
-    let payload = serde_json::json!({"name": "Alice"});
-    let mut messages = vec![
-        IggyMessage::builder()
-            .id(1)
-            .payload(Bytes::from(
-                serde_json::to_vec(&payload).expect("test payload must serialize"),
-            ))
-            .build()
-            .expect("test message must build"),
-    ];
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("message must send to Iggy");
-
-    let received = fixture
-        .receive_messages(1)
-        .await
-        .expect("message must reach MQTT");
-    let received: serde_json::Value =
-        serde_json::from_slice(&received[0]).expect("MQTT payload must be valid JSON");
-
-    assert_eq!(received, payload);
+    let processed_before_publish = sink_messages_processed(harness).await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt5-qos0").await;
+    wait_for_sink_messages_processed(harness, processed_before_publish + 1).await;
 }
 
 #[iggy_harness(
@@ -680,34 +599,8 @@ async fn publish_json_message_and_assert_delivery(
     fixture: &MqttSinkFixture,
     protocol: &str,
 ) {
-    let client = harness
-        .root_client()
-        .await
-        .expect("root client must connect");
-    let stream_id: Identifier = seeds::names::STREAM
-        .try_into()
-        .expect("stream ID must parse");
-    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
     let payload = serde_json::json!({"protocol": protocol});
-    let mut messages = vec![
-        IggyMessage::builder()
-            .id(1)
-            .payload(Bytes::from(
-                serde_json::to_vec(&payload).expect("test payload must serialize"),
-            ))
-            .build()
-            .expect("test message must build"),
-    ];
-
-    let _: iggy_common::SendMessagesResponse = client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut messages,
-        )
-        .await
-        .expect("message must send to Iggy");
+    send_json_messages(harness, vec![payload.clone()]).await;
 
     let received = fixture
         .receive_messages(1)
@@ -762,7 +655,7 @@ async fn sink_errors(harness: &TestHarness) -> u64 {
         .errors
 }
 
-async fn sink_messages_consumed(harness: &TestHarness) -> u64 {
+async fn sink_messages_processed(harness: &TestHarness) -> u64 {
     let runtime = harness
         .connectors_runtime()
         .expect("connectors runtime must be configured");
@@ -779,19 +672,19 @@ async fn sink_messages_consumed(harness: &TestHarness) -> u64 {
         .connectors
         .iter()
         .find(|connector| connector.key == MQTT_SINK_KEY)
-        .and_then(|connector| connector.messages_consumed)
-        .expect("MQTT sink consumed-message statistics must be present")
+        .and_then(|connector| connector.messages_processed)
+        .expect("MQTT sink processed-message statistics must be present")
 }
 
-async fn wait_for_sink_messages_consumed(harness: &TestHarness, minimum: u64) {
+async fn wait_for_sink_messages_processed(harness: &TestHarness, minimum: u64) {
     timeout(SINK_STATUS_TIMEOUT, async {
         loop {
-            if sink_messages_consumed(harness).await >= minimum {
+            if sink_messages_processed(harness).await >= minimum {
                 return;
             }
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("MQTT sink must consume the rejected message");
+    .expect("runtime must reach the expected number of processed MQTT messages");
 }

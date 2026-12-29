@@ -138,9 +138,11 @@ impl ExportError {
             // the client with the cause as its source. A stream that the peer resets comes the
             // same way, as `Internal` for most resets and as `ResourceExhausted` for
             // `ENHANCE_YOUR_CALM`, and is retried like a broken connection, although the
-            // specification retries neither code. A status the server sent has no source, and
-            // neither has the one for a response that does not decode or that ends without a
-            // status. The receiver has that request, so trying again would export it twice.
+            // specification does not retry `Internal`, nor `ResourceExhausted` without a
+            // `RetryInfo`. A reset with `INADEQUATE_SECURITY` comes as `PermissionDenied`, which
+            // no arm retries. A status the server sent has no source, and neither has the one
+            // for a response that does not decode or that ends without a status. The receiver
+            // has that request, so trying again would export it twice.
             (tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::ResourceExhausted, _)
                 if status.source().is_some() =>
             {
@@ -1655,27 +1657,46 @@ mod tests {
         const INTERNAL_ERROR: u8 = 0x2;
         const ENHANCE_YOUR_CALM: u8 = 0xb;
         const INADEQUATE_SECURITY: u8 = 0xc;
-        for (ending, reason, code, retried) in [
-            (Ending::Reset, INTERNAL_ERROR, "Internal", true),
-            (Ending::Reset, ENHANCE_YOUR_CALM, "ResourceExhausted", true),
+        const DENIED: &str = "PermissionDenied";
+        // hyper names the place of the error: the response headers or the response body.
+        const IN_HEADERS: &str = "http2 error";
+        const IN_BODY: &str = "error reading a body from connection";
+        for (ending, reason, code, place, retried) in [
+            (Ending::Reset, INTERNAL_ERROR, "Internal", IN_HEADERS, true),
+            (
+                Ending::Reset,
+                ENHANCE_YOUR_CALM,
+                "ResourceExhausted",
+                IN_HEADERS,
+                true,
+            ),
             (
                 Ending::Reset,
                 INADEQUATE_SECURITY,
-                "PermissionDenied",
+                DENIED,
+                IN_HEADERS,
                 false,
             ),
-            (Ending::ResetAfterHeaders, INTERNAL_ERROR, "Internal", true),
+            (
+                Ending::ResetAfterHeaders,
+                INTERNAL_ERROR,
+                "Internal",
+                IN_BODY,
+                true,
+            ),
             (
                 Ending::ResetAfterHeaders,
                 INADEQUATE_SECURITY,
-                "PermissionDenied",
+                DENIED,
+                IN_BODY,
                 false,
             ),
-            (Ending::GoAway, NO_ERROR, "Internal", true),
+            (Ending::GoAway, NO_ERROR, "Internal", IN_HEADERS, true),
             (
                 Ending::GoAway,
                 INADEQUATE_SECURITY,
-                "PermissionDenied",
+                DENIED,
+                IN_HEADERS,
                 false,
             ),
         ] {
@@ -1693,6 +1714,7 @@ mod tests {
                 message.starts_with(&format!("gRPC {code}")),
                 "{ending:?} {reason}: {message}"
             );
+            assert!(message.contains(place), "{ending:?} {reason}: {message}");
             assert_eq!(
                 error.is_retryable(),
                 retried,
@@ -1922,10 +1944,12 @@ mod tests {
             exporter.export(encoded(&one_record())).await
         });
 
-        assert!(
-            matches!(result, Err(ExportError::Transient { .. })),
-            "{result:?}"
-        );
+        let Err(ExportError::Transient { message, .. }) = &result else {
+            panic!("expected a transient failure, got {result:?}");
+        };
+        // The timeout of the exporter and the one of tonic are transient as well.
+        assert!(!message.contains("timed out"), "{message}");
+        assert!(!message.contains("Timeout expired"), "{message}");
     }
 
     // The receiver has the request, so another attempt would export it twice.
@@ -2042,10 +2066,10 @@ mod tests {
             exporter.export(encoded(&one_record())).await
         });
 
-        assert!(
-            matches!(result, Err(ExportError::Transient { .. })),
-            "{result:?}"
-        );
+        let Err(ExportError::Transient { message, .. }) = &result else {
+            panic!("expected a transient failure, got {result:?}");
+        };
+        assert!(message.starts_with("gRPC OutOfRange: "), "{message}");
     }
 
     // tonic ends a call that got no response headers with the timeout of `export`, so either of

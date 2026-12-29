@@ -51,7 +51,15 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 simd-json = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true, features = ["channel", "gzip", "tls-aws-lc", "tls-native-roots"] }
+# With `server`, tonic maps the HTTP/2 error of a reset stream to a gRPC code, which the
+# retry rules of the exporter go by.
+tonic = { workspace = true, features = [
+    "channel",
+    "gzip",
+    "server",
+    "tls-aws-lc",
+    "tls-native-roots",
+] }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
 

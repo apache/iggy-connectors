@@ -138,7 +138,7 @@ The sink delivers at most once: the connectors runtime commits a batch's offsets
 
 Every other answer is permanent and is not retried: an HTTP status such as `400`, `401` or `413`, and a gRPC status such as `INVALID_ARGUMENT`, `UNAUTHENTICATED` or `UNIMPLEMENTED`. Redirects are not followed, so a `3xx` answer is permanent too. Over HTTP, the OTLP specification also retries `408`, which the sink does not. A request is encoded and compressed once, so every retry sends the same bytes.
 
-A stream reset is retried because tonic reports it like a connection that broke. The gRPC specification maps most resets to `INTERNAL`, and a reset with `ENHANCE_YOUR_CALM` to `RESOURCE_EXHAUSTED`. The OTLP specification does not retry `INTERNAL`, and retries `RESOURCE_EXHAUSTED` only with a `RetryInfo`, so the sink departs from it for a reset. A stream reset or a connection close with `INADEQUATE_SECURITY` is permanent.
+A stream reset is retried because tonic reports it like a connection that broke. The gRPC specification maps most resets to `INTERNAL`, and a reset with `ENHANCE_YOUR_CALM` to `RESOURCE_EXHAUSTED`. The OTLP specification does not retry `INTERNAL`, and retries `RESOURCE_EXHAUSTED` only with a `RetryInfo`, so the sink departs from it for a reset. A stream reset with `INADEQUATE_SECURITY` is permanent. So is a connection close with it, for a call that the close reports as not handled.
 
 Without a `RetryInfo`, a `RESOURCE_EXHAUSTED` that the receiver sends is permanent, as the specification says. That is the answer of a grpc-go receiver, such as the Collector, to a request above its size limit. A `RetryInfo` in status details that name another code than the status is not followed.
 
@@ -157,6 +157,8 @@ A gRPC response whose status tonic cannot read is permanent, whatever code the r
 - an HTTP `200` response that ends without a `grpc-status`
 
 The gRPC specification tells a client not to fail on a `grpc-message` that it cannot decode. tonic does, and the sink follows tonic.
+
+A response with headers above 1 MiB is not in this list. The client resets that stream itself, so the request is retried like any reset.
 
 The sink does not guess from the size of a request whether a receiver finds it too large. It follows the status, for a single message larger than `max_request_bytes` as for any other request:
 
@@ -178,7 +180,7 @@ Some limits of this approach:
 
 - A `Retry-After` or `RetryInfo` delay longer than `max_retry_delay` is not followed. The wait is then just under `max_retry_delay`, within 20% below it. The retry arrives before the receiver asked for it and is likely refused again, which spends an attempt, and the request is lost once the attempts run out. Raise `max_retry_delay`, `max_retries` or both to cover the windows you expect.
 - The date form of `Retry-After` is not read. The log calls a `RetryInfo` delay above `max_retry_delay` a `Retry-After`.
-- A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive in time.
+- A retry can deliver records twice. That happens when the receiver stored a request but its answer did not arrive.
 - While a request is retried, `consume` does not return. That is the only backpressure: the runtime polls the next batch only after `consume` returns. With the defaults, one request can take about 45 s of backoff, or up to about 70 s when the receiver keeps asking for long waits, plus up to `timeout` per attempt. A connector stop waits for it.
 - A request can wait before its first attempt, when the receiver asked for a wait in its answer to an earlier request. With one topic, that wait is at most `max_retry_delay`. With several topics, the waits that the receiver asks for in its answers to the other topics come on top of the totals above.
 - A permanent failure is not retried, so it causes no wait. The SDK logs it as a `Permanent HTTP error`, over gRPC too. A status such as `401`, `404` or `UNAUTHENTICATED` ends the request after one attempt, and the runtime goes on to read and commit the next batch. An expired token or a wrong endpoint path therefore drains the backlog: every batch is read, refused and lost until the config is fixed.

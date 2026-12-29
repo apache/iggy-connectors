@@ -218,7 +218,9 @@ impl Settings {
                 "timeout must be greater than 0".to_owned(),
             ));
         }
-        if protocol == Protocol::Grpc && timeout.as_secs() / 3600 > MAX_GRPC_TIMEOUT_HOURS {
+        if protocol == Protocol::Grpc
+            && timeout > Duration::from_secs(MAX_GRPC_TIMEOUT_HOURS * 3600)
+        {
             return Err(Error::InvalidConfigValue(format!(
                 "timeout must be at most {MAX_GRPC_TIMEOUT_HOURS}h for grpc, the longest that a gRPC call can state"
             )));
@@ -1545,7 +1547,7 @@ mod tests {
         for protocol in [Protocol::Grpc, Protocol::HttpProtobuf] {
             let mut config = test_config();
             config.protocol = Some(protocol);
-            config.timeout = Some("100000000h".to_owned());
+            config.timeout = Some("99999999h 1s".to_owned());
             let mut sink = OtlpSink::new(1, config);
 
             let result = open(&mut sink);
@@ -1565,7 +1567,7 @@ mod tests {
     fn given_longest_grpc_timeout_should_export_and_state_it_in_hours() {
         let (result, received, _) = receive_over_grpc(
             [Ok(ExportLogsServiceResponse::default())],
-            |config| config.timeout = Some("99999999h 59m".to_owned()),
+            |config| config.timeout = Some("99999999h".to_owned()),
             vec![raw_message(request_with_body("exported"))],
         );
 

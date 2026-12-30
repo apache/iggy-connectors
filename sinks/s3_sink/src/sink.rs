@@ -1479,6 +1479,47 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_prefix_with_dot_segment() {
+        for prefix in ["base/..", "..", ".", "base/./p"] {
+            let config = S3SinkConfig {
+                prefix: Some(prefix.to_string()),
+                ..test_config()
+            };
+            let mut sink = S3Sink::new(1, config);
+            assert!(
+                sink.validate_and_parse_config().is_err(),
+                "Prefix '{prefix}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_path_template_with_dot_segment() {
+        for path_template in ["{stream}/../{topic}", "..", "."] {
+            let config = S3SinkConfig {
+                path_template: path_template.to_string(),
+                ..test_config()
+            };
+            let mut sink = S3Sink::new(1, config);
+            assert!(
+                sink.validate_and_parse_config().is_err(),
+                "Path template '{path_template}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_prefix_and_path_template_without_dot_segment() {
+        let config = S3SinkConfig {
+            prefix: Some("base/my.prefix".to_string()),
+            path_template: "{stream}/{topic}/{date}".to_string(),
+            ..test_config()
+        };
+        let mut sink = S3Sink::new(1, config);
+        sink.validate_and_parse_config().unwrap();
+    }
+
+    #[test]
     fn validate_size_rotation_max_messages_defaults_to_max() {
         let config = test_config();
         let mut sink = S3Sink::new(1, config);

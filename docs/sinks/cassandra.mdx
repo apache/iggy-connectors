@@ -1,0 +1,250 @@
+---
+title: Cassandra Sink
+description: "Write Iggy messages as rows of an existing Apache Cassandra or ScyllaDB table."
+---
+
+The Cassandra sink writes each Iggy message as one row of an existing Apache Cassandra or ScyllaDB table. Each field of the JSON message goes into the column with the same name, and Cassandra converts the values to the column types. One connector writes to one table.
+
+The sink does not create keyspaces or tables. You create the table and choose its primary key.
+
+## Configuration
+
+Follow the [sink configuration guide](/docs/connectors/sinks/sink#configuration) to set up the runtime and connect it to Iggy. Run the build from the root of an `apache/iggy-connectors` checkout that includes the Cassandra sink.
+
+```bash
+cargo build --release -p iggy-connectors -p iggy_connector_cassandra_sink
+```
+
+Save the example below in the runtime's connector configuration directory. Adjust the stream, topic, hosts, keyspace, and table to match your setup.
+
+```toml
+type = "sink"
+key = "cassandra"
+enabled = true
+version = 0
+name = "Cassandra sink"
+path = "target/release/libiggy_connector_cassandra_sink"
+
+[[streams]]
+stream = "sensors"
+topics = ["readings"]
+schema = "json"
+consumer_group = "cassandra_sink"
+
+[plugin_config]
+hosts = ["127.0.0.1:9042"]
+keyspace = "iot"
+table = "readings"
+```
+
+Create the keyspace and the table before you start the sink, as [Prepare the table](#prepare-the-table) shows. The sink fails to start when the table does not exist.
+
+### Plugin options
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `hosts` | list of strings | required | Contact points as `host:port`. The driver connects to them first and then finds the other nodes of the cluster. The list must not be empty. A contact point that does not resolve only logs a driver warning. The sink fails to start when none of them resolves. |
+| `keyspace` | string | required | Keyspace of the table. See [Keyspace and table names](#keyspace-and-table-names). |
+| `table` | string | required | Table that receives the rows. It must exist when the sink starts. See [Keyspace and table names](#keyspace-and-table-names). |
+| `local_datacenter` | string | none | Datacenter whose nodes receive the writes. See [Datacenter](#datacenter). |
+| `username` | string | none | Role for password authentication. Set it together with `password`. |
+| `password` | string | none | Password of the role. Set it together with `username`. The sink never logs it. See [Credentials](#credentials). |
+| `consistency` | string | `"local_quorum"` | Consistency level of every write. See [Consistency](#consistency). |
+| `tls_ca_file` | path | none | CA certificate in PEM format. When set, the sink connects with TLS and trusts only this CA. Client certificates are not supported. A relative path resolves from the runtime's working directory. See [TLS](#tls). |
+| `batch_size` | positive integer | `100` | Messages written at the same time. See [Batch size and throughput](#batch-size-and-throughput). |
+| `max_retries` | positive integer | `3` | Attempts per message, including the first. `1` disables retries. Writes retry only transient errors, such as timeouts and unavailable replicas. The sink uses the same limit to connect when it starts. See [Startup](#startup) and [Errors](#errors). |
+| `retry_delay` | duration string | `"1s"` | Wait before the first retry, for example `"250ms"`. Each later retry waits twice as long as the one before. Every wait varies randomly by up to 20%, and no wait is longer than 60 seconds. |
+| `verbose_logging` | bool | `false` | Log the per-call write count at info level instead of debug. |
+
+Unknown plugin options fail configuration parsing. Use the lowercase values shown in this page. The sink checks the options when the connector starts, and an invalid value stops the connector before it consumes any message.
+
+### Keyspace and table names
+
+`keyspace` and `table` must start with an ASCII letter and contain only ASCII letters, digits, and underscores. The sink writes them into its CQL statement without quotes. CQL ignores the case of unquoted names, so `Readings` refers to the table `readings`. A table created with a quoted mixed-case name, such as `"Readings"`, cannot be used. Reserved CQL words, such as `table`, cannot be used either.
+
+### Consistency
+
+`consistency` sets how many replicas must confirm each write before Cassandra reports success. Cassandra sends every write to all replicas that are up, whatever the level. The level only decides how many confirmations the sink waits for.
+
+| Level | Replicas that must confirm the write |
+| ----- | ------------------------------------ |
+| `any` | One node. When every replica is down, that node can keep the write as a hint. The row cannot be read until a replica receives the hint, and the write is lost if that node fails first. |
+| `one`, `two`, `three` | One, two, or three replicas. |
+| `quorum` | A majority of all replicas, counted over every datacenter. |
+| `all` | Every replica. One replica that is down makes every write to its rows fail. |
+| `local_quorum` | A majority of the replicas in the local datacenter. This is the default. |
+| `each_quorum` | A majority of the replicas in each datacenter. |
+| `local_one` | One replica in the local datacenter. |
+
+With a replication factor of 3 in one datacenter, `quorum` and `local_quorum` need 2 replicas, so writes continue when one replica is down. `one` continues with two replicas down, and `all` stops with one down. More confirmations make a confirmed write survive more node failures, and make each write slower.
+
+`two` and `three` need that many replicas. The sink fails to start when the replication factors of the keyspace add up to fewer, because every write would then fail as unavailable.
+
+A replica confirms a write when the write is in its commit log. With the default `commitlog_sync: periodic` of Cassandra and ScyllaDB, the commit log reaches the disk every 10 seconds. A power loss on every replica that confirmed a write can lose it.
+
+`serial` and `local_serial` are rejected. They apply only to conditional writes with an `IF` clause, which the sink does not use.
+
+### Datacenter
+
+Set `local_datacenter` on a cluster with more than one datacenter. The sink then sends each write only to nodes in that datacenter, and `local_quorum` and `local_one` count the replicas there. Cassandra still replicates the row to the other datacenters. If every node in the local datacenter is down, writes fail. The sink does not send them to another datacenter.
+
+The sink fails to start when no node of the cluster is in `local_datacenter`. The error lists the datacenters of the cluster.
+
+With `local_quorum` or `local_one`, the keyspace needs replicas in `local_datacenter`. Without them, Cassandra rejects every write as unavailable. ScyllaDB rejects every `local_one` write, and confirms every `local_quorum` write without waiting for any replica. The sink therefore fails to start when the keyspace uses `NetworkTopologyStrategy` and has no replicas in `local_datacenter`.
+
+Without `local_datacenter`, the sink sends writes to nodes in any datacenter. The `local_quorum` and `local_one` levels then count the replicas in the datacenter of the node that receives each write, which can differ from one write to the next.
+
+To find the datacenter names, run `nodetool status` on a node, or `SELECT data_center FROM system.local;` in `cqlsh`. The name is case-sensitive.
+
+### Credentials
+
+Set `username` and `password` when the cluster uses password authentication. One without the other fails configuration parsing. The sink never logs the password.
+
+To keep the password out of the connector file, set it with an [environment variable override](/docs/connectors/sinks/sink#environment-variable-overrides). `CASSANDRA` is the uppercase connector key from the example.
+
+```bash
+export IGGY_CONNECTORS_SINK_CASSANDRA_PLUGIN_CONFIG_PASSWORD='change-me'
+```
+
+The runtime turns an override that reads as a number, a boolean, or a bracketed list, such as `123456`, `1e5`, `true`, or `[secret]`, into that type. The sink rejects it without logging the value. Put such a password in a protected connector file instead.
+
+The runtime's HTTP API returns the plugin configuration with the password in it, so keep that API on a network you trust.
+
+### TLS
+
+Set `tls_ca_file` to connect with TLS 1.2 or 1.3. The file holds one or more CA certificates in PEM format, and the sink trusts only these.
+
+The sink checks each node's certificate against the IP address of the node, not against a host name, even when `hosts` lists host names. Each node's certificate must therefore list the node's IP address as a subject alternative name. A certificate with only DNS names fails the TLS handshake, and the sink cannot connect to that node.
+
+The sink fails to start when it cannot read the file, a certificate in it is invalid, or it holds no certificate.
+
+### Batch size and throughput
+
+The sink splits each call into chunks of `batch_size` messages. It sends the writes of one chunk at the same time and starts the next chunk when the slowest write of the chunk finishes. Each subscribed topic can have up to `batch_size` writes in flight.
+
+Raise `batch_size` when the cluster is far away and writes wait on the network. Lower it when the cluster reports overload or write timeouts.
+
+## Prepare the table
+
+This keyspace and table match the configuration example:
+
+```sql
+CREATE KEYSPACE iot
+  WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};
+
+CREATE TABLE iot.readings (
+  device text,
+  ts timestamp,
+  temp double,
+  note text,
+  PRIMARY KEY (device, ts)
+);
+```
+
+Replace `dc1` with the name of your datacenter, and `3` with the number of replicas that you want in it. See [Datacenter](#datacenter) to find the name.
+
+The primary key decides which messages write the same row. In this table, each new `ts` of a device adds a row, and two messages with the same `device` and `ts` write one row. Choose a key that is different for each message, or one where a later message may replace an earlier one, such as `device` alone for the last reading of each device.
+
+You can add or drop columns while the sink runs, and the next writes use the changed table. After you drop a column, a message that still has that field fails.
+
+## Stored rows
+
+The sink writes each message with this statement:
+
+```sql
+INSERT INTO <keyspace>.<table> JSON ? DEFAULT UNSET USING TIMESTAMP ?
+```
+
+Each field of the message goes into the column with the same name.
+
+- A field that is missing from the message leaves its column unchanged. A new row has no value in that column.
+- A field set to `null` deletes the value of its column. Cassandra keeps the deletion as a tombstone, and many tombstones make reads slower.
+- A message without a value for each primary key column fails.
+- A field without a matching column, or a value that does not fit the column type, fails the message. See [Errors](#errors).
+- Cassandra changes each field name to lowercase, so `"Device"` goes into the column `device`. A column created with a quoted name, such as `"deviceId"`, needs the field name `"\"deviceId\""`, with the quotes inside the JSON string.
+- A `timestamp` column takes milliseconds since the Unix epoch, or a date string such as `"2026-12-20 10:00:00+0000"`. Do not send seconds. Cassandra rejects a number that fits in 32 bits, which includes the current time in seconds. ScyllaDB reads it as milliseconds, so `1700000000` becomes `1970-01-20 16:13:20`.
+
+### Drop fields before the write
+
+To drop the fields that have no column, keep only the columns of the table with the `filter_fields` transform:
+
+```toml
+[transforms.filter_fields]
+enabled = true
+keep_fields = ["device", "ts", "temp", "note"]
+```
+
+To also drop `null` values, so that they leave the column unchanged, keep the primary key columns, and keep the other columns only when their value is not `null`:
+
+```toml
+[transforms.filter_fields]
+enabled = true
+keep_fields = ["device", "ts"]
+
+[[transforms.filter_fields.patterns]]
+key_pattern = { regex = "^(temp|note)$" }
+value_pattern = "is_not_null"
+```
+
+A connector has only one `filter_fields` transform, so both rules go in the same section. `filter_fields` compares field names with their case, so write the names as they are in the messages. It changes only JSON documents. See [Transforms](/docs/connectors/transforms).
+
+### Write timestamp
+
+The write timestamp of each row is the time at which the Iggy server appended the message. When two writes set the same column of one row, Cassandra keeps the value with the later write timestamp, whatever the order in which the writes arrive. `SELECT writetime(temp) FROM iot.readings;` shows it in microseconds.
+
+- A message that the sink writes again, after a retry or a second delivery, has the same timestamp and values, and changes nothing. A non-frozen `list` on Cassandra is the exception. See [Collection columns](#collection-columns).
+- An old message does not overwrite newer values, for example after you move the consumer offset back.
+
+The Iggy server gives all messages of one producer batch the same timestamp. When two messages of one batch set the same column of one row, the later message does not always win. A `null` wins over a value, and between two values Cassandra keeps the same one whatever their order. A non-frozen collection can keep elements of both messages. See [Collection columns](#collection-columns). A table with a different key for each message, such as the example table, is not affected. A table with the last state of each device can keep the wrong value when a producer sends two updates of one device in one batch. Send such updates in different batches.
+
+### Collection columns
+
+Cassandra and ScyllaDB store each element of a non-frozen `list`, `set` or `map` column as its own value. A message that sets the column replaces the elements that writes with an earlier write timestamp stored. Two writes with the same write timestamp, such as a retry of a message or two messages of one producer batch, can leave elements of both:
+
+- A `null` does not delete the elements of the other write.
+- A `set` keeps the elements of both writes, and a `map` keeps the keys of both writes.
+- On Cassandra, a `list` keeps both lists, one after the other, in the order in which the writes arrive. A message that the sink writes again, after a retry or a second delivery, therefore adds its elements a second time.
+- On ScyllaDB, a `list` keeps one element at each position, the same one whatever the order of the writes. `["a", "x"]` and `["b"]` become `["b", "x"]`.
+
+To store each value as a whole, use a frozen collection, such as `frozen<list<text>>`. A frozen collection follows the same rules as the other columns.
+
+## Supported payloads
+
+Each message must be one JSON object. The sink sends its JSON text, and Cassandra parses it and converts each field to its column type. Cassandra rejects text that is not a JSON object, such as an array, a number, or invalid JSON.
+
+After the stream decoder and the transforms, the sink handles each payload type as follows.
+
+| Payload | Comes from | What the sink sends |
+| ------- | ---------- | ------------------- |
+| JSON document | `json` streams, and `avro` streams with `avro_schema_json` or `avro_schema_path` | The document as JSON text. Transforms such as `filter_fields` have already run. |
+| Text | `text` streams | The text as is. |
+| Raw bytes | `raw` streams | The bytes as text. Bytes that are not valid UTF-8 fail the message. |
+| Protobuf text | the `proto_convert` transform | The text as is. |
+| Avro or FlatBuffer bytes | format conversion transforms | Nothing. The message fails. |
+
+The `proto` and `flat_buffer` stream decoders give JSON with metadata and base64 bytes, not the message fields, so Cassandra rejects those messages.
+
+### Numbers in JSON streams
+
+In a `json` stream, the runtime parses the numbers before the sink receives them. Integers in the 64-bit range keep every digit. An integer outside that range fails JSON decoding, and the runtime logs the message offset and skips the message. A number with a fraction or an exponent becomes a 64-bit float. Up to 15 significant digits always survive, and longer values are rounded, so `0.123456789012345678901` reaches Cassandra as `0.12345678901234568`.
+
+To keep an exact `decimal` or `varint` value, send it as a JSON string, such as `"price": "0.123456789012345678901"`. Cassandra and ScyllaDB convert a string into these types.
+
+## Startup
+
+When the connector starts, the sink connects to the cluster and prepares its statement. Each of the two steps makes up to `max_retries` attempts, with the waits that `retry_delay` sets, and retries every error. A mistake that no retry can fix, such as a wrong table name, therefore fails the start only after the last attempt. The checks in [Consistency](#consistency) and [Datacenter](#datacenter) run once, after the sink connects.
+
+When the start fails, the runtime logs the error and does not try again. Fix the cause, then restart the connector with `POST /sinks/{key}/restart` of the [runtime HTTP API](/docs/connectors/runtime#http-api), or restart the runtime.
+
+## Errors
+
+The sink retries a failed write only when a later attempt can succeed:
+
+- The driver has no open connection to the node, a connection breaks, or a connection has no free request slot.
+- The write takes longer than the driver's 30-second request timeout.
+- The node reports too few live replicas for the consistency level, is overloaded, or is still joining the cluster.
+- The replicas do not confirm the write in time, or report that it failed.
+- ScyllaDB rejects the write because its partition is over the rate limit.
+- The node still does not know the prepared statement after the driver prepares it again.
+
+Every other error is permanent, for example a value that does not fit its column type, a field with no matching column, or a missing permission. ScyllaDB reports a wrong value or invalid JSON as a server error (code `0x0000`), where Cassandra reports an invalid request (code `0x2200`). The sink therefore treats every server error from either database as permanent. This includes internal failures that ScyllaDB reports as a server error, such as running out of memory on the node that receives the write.

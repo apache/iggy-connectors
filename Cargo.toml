@@ -27,6 +27,7 @@ members = [
     "sinks/http_sink",
     "sinks/iceberg_sink",
     "sinks/influxdb_sink",
+    "sinks/iotdb_sink",
     "sinks/meilisearch_sink",
     "sinks/mongodb_sink",
     "sinks/opensearch_sink",

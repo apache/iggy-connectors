@@ -242,6 +242,7 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | [HTTP](sinks/http_sink/README.md)                   | any HTTP endpoint, for example a webhook or a REST API                  |
 | [Apache Iceberg](sinks/iceberg_sink/README.md)      | Apache Iceberg tables, through a REST catalog                           |
 | [InfluxDB](sinks/influxdb_sink/README.md)           | InfluxDB V2 and V3, as line-protocol points                             |
+| [Apache IoTDB](sinks/iotdb_sink/README.md)          | Apache IoTDB tables, through the REST API                               |
 | [Meilisearch](sinks/meilisearch_sink/README.md)     | a Meilisearch index                                                     |
 | [MongoDB](sinks/mongodb_sink/README.md)             | a MongoDB collection                                                    |
 | [OpenSearch](sinks/opensearch_sink/README.md)       | an OpenSearch index                                                     |

@@ -1,0 +1,106 @@
+---
+title: IoTDB Sink
+description: "Write messages from Iggy streams to Apache IoTDB tables through the REST API."
+---
+
+The IoTDB sink writes Iggy messages to an existing Apache IoTDB 2.x table through the IoTDB REST API. The Iggy message timestamp becomes `time`, and top-level JSON fields are written to the table columns named in `columns`.
+
+This page is a curated subset of the documentation. The canonical reference is the [iotdb_sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/iotdb_sink) in the `apache/iggy-connectors` repository.
+
+## Configuration
+
+The IoTDB REST service is disabled by default. Set `enable_rest_service=true` in `iotdb-system.properties` and restart the DataNode. The default REST port is `18080`. The account must be allowed to read table metadata and insert rows.
+
+Use the broker credentials and runtime setup from the [sink guide](/docs/connectors/sinks/sink#configuration). From the repository root, build the plugin:
+
+```bash
+cargo build --release -p iggy_connector_iotdb_sink
+```
+
+The target database and table must already exist. The sink validates the table at startup and does not create or alter schema. A table matching the example below is:
+
+```sql
+CREATE DATABASE IF NOT EXISTS iotdb_sink;
+USE iotdb_sink;
+CREATE TABLE IF NOT EXISTS readings (
+    device_id STRING TAG,
+    region STRING TAG,
+    model STRING ATTRIBUTE,
+    temperature FLOAT FIELD,
+    humidity DOUBLE FIELD,
+    status BOOLEAN FIELD
+);
+```
+
+Save this connector configuration in the runtime's connector directory:
+
+```toml
+type = "sink"
+key = "iotdb"
+enabled = true
+version = 0
+name = "Apache IoTDB sink"
+path = "target/release/libiggy_connector_iotdb_sink"
+plugin_config_format = "toml"
+
+[[streams]]
+stream = "events"
+topics = ["iotdb_events"]
+schema = "json"
+batch_length = 100
+consumer_group = "iotdb_sink"
+
+[delivery]
+guarantee = "at_least_once"
+
+[plugin_config]
+url = "http://127.0.0.1:18080"
+username = "root"
+password = "root"
+database = "iotdb_sink"
+table = "readings"
+columns = ["device_id", "region", "model", "temperature", "humidity", "status"]
+timestamp_precision = "auto"
+```
+
+Create the Iggy stream and topic, then send a row:
+
+```bash
+./target/release/iggy --username iggy --password iggy stream create events
+./target/release/iggy --username iggy --password iggy topic create events iotdb_events 1 none 1d
+./target/release/iggy --username iggy --password iggy message send --partition-id 0 events iotdb_events \
+  '{"device_id":"device-1","region":"east","model":"model-1","temperature":21.5,"humidity":40.25,"status":true}'
+```
+
+### Options
+
+| Option | Default | Description |
+| ------ | ------- | ----------- |
+| `url` | required | Base URL of the IoTDB REST service |
+| `username` | `root` | IoTDB username |
+| `password` | `root` | IoTDB password |
+| `database` | required | Existing IoTDB database |
+| `table` | required | Existing IoTDB table |
+| `columns` | required | Table columns to populate from top-level JSON fields of the same name |
+| `timestamp_precision` | `auto` | `auto`, `ms`, `us`, or `ns` |
+| `batch_size` | `1000` | Maximum rows per `insertTablet` request |
+| `timeout` | `30s` | HTTP request timeout |
+| `max_connections` | `10` | Maximum idle HTTP connections per host |
+| `tls_ca_cert_path` | none | PEM certificate for a private HTTPS certificate authority |
+| `verbose_logging` | `false` | Log successful batches at `info` |
+
+Unknown options fail configuration parsing. `url` must use `http` or `https` and must not contain credentials, a query string, or a fragment. `tls_ca_cert_path` requires an `https` URL.
+
+## Mapping and timestamps
+
+Every column in `columns` must exist in the table. The list must include every `TAG` column and at least one `FIELD` column. Columns are matched case-insensitively and written with the server's spelling. A missing or null `TAG` rejects the message. Missing or null `FIELD` values are written as `null`. Missing or null `ATTRIBUTE` values omit the attribute from the request, so the stored attribute is left unchanged. A message without at least one non-null `FIELD` value is rejected.
+
+Supported column types are `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `TEXT`, `STRING`, `TIMESTAMP`, and `DATE`. `DATE` accepts a `YYYY-MM-DD` string or an integer `yyyyMMdd`.
+
+Iggy message timestamps are microseconds. The sink converts them to the server precision. With `timestamp_precision = "auto"`, startup reads `SHOW VARIABLES` through the table REST query and falls back to `SELECT now() FROM information_schema.databases LIMIT 1` when the account lacks the required privilege. Set the precision explicitly if neither query can determine it.
+
+## Delivery
+
+The sink validates the batch before sending requests and then sends one or more `insertTablet` requests, one per attribute group and at most `batch_size` rows per request. Requests are not transactional across the batch, so a failure after an earlier request succeeded can leave those rows in IoTDB. The runtime's at-least-once mode stores offsets only after all requests succeed; a retried batch can replay rows that an earlier attempt wrote.
+
+Transport errors, HTTP `429` and `503`, and IoTDB overload responses are treated as transient. Other IoTDB errors, including authentication and schema errors, are permanent. See the [IoTDB sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/iotdb_sink) for the complete behavior and test instructions.

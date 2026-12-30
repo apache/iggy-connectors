@@ -9,6 +9,7 @@
     "http",
     "iceberg",
     "influxdb",
+    "iotdb",
     "meilisearch",
     "mongodb",
     "opensearch",

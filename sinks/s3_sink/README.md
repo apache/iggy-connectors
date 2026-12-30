@@ -220,7 +220,8 @@ flush_interval = "1m"
 flush_max_messages = 100000
 ```
 
-- **The delivery settings size the files.** Every flush uploads what each partition holds, before the file reaches its rotation size. Without `flush_interval` the runtime flushes after every batch, so the sink writes one object per batch. Set `flush_interval` and `flush_max_messages` to the file size you want. Rotation still uploads a file that fills up before a flush is due.
+- **The delivery settings size the files.** Every flush uploads what each partition holds, before the file reaches its rotation size. Without `flush_interval` the runtime flushes after every batch, so the sink writes at least one object for every batch that delivers a message. Set `flush_interval` and `flush_max_messages` to the file size you want.
+- **Rotation uploads full files, and the flush uploads the remainder.** Rotation uploads every file that fills up before a flush is due, also in the middle of a batch: a batch that crosses the rotation threshold several times writes one full file each time, and the flush uploads only the remainder.
 - **Larger files mean more redelivery.** Messages since the last flush are delivered again after a failure or a crash.
 - **A file must upload within 60 seconds.** A larger file times out on every attempt and is built again from the same messages, so the topic does not advance. Keep `max_file_size` and the delivery settings below what your uplink sends in that time.
 - **A flush uploads its partitions one after another.** The topic waits for it, so a flush after every batch costs one upload per partition with new messages.

@@ -77,7 +77,7 @@ retry_delay = "1s"
 | `compression` | String | `none` | File compression: `none`, `gzip`, or `zstd` |
 | `include_metadata` | Boolean | `true` | Include stream/topic/partition/offset/timestamp in JSON output |
 | `include_headers` | Boolean | `false` | Include available headers in JSON output, independently of metadata |
-| `max_attempts` | Integer | `3` | Upload attempts, one request each; `0` and `1` both allow one (alias: `max_retries`) |
+| `max_attempts` | Integer | `3` | Upload attempts of the sink; `0` and `1` both allow one (alias: `max_retries`) |
 | `retry_delay` | String | `1s` | Base exponential delay (humantime format); zero allowed, invalid values reject startup |
 | `path_style` | Boolean | auto | Force path-style S3 addressing; auto-enabled when `endpoint` is set |
 
@@ -203,7 +203,7 @@ In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 req
 At least once it also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. At least once a 400 whose response body does not arrive whole is retried in the same way. At most once neither 400 is retried.
 Other HTTP statuses stop that upload, and the error names the S3 error code, `no error code` when the response has none, or `incomplete response body` when its body did not arrive whole. `Retry-After` is not parsed.
 
-Each attempt is one `PutObject` request with a 60-second timeout. The S3 library does not retry it, so `max_attempts` counts network requests, not a total time budget. An upload follows no redirect: a 3xx answer stops that upload like any other status that a retry cannot fix.
+`max_attempts` limits the sink's upload attempts, each a `PutObject` with a 60-second timeout, and is not a total time budget. Within an attempt the HTTP client can send the request again when a reused connection closed before the request went out, or over HTTP/2 when the server refuses it. An upload follows no redirect: a 3xx answer stops that upload like any other status that a retry cannot fix.
 
 ### At most once
 

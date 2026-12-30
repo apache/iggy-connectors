@@ -39,6 +39,7 @@ const OBJECT_CONTENT_TYPE: &str = "application/octet-stream";
 /// The S3 error codes of an HTTP 400 that the same upload gets past when it is sent again.
 /// `RequestTimeout` answers a request body that stalls. `ExpiredToken` answers temporary
 /// credentials that ran out, which the next request refreshes when their source can.
+/// Only at-least-once delivery retries them, see `S3Sink::upload_with_retry`.
 const RETRIABLE_BAD_REQUEST_CODES: [&str; 2] = ["RequestTimeout", "ExpiredToken"];
 
 struct FlushPayload {
@@ -129,7 +130,9 @@ impl Sink for S3Sink {
             }
         }
 
-        if result.is_ok() {
+        // At least once a failed call discarded the buffer. At most once this line also follows
+        // a failed call, whose error line states the loss.
+        if result.is_ok() || !self.at_least_once {
             debug!(
                 "S3 sink ID: {} buffered {} messages for {}/{}/{}",
                 self.id,
@@ -573,8 +576,11 @@ impl S3Sink {
                     }
 
                     let code = error_code(response.bytes());
-                    let retriable =
-                        is_retriable_status(status) || is_retriable_bad_request(status, code);
+                    // At least once a refused upload stops the topic, so the two codes that a
+                    // resend gets past must not count as refused. At most once a 400 costs one
+                    // file and is not retried.
+                    let retriable = is_retriable_status(status)
+                        || (self.at_least_once && is_retriable_bad_request(status, code));
                     let code = code.unwrap_or("no error code");
                     if !retriable {
                         return Err(Error::PermanentHttpError(format!(
@@ -2359,6 +2365,61 @@ mod tests {
                 .expect_err("An upload that always times out fails the flush");
 
             assert!(!error.is_permanent(), "{error:?}");
+        });
+    }
+
+    #[test]
+    fn given_at_most_once_when_s3_times_out_or_expires_a_token_should_not_retry_the_upload() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for code in RETRIABLE_BAD_REQUEST_CODES {
+                let server = MockServer::start().await;
+                mock_write_probe(&server, "data/.iggy-sink-probe").await;
+                Mock::given(method("PUT"))
+                    .respond_with(
+                        ResponseTemplate::new(400)
+                            .set_body_string(format!("<Error><Code>{code}</Code></Error>")),
+                    )
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                accept_uploads(&server).await;
+                let mut sink = S3Sink::new(
+                    1,
+                    S3SinkConfig {
+                        endpoint: Some(server.uri()),
+                        access_key_id: Some("test-access-key".into()),
+                        secret_access_key: Some("test-secret-key".into()),
+                        output_format: "raw".to_string(),
+                        file_rotation: FileRotation::Messages,
+                        max_messages_per_file: Some(2),
+                        max_attempts: Some(3),
+                        retry_delay: Some("1ms".to_string()),
+                        ..test_config()
+                    },
+                );
+                sink.open().await.expect("Sink should initialize");
+
+                let error = consume_two(&sink, 0)
+                    .await
+                    .expect_err("The rotation upload fails");
+
+                assert!(error.is_permanent(), "{code}: {error:?}");
+                let uploads = data_uploads(&server).await;
+                let paths: Vec<&str> = uploads.iter().map(|upload| upload.url.path()).collect();
+                assert_eq!(
+                    paths,
+                    [PARTITION_0_KEY, &format!("{PARTITION_0_KEY}.lost")],
+                    "{code}: one request for the file, then its loss marker"
+                );
+                let marker = String::from_utf8_lossy(&uploads[1].body);
+                assert!(
+                    marker.starts_with("offset_range: 0-1\nmessage_count: 2\n"),
+                    "{code}: {marker}"
+                );
+                assert!(marker.contains(code), "{code}: {marker}");
+                assert_eq!(sink.state.lock().await.lost, 2, "{code}");
+            }
         });
     }
 

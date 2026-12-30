@@ -199,7 +199,8 @@ secret_access_key = "..."
 
 The sink delivers at most once by default, and at least once when the connector asks for it.
 
-In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds. It also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. Other HTTP statuses stop that upload, and the error names the S3 error code. `Retry-After` is not parsed.
+In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds.
+At least once it also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. At most once that 400 is not retried. Other HTTP statuses stop that upload, and the error names the S3 error code. `Retry-After` is not parsed.
 
 Each attempt is one `PutObject` request with a 60-second timeout. The S3 library does not retry it, so `max_attempts` counts network requests, not a total time budget.
 

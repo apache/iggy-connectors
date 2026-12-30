@@ -399,16 +399,22 @@ A state save can keep failing. What happens then depends on the state backend:
 - With the file backend, the save is tried again with every batch, and the same batch reaches Iggy again on every
   attempt, as duplicates.
 - With the HTTP backend, a failure that can pass is retried without limit: a timeout, a connection failure, or a
-  `425`, `429` or `5xx` response. While a save is unresolved the runtime sends nothing, and it tries the save again
-  before each batch. When the save goes through, the batch is sent again, so each save that fails after its batch
-  was sent can add one more copy.
-  The connector shows `Error` during that time and returns to `Running` when a batch with changes is acknowledged.
-- With the HTTP backend, any other save failure is not retried and latches the state provider. Examples are a
-  version conflict (`409` or `412`), a lost authorization and a response without a strong `ETag`. The runtime logs
-  `latched after a permanent save error` and rejects every later batch with `while resolving a pending checkpoint`.
-  The connector shows `Error` and sends nothing until it is restarted. Fix the cause on the state server before the
-  restart: a state load that fails at startup stops the whole runtime. After the restart the batch may be sent
-  again, depending on what the state server holds.
+  `408`, `425`, `429` or `5xx` response. While a save is unresolved the runtime sends nothing, and it tries the save
+  again before each batch. When the save goes through, the batch is sent again, so each save that fails after its
+  batch was sent can add one more copy.
+  The connector shows `Error` during that time and returns to `Running` when a batch with changes is acknowledged or
+  when a state save succeeds for an empty batch.
+- With the HTTP backend, a `409` or `412` for a save is not taken as a conflict at once when an earlier attempt of
+  that save reached the state server without a final answer, such as a timeout or a `5xx` response, because that
+  attempt may have stored the state or may still run. The runtime reads the stored state. If it still holds the
+  version that the save expects, the save stays unresolved and is tried again like a failure that can pass. If it
+  holds a new version with the bytes of the save, the save is done. Anything else is a version conflict.
+- With the HTTP backend, any other save failure is not retried and latches the state provider. Examples are such a
+  version conflict, a `409` or `412` for a save with no uncertain attempt, a lost authorization and a response
+  without a strong `ETag`. The runtime logs `latched after a permanent save error` and rejects every later batch
+  with `while resolving a pending checkpoint`. The connector shows `Error` and sends nothing until it is restarted.
+  Fix the cause on the state server before the restart: a state load that fails at startup stops the whole runtime.
+  After the restart the batch may be sent again, depending on what the state server holds.
 
 Deduplicate by message id in every case.
 

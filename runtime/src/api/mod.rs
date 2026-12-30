@@ -24,6 +24,7 @@ use config::{HttpConfig, configure_cors};
 use iggy_connector_sdk::api::ConnectorRuntimeStats;
 use secrecy::ExposeSecret;
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
@@ -32,7 +33,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 pub mod config;
-mod error;
+pub mod error;
 mod key;
 mod models;
 mod sink;
@@ -104,13 +105,7 @@ pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) -> Result<(
         return Ok(());
     }
 
-    let tls_config = RustlsConfig::from_pem_file(&config.tls.cert_file, &config.tls.key_file)
-        .await
-        .map_err(|source| RuntimeError::HttpTls {
-            cert_file: config.tls.cert_file.clone(),
-            key_file: config.tls.key_file.clone(),
-            source,
-        })?;
+    let tls_config = load_tls_config(&config.tls.cert_file, &config.tls.key_file).await?;
 
     let listener = std::net::TcpListener::bind(&config.address).map_err(listener_error)?;
     let address = listener.local_addr().map_err(listener_error)?;
@@ -127,6 +122,32 @@ pub async fn init(config: &HttpConfig, context: Arc<RuntimeContext>) -> Result<(
         }
     }));
     Ok(())
+}
+
+/// Loads the certificate and key of the HTTP API, each of which must be a regular file. A read
+/// of a named pipe that has no writer never returns, and Tokio cannot cancel that read, so the
+/// runtime would wait for it at exit after a shutdown signal.
+async fn load_tls_config(cert_file: &str, key_file: &str) -> Result<RustlsConfig, RuntimeError> {
+    let tls_error = |source| RuntimeError::HttpTls {
+        cert_file: cert_file.to_owned(),
+        key_file: key_file.to_owned(),
+        source,
+    };
+    for path in [cert_file, key_file] {
+        if !tokio::fs::metadata(path)
+            .await
+            .map_err(tls_error)?
+            .is_file()
+        {
+            return Err(tls_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{path} is not a regular file"),
+            )));
+        }
+    }
+    RustlsConfig::from_pem_file(cert_file, key_file)
+        .await
+        .map_err(tls_error)
 }
 
 /// Warns once for each configuration change that leaves this API without a
@@ -234,6 +255,7 @@ mod tests {
     use std::fmt::Write as _;
     use std::sync::Mutex;
     use tempfile::TempDir;
+    use tokio::sync::watch;
     use tracing::Level;
     use tracing::field::{Field, Visit};
     use tracing::subscriber::DefaultGuard;
@@ -258,6 +280,38 @@ mod tests {
         );
     }
     const EPHEMERAL_LOOPBACK_ADDRESS: &str = "127.0.0.1:0";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn given_tls_certificate_that_is_a_named_pipe_when_loading_should_refuse_it_at_once() {
+        let dir = TempDir::new().expect("TLS directory should be created");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&cert_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        std::fs::write(&key_path, "unused").expect("key file should be written");
+        let cert_file = cert_path.to_str().expect("UTF-8 path");
+        let key_file = key_path.to_str().expect("UTF-8 path");
+
+        let loaded = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            load_tls_config(cert_file, key_file),
+        )
+        .await;
+
+        let Ok(loaded) = loaded else {
+            // A writer ends the blocked read, so this test's runtime can shut down.
+            drop(std::fs::OpenOptions::new().write(true).open(&cert_path));
+            panic!("loading the TLS files must not wait for a writer of the pipe");
+        };
+        let Err(error) = loaded else {
+            panic!("a named pipe must be refused");
+        };
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
 
     type Captured = Arc<Mutex<Vec<(Level, String)>>>;
 
@@ -378,6 +432,7 @@ mod tests {
             state_factory: Arc::new(FileStateFactory::new(
                 directory.path().display().to_string(),
             )),
+            shutting_down: watch::Sender::new(false),
         };
         (Arc::new(context), directory)
     }

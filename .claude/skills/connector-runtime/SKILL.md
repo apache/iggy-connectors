@@ -87,7 +87,7 @@ Load-bearing assumptions. Breaking them silently corrupts data or hangs.
 
 - `SinkManager` / `SourceManager` use `DashMap<String, Arc<Mutex<Details>>>`. Key = TOML `key` field.
 - Status transitions (`Starting → Running → Stopped/Error`) update running counters only on transitions to/from `Running`. See `SinkManager::update_status`.
-- `restart_guard: Arc<Mutex<()>>` prevents concurrent restart of the same connector. `restart_connector()` uses `try_lock()` - returns OK without restart if busy. Intentional anti-thundering-herd.
+- `restart_guard: Arc<Mutex<()>>` prevents concurrent restart of the same connector. `restart_connector()` uses `try_lock()` - returns `Err(RuntimeError::RestartInProgress)` (`409 Conflict`, code `restart_in_progress`) if busy, or `Err(RuntimeError::ShuttingDown)` (`503 Service Unavailable`, code `shutting_down`) during shutdown. Intentional anti-thundering-herd.
 
 ### Serialization split
 
@@ -117,9 +117,12 @@ Don't mix.
 
 **Shutdown ordering (`manager/source.rs::stop_connector`):**
 
-1. Call `iggy_source_close` FIRST. It blocks until the plugin's polling task stops, so no new send callbacks fire after it returns.
-2. `cleanup_sender(plugin_id)` NEXT - dropping the channel sender lets the forwarding task finish any queued batches before `recv_async()` resolves with `Disconnected` and exits cleanly, instead of blocking until the abort timeout.
-3. Finally await spawned handlers with `tokio::time::timeout`. On timeout, `handle.abort()` + drain - prevents leaked tasks colliding with the next `start_connector` (a late `file.save()` could otherwise race the new instance). The silent-drop branch in `handle_produced_messages` only covers the window between close and cleanup.
+1. Set `Stopping` under the details lock, and take the tasks, the instance id and the container.
+2. `cleanup_sender(plugin_id)` FIRST, on the blocking pool so DashMap shard contention cannot block a Tokio worker. The forwarding task finishes the batches it already took and exits when `recv_async()` resolves with `Disconnected`. A batch that the plugin hands over after this point gets `-1` from `handle_produced_messages`, and the SDK NACKs it, since nothing sent it.
+3. Await the tasks with no time limit, logging a warning every 5 seconds. An abort would leave a send or a state save running that the next instance does not know about. The plugin is still open, so the batch in flight gets its real result.
+4. Only then call `iggy_source_close`, on the blocking pool, and set `Stopped` through `apply_status` so the running gauge follows the status.
+
+The forwarding task changes the status only for its own instance id and never once a stop began: `record_started`, `record_drained`, `set_error`, `report_unexpected_stop` and `recover_from_error` all take the id. A restart runs through `run_detached`, so a client that disconnects does not cancel it halfway.
 
 Gotchas:
 
@@ -136,9 +139,9 @@ Per `[[streams]]` entry per sink:
 3. Poll Iggy → batch messages (default `batch_length = 1000`, the poll `count`). Polls use `CommitPolicy::OnRead`: the server stores the offset of each reply, so a reply lost after that store skips its batch. A `consumer.next()` `Err` (a `ReadError`) bumps `errors` and `continue`s.
    The reader retries most errors by itself. For a partition that it stops, `handle_read_error` seeks: after a read with an unknown outcome (`FetchProgressUncertain`, `PartitionLaneBlocked`) it first calls `abandon_operation` and then seeks `Next` (after the stored offset). It seeks the `skip` of a message that does not decode, and `Next` after `HistoryUnavailable`.
 
-   It also seeks `Next` after six refusals in a row that a retry does not change (`ReadError::is_lasting_refusal`: `Unauthorized`, a missing stream, topic or partition, and the other lasting refusals). A seek to `Next` stores nothing, so it works while the refusal lasts.
+   It also seeks `Next` after six refusals in a row that a retry does not change (`ReadError::is_lasting_refusal`: `Unauthorized`, a missing stream, topic or partition, and the other lasting refusals), except `TieredReadFailed`, which stops the delivery with `RuntimeError::DeliveryStopped` because no retry changes it. A seek to `Next` stores nothing, so it works while the refusal lasts.
 
-   A report with `ReadError::lost` names the offsets that a lost read committed and that the reader cannot read again. The batch after that range arrives after the report, and a seek drops it. So `handle_read_error` seeks the `skip` of the report, which stores the offset before that batch and reads it again. If that seek fails, it seeks `Next`, which resumes a partition that the reader stopped.
+   A report with `ReadError::lost` names the offsets that a lost read committed and that the reader cannot read again. It stops nothing: the reader hands over the batch after that range next, and a seek would drop it, so `stopped_read` logs the lost range and returns `None`.
 4. Decode via `Schema::decoder()`. Decode failure logs + bumps `errors`. `messages_filtered` is reserved for the transform filter contract (`Ok(None)`).
 5. Apply transforms (chain). A transform `Err` is logged, bumps `errors`, and drops only that message (drop-and-continue, mirroring the source) - one bad payload never kills the batch. `Ok(None)` filters the message - bumps `messages_filtered{connector_type="sink"}`.
 6. Postcard-encode batch as `RawMessages`. Headers as a separate postcard blob. Per-message failures (missing field, payload conversion, header serialization) bump `errors` + skip. Batch-level failures (postcard serialization of metadata / `RawMessages`) propagate `Err` -> `spawn_consume_tasks` wrapper bumps `errors` + `set_error`. The total histogram and benchmark emit still fire for the failed batch before the `Err` propagates.
@@ -223,7 +226,7 @@ All families labeled by `connector_key` + `connector_type` (histogram adds `stag
   - `messages_filtered_total` - intentional drops via transform `Ok(None)`.
   - `errors_total` - unexpected drops (decode/encode/build failure, missing field, ...) + batch-level failures, one per failed run.
   - `sink_runs_total` - FFI `consume()` calls for sink batches, one per contiguous payload-variant run. Divide by `stage_duration_seconds_count{stage="total"}` for runs per batch.
-- **Histograms**: `iggy_connector_stage_duration_seconds{stage}` (snake_case stage labels - `prepare`, `ffi`, `decode`, `iggy_send`, `state_save`, `total`). Buckets `STAGE_BUCKETS_SECONDS`. Always populated regardless of any flag. One sample per batch for every stage; `ffi` is summed over the batch's runs. Scraped at `/metrics` when `[http.metrics] enabled = true`.
+- **Histograms**: `iggy_connector_stage_duration_seconds{stage}` (snake_case stage labels - `prepare`, `ffi`, `decode`, `iggy_send`, `state_save`, `total`). Buckets `STAGE_BUCKETS_SECONDS`. Always populated regardless of any flag. One sample per batch for `total`, one per processed batch for `decode` and `prepare`, and one for `ffi` only when the batch reaches the plugin (summed over the batch's runs). Scraped at `/metrics` when `[http.metrics] enabled = true`.
 - **Gauges**: `iggy_connectors_{sources,sinks}_{total,running}`.
 
 `/stats` JSON surface mirrors counters per-connector via `ConnectorStats` (`sdk/src/api.rs`): `messages_filtered`, `errors`, kind-specific counters.
@@ -250,11 +253,11 @@ Filter case bumps `messages_filtered` via `inc_messages_filtered_with_labels`. A
 
 ## Hard rules
 
-1. **Never block the executor.** All I/O async. `spawn_blocking` only for FFI registration (already in place).
+1. **Never block the executor.** All I/O async. Plugin calls that run plugin code to its end (open, close, registration) go to `spawn_blocking`.
 2. **Plugin ID counter is monotonic.** No reset, no reuse.
-3. **FFI return codes:** `0` success, non-zero failure.
+3. **FFI return codes:** `0` success, non-zero failure, except `iggy_source_batch_result`, where `BATCH_RESULT_STOPS_SOURCE` (`1`) confirms receipt while signaling that the source stops polling.
 4. **Don't add static mutable state** beyond `LOG_CALLBACK`, `PLUGIN_ID`, `SOURCE_SENDERS`.
-5. **Pair `cleanup_sender(id)` with shutdown** for sources (avoid flume leak). Order: close FFI -> cleanup sender -> drain/abort tasks.
+5. **Pair `cleanup_sender(id)` with shutdown** for sources (avoid flume leak). Order: cleanup sender -> drain tasks without a limit -> close FFI.
 6. **Restart uses `restart_guard.try_lock()`** - no thundering-herd regression.
 7. **No timeouts on plugin FFI calls without a kill-task strategy.** A timeout that returns from the runtime but leaves the plugin running has the worst of both worlds.
 
@@ -275,7 +278,7 @@ cargo clippy -p iggy-connectors --all-targets -- -D warnings
 cargo nextest run -p iggy-connectors --bins
 
 # The runtime test targets launch target/debug/iggy-connectors and load these plugins:
-cargo build -p iggy-connectors -p iggy_connector_stdout_sink -p iggy_connector_random_source
+cargo build -p iggy-connectors -p iggy_connector_stdout_sink -p iggy_connector_random_source -p iggy_connector_test_plugin -p iggy_connector_test_source_plugin -p iggy_connector_http_sink
 
 # Unit + runtime integration tests (Docker, plus ./scripts/build-test-server.sh once per core pin):
 cargo nextest run -p iggy-connectors

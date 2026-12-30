@@ -131,6 +131,14 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         }
     }
 
+    /// Whether the container holds a sink instance. A reservation whose open still runs holds
+    /// none. An open that the plugin rejected can still leave its instance here, so this does not
+    /// tell whether the open succeeded.
+    #[must_use]
+    pub const fn has_instance(&self) -> bool {
+        self.sink.is_some()
+    }
+
     /// Turns on at-least-once delivery when the plugin implements `version` of the contract and
     /// the sink accepts it for its configuration. Returns the [`SinkCallStatus`] code.
     pub fn enable_at_least_once(&mut self, version: u32) -> i32 {
@@ -299,6 +307,9 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         }
     }
 
+    /// Returns 0 after a clean close, 1 when the sink's own `close` failed and -1 for an instance
+    /// that was never opened.
+    ///
     /// # Safety
     /// This is safe to invoke
     pub unsafe fn close(&mut self) -> i32 {
@@ -316,14 +327,16 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
             let _: Option<()> = tx.send(()).ok();
         }
 
-        let runtime = get_runtime();
-        runtime.block_on(async {
-            if let Err(err) = sink.close().await {
-                error!("Failed to close sink connector with ID: {}. {err}", self.id);
+        match get_runtime().block_on(sink.close()) {
+            Ok(()) => {
+                info!("Closed sink connector with ID: {}", self.id);
+                0
             }
-        });
-        info!("Closed sink connector with ID: {}", self.id);
-        0
+            Err(err) => {
+                error!("Failed to close sink connector with ID: {}. {err}", self.id);
+                1
+            }
+        }
     }
 
     /// # Safety
@@ -478,7 +491,8 @@ macro_rules! sink_connector {
         use $crate::sink::SinkContainer;
         use std::sync::LazyLock;
 
-        static INSTANCES: LazyLock<DashMap<u32, SinkContainer<$type>>> = LazyLock::new(DashMap::new);
+        static INSTANCES: LazyLock<$crate::connector_macro_support::Instances<SinkContainer<$type>>> =
+            LazyLock::new(DashMap::new);
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
@@ -510,24 +524,17 @@ macro_rules! sink_connector {
             log_callback: LogCallback,
             at_least_once: bool,
         ) -> i32 {
-            if INSTANCES.contains_key(&id) {
-                // Duplicate id: caller did not close before reopening. Without
-                // this guard the existing entry would be silently overwritten,
-                // discarding any in-flight buffered data and orphaning tasks.
-                return -1;
-            }
-
-            let mut container = SinkContainer::new(id);
-            let result = unsafe { container.open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new) };
-            if result != 0 {
-                // Rolled back rather than registered, for the reason the
-                // source macro gives: a failed open is still stored on the
-                // container, and registering it strands an instance nothing
-                // outside can name to close.
-                return result;
-            }
-            INSTANCES.insert(id, container);
-            result
+            $crate::connector_macro_support::open_instance(
+                &INSTANCES,
+                id,
+                $crate::connector_macro_support::new_instance(SinkContainer::new),
+                |container| unsafe {
+                    container
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new)
+                },
+            )
         }
 
         #[cfg(not(test))]
@@ -541,32 +548,46 @@ macro_rules! sink_connector {
             messages_ptr: *const u8,
             messages_len: usize,
         ) -> i32 {
-            let Some(instance) = INSTANCES.get(&id) else {
-                tracing::error!(
-                    "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
-                );
-                return -1;
-            };
-            instance.consume(
-                topic_meta_ptr,
-                topic_meta_len,
-                messages_meta_ptr,
-                messages_meta_len,
-                messages_ptr,
-                messages_len,
-            )
+            $crate::connector_macro_support::catch_panic("iggy_sink_consume", id, || {
+                $crate::connector_macro_support::with_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
+                        );
+                        -1
+                    },
+                    |instance| unsafe {
+                        instance.consume(
+                            topic_meta_ptr,
+                            topic_meta_len,
+                            messages_meta_ptr,
+                            messages_meta_len,
+                            messages_ptr,
+                            messages_len,
+                        )
+                    },
+                )
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         extern "C" fn iggy_sink_enable_at_least_once(id: u32, version: u32) -> i32 {
-            let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                tracing::error!(
-                    "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
-                );
-                return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-            };
-            instance.enable_at_least_once(version)
+            $crate::connector_macro_support::catch_panic("iggy_sink_enable_at_least_once", id, || {
+                $crate::connector_macro_support::with_instance_mut(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
+                        );
+                        $crate::sink::SinkCallStatus::DISPATCH_FAILURE
+                    },
+                    |instance| instance.enable_at_least_once(version),
+                )
+            })
         }
 
         #[cfg(not(test))]
@@ -578,21 +599,36 @@ macro_rules! sink_connector {
             partitions_ptr: *const u8,
             partitions_len: usize,
         ) -> i32 {
-            let Some(instance) = INSTANCES.get(&id) else {
-                tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
-                return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-            };
-            instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len)
+            $crate::connector_macro_support::catch_panic("iggy_sink_flush", id, || {
+                $crate::connector_macro_support::with_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
+                        $crate::sink::SinkCallStatus::DISPATCH_FAILURE
+                    },
+                    |instance| unsafe {
+                        instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len)
+                    },
+                )
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_sink_close(id: u32) -> i32 {
-            let Some(mut instance) = INSTANCES.remove(&id) else {
-                tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
-                return -1;
-            };
-            instance.1.close()
+            $crate::connector_macro_support::catch_panic("iggy_sink_close", id, || {
+                $crate::connector_macro_support::close_instance(
+                    &INSTANCES,
+                    id,
+                    SinkContainer::has_instance,
+                    || {
+                        tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
+                        -1
+                    },
+                    |instance| unsafe { instance.close() },
+                )
+            })
         }
 
         #[cfg(not(test))]
@@ -601,18 +637,28 @@ macro_rules! sink_connector {
             static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
             VERSION.as_ptr() as *const std::ffi::c_char
         }
+
+        #[cfg(not(test))]
+        #[unsafe(no_mangle)]
+        extern "C" fn iggy_sink_interface_version() -> u32 {
+            $crate::PLUGIN_INTERFACE_VERSION
+        }
     };
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::connector_macro_support::{DashMap, PANIC_FAILURE, close_instance, open_instance};
     use crate::sink::{DELIVERY_CONTRACT_VERSION, SinkCallStatus, SinkContainer};
     use crate::{
         ConsumedMessage, Error, FlushPartition, MessagesMetadata, Payload, RawMessage, RawMessages,
         Schema, Sink, TopicMetadata,
     };
     use async_trait::async_trait;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Barrier, BarrierWaitResult, Mutex};
+    use std::time::Duration;
 
     /// Keeps the payloads the container rebuilt, which is the only observable
     /// the FFI entry point produces.
@@ -749,6 +795,7 @@ mod tests {
         supports_at_least_once: bool,
         consume_error: Option<Error>,
         flush_error: Option<Error>,
+        close_error: Option<Error>,
         flushed: Arc<Mutex<Vec<FlushPartition>>>,
     }
 
@@ -791,7 +838,7 @@ mod tests {
         }
 
         async fn close(&mut self) -> Result<(), Error> {
-            Ok(())
+            self.close_error.clone().map_or(Ok(()), Err)
         }
     }
 
@@ -1064,5 +1111,278 @@ mod tests {
         ] {
             assert_eq!(SinkCallStatus::from(status.code()), status);
         }
+    }
+
+    #[test]
+    fn given_a_sink_whose_close_fails_when_closed_should_not_report_success() {
+        let mut container = delivering_container(DeliveringSink {
+            close_error: Some(Error::Storage("last flush failed".to_owned())),
+            ..DeliveringSink::default()
+        });
+
+        let status = unsafe { container.close() };
+
+        assert_ne!(status, 0, "a failed close must not read as a clean one");
+    }
+
+    /// A sink whose `open` takes long enough for a second open of the same ID
+    /// to arrive while it runs.
+    #[derive(Debug)]
+    struct SlowOpenSink {
+        opened: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Sink for SlowOpenSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _: usize = self.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            let _: usize = self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    extern "C" fn ignore_log(
+        _level: u8,
+        _target_ptr: *const u8,
+        _target_len: usize,
+        _message_ptr: *const u8,
+        _message_len: usize,
+    ) {
+    }
+
+    #[test]
+    fn given_two_opens_of_one_id_at_once_when_both_finish_should_open_only_one_instance() {
+        const ID: u32 = 7;
+        let instances = Arc::new(DashMap::<u32, SinkContainer<SlowOpenSink>>::new());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let spawn_open = || {
+            let instances = Arc::clone(&instances);
+            let opened = Arc::clone(&opened);
+            let closed = Arc::clone(&closed);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let config = b"{}";
+                let _: BarrierWaitResult = start.wait();
+                open_instance(&instances, ID, SinkContainer::new, |container| unsafe {
+                    container.open(
+                        ID,
+                        config.as_ptr(),
+                        config.len(),
+                        ignore_log,
+                        |_, _: serde_json::Value| SlowOpenSink { opened, closed },
+                    )
+                })
+            })
+        };
+        let opens = [spawn_open(), spawn_open()];
+        let mut results = opens.map(|open| open.join().expect("open thread panicked"));
+        results.sort_unstable();
+        let (_, mut registered) = instances
+            .remove(&ID)
+            .expect("one instance should be registered");
+        assert_eq!(unsafe { registered.close() }, 0);
+
+        assert_eq!(results, [-1, 0], "only one open of the ID may succeed");
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            closed.load(Ordering::SeqCst),
+            "every opened instance must be closed"
+        );
+    }
+    /// How long each side of an [`OpenGate`] waits for the other, so a test that no longer
+    /// reaches the gate fails instead of hanging.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Tells a test that the `open` of a [`GatedOpenSink`] runs, then holds that open until the
+    /// test releases it.
+    #[derive(Debug)]
+    struct OpenGate {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    /// A sink whose `open` waits at `gate`, so a test can act while the open still runs.
+    #[derive(Debug)]
+    struct GatedOpenSink {
+        gate: Option<Arc<OpenGate>>,
+    }
+
+    #[async_trait]
+    impl Sink for GatedOpenSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            if let Some(gate) = &self.gate {
+                let _entered = gate.entered.send(());
+                let _released = gate
+                    .release
+                    .lock()
+                    .expect("the gate should lock")
+                    .recv_timeout(GATE_TIMEOUT);
+            }
+            Ok(())
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn open_gated(
+        instances: &crate::connector_macro_support::Instances<SinkContainer<GatedOpenSink>>,
+        id: u32,
+        gate: Option<Arc<OpenGate>>,
+    ) -> i32 {
+        let config = b"{}";
+        open_instance(
+            instances,
+            id,
+            crate::connector_macro_support::new_instance(SinkContainer::new),
+            |container| unsafe {
+                let mut container = container
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                container.open(
+                    id,
+                    config.as_ptr(),
+                    config.len(),
+                    ignore_log,
+                    |_, _: serde_json::Value| GatedOpenSink { gate },
+                )
+            },
+        )
+    }
+
+    fn close_open(
+        instances: &crate::connector_macro_support::Instances<SinkContainer<GatedOpenSink>>,
+        id: u32,
+    ) -> i32 {
+        close_instance(
+            instances,
+            id,
+            SinkContainer::has_instance,
+            || PANIC_FAILURE,
+            |instance| unsafe { instance.close() },
+        )
+    }
+
+    #[test]
+    fn given_an_open_that_still_runs_when_its_id_is_closed_should_keep_the_reservation() {
+        const ID: u32 = 9;
+        let instances = Arc::new(crate::connector_macro_support::Instances::<
+            SinkContainer<GatedOpenSink>,
+        >::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(OpenGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let first_open = {
+            let instances = Arc::clone(&instances);
+            std::thread::spawn(move || open_gated(&instances, ID, Some(gate)))
+        };
+        entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("the first open should start");
+
+        let early_close = close_open(&instances, ID);
+        let second_open = open_gated(&instances, ID, None);
+        release_tx
+            .send(())
+            .expect("the first open should wait at its gate");
+        let first_open = first_open.join().expect("open thread panicked");
+
+        assert_eq!(
+            early_close, PANIC_FAILURE,
+            "an open that runs has nothing to close"
+        );
+        assert_eq!(first_open, 0);
+        assert_eq!(
+            second_open, -1,
+            "a second open must not take the ID while the first one runs"
+        );
+        assert_eq!(close_open(&instances, ID), 0);
+        assert!(instances.is_empty());
+    }
+
+    /// A sink whose `open` fails and whose `Drop` panics.
+    #[derive(Debug)]
+    struct PanicOnDropSink;
+
+    impl Drop for PanicOnDropSink {
+        fn drop(&mut self) {
+            panic!("the plugin panics while it is dropped");
+        }
+    }
+
+    #[async_trait]
+    impl Sink for PanicOnDropSink {
+        async fn open(&mut self) -> Result<(), Error> {
+            Err(Error::InitError(
+                "the backend refused the connection".to_owned(),
+            ))
+        }
+
+        async fn consume(
+            &self,
+            _topic_metadata: &TopicMetadata,
+            _messages_metadata: MessagesMetadata,
+            _messages: Vec<ConsumedMessage>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn given_a_sink_whose_drop_panics_when_its_open_fails_should_return_a_failure() {
+        const ID: u32 = 11;
+        let instances = DashMap::<u32, SinkContainer<PanicOnDropSink>>::new();
+        let config = b"{}";
+
+        let result = open_instance(&instances, ID, SinkContainer::new, |container| unsafe {
+            container.open(
+                ID,
+                config.as_ptr(),
+                config.len(),
+                ignore_log,
+                |_, _: serde_json::Value| PanicOnDropSink,
+            )
+        });
+
+        assert_ne!(result, 0, "a failed open must not read as a clean one");
+        assert!(
+            !instances.contains_key(&ID),
+            "a failed open must not register its instance"
+        );
     }
 }

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 ARG ALPINE_VERSION=3.23
 
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
@@ -24,8 +24,8 @@ WORKDIR /app
 # Install cross targets on the pinned toolchain even if the image's minor tag
 # has moved to a newer patch.
 COPY rust-toolchain.toml rust-toolchain.toml
-RUN apk add --no-cache bash curl tar jq musl-dev zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
-    cargo install cargo-zigbuild --version '=0.23.2' --locked && \
+RUN apk add --no-cache bash curl git tar jq musl-dev zig make autoconf automake libtool pkgconfig hwloc-dev xz-dev xz-static && \
+    cargo install cargo-zigbuild --version '=0.25.1' --locked && \
     rustup target add \
     x86_64-unknown-linux-musl \
     aarch64-unknown-linux-musl \

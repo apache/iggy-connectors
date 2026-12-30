@@ -158,9 +158,8 @@ We can invoke the expected macro to expose the FFI interface and allow the conne
 sink_connector!(StdoutSink);
 ```
 
-At a bare minimum, we need to add the following dependencies to the `Cargo.toml` file to compile the plugin at all:
+At a bare minimum, we need to add the following dependency to the `Cargo.toml` file to compile the plugin at all, next to `iggy_connector_sdk`:
 
-- dashmap
 - tracing
 
 Now, let's implement the `Sink` trait for our `StdoutSink` struct.

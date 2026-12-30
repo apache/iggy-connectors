@@ -326,7 +326,10 @@ enum StartingOffset {
 /// `starting_offset` as written in the configuration. A TOML integer, or an environment
 /// override made of digits, reaches the connector as a number rather than a string.
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 through 9223372036854775807"
+)]
 pub enum StartingOffsetValue {
     /// An offset given as a number.
     Offset(i64),
@@ -375,7 +378,8 @@ impl TryFrom<&StartingOffsetValue> for StartingOffset {
 fn invalid_starting_offset(value: impl std::fmt::Display) -> Error {
     Error::InitError(format!(
         "invalid starting_offset '{value}' for {CONNECTOR_NAME}, expected 'earliest', 'latest' or \
-         a non-negative offset"
+         an offset from 0 through {}",
+        i64::MAX
     ))
 }
 
@@ -716,7 +720,9 @@ impl FlussSource {
             let addresses = match timeout(limit, lookup_host(name)).await {
                 Ok(Ok(addresses)) => Ok(addresses.collect()),
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err(format!("no answer within {limit:?}")),
+                Err(_) => Err(format!(
+                    "no answer within {limit:?} (half of request_timeout)"
+                )),
             };
             (name.to_owned(), addresses)
         }))
@@ -1042,6 +1048,7 @@ impl FlussSource {
                 self.answered(
                     "the rewind of its scanner",
                     self.request_timeout,
+                    "request_timeout",
                     reader.client.seek(&committed),
                 )
                 .await?
@@ -1066,6 +1073,7 @@ impl FlussSource {
             .answered(
                 "a poll",
                 self.poll_timeout + self.request_timeout,
+                "poll_timeout + request_timeout",
                 reader.client.poll(self.poll_timeout),
             )
             .await?;
@@ -1109,6 +1117,7 @@ impl FlussSource {
                     .answered(
                         "the new connection",
                         self.request_timeout,
+                        "request_timeout",
                         self.connect_at_committed_offsets(),
                     )
                     .await?;
@@ -1136,14 +1145,19 @@ impl FlussSource {
     }
 
     /// Waits for `call` up to `limit`. Past it the client is due for a reconnect, or for a check
-    /// at the cap.
+    /// at the cap. If `call` refused the table before it ran out of time, that refusal is the
+    /// error, since no later read connects.
     async fn answered<T>(
         &self,
         request: &str,
         limit: Duration,
+        limit_setting: &str,
         call: impl Future<Output = T>,
     ) -> Result<T, Error> {
         timeout(limit, call).await.map_err(|_| {
+            if let Some(refusal) = self.refusal.get() {
+                return Error::InitError(refusal.clone());
+            }
             let wait = self.plan_reconnect();
             let when = if wait.is_zero() {
                 "at the next poll".to_owned()
@@ -1156,8 +1170,8 @@ impl FlussSource {
                 "connects again"
             };
             Error::Connection(format!(
-                "Apache Fluss did not answer {request} within {limit:?}, so the connector {next} \
-                 {when}"
+                "Apache Fluss did not answer {request} within {limit:?} ({limit_setting}), so the \
+                 connector {next} {when}"
             ))
         })
     }
@@ -1247,6 +1261,7 @@ impl FlussSource {
             .answered(
                 "a request for its end offsets and table id",
                 self.request_timeout,
+                "request_timeout",
                 async {
                     tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Latest),
@@ -1322,6 +1337,7 @@ impl FlussSource {
             .answered(
                 "a request for the offsets its buckets hold",
                 self.request_timeout,
+                "request_timeout",
                 async {
                     tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
@@ -1376,6 +1392,7 @@ impl FlussSource {
             .answered(
                 "a request for the earliest offsets",
                 self.request_timeout,
+                "request_timeout",
                 reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
             )
             .await;
@@ -1415,9 +1432,10 @@ impl FlussSource {
                     self.id
                 ),
                 Err(_) => warn!(
-                    "{CONNECTOR_NAME} connector with ID: {} got no answer when it fetched \
-                     {back_in_range:?} (bucket and offset) again and tries at the next check",
-                    self.id
+                    "{CONNECTOR_NAME} connector with ID: {} got no answer within {:?} \
+                     (request_timeout) when it fetched {back_in_range:?} (bucket and offset) \
+                     again and tries at the next check",
+                    self.id, self.request_timeout
                 ),
             }
         }
@@ -1640,7 +1658,7 @@ impl Source for FlussSource {
         let limit = self.request_timeout;
         timeout(limit, self.open_inner()).await.unwrap_or_else(|_| {
             Err(Error::Connection(format!(
-                "Apache Fluss did not answer within {limit:?}"
+                "Apache Fluss did not answer within {limit:?} (request_timeout)"
             )))
         })
     }
@@ -2496,19 +2514,6 @@ mod tests {
         assert!(source.validate_config().is_err());
     }
 
-    #[test]
-    fn given_negative_starting_offset_should_be_rejected() {
-        let mut config = test_config();
-        config.starting_offset = Some(StartingOffsetValue::Name("-1".to_owned()));
-        let source = FlussSource::new(1, config, None);
-
-        let error = source
-            .validate_config()
-            .expect_err("A negative offset should be rejected");
-
-        assert!(matches!(error, Error::InitError(message) if message.contains("-1")));
-    }
-
     /// The runtime hands plugin configuration over as JSON, where a TOML integer and an
     /// environment override made of digits both become numbers.
     fn config_with_starting_offset(starting_offset: &Value) -> FlussSourceConfig {
@@ -2550,6 +2555,52 @@ mod tests {
         let start = source.validate_config().expect("latest should be accepted");
 
         assert!(matches!(start, StartingOffset::Latest));
+    }
+
+    /// serde reports a value that fits no variant of an untagged enum without the field name.
+    #[test]
+    fn given_starting_offset_of_another_type_should_name_the_setting() {
+        for starting_offset in [
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(u64::MAX),
+        ] {
+            let mut config = connection_settings();
+            config["starting_offset"] = starting_offset.clone();
+
+            let error = serde_json::from_value::<FlussSourceConfig>(config)
+                .expect_err("A starting_offset of another type should be rejected")
+                .to_string();
+
+            assert!(
+                error.contains(&format!(
+                    "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 \
+                     through {}",
+                    i64::MAX
+                )),
+                "{starting_offset}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_starting_offset_out_of_range_should_name_the_accepted_range() {
+        let above_the_maximum = (i64::MAX as u64 + 1).to_string();
+        for starting_offset in ["-1", above_the_maximum.as_str()] {
+            let error = starting_offset
+                .parse::<StartingOffset>()
+                .expect_err("An offset out of range should be rejected");
+
+            assert!(
+                matches!(&error, Error::InitError(message)
+                    if message.contains(&format!("'{starting_offset}'"))
+                        && message.contains(&format!("an offset from 0 through {}", i64::MAX))),
+                "{starting_offset}: {error}"
+            );
+        }
+
+        let maximum = i64::MAX.to_string().parse::<StartingOffset>();
+        assert!(matches!(maximum, Ok(StartingOffset::Explicit(i64::MAX))));
     }
 
     #[test]
@@ -3238,23 +3289,17 @@ mod tests {
         source.state.get_mut().table = Some(events_table(1));
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
-        let error = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The end offsets should get no answer");
-        let refused = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The next read should be refused");
-
-        assert!(
-            matches!(&error, Error::Connection(message) if message.contains("did not answer")),
-            "unexpected error: {error}"
-        );
-        assert!(
-            matches!(&refused, Error::InitError(message) if message.contains("not from table")),
-            "unexpected error: {refused}"
-        );
+        for read in ["the read that finds it", "the next read"] {
+            let error = runtime
+                .block_on(source.read())
+                .err()
+                .expect("A table created again should be refused");
+            assert!(
+                matches!(&error, Error::InitError(message) if message.contains("not from table")),
+                "{read}: unexpected error: {error}"
+            );
+            assert!(!source.reconnect_planned(), "{read}");
+        }
     }
 
     /// fluss-rs 1.0 keeps waiting on an offset request the connector gave up on, so a silent
@@ -3284,7 +3329,7 @@ mod tests {
             assert!(
                 first
                     .to_string()
-                    .contains("did not answer a request for the offsets its buckets hold"),
+                    .contains("did not answer a request for the offsets its buckets hold within 50ms (request_timeout)"),
                 "{case}: unexpected error: {first}"
             );
             assert_eq!(
@@ -3625,7 +3670,7 @@ mod tests {
             .expect("The attempt should get no answer");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer the new connection within 300ms")
+                if message.contains("did not answer the new connection within 300ms (request_timeout)")
                     && message.ends_with("connects again in 16s")),
             "unexpected error: {error}"
         );
@@ -3650,7 +3695,7 @@ mod tests {
             panic!("open() should fail by itself, got {opened:?}");
         };
         assert!(
-            matches!(&error, Error::Connection(message) if message.contains("did not answer within 300ms")),
+            matches!(&error, Error::Connection(message) if message.contains("did not answer within 300ms (request_timeout)")),
             "unexpected error: {error}"
         );
     }
@@ -3885,7 +3930,7 @@ mod tests {
             .expect("A poll that never ends should time out");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer a poll within 60ms")),
+                if message.contains("did not answer a poll within 60ms (poll_timeout + request_timeout)")),
             "unexpected error: {error}"
         );
 
@@ -4019,6 +4064,7 @@ mod tests {
                 .block_on(source.answered(
                     "a request",
                     Duration::from_millis(10),
+                    "request_timeout",
                     std::future::pending::<()>(),
                 ))
                 .expect_err("A request that never ends should time out")
@@ -4091,7 +4137,7 @@ mod tests {
             .expect("The first check of a reader should not get an answer");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer a request for its end offsets and table id within 50ms")),
+                if message.contains("did not answer a request for its end offsets and table id within 50ms (request_timeout)")),
             "unexpected error: {error}"
         );
         assert_eq!(source.unanswered.load(Ordering::Acquire), 1);
@@ -4844,9 +4890,6 @@ mod tests {
     #[test]
     fn given_setting_of_the_wrong_type_should_fail_to_deserialize() {
         for (setting, value) in [
-            ("starting_offset", serde_json::json!(1.5)),
-            ("starting_offset", serde_json::json!(true)),
-            ("starting_offset", serde_json::json!(u64::MAX)),
             ("batch_size", serde_json::json!(-1)),
             ("batch_size", serde_json::json!("many")),
             ("batch_size", serde_json::json!(u64::MAX)),

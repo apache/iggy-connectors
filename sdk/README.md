@@ -40,6 +40,9 @@ A source with `exactly_once = true` removes the duplicates of the second and thi
 If that batch has the same message count, the runtime sends it with the stored values. The partition then answers with the offset of the first write and writes nothing. The plugin must produce the same messages from the same state, because the partition keeps the first copy. The [runtime README](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#exactly-once-sources) describes the configuration and the limits.
 
 Source-side ACK work should be idempotent because process termination can interrupt it. NACK handling must discard staged cursor changes and staged delete or mark operations so polling can redeliver the batch. The SDK retries NACKed batches with capped exponential backoff and stops after five consecutive NACKs by default.
+An ACK of a batch without messages and without state does not reset that count or the backoff, because the runtime ACKs such a batch without a send or a save. When a transform drops every message of a batch that carries no state, the runtime ACKs it the same way, but that ACK still resets the count. A batch whose messages a transform dropped still saves the state it carries, and a failed save NACKs it.
+
+Once a stop is pending, the SDK polls no further batch, even when the result of the batch in flight arrives with the stop. A source that stops at its NACK limit, or because `on_batch_result()` failed, answers that last result with `BATCH_RESULT_STOPS_SOURCE` (1) instead of -1, so the runtime does not count a delivery failure on top of the stop. Older runtimes take the 1 for a failed delivery, as they took the -1.
 
 A source whose accepted input cannot be re-read after a restart can override `Source::batch_policy()` and call `BatchPolicy::with_max_consecutive_nacks(None)` to keep retrying until shutdown. The SDK warns after 30 seconds without a batch result, but keeps that batch in flight until the runtime replies or the source shuts down.
 
@@ -49,7 +52,7 @@ The default `Source::on_batch_result()` implementation is a no-op for sources wi
 
 SDK 0.5.1-edge.2 adds `Source::batch_policy()` with a default implementation, so existing source implementations need no code change when rebuilt. Sources that opt out of the NACK breaker must retain and replay their rejected batch; otherwise disabling the stop only turns a visible failure into a silent drop.
 
-Rebuild source plugins to export `iggy_source_register_stop_callback`; the runtime warns when an older plugin lacks it. The callback reports why polling stopped so the runtime can mark the source `Error` and update its running gauge.
+Rebuild source plugins to export `iggy_source_register_stop_callback`; the runtime warns when an older plugin lacks it. The callback reports why polling stopped so the runtime can mark the source `Error` and update its running gauge. A plugin without it that answers a batch result with `BATCH_RESULT_STOPS_SOURCE` is still marked `Error`, without a reason for the stop.
 
 The original batch-acknowledgment contract introduced a breaking FFI change. Source plugins built before it must be rebuilt with the matching SDK. The runtime loads `iggy_source_handle_v2`, which supplies a batch ID to the runtime callback, and source plugins export `iggy_source_batch_result` for the corresponding ACK or NACK. SDK 0.5.1-edge.2 also adds the optional stop-callback export; older plugins cannot report an unexpected poll-task exit.
 
@@ -130,7 +133,9 @@ Two symbols were removed and one field changed meaning, each in a way that break
 
 Both types carry `(u32, Duration, Duration)` and the two delay roles cross over, so a field-by-field rename compiles and swaps the base delay for the cap. Map the fields by name.
 
-`MessagesMetadata.schema` and `RawMessages.schema` now name the variant the `Payload` holds rather than the wire format the stream's decoder reads. `Schema::Proto` means a `Payload::Proto` string on the sink path where it meant protobuf wire bytes before, so a plugin built against 0.4.0 rebuilds the run as the wrong variant with no error anywhere.
+`MessagesMetadata.schema` and `RawMessages.schema` now name the variant the `Payload` holds rather than the wire format the stream's decoder reads. `Schema::Proto` means a `Payload::Proto` string on the sink path where it meant protobuf wire bytes before, so a plugin built against 0.4.0 rebuilds the run as the wrong variant.
+
+A plugin now reports the `PLUGIN_INTERFACE_VERSION` of the SDK that built it, and the runtime refuses a plugin that reports another version. A plugin built before that, such as one against 0.4.0, reports nothing. The runtime still loads it and logs a warning that asks to rebuild it, as long as it exports every required FFI function. A source built before `iggy_source_handle_v2` and `iggy_source_batch_result` existed fails to load before the runtime checks the version.
 
 ## Protocol Buffers Support
 

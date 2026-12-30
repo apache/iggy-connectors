@@ -23,6 +23,8 @@ use super::{
 };
 use crate::api::models::SourceConfigResponse;
 use crate::configs::connectors::{ConfigFormat, CreateSourceConfig};
+use crate::manager::run_detached;
+use crate::source::{SourceSettings, check_source_settings};
 use crate::{context::RuntimeContext, error::RuntimeError};
 use axum::{
     Json, Router,
@@ -169,6 +171,11 @@ async fn create_source_config(
     KeyPath(key): KeyPath,
     Json(config): Json<CreateSourceConfig>,
 ) -> Result<Json<SourceConfigResponse>, ApiError> {
+    // A disabled configuration does not start, so it is checked once it enables the source.
+    if config.enabled {
+        let _: SourceSettings =
+            check_source_settings(&config.streams, config.transforms.as_ref()).await?;
+    }
     let created_config = context
         .config_provider
         .create_source_config(&key, config)
@@ -269,15 +276,155 @@ async fn restart_source(
     State(context): State<Arc<RuntimeContext>>,
     KeyPath(key): KeyPath,
 ) -> Result<StatusCode, ApiError> {
-    context
-        .sources
-        .restart_connector(
-            &key,
-            context.config_provider.as_ref(),
-            &context.iggy_clients.producer,
-            &context.metrics,
-            &context,
-        )
-        .await?;
+    run_detached(async move {
+        context
+            .sources
+            .restart_connector(
+                &key,
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configs::connectors::{ConnectorKey, SourceConfig, StreamProducerConfig};
+    use crate::context::test_support::test_context;
+    use crate::manager::source::{SourceDetails, SourceInfo};
+    use iggy_connector_sdk::api::ConnectorStatus;
+    use std::str::FromStr;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::{Mutex, oneshot};
+    use tokio::time::{sleep, timeout};
+
+    const KEY: &str = "random";
+
+    fn key() -> ConnectorKey {
+        ConnectorKey::from_str(KEY).expect("a valid connector key")
+    }
+
+    fn source_config(enabled: bool, streams: Vec<StreamProducerConfig>) -> CreateSourceConfig {
+        CreateSourceConfig {
+            enabled,
+            name: "test source".to_owned(),
+            path: "/path/to/test".to_owned(),
+            streams,
+            ..Default::default()
+        }
+    }
+
+    /// A running source whose handler task ends only once `release` fires.
+    fn running_source(release: oneshot::Receiver<()>) -> SourceDetails {
+        SourceDetails {
+            info: SourceInfo {
+                id: 1,
+                key: KEY.to_owned(),
+                name: "test source".to_owned(),
+                path: "/path/to/test".to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                status: ConnectorStatus::Running,
+                last_error: None,
+                plugin_config_format: None,
+            },
+            config: SourceConfig::default(),
+            handler_tasks: vec![tokio::spawn(async move {
+                release.await.unwrap_or_default();
+            })],
+            container: None,
+            instance: None,
+            restart_guard: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_restart_request_dropped_while_the_stop_waits_should_still_finish_the_restart()
+    {
+        let directory = TempDir::new().expect("a temporary directory");
+        let (release, released) = oneshot::channel();
+        let context = test_context(vec![], vec![running_source(released)], directory.path()).await;
+        let _: SourceConfig = context
+            .config_provider
+            .create_source_config(
+                &key(),
+                source_config(
+                    false,
+                    vec![StreamProducerConfig {
+                        stream: "test_stream".to_owned(),
+                        topic: "test_topic".to_owned(),
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .await
+            .expect("the configuration should be written");
+
+        let request = restart_source(State(context.clone()), KeyPath(key()));
+        assert!(
+            timeout(Duration::from_millis(100), request).await.is_err(),
+            "the restart should wait for the handler task"
+        );
+        release.send(()).expect("the handler task should wait");
+
+        let mut status = ConnectorStatus::Running;
+        for _ in 0..100 {
+            status = context.sources.get_all().await.remove(0).status;
+            if status == ConnectorStatus::Stopped {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            status,
+            ConnectorStatus::Stopped,
+            "a client that stops waiting should not leave the source restart halfway"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_source_config_that_cannot_start_when_created_should_refuse_it() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(vec![], vec![], directory.path()).await;
+
+        for invalid in [
+            source_config(true, vec![]),
+            source_config(
+                true,
+                vec![StreamProducerConfig {
+                    stream: "test_stream".to_owned(),
+                    topic: "test_topic".to_owned(),
+                    linger_time: Some("bad".to_owned()),
+                    ..Default::default()
+                }],
+            ),
+        ] {
+            let result =
+                create_source_config(State(context.clone()), KeyPath(key()), Json(invalid)).await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(ApiError::Error(RuntimeError::InvalidConfiguration(_)))
+                ),
+                "invalid source config should be refused, got: {result:?}"
+            );
+        }
+        assert!(
+            context
+                .config_provider
+                .get_source_configs(KEY)
+                .await
+                .expect("the configurations should be listed")
+                .is_empty(),
+            "a refused source configuration should not be written"
+        );
+    }
 }

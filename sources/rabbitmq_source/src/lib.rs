@@ -762,11 +762,11 @@ impl Source for RabbitMQSource {
             }
             return Ok(());
         }
-        self.consecutive_nacks.store(0, Ordering::Relaxed);
         let batch = self.pending.lock().await.take();
         let Some(batch) = batch else {
             return Ok(());
         };
+        self.consecutive_nacks.store(0, Ordering::Relaxed);
         let deadline = self.operation_deadline(Instant::now());
         let acknowledgement_result = timeout_at(deadline, batch.acknowledge())
             .await
@@ -1250,6 +1250,54 @@ mod source_tests {
             assert!(source.deferred_rejection.lock().await.is_none());
             assert!(source.ack_retry_deadline.lock().await.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn given_empty_ack_between_nacks_when_limit_reached_should_release_deliveries() {
+        let config: RabbitMqSourceConfig = serde_json::from_str(
+            r#"{"amqp_url":"amqp://localhost","queue":"events","max_consecutive_nacks":2}"#,
+        )
+        .expect("configuration must deserialize");
+        let source = RabbitMQSource::new(1, config, None);
+        let first_delivery = Delivery::mock(1, "".into(), "events".into(), false, vec![1]);
+        *source.pending.lock().await = Some(PendingBatch::new(
+            Schema::Raw,
+            vec![message(first_delivery.data)],
+            first_delivery.acker,
+        ));
+
+        source
+            .on_batch_result(SourceBatchResult::Nack)
+            .await
+            .expect("first Nack must succeed");
+        assert_eq!(source.consecutive_nacks.load(Ordering::Relaxed), 1);
+
+        // Simulate a reconnect dropping the staged batch followed by an ACK for an empty poll.
+        *source.pending.lock().await = None;
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("empty Ack must succeed");
+        assert_eq!(
+            source.consecutive_nacks.load(Ordering::Relaxed),
+            1,
+            "an empty ACK does not reset the SDK NACK count and must not reset the source count"
+        );
+
+        let second_delivery = Delivery::mock(2, "".into(), "events".into(), false, vec![2]);
+        *source.pending.lock().await = Some(PendingBatch::new(
+            Schema::Raw,
+            vec![message(second_delivery.data)],
+            second_delivery.acker,
+        ));
+        source
+            .on_batch_result(SourceBatchResult::Nack)
+            .await
+            .expect("second Nack must succeed");
+        assert!(
+            source.pending.lock().await.is_none(),
+            "reaching the SDK NACK limit must release pending deliveries"
+        );
     }
 }
 

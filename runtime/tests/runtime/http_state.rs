@@ -36,6 +36,7 @@
 //!   * exactly-once source restarted before its first save after a send -> the
 //!     batch lands once, and new batches use the next epoch.
 
+use crate::runtime_process::{API_STARTED, RuntimeProcess};
 use assert_cmd::prelude::CommandCargoExt;
 use async_trait::async_trait;
 use iggy::prelude::IggyClient;
@@ -46,7 +47,8 @@ use integration::harness::{TestBinaryError, TestFixture, TestHarness, seeds};
 use integration::iggy_harness;
 use reqwest::header::{ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH};
 use reqwest::{Client, Method};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -59,7 +61,9 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const SOURCE_KEY: &str = "random_http_state";
 const RESOURCE_PATH: &str = "/source_random_http_state";
 const RUNTIME_CONFIG_PATH: &str = "tests/runtime/http_state.toml";
+const EXACTLY_ONCE_CONFIG_PATH: &str = "tests/runtime/http_state_exactly_once.toml";
 const WAIT_DEADLINE: Duration = Duration::from_secs(15);
+const RUNTIME_EXIT_BUDGET: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const IDEMPOTENCY_KEY_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
 const STATE_URL_QUERY_SECRET: &str = "state-query-secret-not-for-logs";
@@ -77,6 +81,8 @@ const PUTS_PER_FAILED_SAVE: u64 = 2;
 /// Time for a batch that a source writes twice to reach the topic.
 const SETTLE_TIME: Duration = Duration::from_millis(500);
 const POLL_BATCH: u32 = 1_000;
+/// Longer than the 2 s timeout of a save.
+const LOST_REPLY_DELAY: Duration = Duration::from_secs(3);
 
 /// In-memory state server backing the wiremock responder. Enforces the
 /// conditional-write contract and exposes counters plus injectable failure
@@ -93,6 +99,10 @@ struct SharedStore {
     fail_next_settled_puts: AtomicU64,
     get_count: AtomicU64,
     put_count: AtomicU64,
+    /// Answers the next writes after the runtime gave up on them, which it takes for a lost reply.
+    lose_next_replies: AtomicU64,
+    /// The producer ids of the exactly-once states that the store committed.
+    producer_ids: StdMutex<BTreeSet<u64>>,
 }
 
 impl SharedStore {
@@ -125,6 +135,22 @@ impl Respond for StateStoreResponder {
         }
 
         store.put_count.fetch_add(1, Ordering::SeqCst);
+        let response = Self::write(store, request);
+        if store
+            .lose_next_replies
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return response.set_delay(LOST_REPLY_DELAY);
+        }
+        response
+    }
+}
+
+impl StateStoreResponder {
+    fn write(store: &SharedStore, request: &Request) -> ResponseTemplate {
         let Some(idempotency_key) = request
             .headers
             .get(&IDEMPOTENCY_KEY_HEADER)
@@ -192,6 +218,13 @@ impl Respond for StateStoreResponder {
             .lock()
             .expect("store lock")
             .clone_from(&request.body);
+        if let Some(producer_id) = stored_producer_id(&request.body) {
+            store
+                .producer_ids
+                .lock()
+                .expect("producer ids lock")
+                .insert(producer_id);
+        }
         store.version.store(next, Ordering::SeqCst);
         let etag = SharedStore::etag(next);
         store
@@ -247,10 +280,53 @@ impl<const FAILED_SETTLED_PUTS: u64> TestFixture for ExactlyOnceStateStore<FAILE
     }
 }
 
+/// The state server of the exactly-once source, with both tries of its first save stored but
+/// answered too late, so the runtime takes the save of the new producer for failed.
+pub struct LostProducerSaveFixture {
+    server: MockServer,
+    store: Arc<SharedStore>,
+}
+
+#[async_trait]
+impl TestFixture for LostProducerSaveFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let store = SharedStore {
+            lose_next_replies: AtomicU64::new(PUTS_PER_FAILED_SAVE),
+            ..SharedStore::default()
+        };
+        let (server, store) = start_state_server(EXACTLY_ONCE_RESOURCE_PATH, store).await;
+        Ok(Self { server, store })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        state_server_envs(&self.server)
+    }
+}
+
+/// The state server of the exactly-once source, which refuses every write as a conflict.
+pub struct ConflictingProducerSaveFixture {
+    server: MockServer,
+    store: Arc<SharedStore>,
+}
+
+#[async_trait]
+impl TestFixture for ConflictingProducerSaveFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let store = SharedStore {
+            conflict_mode: AtomicBool::new(true),
+            ..SharedStore::default()
+        };
+        let (server, store) = start_state_server(EXACTLY_ONCE_RESOURCE_PATH, store).await;
+        Ok(Self { server, store })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        state_server_envs(&self.server)
+    }
+}
+
 /// The save after the first send fails.
 type LostSaveFixture = ExactlyOnceStateStore<PUTS_PER_FAILED_SAVE>;
-/// Every save after a send fails until the test clears the count.
-type FailingSavesFixture = ExactlyOnceStateStore<{ u64::MAX }>;
 
 async fn start_state_server(
     resource_path: &str,
@@ -267,6 +343,16 @@ async fn start_state_server(
 
 fn state_server_envs(server: &MockServer) -> HashMap<String, String> {
     HashMap::from([("IGGY_CONNECTORS_STATE_HTTP_URL".to_string(), server.uri())])
+}
+
+/// The producer id that the state of an exactly-once source names. `None` for any other state.
+fn stored_producer_id(body: &[u8]) -> Option<u64> {
+    if !body.starts_with(EXACTLY_ONCE_MAGIC) {
+        return None;
+    }
+    body.get(EXACTLY_ONCE_MAGIC.len()..EXACTLY_ONCE_MAGIC.len() + 8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
 }
 
 /// The first sequence of the next batch that the state of an exactly-once source names. `None`
@@ -291,11 +377,7 @@ async fn wait_until<F: Fn() -> bool>(what: &str, condition: F) {
     }
 }
 
-async fn fetch_source(harness: &TestHarness, key: &str) -> SourceInfoResponse {
-    let api_url = harness
-        .connectors_runtime()
-        .expect("connectors runtime handle should be available")
-        .http_url();
+async fn fetch_source_at(api_url: &str, key: &str) -> SourceInfoResponse {
     let sources: Vec<SourceInfoResponse> = Client::new()
         .get(format!("{api_url}/sources"))
         .send()
@@ -308,6 +390,14 @@ async fn fetch_source(harness: &TestHarness, key: &str) -> SourceInfoResponse {
         .into_iter()
         .find(|source| source.key == key)
         .expect("HTTP-state source should be reported")
+}
+
+async fn fetch_source(harness: &TestHarness, key: &str) -> SourceInfoResponse {
+    let api_url = harness
+        .connectors_runtime()
+        .expect("connectors runtime handle should be available")
+        .http_url();
+    fetch_source_at(&api_url, key).await
 }
 
 async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorStatus) {
@@ -327,10 +417,10 @@ async fn wait_for_status(harness: &TestHarness, key: &str, expected: ConnectorSt
     }
 }
 
-async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
+async fn wait_for_last_error_at(api_url: &str, key: &str, expected: &str) {
     let deadline = Instant::now() + WAIT_DEADLINE;
     loop {
-        let source = fetch_source(harness, key).await;
+        let source = fetch_source_at(api_url, key).await;
         if source
             .last_error
             .as_ref()
@@ -345,6 +435,14 @@ async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
         );
         sleep(POLL_INTERVAL).await;
     }
+}
+
+async fn wait_for_last_error(harness: &TestHarness, key: &str, expected: &str) {
+    let api_url = harness
+        .connectors_runtime()
+        .expect("connectors runtime handle should be available")
+        .http_url();
+    wait_for_last_error_at(&api_url, key, expected).await;
 }
 
 async fn restart_source(harness: &TestHarness, key: &str) {
@@ -594,20 +692,7 @@ async fn given_restart_when_state_exists_should_resume_from_served_state(
     let gets_before_restart = fixture.store.get_count.load(Ordering::SeqCst);
     let version_before_restart = fixture.store.version.load(Ordering::SeqCst);
 
-    let api_url = harness
-        .connectors_runtime()
-        .expect("connectors runtime handle should be available")
-        .http_url();
-    let response = Client::new()
-        .post(format!("{api_url}/sources/{SOURCE_KEY}/restart"))
-        .send()
-        .await
-        .expect("restart request should be sent");
-    assert!(
-        response.status().is_success(),
-        "restart should succeed, got {}",
-        response.status()
-    );
+    restart_source(harness, SOURCE_KEY).await;
 
     wait_until("the restarted source to load state from the server", || {
         fixture.store.get_count.load(Ordering::SeqCst) > gets_before_restart
@@ -661,46 +746,117 @@ async fn given_a_failed_save_after_a_send_when_the_source_sends_again_should_wri
     );
 }
 
+#[iggy_harness(seed = seeds::connector_stream)]
+async fn given_an_unsaved_batch_when_the_source_restarts_should_write_the_batch_once(
+    harness: &TestHarness,
+) {
+    let (server, store) = start_state_server(
+        EXACTLY_ONCE_RESOURCE_PATH,
+        SharedStore {
+            fail_next_settled_puts: AtomicU64::new(u64::MAX),
+            ..SharedStore::default()
+        },
+    )
+    .await;
+    let state_url = server.uri();
+    let envs = [("IGGY_CONNECTORS_STATE_HTTP_URL", OsStr::new(&state_url))];
+    let mut first = RuntimeProcess::start(harness, EXACTLY_ONCE_CONFIG_PATH, &envs);
+    first.wait_for_log(API_STARTED).await;
+
+    // No save after a send lands, so the stored state names the first batch until the source
+    // stops at its Nack limit.
+    wait_for_last_error_at(
+        &first.http_url().await,
+        EXACTLY_ONCE_KEY,
+        "consecutive NACK limit reached",
+    )
+    .await;
+    let client = harness.root_client().await.expect("root client");
+    assert_eq!(stored_messages(&client).await, EXACTLY_ONCE_BATCH);
+    assert_eq!(
+        stored_next_sequence(&store.body.lock().expect("store lock")),
+        Some(0),
+        "the stored state must name the first batch"
+    );
+
+    // Stop the first runtime process while saves are still failing so its in-memory pending save
+    // cannot be handed over; the new process must load sequence 0 and replay the first batch.
+    first.stop(RUNTIME_EXIT_BUDGET).await;
+    assert_eq!(
+        stored_next_sequence(&store.body.lock().expect("store lock")),
+        Some(0),
+        "shutdown must not advance the stored checkpoint past the unsaved first batch"
+    );
+
+    store.fail_next_settled_puts.store(0, Ordering::SeqCst);
+    let mut second = RuntimeProcess::start(harness, EXACTLY_ONCE_CONFIG_PATH, &envs);
+    second.wait_for_log(API_STARTED).await;
+
+    wait_for_messages(&client, EXACTLY_ONCE_MESSAGES).await;
+    sleep(SETTLE_TIME).await;
+
+    let second_logs = second.logs();
+    assert!(
+        second_logs.contains(&format!(
+            "generated {EXACTLY_ONCE_BATCH} messages. Total produced: {EXACTLY_ONCE_BATCH}"
+        )),
+        "the restarted runtime must replay the first batch instead of skipping it:\n{second_logs}"
+    );
+    assert!(
+        !second_logs.contains("Restored state for Random source"),
+        "no plugin checkpoint was saved before restart, so the plugin must start from zero:\n{second_logs}"
+    );
+    assert_eq!(
+        stored_messages(&client).await,
+        EXACTLY_ONCE_MESSAGES,
+        "the replayed first batch and all subsequent batches must land once"
+    );
+    assert!(
+        second_logs.contains("at epoch 1 to partition 0"),
+        "the restarted source must write at the next epoch:\n{second_logs}"
+    );
+
+    second.stop(RUNTIME_EXIT_BUDGET).await;
+}
+
 #[iggy_harness(
     server(connectors_runtime(
         config_path = "tests/runtime/http_state_exactly_once.toml"
     )),
     seed = seeds::connector_stream
 )]
-async fn given_an_unsaved_batch_when_the_source_restarts_should_write_the_batch_once(
+async fn given_a_lost_reply_to_the_first_producer_save_should_keep_one_producer(
     harness: &TestHarness,
-    fixture: FailingSavesFixture,
+    fixture: LostProducerSaveFixture,
 ) {
-    // No save after a send lands, so the stored state names the first batch until the source
-    // stops at its Nack limit.
-    wait_for_last_error(harness, EXACTLY_ONCE_KEY, "consecutive NACK limit reached").await;
     let client = harness.root_client().await.expect("root client");
-    assert_eq!(stored_messages(&client).await, EXACTLY_ONCE_BATCH);
-    assert_eq!(
-        stored_next_sequence(&fixture.store.body.lock().expect("store lock")),
-        Some(0),
-        "the stored state must name the first batch"
-    );
-    fixture
-        .store
-        .fail_next_settled_puts
-        .store(0, Ordering::SeqCst);
 
-    restart_source(harness, EXACTLY_ONCE_KEY).await;
     wait_for_messages(&client, EXACTLY_ONCE_MESSAGES).await;
     sleep(SETTLE_TIME).await;
 
+    assert_eq!(fixture.store.lose_next_replies.load(Ordering::SeqCst), 0);
+    let producer_ids = fixture.store.producer_ids.lock().expect("lock").clone();
     assert_eq!(
-        stored_messages(&client).await,
-        EXACTLY_ONCE_MESSAGES,
-        "the unsaved batch went out again after the restart and must land once"
+        producer_ids.len(),
+        1,
+        "a save that may have landed must keep its producer, got {producer_ids:?}"
     );
-    let (stdout, stderr) = harness
-        .connectors_runtime()
-        .expect("connectors runtime handle should be available")
-        .collect_logs();
-    assert!(
-        format!("{stdout}\n{stderr}").contains("at epoch 1 to partition 0"),
-        "the restarted source must write at the next epoch"
-    );
+    assert_eq!(stored_messages(&client).await, EXACTLY_ONCE_MESSAGES);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/http_state_exactly_once.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_a_conflict_at_the_first_producer_save_should_report_the_state_storage(
+    harness: &TestHarness,
+    fixture: ConflictingProducerSaveFixture,
+) {
+    wait_for_last_error(harness, EXACTLY_ONCE_KEY, "state storage").await;
+
+    let client = harness.root_client().await.expect("root client");
+    assert_eq!(stored_messages(&client).await, 0, "nothing was sent");
+    assert_eq!(fixture.store.version.load(Ordering::SeqCst), 0);
 }

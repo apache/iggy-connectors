@@ -32,9 +32,21 @@ pub enum RuntimeError {
     UnsupportedPollInterval(String),
     #[error("Sink plugin: {0} cannot deliver at least once: {1}")]
     AtLeastOnceUnsupported(String, String),
-    /// The delivery of one topic of an at-least-once sink stopped at a message it cannot deliver,
-    /// so that its offset is not stored past it. The other topics of the sink keep delivering,
-    /// and a restart resumes this one at the stored offsets.
+    /// A plugin library reports a plugin interface version that this runtime does not implement,
+    /// so it could misread what the runtime sends it.
+    #[error(
+        "Plugin {path} implements plugin interface version {plugin_version}, but this runtime implements version {runtime_version}. Rebuild the plugin with an SDK of the same plugin interface version."
+    )]
+    PluginInterfaceMismatch {
+        path: String,
+        plugin_version: u32,
+        runtime_version: u32,
+    },
+    /// The delivery of one topic of a sink stopped at a message it cannot deliver, so that its
+    /// offset is not stored past it: at least once a message that the plugin refuses for good,
+    /// and with either guarantee a partition that the server cannot read from tiered storage.
+    /// The other topics of the sink keep delivering, and a restart resumes this one at the
+    /// stored offsets.
     #[error(
         "Delivery of stream: {stream}, topic: {topic}, partitions: {partitions:?} stopped before a message it could not deliver, which keeps the stored offsets below it. {reason}"
     )]
@@ -75,6 +87,39 @@ pub enum RuntimeError {
     MissingIggyCredentials,
     #[error("Missing TLS certificate file")]
     MissingTlsCertificateFile,
+    #[error("The runtime is shutting down and does not restart connectors any more")]
+    ShuttingDown,
+    /// The runtime loads plugins only when it starts, so a connector without one cannot start
+    /// before the next start of the runtime.
+    #[error(
+        "No plugin is loaded for connector: {0}, because it was disabled or its plugin did not load when the runtime started. It can start only after a restart of the runtime."
+    )]
+    PluginNotLoaded(String),
+    /// A restart reads the configuration only once it holds the connector, so the caller has to
+    /// ask again for a configuration that it changed meanwhile to take effect.
+    #[error(
+        "A restart of connector: {0} is already running. Request the restart again once it has ended."
+    )]
+    RestartInProgress(String),
+    /// At most once, the reads stored the offsets of the messages that the consumer held, and
+    /// only its shutdown moves them back.
+    #[error(
+        "Sink connector: {key} stopped, but the consumer of stream: {stream}, topic: {topic} did not shut down, so the messages that it read but did not hand to the plugin can be skipped. {error}"
+    )]
+    SinkConsumerShutdownFailed {
+        key: String,
+        stream: String,
+        topic: String,
+        error: Box<iggy::prelude::IggyError>,
+    },
+    #[error("Sink connector: {key} stopped with a failed task: {reason}")]
+    SinkStopFailed { key: String, reason: String },
+    /// A restart stopped the running instance first, and the new start then failed, leaving the
+    /// connector down in Error instead of keeping the old instance running.
+    #[error("Connector: {key} stopped, but failed to start again: {reason}")]
+    ConnectorStartFailed { key: String, reason: String },
+    #[error("A task of the runtime did not run to completion: {0}")]
+    TaskFailed(String),
     #[error("Sink not found with key: {0}")]
     SinkNotFound(String),
     #[error("Sink config not found with key: {0}, version: {1}")]
@@ -128,8 +173,17 @@ impl RuntimeError {
             | Self::TokenFileEmpty(_) => "invalid_configuration",
             Self::InvalidConnectorKey(_) => "invalid_connector_key",
             Self::HttpRequestFailed(_) => "http_request_failed",
+            Self::ShuttingDown => "shutting_down",
+            Self::PluginNotLoaded(_) => "plugin_not_loaded",
+            Self::RestartInProgress(_) => "restart_in_progress",
+            Self::SinkConsumerShutdownFailed { .. } | Self::SinkStopFailed { .. } => {
+                "sink_stop_failed"
+            }
+            Self::ConnectorStartFailed { .. } => "connector_start_failed",
             Self::StateLoadFailed { .. } => "state_load_failed",
             Self::DeliveryStopped { .. }
+            | Self::TaskFailed(_)
+            | Self::PluginInterfaceMismatch { .. }
             | Self::FailedToSerializeTopicMetadata
             | Self::FailedToSerializeMessagesMetadata
             | Self::FailedToSerializeRawMessages

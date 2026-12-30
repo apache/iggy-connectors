@@ -17,23 +17,27 @@
 
 use crate::benchmark;
 use crate::configs::connectors::{
-    DeliveryGuarantee, InvalidMessages, SinkConfig, StreamConsumerConfig,
+    DeliveryGuarantee, InvalidMessages, SinkConfig, SinkDeliveryConfig, StreamConsumerConfig,
+    TransformsConfig,
 };
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
+use crate::manager::sink::SinkManager;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
+use crate::plugin_instance::PluginInstanceGuard;
+use crate::shutdown::ShutdownSignal;
 use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SinkApi, SinkConnector, SinkConnectorConsumer,
-    SinkConnectorPlugin, SinkConnectorWrapper, close_plugin_instance, resolve_plugin_path,
+    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, resolve_plugin_path,
     transform,
 };
 use bytes::Bytes;
 use dlopen2::wrapper::Container;
 use futures::{Stream, StreamExt};
 use iggy::prelude::{
-    Checkpoint, Client, CommitPolicy, HeaderKey, HeaderValue, IggyClient, IggyConsumer,
+    Checkpoint, Client, CommitPolicy, HeaderKey, HeaderValue, Identifier, IggyClient, IggyConsumer,
     IggyConsumerState, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollOptions,
     PollingStrategy, ReadError, UserClient,
 };
@@ -45,7 +49,7 @@ use iggy_connector_sdk::{
     transforms::Transform,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     pin::Pin,
     str::FromStr,
@@ -69,19 +73,20 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 ///
 /// Only system-level errors that prevent any connector from running are
 /// propagated as `Err`.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SinkConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut sink_connectors: HashMap<String, SinkConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in sink_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so sink: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Sink: {name} is disabled ({key})");
             continue;
@@ -118,14 +123,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SinkApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message = format!("Failed to load sink container from {path}: {error}");
+                    Err(message) => {
                         error!("Sink: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -142,17 +142,45 @@ pub async fn init(
                 info!("Sink container for plugin: {path} loaded successfully.");
 
                 entry.insert(SinkConnector {
-                    container,
+                    container: Arc::new(container),
                     plugins: Vec::new(),
                 })
             }
         };
-        let plugin =
-            initialize_plugin(connector, plugin_id, &key, &path, &config, iggy_clients).await;
+        let Some(plugin) = initialize_plugin(
+            connector,
+            plugin_id,
+            &key,
+            &path,
+            &config,
+            iggy_clients,
+            shutdown,
+        )
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
     Ok((sink_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SinkApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SinkApi>::load(path) }
+        .map_err(|error| format!("Failed to load sink container from {path}: {error}"))?;
+    let reported = container
+        .iggy_sink_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Sink, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn initialize_plugin(
@@ -162,15 +190,17 @@ async fn initialize_plugin(
     path: &str,
     config: &SinkConfig,
     iggy_clients: &IggyClients,
-) -> SinkConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SinkConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
-    let init_error = init_sink(
-        &connector.container,
-        &config.plugin_config.clone().unwrap_or_default(),
+    let init_error = open_sink(
+        connector.container.clone(),
+        config.plugin_config.clone().unwrap_or_default(),
         config.delivery.guarantee,
         plugin_id,
     )
+    .await
     .err()
     .map(|error| error.to_string());
 
@@ -191,29 +221,43 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Failed to initialize sink container with name: {name} ({key}). {error}");
-        return plugin;
+        return Some(plugin);
     }
 
-    let enabled = sink_delivery::enable(&connector.container, plugin_id, key, &config.delivery);
-    let setup = async {
-        // A delivery refusal names its own cause, so it is not reported as a consumer failure.
-        let delivery = enabled.map_err(|error| error.to_string())?;
-        let consumers_failed =
-            |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
-        let client = iggy_clients
-            .connect_sink_client()
-            .await
-            .map_err(consumers_failed)?;
-        match setup_sink_consumers(key, config, &client).await {
-            Ok(consumers) => Ok((client, consumers, delivery)),
-            Err(error) => {
-                release_sink_client(client, plugin_id).await;
-                Err(consumers_failed(error))
-            }
+    let delivery = match enable_delivery(
+        connector.container.clone(),
+        plugin_id,
+        key,
+        &config.delivery,
+    )
+    .await
+    {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            let message = error.to_string();
+            error!("Sink: {name} ({key}) - {message}");
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            plugin.error = Some(message);
+            return Some(plugin);
         }
     };
-    match setup.await {
-        Ok((client, consumers, delivery)) => {
+
+    let mut connect_shutdown = shutdown.clone();
+    let setup_outcome = connect_and_setup_until_shutdown(
+        shutdown,
+        iggy_clients.connect_sink_client(connect_shutdown.requested()),
+        |client| async move {
+            let settings = load_sink_settings(&config.streams, config.transforms.as_ref()).await?;
+            setup_sink_consumers(key, config, settings, &client).await
+        },
+        |client| release_sink_client(client, plugin_id),
+    )
+    .await;
+
+    match setup_outcome {
+        SetupOutcome::Ready(client, consumers) => {
             plugin.client = Some(client);
             plugin.delivery = delivery;
             for (consumer, decoder, batch_size, transforms) in consumers {
@@ -227,23 +271,84 @@ async fn initialize_plugin(
             info!(
                 "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(message) => {
+        SetupOutcome::Failed(error) => {
+            let message = format!("Failed to set up sink consumers: {error}");
             error!("Sink: {name} ({key}) - {message}");
-
-            let close = connector.container.iggy_sink_close;
-            close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, key);
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        SetupOutcome::Shutdown => {
+            info!(
+                "Shutting down during setup of sink: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            PluginInstanceGuard::for_sink(connector.container.clone(), plugin_id, key)
+                .close()
+                .await;
+            None
         }
     }
-    plugin
 }
 
-pub fn consume(
-    sinks: Vec<SinkConnectorWrapper>,
-    context: &Arc<RuntimeContext>,
-) -> Vec<(String, watch::Sender<()>, Vec<JoinHandle<()>>)> {
-    let mut handles = Vec::new();
+enum SetupOutcome<C, T> {
+    Ready(C, T),
+    Failed(RuntimeError),
+    Shutdown,
+}
+
+async fn connect_and_setup_until_shutdown<
+    C,
+    T,
+    ConnectFut,
+    SetupFn,
+    SetupFut,
+    ReleaseFn,
+    ReleaseFut,
+>(
+    shutdown: &ShutdownSignal,
+    connect: ConnectFut,
+    setup: SetupFn,
+    release: ReleaseFn,
+) -> SetupOutcome<C, T>
+where
+    C: Clone,
+    ConnectFut: Future<Output = Result<C, RuntimeError>>,
+    SetupFn: FnOnce(C) -> SetupFut,
+    SetupFut: Future<Output = Result<T, RuntimeError>>,
+    ReleaseFn: FnOnce(C) -> ReleaseFut,
+    ReleaseFut: Future<Output = ()>,
+{
+    let mut shutdown_rx = shutdown.clone();
+    let client = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return SetupOutcome::Shutdown,
+        connected = connect => match connected {
+            Ok(client) => client,
+            Err(error) => return SetupOutcome::Failed(error),
+        },
+    };
+    tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => {
+            release(client).await;
+            SetupOutcome::Shutdown
+        }
+        configured = setup(client.clone()) => match configured {
+            Ok(consumers) => SetupOutcome::Ready(client, consumers),
+            Err(error) => {
+                release(client).await;
+                SetupOutcome::Failed(error)
+            }
+        },
+    }
+}
+
+/// Starts the consume tasks of every sink that started and marks it as Running.
+pub async fn consume(sinks: Vec<SinkConnectorWrapper>, context: &Arc<RuntimeContext>) {
     for sink in sinks {
         for plugin in sink.plugins {
             // Only a sink whose setup failed has no client, and its error says why.
@@ -255,12 +360,20 @@ pub fn consume(
                 );
                 continue;
             };
+            let Some(details) = context.sinks.get(&plugin.key) else {
+                error!(
+                    "Sink connector with ID: {} has no entry for its key: {}. Skipping...",
+                    plugin.id, plugin.key
+                );
+                continue;
+            };
             info!("Starting consume for sink with ID: {}...", plugin.id);
             let consumers = plugin
                 .consumers
                 .into_iter()
                 .map(|c| (c.consumer, c.decoder, c.batch_size, c.transforms))
                 .collect();
+            let mut details = details.lock().await;
             let (shutdown_tx, task_handles) = spawn_consume_tasks(
                 plugin.id,
                 &plugin.key,
@@ -273,16 +386,18 @@ pub fn consume(
                 &context.metrics,
                 context,
             );
-            handles.push((plugin.key, shutdown_tx, task_handles));
+            details.record_running(plugin.id, shutdown_tx, task_handles, &context.metrics);
         }
     }
-    handles
 }
 
+/// A consume task of a sink. It returns the error that its stop has to report: at most once, a
+/// consumer that failed to shut down left the offsets of the messages it held stored.
+pub type ConsumeTask = JoinHandle<Result<(), RuntimeError>>;
+
 /// Every task holds a reference to the `client` of this start, and the task
-/// that ends last logs it out and shuts it down. A consumer shutdown can still
-/// store offsets after a stop stops waiting for its task, so the client must
-/// outlive it.
+/// that ends last logs it out and shuts it down, after its consumer shutdown
+/// has stored its offsets.
 #[expect(
     clippy::type_complexity,
     clippy::too_many_arguments,
@@ -304,7 +419,7 @@ pub fn spawn_consume_tasks(
     benchmark: bool,
     metrics: &Arc<Metrics>,
     context: &Arc<RuntimeContext>,
-) -> (watch::Sender<()>, Vec<JoinHandle<()>>) {
+) -> (watch::Sender<()>, Vec<ConsumeTask>) {
     if benchmark {
         info!(
             "Benchmark mode enabled for sink connector with ID: {plugin_id}, key: {plugin_key}. \
@@ -312,16 +427,12 @@ pub fn spawn_consume_tasks(
         );
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(());
-    if consumers.is_empty() {
-        // Without a task, nothing else shuts the client down.
-        drop(tokio::spawn(release_sink_client(client, plugin_id)));
-        return (shutdown_tx, Vec::new());
-    }
     // Each task gets its own reference and none stays here, so the task that
     // ends last finds the client unshared.
     let clients = vec![client; consumers.len()];
-    let mut task_handles = Vec::new();
+    let mut task_handles = Vec::with_capacity(consumers.len());
     let labels = Arc::new(SinkLabels::new(plugin_key));
+    let at_most_once = delivery.is_none();
     for ((mut consumer, decoder, batch_size, transforms), task_client) in
         consumers.into_iter().zip(clients)
     {
@@ -335,6 +446,8 @@ pub fn spawn_consume_tasks(
             topic: consumer.topic().to_string(),
         };
         let handle = tokio::spawn(async move {
+            let stream = consumer.stream().to_string();
+            let topic = consumer.topic().to_string();
             let mut messages = ConsumerMessages {
                 consumer: &mut consumer,
                 client: &task_client,
@@ -363,29 +476,94 @@ pub fn spawn_consume_tasks(
                 }
             }
             .await;
-            if let Err(error) = result {
-                error!(
-                    "Failed to consume messages for sink connector with ID: {plugin_id}: {error}"
-                );
-                metrics.inc_errors_with_labels(&labels.counter);
-                context
-                    .sinks
-                    .set_error(&plugin_key, &error.to_string(), Some(&metrics))
-                    .await;
-            }
-            // At most once, the polls also committed the batches the consumer
-            // still holds, and only a shutdown moves the offsets back over them.
-            // At least once, the polls store no offset.
-            if let Err(error) = consumer.shutdown().await {
-                error!(
-                    "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
-                );
-            }
+            let task_end = ConsumeTaskEnd {
+                plugin_id,
+                plugin_key: &plugin_key,
+                stream: &stream,
+                topic: &topic,
+                at_most_once,
+                metrics: &metrics,
+                labels: &labels,
+                sinks: &context.sinks,
+            };
+            let ended = task_end.finish(result, consumer.shutdown()).await;
             release_sink_client(task_client, plugin_id).await;
+            ended
         });
         task_handles.push(handle);
     }
     (shutdown_tx, task_handles)
+}
+
+/// The sink and the topic of a consume task, to which the end of the task reports.
+struct ConsumeTaskEnd<'a> {
+    plugin_id: u32,
+    plugin_key: &'a str,
+    stream: &'a str,
+    topic: &'a str,
+    at_most_once: bool,
+    metrics: &'a Arc<Metrics>,
+    labels: &'a SinkLabels,
+    sinks: &'a SinkManager,
+}
+
+impl ConsumeTaskEnd<'_> {
+    /// Records the error that ended the consumption, then shuts the consumer down with
+    /// `shutdown` and returns the error that the stop waiting for this task has to report.
+    async fn finish(
+        &self,
+        consumed: Result<(), RuntimeError>,
+        shutdown: impl Future<Output = Result<(), IggyError>>,
+    ) -> Result<(), RuntimeError> {
+        let plugin_id = self.plugin_id;
+        if let Err(error) = consumed {
+            error!("Failed to consume messages for sink connector with ID: {plugin_id}: {error}");
+            // The step that stopped a delivery counted its error already.
+            if !matches!(error, RuntimeError::DeliveryStopped { .. }) {
+                self.metrics.inc_errors_with_labels(&self.labels.counter);
+            }
+            self.record_error(&error).await;
+        }
+        // At most once, the polls also committed the batches the consumer
+        // still holds, and only a shutdown moves the offsets back over them.
+        // At least once, the polls store no offset.
+        match shutdown.await {
+            Ok(()) => Ok(()),
+            Err(error) if self.at_most_once => {
+                self.metrics.inc_errors_with_labels(&self.labels.counter);
+                let error = RuntimeError::SinkConsumerShutdownFailed {
+                    key: self.plugin_key.to_owned(),
+                    stream: self.stream.to_owned(),
+                    topic: self.topic.to_owned(),
+                    error: Box::new(error),
+                };
+                error!("Sink connector with ID: {plugin_id}: {error}");
+                // A stop can begin while the consumer shuts down, and the error then has to
+                // reach that stop, so it is returned either way. The status recorded here
+                // stays only for a task that ended before any stop: a running stop keeps its
+                // own status, and a later stop only logs the result of a task that had ended.
+                self.record_error(&error).await;
+                Err(error)
+            }
+            Err(error) => {
+                warn!(
+                    "Failed to shut down the consumer of sink connector with ID: {plugin_id}: {error}"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn record_error(&self, error: &RuntimeError) {
+        self.sinks
+            .set_error(
+                self.plugin_key,
+                self.plugin_id,
+                &error.to_string(),
+                Some(self.metrics),
+            )
+            .await;
+    }
 }
 
 /// Logs the client of a sink start out and shuts it down when the caller holds
@@ -426,10 +604,19 @@ pub trait SinkMessages:
     /// A handle that stores the offsets of checkpoints that the reads yielded, from a task of
     /// its own while the reads go on.
     fn offsets(&self) -> Self::Offsets;
+
+    /// The generation of the reads of its partition that yielded `checkpoint`. The reader starts
+    /// a new one at each seek and each new assignment of the partition to this member, and
+    /// stores nothing for a checkpoint of an older one.
+    fn generation(&self, checkpoint: &Checkpoint) -> Option<u64> {
+        checkpoint.stamp().map(|stamp| stamp.generation)
+    }
 }
 
 /// Stores the offsets of checkpoints that the reads of a sink task yielded.
 pub trait SinkOffsets: Clone + Sync + Send + 'static {
+    /// Stores the offset of `checkpoint`. The caller bounds the store with
+    /// `with_binary_deadline`.
     fn store(&self, checkpoint: Checkpoint) -> impl Future<Output = Result<(), IggyError>> + Send;
 }
 
@@ -474,7 +661,20 @@ pub async fn consume_messages(
                 Some(Ok(message)) => Some(message),
                 Some(Err(error)) => {
                     metrics.inc_errors_with_labels(&labels.counter);
-                    handle_read_error(messages, error, plugin_id, topic_metadata).await;
+                    // The poll committed the held batch, so it goes to the plugin before a seek
+                    // of the error can read later messages into it, and without waiting for a
+                    // message that may never come.
+                    if let Some((partition_id, current_offset)) = buffered.take() {
+                        let _: SinkBatchTiming = task
+                            .send_batch(
+                                partition_id,
+                                current_offset,
+                                &mut batch,
+                                BatchPolicy::AtMostOnce,
+                            )
+                            .await?;
+                    }
+                    handle_read_error(messages, error, plugin_id, topic_metadata).await?;
                     continue;
                 }
                 None => None,
@@ -574,7 +774,8 @@ impl SinkTask {
             .process_messages(partition_id, current_offset, messages, policy)
             .await;
         let elapsed = start.elapsed();
-        // Total always records; sub-stages only on success (no 0-sample skew).
+        // Total always records. The sub-stages record only for a processed batch, and the
+        // ffi stage only when the plugin was called, so no zero sample skews them.
         self.metrics
             .observe_stage_with_labels(&self.labels.stage_total, elapsed);
 
@@ -587,10 +788,12 @@ impl SinkTask {
                     .observe_stage_with_labels(&self.labels.stage_decode, timing.decode_elapsed);
                 self.metrics
                     .observe_stage_with_labels(&self.labels.stage_prepare, prepare_elapsed);
-                self.metrics
-                    .observe_stage_with_labels(&self.labels.stage_ffi, timing.ffi_elapsed);
+                if timing.runs > 0 {
+                    self.metrics
+                        .observe_stage_with_labels(&self.labels.stage_ffi, timing.ffi_elapsed);
+                }
                 (
-                    timing.processed_count,
+                    timing.delivered_count(),
                     timing.runs,
                     benchmark::as_micros(timing.decode_elapsed),
                     benchmark::as_micros(prepare_elapsed),
@@ -620,6 +823,9 @@ impl SinkTask {
                 "Failed to process {messages_count} messages for sink connector with ID: {plugin_id}. {error}",
             );
         })?;
+        if timing.failure.is_some() {
+            return Ok(timing);
+        }
 
         self.metrics
             .inc_messages_processed_with_labels(&self.labels.counter, processed_count as u64);
@@ -647,32 +853,19 @@ impl SinkTask {
 /// sink starts at `Next`, so `Next` is where it reads on. The reader retries any other error by
 /// itself.
 ///
-/// The report of a lost range comes before the batch after that range, and a seek drops that
-/// batch. A seek to the `skip` of the report stores the offset before the batch, so the sink
-/// reads it again. That seek writes an offset, which fails for a partition that the reader
-/// stopped for refusals or a new history. The sink then resumes it at `Next` and loses the batch.
+/// A read from tiered storage that failed stops the partition at once and no retry changes it,
+/// so resuming it would poll the server without a pause. It stops the consume task instead.
 async fn handle_read_error(
     messages: &mut impl SinkMessages,
     error: ReadError,
     plugin_id: u32,
     topic_metadata: &TopicMetadata,
-) {
+) -> Result<(), RuntimeError> {
     let TopicMetadata { stream, topic } = topic_metadata;
     let (partition_id, start) = match stopped_read(messages, &error, plugin_id, topic_metadata)
         .await
     {
         Some(StoppedRead::Abandoned(partition_id) | StoppedRead::Refused(partition_id)) => {
-            (partition_id, PollingStrategy::next())
-        }
-        Some(StoppedRead::Lost { partition_id, skip }) => {
-            if let Some(skip) = skip {
-                match messages.seek(partition_id, skip).await {
-                    Ok(()) => return,
-                    Err(seek_error) => warn!(
-                        "Failed to read on after the lost offsets of partition: {partition_id} of sink connector with ID: {plugin_id} from stream: {stream}, topic: {topic}: {seek_error}. It resumes after its stored offset."
-                    ),
-                }
-            }
             (partition_id, PollingStrategy::next())
         }
         Some(StoppedRead::Undecodable { partition_id, skip }) => {
@@ -689,25 +882,36 @@ async fn handle_read_error(
             );
             (partition_id, PollingStrategy::next())
         }
-        None => return,
+        Some(StoppedRead::Unreadable(partition_id)) => {
+            return Err(RuntimeError::DeliveryStopped {
+                stream: stream.clone(),
+                topic: topic.clone(),
+                partitions: vec![partition_id],
+                reason: unreadable_reason(&error),
+            });
+        }
+        None => return Ok(()),
     };
     if let Err(seek_error) = messages.seek(partition_id, start).await {
         error!(
             "Failed to resume partition: {partition_id} of sink connector with ID: {plugin_id} from stream: {stream}, topic: {topic}: {seek_error}"
         );
     }
+    Ok(())
+}
+
+/// Why a partition stops when the server cannot read its messages from tiered storage.
+pub fn unreadable_reason(error: &ReadError) -> String {
+    format!(
+        "The server cannot read the next messages of the partition from tiered storage, and no retry changes that. Restart the sink once the storage serves them again. {}",
+        error.error
+    )
 }
 
 /// A partition that the reader stopped, as [`stopped_read`] found it.
 pub enum StoppedRead {
     /// A read with an unknown outcome blocked the partition, and its operation was abandoned.
     Abandoned(u32),
-    /// The reader could not read again the messages that a lost read committed, and `skip`
-    /// reads on after them. The report does not say whether the reader stopped the partition.
-    Lost {
-        partition_id: u32,
-        skip: Option<PollingStrategy>,
-    },
     /// The reader stopped at a message that does not decode, and `skip` reads on after it.
     Undecodable {
         partition_id: u32,
@@ -717,11 +921,16 @@ pub enum StoppedRead {
     NewHistory(u32),
     /// The reader stopped the partition after refusals in a row.
     Refused(u32),
+    /// The server could not read the messages of the partition from tiered storage.
+    Unreadable(u32),
 }
 
 /// Finds the partition that a read error stopped, for either delivery guarantee. It abandons
 /// the operation that blocks a partition and logs what needs no decision of the caller. `None`
 /// is an error that the reader retries by itself.
+///
+/// The report of a lost range stops nothing. The reader hands over the batch that it holds
+/// after the range next, and a seek would drop that batch.
 pub async fn stopped_read(
     messages: &mut impl SinkMessages,
     error: &ReadError,
@@ -738,10 +947,7 @@ pub async fn stopped_read(
             lost.end(),
             error.error
         );
-        return Some(StoppedRead::Lost {
-            partition_id,
-            skip: error.skip,
-        });
+        return None;
     }
     match (error.partition_id, &error.error, error.skip) {
         (
@@ -769,6 +975,10 @@ pub async fn stopped_read(
         }
         (Some(partition_id), IggyError::HistoryUnavailable, None) => {
             Some(StoppedRead::NewHistory(partition_id))
+        }
+        // The reader counts it as a lasting refusal, but stops the partition at the first one.
+        (Some(partition_id), IggyError::TieredReadFailed, None) => {
+            Some(StoppedRead::Unreadable(partition_id))
         }
         (Some(partition_id), _, None) if error.is_lasting_refusal() => {
             warn!(
@@ -830,6 +1040,187 @@ fn get_plugin_version(container: &Container<SinkApi>) -> String {
     }
 }
 
+/// Opens the plugin instance `id` on the blocking pool, because the SDK runs the plugin's `open`
+/// to its end under `block_on`. The closure carries the container, which keeps the library
+/// mapped until the call returns.
+pub async fn open_sink(
+    container: Arc<Container<SinkApi>>,
+    plugin_config: serde_json::Value,
+    guarantee: DeliveryGuarantee,
+    id: u32,
+) -> Result<(), RuntimeError> {
+    spawn_blocking(move || init_sink(&container, &plugin_config, guarantee, id))
+        .await
+        .map_err(|error| {
+            RuntimeError::TaskFailed(format!("the open of sink connector with ID: {id}: {error}"))
+        })?
+}
+
+/// [`sink_delivery::enable`] on the blocking pool, for the reason of [`open_sink`].
+pub async fn enable_delivery(
+    container: Arc<Container<SinkApi>>,
+    plugin_id: u32,
+    key: &str,
+    config: &SinkDeliveryConfig,
+) -> Result<Option<Delivery>, RuntimeError> {
+    let key = key.to_owned();
+    let config = config.clone();
+    spawn_blocking(move || sink_delivery::enable(&container, plugin_id, &key, &config))
+        .await
+        .map_err(|error| {
+            RuntimeError::TaskFailed(format!(
+                "enabling the delivery of sink connector with ID: {plugin_id}: {error}"
+            ))
+        })?
+}
+
+/// Checks what of the streams, transforms, schemas, and delivery settings of a sink needs no
+/// connection, so that a restart can refuse a configuration that cannot start before it stops
+/// the running instance. Returns the stream decoders and transforms, which the restart starts with.
+pub async fn check_sink_settings(
+    key: &str,
+    streams: &[StreamConsumerConfig],
+    transforms: Option<&TransformsConfig>,
+    delivery: &SinkDeliveryConfig,
+) -> Result<SinkSettings, RuntimeError> {
+    let transforms = load_sink_transforms(transforms).await?;
+    check_sink_streams(key, streams, delivery)?;
+    let decoders = stream_decoders(streams).await?;
+    Ok(SinkSettings {
+        decoders,
+        transforms,
+    })
+}
+
+async fn load_sink_settings(
+    streams: &[StreamConsumerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<SinkSettings, RuntimeError> {
+    let decoders = stream_decoders(streams).await?;
+    let transforms = load_sink_transforms(transforms).await?;
+    Ok(SinkSettings {
+        decoders,
+        transforms,
+    })
+}
+
+/// The decoder of each stream of a sink, in the order of its streams.
+pub type StreamDecoders = Vec<Arc<dyn StreamDecoder>>;
+
+/// The validated decoders and transforms built before a sink starts.
+pub struct SinkSettings {
+    pub decoders: StreamDecoders,
+    pub transforms: Vec<Arc<dyn Transform>>,
+}
+
+/// Builds the decoder of each of `streams` on the blocking pool, since an Avro decoder reads
+/// its schema file and a slow file would hold the worker, and with it the HTTP API.
+pub async fn stream_decoders(
+    streams: &[StreamConsumerConfig],
+) -> Result<StreamDecoders, RuntimeError> {
+    let streams = streams.to_vec();
+    spawn_blocking(move || streams.iter().map(stream_decoder).collect())
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Failed to create the stream decoders: {error}"
+            ))
+        })?
+}
+
+fn check_sink_streams(
+    key: &str,
+    streams: &[StreamConsumerConfig],
+    delivery: &SinkDeliveryConfig,
+) -> Result<(), RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "The sink lists no stream, so it would consume nothing.".to_owned(),
+        ));
+    }
+    let default_consumer_group = format!("iggy-connect-sink-{key}");
+    let mut topics = HashSet::new();
+    for stream in streams {
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let consumer_group = stream
+            .consumer_group
+            .as_deref()
+            .unwrap_or(&default_consumer_group);
+        let _: Identifier = Identifier::named(consumer_group).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid consumer group name {consumer_group:?}: {error}"
+            ))
+        })?;
+        let _: PollOptions = poll_options(stream, delivery.guarantee)?;
+        if stream.topics.is_empty() {
+            return Err(RuntimeError::InvalidConfiguration(format!(
+                "Stream: {} of the sink lists no topic, so the sink would consume nothing of it.",
+                stream.stream
+            )));
+        }
+        for topic in &stream.topics {
+            let _: Identifier = Identifier::named(topic).map_err(|error| {
+                RuntimeError::InvalidConfiguration(format!(
+                    "Invalid topic name {topic:?} for stream {:?}: {error}",
+                    stream.stream
+                ))
+            })?;
+            // The plugin learns only the stream and the topic of a batch, so it cannot keep two
+            // consumers of one topic apart. The consumers name both by their names.
+            if !topics.insert((stream.stream.as_str(), topic.as_str())) {
+                return Err(duplicate_topic(&stream.stream, topic));
+            }
+        }
+    }
+    sink_delivery::check_options(delivery)
+}
+
+async fn load_sink_transforms(
+    transforms_config: Option<&TransformsConfig>,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    let Some(transforms_config) = transforms_config else {
+        return Ok(Vec::new());
+    };
+    transform::load(transforms_config).await.map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn stream_decoder(stream: &StreamConsumerConfig) -> Result<Arc<dyn StreamDecoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroConfig::default()
+            };
+            Ok(Arc::new(AvroStreamDecoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro decoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.decoder())
+        }
+    }
+}
+
+fn duplicate_topic(stream: &str, topic: &str) -> RuntimeError {
+    RuntimeError::InvalidConfiguration(format!(
+        "The sink lists stream: {stream}, topic: {topic} more than once. Its plugin gets the batches of both entries under the same stream and topic and cannot keep them apart."
+    ))
+}
+
 pub fn init_sink(
     container: &Container<SinkApi>,
     plugin_config: &serde_json::Value,
@@ -859,9 +1250,12 @@ pub fn init_sink(
     }
 }
 
+/// Sets up a consumer for each topic of each stream, which decodes and transforms with the
+/// validated `settings`.
 pub async fn setup_sink_consumers(
     key: &str,
     config: &SinkConfig,
+    settings: SinkSettings,
     iggy_client: &IggyClient,
 ) -> Result<
     Vec<(
@@ -872,20 +1266,17 @@ pub async fn setup_sink_consumers(
     )>,
     RuntimeError,
 > {
-    let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
-        for t in &loaded {
-            info!("Loaded transform: {:?} for sink: {key}", t.r#type());
-        }
-        loaded
-    } else {
-        vec![]
-    };
+    let SinkSettings {
+        decoders,
+        transforms,
+    } = settings;
+    for t in &transforms {
+        info!("Loaded transform: {:?} for sink: {key}", t.r#type());
+    }
 
+    check_sink_streams(key, &config.streams, &config.delivery)?;
     let mut consumers = Vec::new();
-    for stream in &config.streams {
+    for (stream, decoder) in config.streams.iter().zip(decoders) {
         let poll_options = poll_options(stream, config.delivery.guarantee)?;
         let default_consumer_group = format!("iggy-connect-sink-{key}");
         let consumer_group = stream
@@ -900,27 +1291,12 @@ pub async fn setup_sink_consumers(
                 .poll_options(poll_options)
                 .build();
             consumer.init().await?;
-            let decoder: Arc<dyn StreamDecoder> = match stream.schema {
-                Schema::Avro => {
-                    let avro_config = AvroConfig {
-                        schema_json: stream.avro_schema_json.clone(),
-                        schema_path: stream.avro_schema_path.clone(),
-                        ..AvroConfig::default()
-                    };
-                    Arc::new(AvroStreamDecoder::try_new(avro_config).map_err(|error| {
-                        RuntimeError::InvalidConfiguration(format!(
-                            "Failed to create Avro decoder for stream '{}': {error}",
-                            stream.stream
-                        ))
-                    })?)
-                }
-                other @ (Schema::Json
-                | Schema::Raw
-                | Schema::Text
-                | Schema::Proto
-                | Schema::FlatBuffer) => other.decoder(),
-            };
-            consumers.push((consumer, decoder, poll_options.count, transforms.clone()));
+            consumers.push((
+                consumer,
+                decoder.clone(),
+                poll_options.count,
+                transforms.clone(),
+            ));
         }
     }
     Ok(consumers)
@@ -956,6 +1332,12 @@ fn poll_options(
     if let Some(min_count) = stream.min_count {
         options.min_count = min_count;
     }
+    options.validate().map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!(
+            "Invalid poll options for stream '{}': {error}",
+            stream.stream
+        ))
+    })?;
     Ok(options)
 }
 
@@ -1450,6 +1832,19 @@ pub struct SinkBatchTiming {
     pub(crate) failure: Option<BatchFailure>,
 }
 
+impl SinkBatchTiming {
+    /// The messages that the batch delivered. An at-least-once batch with a failure delivers
+    /// none, since the plugin may have dropped what its earlier calls accepted and the whole
+    /// batch goes again.
+    const fn delivered_count(&self) -> usize {
+        if self.failure.is_some() {
+            0
+        } else {
+            self.processed_count
+        }
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
@@ -1459,8 +1854,12 @@ pub struct SinkBatchTiming {
 )]
 mod tests {
     use super::*;
+    use crate::configs::connectors::SinkConfig;
+    use crate::manager::sink::{SinkDetails, SinkInfo};
+    use crate::metrics::Stage;
     use dashmap::{DashMap, DashSet};
     use iggy::prelude::{Identifier, IggyMessageHeader};
+    use iggy_connector_sdk::api::ConnectorStatus;
     use iggy_connector_sdk::transforms::TransformType;
     use iggy_connector_sdk::transforms::{ProtoConvert, ProtoConvertConfig};
     use iggy_connector_sdk::{Error, Payload};
@@ -1468,6 +1867,7 @@ mod tests {
     use std::ops::RangeInclusive;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use tempfile::TempDir;
     use tracing::{Level, Subscriber};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
@@ -1806,6 +2206,10 @@ mod tests {
         abandon: Result<(), IggyError>,
         seek: Result<(), IggyError>,
         calls: Vec<Recovery>,
+        /// As the client does, a seek drops the messages of its partition that the reads still
+        /// hold. Off by default, where every read after a seek stands for a new read.
+        drops_on_seek: bool,
+        sought: Vec<u32>,
     }
 
     impl<S> FakeMessages<S> {
@@ -1815,6 +2219,8 @@ mod tests {
                 abandon: Ok(()),
                 seek: Ok(()),
                 calls: Vec::new(),
+                drops_on_seek: false,
+                sought: Vec::new(),
             }
         }
     }
@@ -1839,7 +2245,15 @@ mod tests {
         type Item = S::Item;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.reads.poll_next_unpin(cx)
+            loop {
+                let read = self.reads.poll_next_unpin(cx);
+                if let Poll::Ready(Some(Ok(message))) = &read
+                    && self.sought.contains(&message.partition_id)
+                {
+                    continue;
+                }
+                return read;
+            }
         }
     }
 
@@ -1873,6 +2287,9 @@ mod tests {
             start: PollingStrategy,
         ) -> Result<(), IggyError> {
             self.calls.push(Recovery::Seek(partition_id, start));
+            if self.drops_on_seek {
+                self.sought.push(partition_id);
+            }
             self.seek.clone()
         }
 
@@ -1920,6 +2337,109 @@ mod tests {
         )
         .await
         .expect("consuming the stream should succeed");
+    }
+
+    const TASK_END_SINK: &str = "rewinding_sink";
+    /// When a schema file that blocks its reader gets its content.
+    const BLOCKED_SCHEMA_RELEASE: Duration = Duration::from_secs(2);
+
+    /// A sink manager that holds one running sink.
+    fn running_task_end_sink() -> SinkManager {
+        let info = SinkInfo {
+            id: 1,
+            key: TASK_END_SINK.to_owned(),
+            name: "Rewinding sink".to_owned(),
+            path: "/path/to/test".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            status: ConnectorStatus::Running,
+            last_error: None,
+            plugin_config_format: None,
+        };
+        SinkManager::new(vec![SinkDetails::new(info, SinkConfig::default(), Some(1))])
+    }
+
+    fn at_most_once_task_end<'a>(
+        sinks: &'a SinkManager,
+        metrics: &'a Arc<Metrics>,
+        labels: &'a SinkLabels,
+    ) -> ConsumeTaskEnd<'a> {
+        ConsumeTaskEnd {
+            plugin_id: 1,
+            plugin_key: TASK_END_SINK,
+            stream: "test_stream",
+            topic: "test_topic",
+            at_most_once: true,
+            metrics,
+            labels,
+            sinks,
+        }
+    }
+
+    async fn task_end_sink_info(sinks: &SinkManager) -> SinkInfo {
+        sinks
+            .get(TASK_END_SINK)
+            .expect("the sink should exist")
+            .lock()
+            .await
+            .info
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn given_a_stop_that_begins_while_the_consumer_shuts_down_when_the_rewind_fails_should_return_the_error()
+     {
+        let sinks = running_task_end_sink();
+        let metrics = Arc::new(Metrics::init());
+        let labels = SinkLabels::new(TASK_END_SINK);
+        let task_end = at_most_once_task_end(&sinks, &metrics, &labels);
+        let stop_begins_during_shutdown = async {
+            sinks
+                .get(TASK_END_SINK)
+                .expect("the sink should exist")
+                .lock()
+                .await
+                .info
+                .status = ConnectorStatus::Stopping;
+            Err(IggyError::Disconnected)
+        };
+
+        let ended = task_end.finish(Ok(()), stop_begins_during_shutdown).await;
+
+        assert!(
+            matches!(ended, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
+            "the stop must learn that the offsets were not moved back, got: {ended:?}"
+        );
+        assert_eq!(
+            task_end_sink_info(&sinks).await.status,
+            ConnectorStatus::Stopping
+        );
+    }
+
+    #[tokio::test]
+    async fn given_no_stop_when_the_rewind_fails_should_record_and_return_the_error() {
+        let sinks = running_task_end_sink();
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sinks_running();
+        let labels = SinkLabels::new(TASK_END_SINK);
+        let task_end = at_most_once_task_end(&sinks, &metrics, &labels);
+
+        let ended = task_end
+            .finish(Ok(()), async { Err(IggyError::Disconnected) })
+            .await;
+
+        assert!(
+            matches!(ended, Err(RuntimeError::SinkConsumerShutdownFailed { .. })),
+            "got: {ended:?}"
+        );
+        let info = task_end_sink_info(&sinks).await;
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert!(
+            info.last_error
+                .is_some_and(|error| error.message.contains("test_topic")),
+            "the error should name the topic"
+        );
+        assert_eq!(metrics.get_sinks_running(), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2256,64 +2776,178 @@ mod tests {
     const LOST_OFFSETS: RangeInclusive<u64> = 5..=6;
 
     /// The report of [`LOST_OFFSETS`] of `partition_id`, which a lost read committed.
-    fn lost_range(partition_id: u32, skip: Option<PollingStrategy>) -> ReadError {
+    fn lost_range(partition_id: u32) -> ReadError {
         const OPERATION: u64 = 7;
         let mut read_error = ReadError::new(
             Some(partition_id),
             IggyError::FetchProgressUncertain(OPERATION),
         );
         read_error.lost = Some(LOST_OFFSETS);
-        read_error.skip = skip;
         read_error
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_when_consumed_should_seek_its_skip_without_an_abandon() {
+    async fn given_a_lost_range_before_a_held_batch_when_consumed_should_hand_over_the_batch_without_a_seek()
+     {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
         let metrics = Arc::new(Metrics::init());
-        let skip = PollingStrategy::offset(LOST_OFFSETS.end() + 1);
-        let mut messages =
-            FakeMessages::new(futures::stream::iter([Err(lost_range(1, Some(skip)))]));
+        let after_range = LOST_OFFSETS.end() + 1;
+        let received = |offset| {
+            iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                after_range + 1,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            )
+        };
+        let mut messages = FakeMessages {
+            drops_on_seek: true,
+            ..FakeMessages::new(futures::stream::iter([
+                Err(lost_range(PARTITION_ID)),
+                Ok(received(after_range)),
+                Ok(received(after_range + 1)),
+            ]))
+        };
 
         consume_reads(plugin_id, &mut messages, &metrics).await;
 
+        assert_eq!(messages.calls, [], "the report stops nothing");
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
         assert_eq!(
-            messages.calls,
-            [Recovery::Seek(1, skip)],
-            "the reader abandoned the operation, and the seek reads the batch after the range again"
+            batches,
+            [(PARTITION_ID, vec![after_range, after_range + 1])],
+            "the server stored the offsets of the batch after the range, so only the plugin can deliver it"
         );
         assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_when_the_seek_to_its_skip_fails_should_resume_at_next() {
+    async fn given_a_batch_short_of_the_partition_head_when_a_read_error_arrives_should_send_it_at_once()
+     {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
-        let skip = PollingStrategy::offset(LOST_OFFSETS.end() + 1);
-        let mut messages = FakeMessages {
-            seek: Err(IggyError::Unauthorized),
-            ..FakeMessages::new(futures::stream::iter([Err(lost_range(1, Some(skip)))]))
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let received = |offset| {
+            iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                TEST_CURRENT_OFFSET,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            )
         };
+        let delivered_before_wait = Arc::new(AtomicUsize::new(usize::MAX));
+        let delivered = Arc::clone(&delivered_before_wait);
+        // The reads wait after the error, so only the error can send the held batch before the
+        // shutdown does.
+        let messages = Box::pin(
+            futures::stream::iter([
+                Ok(received(0)),
+                Ok(received(1)),
+                Err(ReadError::new(None, IggyError::Disconnected)),
+            ])
+            .chain(futures::stream::once(async move {
+                delivered.store(
+                    CONSUMED.get(&plugin_id).map_or(0, |batches| batches.len()),
+                    Ordering::Relaxed,
+                );
+                shutdown_tx
+                    .send(())
+                    .expect("the sink loop should still listen for shutdown");
+                std::future::pending().await
+            })),
+        );
+
+        consume_messages(
+            &test_task(plugin_id, capturing_consume, &Arc::new(Metrics::init())),
+            &mut FakeMessages::new(messages),
+            shutdown_rx,
+        )
+        .await
+        .expect("consuming the stream should succeed");
+
+        assert_eq!(
+            delivered_before_wait.load(Ordering::Relaxed),
+            1,
+            "the batch reached the plugin before the reads waited"
+        );
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
+        assert_eq!(batches, [(PARTITION_ID, vec![0, 1])]);
+    }
+
+    #[tokio::test]
+    async fn given_a_held_batch_when_its_partition_gets_a_new_history_should_not_mix_the_histories()
+    {
+        const PARTITION_ID: u32 = 1;
+        let plugin_id = next_plugin_id();
+        let received = |offset, current_offset| {
+            iggy::prelude::ReceivedMessage::new(
+                test_message(offset, br#"{"id":1}"#.to_vec()),
+                current_offset,
+                PARTITION_ID,
+                iggy::prelude::PartitionContext::default(),
+            )
+        };
+        // A byte-limited reply ends short of the head, then the partition is recreated and
+        // starts again at offset 0.
+        let mut messages = FakeMessages::new(futures::stream::iter([
+            Ok(received(0, 10)),
+            Ok(received(1, 10)),
+            Err(ReadError::new(
+                Some(PARTITION_ID),
+                IggyError::HistoryUnavailable,
+            )),
+            Ok(received(0, 0)),
+        ]));
 
         consume_reads(plugin_id, &mut messages, &Arc::new(Metrics::init())).await;
 
+        let batches: Vec<_> = captured(plugin_id)
+            .into_iter()
+            .map(|batch| (batch.partition_id, batch.offsets))
+            .collect();
         assert_eq!(
-            messages.calls,
-            [
-                Recovery::Seek(1, skip),
-                Recovery::Seek(1, PollingStrategy::next())
-            ],
-            "a seek to `Next` stores nothing, so it resumes a partition that the reader stopped"
+            batches,
+            [(PARTITION_ID, vec![0, 1]), (PARTITION_ID, vec![0])],
+            "offsets rise within a batch"
         );
     }
 
     #[tokio::test]
-    async fn given_a_lost_range_without_a_skip_when_consumed_should_resume_at_next() {
+    async fn given_a_failed_read_from_tiered_storage_when_consumed_should_stop_without_resuming() {
+        const PARTITION_ID: u32 = 1;
         let plugin_id = next_plugin_id();
-        let mut messages = FakeMessages::new(futures::stream::iter([Err(lost_range(1, None))]));
+        let metrics = Arc::new(Metrics::init());
+        // The reader fails the same way after every seek.
+        let failed_read = || ReadError::new(Some(PARTITION_ID), IggyError::TieredReadFailed);
+        let mut messages = FakeMessages::new(futures::stream::iter(
+            [failed_read(), failed_read(), failed_read()]
+                .map(Err::<iggy::prelude::ReceivedMessage, _>),
+        ));
+        let (_shutdown, shutdown_rx) = watch::channel(());
 
-        consume_reads(plugin_id, &mut messages, &Arc::new(Metrics::init())).await;
+        let result = consume_messages(
+            &test_task(plugin_id, capturing_consume, &metrics),
+            &mut messages,
+            shutdown_rx,
+        )
+        .await;
 
-        assert_eq!(messages.calls, [Recovery::Seek(1, PollingStrategy::next())]);
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::DeliveryStopped { partitions, .. }) if partitions == &[PARTITION_ID]
+            ),
+            "{result:?}"
+        );
+        assert_eq!(messages.calls, [], "no seek polls the partition again");
+        assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
     }
 
     #[tokio::test]
@@ -2356,6 +2990,84 @@ mod tests {
         assert_eq!(batches[2].offsets, vec![3]);
         assert_eq!(metrics.get_errors("test_sink", ConnectorType::Sink), 1);
         assert_eq!(metrics.get_sink_runs("test_sink"), 3);
+    }
+
+    /// Sends one batch at least once, with the given stub sink and transforms, through the
+    /// path that records the batch metrics.
+    async fn send_at_least_once(
+        plugin_id: u32,
+        consume: ConsumeCallback,
+        transforms: Vec<Arc<dyn Transform>>,
+        mut messages: Vec<IggyMessage>,
+    ) -> (SinkBatchTiming, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::init());
+        let task = SinkTask {
+            transforms,
+            ..test_task(plugin_id, consume, &metrics)
+        };
+        let timing = task
+            .send_batch(
+                0,
+                TEST_CURRENT_OFFSET,
+                &mut messages,
+                BatchPolicy::AtLeastOnce(InvalidMessages::Stop),
+            )
+            .await
+            .expect("sending the batch should succeed");
+        (timing, metrics)
+    }
+
+    #[tokio::test]
+    async fn given_a_failing_run_when_an_at_least_once_batch_is_split_should_count_no_processed_messages()
+     {
+        let plugin_id = next_plugin_id();
+        FAILING_SCHEMAS.insert(plugin_id, Schema::Raw);
+        let (transform, messages) = split_batch();
+
+        let (timing, metrics) = send_at_least_once(
+            plugin_id,
+            selectively_failing_consume,
+            vec![transform],
+            messages,
+        )
+        .await;
+
+        assert!(timing.failure.is_some(), "the batch goes again");
+        assert_eq!(
+            captured(plugin_id).len(),
+            2,
+            "the batch stops at the failed run"
+        );
+        assert_eq!(
+            metrics.get_messages_processed("test_sink"),
+            0,
+            "the retry delivers the run that the plugin accepted again"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_invalid_message_when_an_at_least_once_batch_stops_before_the_plugin_should_record_no_plugin_call()
+     {
+        let plugin_id = next_plugin_id();
+        let messages = vec![
+            test_message(0, br#"{"id":1}"#.to_vec()),
+            test_message(1, b"{not json".to_vec()),
+        ];
+
+        let (timing, metrics) =
+            send_at_least_once(plugin_id, capturing_consume, Vec::new(), messages).await;
+
+        assert!(
+            timing.failure.is_some(),
+            "the batch stops at the invalid message"
+        );
+        assert!(captured(plugin_id).is_empty(), "nothing reaches the plugin");
+        assert_eq!(metrics.get_messages_processed("test_sink"), 0);
+        assert_eq!(
+            metrics.get_stage_duration_sample_count("test_sink", ConnectorType::Sink, Stage::Ffi),
+            0,
+            "no plugin call took place"
+        );
     }
 
     #[tokio::test]
@@ -2734,6 +3446,290 @@ mod tests {
         assert!(
             message.contains("max_wait") && message.contains("min_count"),
             "the error must name the settings that replace poll_interval, got: {message}"
+        );
+    }
+
+    #[test]
+    fn given_out_of_range_poll_limits_when_building_poll_options_should_refuse_them() {
+        for stream in [
+            StreamConsumerConfig {
+                max_wait: Some("11m".to_owned()),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                min_count: Some(0),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                batch_length: Some(0),
+                ..StreamConsumerConfig::default()
+            },
+            StreamConsumerConfig {
+                batch_length: Some(10),
+                min_count: Some(11),
+                ..StreamConsumerConfig::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    poll_options(&stream, DeliveryGuarantee::AtMostOnce),
+                    Err(RuntimeError::InvalidConfiguration(_))
+                ),
+                "poll limits in {stream:?} should be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_invalid_names_transforms_or_avro_schema_when_checking_sink_settings_should_refuse_them()
+     {
+        let valid_stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            ..StreamConsumerConfig::default()
+        };
+        assert!(
+            check_sink_settings(
+                "es",
+                std::slice::from_ref(&valid_stream),
+                None,
+                &SinkDeliveryConfig::default(),
+            )
+            .await
+            .is_ok()
+        );
+
+        let invalid_streams = [
+            StreamConsumerConfig {
+                stream: String::new(),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                topics: vec![String::new()],
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                consumer_group: Some(String::new()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                schema: Schema::Avro,
+                avro_schema_json: Some("{not valid avro".to_owned()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                max_wait: Some("11m".to_owned()),
+                ..valid_stream.clone()
+            },
+            StreamConsumerConfig {
+                min_count: Some(0),
+                ..valid_stream.clone()
+            },
+        ];
+        for stream in invalid_streams {
+            assert!(
+                matches!(
+                    check_sink_settings(
+                        "es",
+                        std::slice::from_ref(&stream),
+                        None,
+                        &SinkDeliveryConfig::default()
+                    )
+                    .await,
+                    Err(RuntimeError::InvalidConfiguration(_))
+                ),
+                "stream {stream:?} should be refused"
+            );
+        }
+
+        let broken_transform = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::AddFields,
+                serde_json::json!({"enabled": "not_a_bool"}),
+            )]),
+        };
+        assert!(matches!(
+            check_sink_settings(
+                "es",
+                &[valid_stream],
+                Some(&broken_transform),
+                &SinkDeliveryConfig::default(),
+            )
+            .await,
+            Err(RuntimeError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_an_avro_schema_file_that_blocks_when_checking_sink_settings_should_leave_the_worker_free()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.avsc");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            schema: Schema::Avro,
+            avro_schema_path: Some(schema_path.clone()),
+            ..StreamConsumerConfig::default()
+        };
+        let check = tokio::spawn(async move {
+            check_sink_settings("es", &[stream], None, &SinkDeliveryConfig::default()).await
+        });
+        // The schema arrives after a while whether or not the read holds the worker, so a
+        // failing run ends too.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(&schema_path, avro_schema().canonical_form())
+                .expect("the schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while the schema file blocks, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let settings = check
+            .await
+            .expect("the check should finish")
+            .expect("the schema is valid");
+        assert_eq!(settings.decoders.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_a_proto_convert_schema_file_that_blocks_when_checking_sink_settings_should_leave_the_worker_free()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.proto");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamConsumerConfig {
+            stream: "test_stream".to_owned(),
+            topics: vec!["test_topic".to_owned()],
+            ..StreamConsumerConfig::default()
+        };
+        let transforms = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::ProtoConvert,
+                serde_json::json!({
+                    "enabled": true,
+                    "source_format": "json",
+                    "target_format": "proto",
+                    "schema_path": schema_path,
+                    "include_paths": [directory.path()],
+                    "message_type": "Event",
+                    "preserve_unknown_fields": false,
+                    "conversion_options": {
+                        "validate_messages": true,
+                        "pretty_json": false,
+                        "include_metadata": false,
+                        "type_url_prefix": "type.googleapis.com",
+                        "strict_mode": false
+                    }
+                }),
+            )]),
+        };
+        let check = tokio::spawn(async move {
+            check_sink_settings(
+                "es",
+                &[stream],
+                Some(&transforms),
+                &SinkDeliveryConfig::default(),
+            )
+            .await
+        });
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(
+                &schema_path,
+                "syntax = \"proto3\";\nmessage Event { string id = 1; }\n",
+            )
+            .expect("the proto schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while proto_convert compiles its schema file, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let settings = check
+            .await
+            .expect("the check should finish")
+            .expect("the proto transform should load");
+        assert_eq!(settings.transforms.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_hanging_connect_when_shutdown_requested_should_abort_setup_promptly() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let setup_task = tokio::spawn(async move {
+            connect_and_setup_until_shutdown(
+                &shutdown,
+                std::future::pending::<Result<u32, RuntimeError>>(),
+                |_| async { Ok::<(), RuntimeError>(()) },
+                |_| async {},
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt a hanging sink client connect")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_consumer_setup_when_shutdown_requested_should_release_client() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setup_task = {
+            let released = Arc::clone(&released);
+            tokio::spawn(async move {
+                connect_and_setup_until_shutdown(
+                    &shutdown,
+                    async { Ok::<u32, RuntimeError>(42) },
+                    |_| std::future::pending::<Result<(), RuntimeError>>(),
+                    move |client| async move {
+                        assert_eq!(client, 42);
+                        released.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt hanging consumer setup")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+        assert!(
+            released.load(Ordering::SeqCst),
+            "connected sink client must be released when shutdown interrupts setup"
         );
     }
 }

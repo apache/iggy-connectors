@@ -51,6 +51,10 @@ exceptions = [
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
     # Transitive build dependency of psm, excluded from cargo-about.
     { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # Test-only dependencies of iceoryx2 and Bollard.
+    { crate = "enum-iterator", allow = ["0BSD"] },
+    { crate = "enum-iterator-derive", allow = ["0BSD"] },
+    { crate = "winx", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [bans]
@@ -60,7 +64,4 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = [
-    "https://github.com/apache/iggy",
-    "https://github.com/testcontainers/testcontainers-rs-modules-community",
-]
+allow-git = ["https://github.com/apache/iggy"]

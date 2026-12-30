@@ -35,6 +35,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
+use uuid::Uuid;
+
+/// Sent with every create, and repeated on each retry of that create, so
+/// that a server which saved the config and lost its reply can tell the
+/// retry from a new config.
+const IDEMPOTENCY_KEY_HEADER: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("idempotency-key");
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SetActiveVersionRequest {
@@ -141,6 +148,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         let response = self
             .client
             .post(&url)
+            .header(IDEMPOTENCY_KEY_HEADER, Uuid::new_v4().to_string())
             .json(&config)
             .send()
             .await
@@ -167,6 +175,7 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         let response = self
             .client
             .post(&url)
+            .header(IDEMPOTENCY_KEY_HEADER, Uuid::new_v4().to_string())
             .json(&config)
             .send()
             .await
@@ -454,5 +463,132 @@ impl ConnectorsConfigProvider for HttpConnectorsConfigProvider {
         let _: reqwest::Response = Self::check_response_status(response).await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iggy_common::IggyDuration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[tokio::test]
+    async fn given_lost_reply_when_creating_sink_config_should_repeat_the_idempotency_key() {
+        let server = MockServer::start().await;
+        let created = SinkConfig {
+            key: "stdout".to_owned(),
+            ..SinkConfig::default()
+        };
+        mount_lost_first_reply(&server, "/sinks/stdout/configs", &created).await;
+        let provider = provider_for(&server);
+        let key: ConnectorKey = "stdout".parse().expect("Key should be valid");
+
+        let config = provider
+            .create_sink_config(&key, CreateSinkConfig::default())
+            .await
+            .expect("Sink config should be created after a retry");
+
+        assert_eq!(config.key, "stdout");
+
+        assert_one_idempotency_key(&server.received_requests().await.unwrap_or_default());
+    }
+
+    #[tokio::test]
+    async fn given_lost_reply_when_creating_source_config_should_repeat_the_idempotency_key() {
+        let server = MockServer::start().await;
+        let created = SourceConfig {
+            key: "random".to_owned(),
+            ..SourceConfig::default()
+        };
+        mount_lost_first_reply(&server, "/sources/random/configs", &created).await;
+        let provider = provider_for(&server);
+        let key: ConnectorKey = "random".parse().expect("Key should be valid");
+
+        let config = provider
+            .create_source_config(&key, CreateSourceConfig::default())
+            .await
+            .expect("Source config should be created after a retry");
+
+        assert_eq!(config.key, "random");
+
+        assert_one_idempotency_key(&server.received_requests().await.unwrap_or_default());
+    }
+
+    #[tokio::test]
+    async fn given_two_creates_when_sent_should_carry_different_idempotency_keys() {
+        let server = MockServer::start().await;
+        let created = SinkConfig {
+            key: "stdout".to_owned(),
+            ..SinkConfig::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/sinks/stdout/configs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&created))
+            .mount(&server)
+            .await;
+        let provider = provider_for(&server);
+        let key: ConnectorKey = "stdout".parse().expect("Key should be valid");
+
+        for _ in 0..2 {
+            let _: SinkConfig = provider
+                .create_sink_config(&key, CreateSinkConfig::default())
+                .await
+                .expect("Sink config should be created");
+        }
+
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 2);
+        let first = requests[0].headers.get(&IDEMPOTENCY_KEY_HEADER);
+        assert!(first.is_some(), "a create must carry an idempotency key");
+        assert_ne!(first, requests[1].headers.get(&IDEMPOTENCY_KEY_HEADER));
+    }
+
+    /// The server saves the first POST and its reply is lost behind a 503.
+    async fn mount_lost_first_reply(
+        server: &MockServer,
+        route: &str,
+        created: &(impl Serialize + Sync),
+    ) {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(created))
+            .mount(server)
+            .await;
+    }
+
+    fn assert_one_idempotency_key(requests: &[Request]) {
+        assert_eq!(requests.len(), 2, "the lost reply should be retried once");
+        let first = requests[0].headers.get(&IDEMPOTENCY_KEY_HEADER);
+        assert!(first.is_some(), "a create must carry an idempotency key");
+        assert_eq!(
+            first,
+            requests[1].headers.get(&IDEMPOTENCY_KEY_HEADER),
+            "a retry must repeat the idempotency key of its create"
+        );
+    }
+
+    fn provider_for(server: &MockServer) -> HttpConnectorsConfigProvider {
+        HttpConnectorsConfigProvider::new(
+            &server.uri(),
+            Duration::from_secs(5),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ResponseConfig::default(),
+            &RetryConfig {
+                enabled: true,
+                max_attempts: 3,
+                initial_backoff: IggyDuration::new(Duration::from_millis(1)),
+                max_backoff: IggyDuration::new(Duration::from_millis(5)),
+                backoff_multiplier: 2,
+            },
+        )
+        .expect("HTTP config provider should be built")
     }
 }

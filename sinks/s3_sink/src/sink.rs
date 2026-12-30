@@ -580,13 +580,23 @@ impl S3Sink {
                         return Ok(());
                     }
 
-                    let code = error_code(&response.body);
+                    let code = response.body.as_deref().and_then(error_code);
                     // At least once a refused upload stops the topic, so the two codes that a
-                    // resend gets past must not count as refused. At most once a 400 costs one
-                    // file and is not retried.
+                    // resend gets past must not count as refused, and neither must a 400 whose
+                    // body could not be read to its end. At most once a 400 costs one file
+                    // and is not retried.
                     let retriable = is_retriable_status(status)
-                        || (self.at_least_once && is_retriable_bad_request(status, code));
-                    let code = code.unwrap_or("no error code");
+                        || (self.at_least_once
+                            && status == 400
+                            && response
+                                .body
+                                .as_deref()
+                                .is_none_or(|_| is_retriable_bad_request(status, code)));
+                    let code = match (code, &response.body) {
+                        (Some(code), _) => code,
+                        (None, Some(_)) => "no error code",
+                        (None, None) => "incomplete response body",
+                    };
                     if !retriable {
                         return Err(Error::PermanentHttpError(format!(
                             "S3 PutObject returned non-retriable status {status} ({code}) for key '{s3_key}'"
@@ -625,7 +635,8 @@ impl S3Sink {
 
 struct UploadResponse {
     status: u16,
-    body: Vec<u8>,
+    /// `None` when the body ended early or could not be read.
+    body: Option<Vec<u8>>,
 }
 
 /// Sends the request that `Bucket::put_object` builds, through a client that follows no
@@ -654,7 +665,9 @@ async fn put_object(
     }
     let response = upload.send().await?;
     let status = response.status().as_u16();
-    let body = response.bytes().await?.to_vec();
+    // The status is the answer of S3. A body that fails to arrive must not turn a refused
+    // upload into a request error, which is retried.
+    let body = response.bytes().await.ok().map(|body| body.to_vec());
     Ok(UploadResponse { status, body })
 }
 
@@ -681,8 +694,10 @@ fn is_retriable_bad_request(status: u16, code: Option<&str>) -> bool {
 )]
 mod tests {
     use iggy_connector_sdk::{Payload, Schema};
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
     use wiremock::matchers::{any, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2643,6 +2658,84 @@ mod tests {
         sink
     }
 
+    /// Opens a sink against a mock S3 API and then points its uploads at `address`.
+    async fn sink_for_listener(
+        address: SocketAddr,
+        at_least_once: bool,
+        config: S3SinkConfig,
+    ) -> S3Sink {
+        let mut sink = opened_sink(config.clone()).await;
+        if at_least_once {
+            sink.enable_at_least_once()
+                .expect("The S3 sink delivers at least once");
+        }
+        sink.bucket = Some(
+            crate::client::create_bucket(&S3SinkConfig {
+                endpoint: Some(format!("http://{address}")),
+                access_key_id: Some("test-access-key".into()),
+                secret_access_key: Some("test-secret-key".into()),
+                ..config
+            })
+            .expect("Create a client for the listener"),
+        );
+        sink
+    }
+
+    /// Reads one request to its end, so that closing the connection cannot reset it while
+    /// the client still sends.
+    async fn read_request(stream: &mut TcpStream) {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap_or_default();
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            let Some(head_len) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..head_len]).to_ascii_lowercase();
+            let body_len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or_default();
+            if request.len() >= head_len + body_len {
+                return;
+            }
+        }
+    }
+
+    /// Answers every request with `status_line` and the start of a longer body, then closes
+    /// the connection. Returns the address and the count of accepted connections.
+    async fn cut_off_answers(status_line: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Bind a local listener");
+        let address = listener.local_addr().expect("The listener has an address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        let _accepting = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _: usize = accepted.fetch_add(1, Ordering::Relaxed);
+                read_request(&mut stream).await;
+                let answer =
+                    format!("HTTP/1.1 {status_line}\r\nContent-Length: 200\r\n\r\n<Error>");
+                stream
+                    .write_all(answer.as_bytes())
+                    .await
+                    .unwrap_or_default();
+                stream.shutdown().await.unwrap_or_default();
+            }
+        });
+        (address, connections)
+    }
+
     #[test]
     fn given_include_metadata_when_writing_json_lines_should_carry_offsets() {
         let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
@@ -2704,18 +2797,7 @@ mod tests {
                 retry_delay: Some("1ms".to_string()),
                 ..test_config()
             };
-            let mut sink = opened_sink(config.clone()).await;
-            sink.enable_at_least_once()
-                .expect("The S3 sink delivers at least once");
-            sink.bucket = Some(
-                crate::client::create_bucket(&S3SinkConfig {
-                    endpoint: Some(format!("http://{address}")),
-                    access_key_id: Some("test-access-key".into()),
-                    secret_access_key: Some("test-secret-key".into()),
-                    ..config
-                })
-                .expect("Create a client for the listener"),
-            );
+            let sink = sink_for_listener(address, true, config).await;
             consume_two(&sink, 0).await.expect("Partition 0 buffers");
 
             let error = sink
@@ -2725,6 +2807,128 @@ mod tests {
 
             assert!(!error.is_permanent(), "{error:?}");
             assert_eq!(connections.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_an_answer_ends_before_its_body_should_go_by_its_status() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            // The status line, whether the failure is permanent, and the uploads sent with
+            // `max_attempts = 2`.
+            for (status_line, permanent, uploads) in [
+                ("200 OK", None, 1),
+                ("400 Bad Request", Some(false), 2),
+                ("403 Forbidden", Some(true), 1),
+                ("404 Not Found", Some(true), 1),
+            ] {
+                let (address, connections) = cut_off_answers(status_line).await;
+                let config = S3SinkConfig {
+                    output_format: "raw".to_string(),
+                    max_attempts: Some(2),
+                    retry_delay: Some("1ms".to_string()),
+                    ..test_config()
+                };
+                let sink = sink_for_listener(address, true, config).await;
+                consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+                let result = sink.flush(&events_topic(), &up_to_offset_1(&[0])).await;
+
+                assert_eq!(
+                    result.as_ref().err().map(Error::is_permanent),
+                    permanent,
+                    "{status_line}: {result:?}"
+                );
+                if let Err(error) = &result {
+                    assert!(
+                        error.to_string().contains("incomplete response body"),
+                        "{status_line}: {error}"
+                    );
+                }
+                assert_eq!(
+                    connections.load(Ordering::Relaxed),
+                    uploads,
+                    "{status_line}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_most_once_when_an_answer_ends_before_its_body_should_go_by_its_status() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            // The status line, whether the file is lost, and the connections with
+            // `max_attempts = 2`: one for the file, and one for the loss marker of a lost file.
+            for (status_line, lost, expected_connections) in [
+                ("200 OK", false, 1),
+                ("400 Bad Request", true, 2),
+                ("403 Forbidden", true, 2),
+            ] {
+                let (address, connections) = cut_off_answers(status_line).await;
+                let config = S3SinkConfig {
+                    output_format: "raw".to_string(),
+                    file_rotation: FileRotation::Messages,
+                    max_messages_per_file: Some(2),
+                    max_attempts: Some(2),
+                    retry_delay: Some("1ms".to_string()),
+                    ..test_config()
+                };
+                let sink = sink_for_listener(address, false, config).await;
+
+                let result = consume_two(&sink, 0).await;
+
+                if lost {
+                    let error = result.expect_err("The rotation upload fails");
+                    assert!(error.is_permanent(), "{status_line}: {error:?}");
+                    assert!(
+                        error.to_string().contains("incomplete response body"),
+                        "{status_line}: {error}"
+                    );
+                } else {
+                    result.expect("A 2xx status is a written file");
+                }
+                let state = sink.state.lock().await;
+                assert_eq!(
+                    (state.uploaded, state.lost),
+                    if lost { (0, 2) } else { (2, 0) },
+                    "{status_line}"
+                );
+                assert_eq!(
+                    connections.load(Ordering::Relaxed),
+                    expected_connections,
+                    "{status_line}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_a_bad_request_has_a_whole_body_without_a_code_should_not_retry_it()
+    {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            answer_uploads(&server, 400, u64::MAX).await;
+            let sink = at_least_once_sink(
+                &server,
+                S3SinkConfig {
+                    max_attempts: Some(2),
+                    retry_delay: Some("1ms".to_string()),
+                    ..test_config()
+                },
+            )
+            .await;
+            consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+            let error = sink
+                .flush(&events_topic(), &up_to_offset_1(&[0]))
+                .await
+                .expect_err("A refused upload fails the flush");
+
+            assert!(error.is_permanent(), "{error:?}");
+            assert!(error.to_string().contains("no error code"), "{error}");
+            assert_eq!(data_uploads(&server).await.len(), 1);
         });
     }
 

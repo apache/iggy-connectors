@@ -197,6 +197,7 @@ struct S3Sink {
     id: u32,
     config: S3SinkConfig,
     bucket: Option<Box<s3::Bucket>>,
+    upload_client: Option<reqwest_v0_12::Client>,
     buffers: DashMap<BufferKey, Arc<tokio::sync::Mutex<buffer::FileBuffer>>>,
     resolved: Option<ResolvedConfig>,
     state: tokio::sync::Mutex<SinkState>,
@@ -235,6 +236,7 @@ impl S3Sink {
             id,
             config,
             bucket: None,
+            upload_client: None,
             buffers: DashMap::new(),
             resolved: None,
             state: tokio::sync::Mutex::new(SinkState {

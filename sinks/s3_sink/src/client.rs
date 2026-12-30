@@ -17,6 +17,7 @@
 
 use crate::S3SinkConfig;
 use iggy_connector_sdk::Error;
+use reqwest_v0_12::redirect::Policy;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
 use secrecy::ExposeSecret;
@@ -76,6 +77,15 @@ pub fn create_bucket(config: &S3SinkConfig) -> Result<Box<Bucket>, Error> {
     }
 
     Ok(bucket)
+}
+
+/// The client that uploads objects. The one inside `Bucket` follows redirects and has no
+/// setting for it, so an upload answered with a 303 would come back as the 200 of a `GET`.
+pub fn create_upload_client() -> Result<reqwest_v0_12::Client, Error> {
+    reqwest_v0_12::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .map_err(|e| Error::InitError(format!("Failed to create S3 upload client: {e}")))
 }
 
 #[cfg(test)]

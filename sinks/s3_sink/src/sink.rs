@@ -26,8 +26,8 @@ use iggy_connector_sdk::{
 };
 use s3::command::Command;
 use s3::error::S3Error;
+use s3::request::Request;
 use s3::request::tokio_backend::ReqwestRequest;
-use s3::request::{Request, ResponseData};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -60,6 +60,7 @@ impl Sink for S3Sink {
         let bucket = crate::client::create_bucket(&self.config)?;
         self.check_write_access(&bucket).await?;
         self.bucket = Some(bucket);
+        self.upload_client = Some(crate::client::create_upload_client()?);
 
         info!(
             "S3 sink ID: {} opened. format={}, compression={}, rotation={}, max_file_size={}, template='{}'",
@@ -562,20 +563,24 @@ impl S3Sink {
         s3_key: &str,
         data: &[u8],
     ) -> Result<(), Error> {
+        let client = self
+            .upload_client
+            .as_ref()
+            .ok_or_else(|| Error::InitError("S3 upload client not initialized".to_string()))?;
         let resolved = self.resolved();
         let max_attempts = resolved.max_attempts;
         let base_delay = resolved.retry_delay;
         let mut attempt = 0u32;
 
         loop {
-            match put_object(bucket, s3_key, data).await {
+            match put_object(client, bucket, s3_key, data).await {
                 Ok(response) => {
-                    let status = response.status_code();
+                    let status = response.status;
                     if (200..300).contains(&status) {
                         return Ok(());
                     }
 
-                    let code = error_code(response.bytes());
+                    let code = error_code(&response.body);
                     // At least once a refused upload stops the topic, so the two codes that a
                     // resend gets past must not count as refused. At most once a 400 costs one
                     // file and is not retried.
@@ -618,14 +623,21 @@ impl S3Sink {
     }
 }
 
-/// `Bucket::put_object` replaces the response body with the `ETag`, which
-/// hides the error code of a refused upload. This sends the same request and
-/// keeps the body.
+struct UploadResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Sends the request that `Bucket::put_object` builds, through a client that follows no
+/// redirect, and keeps the response body. `Bucket::put_object` replaces the body with the
+/// `ETag`, which hides the error code of a refused upload, and its client answers a
+/// redirected upload with the status of the last hop.
 async fn put_object(
+    client: &reqwest_v0_12::Client,
     bucket: &s3::Bucket,
     s3_key: &str,
     data: &[u8],
-) -> Result<ResponseData, S3Error> {
+) -> Result<UploadResponse, S3Error> {
     let command = Command::PutObject {
         content: data,
         content_type: OBJECT_CONTENT_TYPE,
@@ -633,7 +645,17 @@ async fn put_object(
         multipart: None,
     };
     let request = ReqwestRequest::new(bucket, s3_key, command).await?;
-    request.response_data(false).await
+    let mut upload = client
+        .put(request.url()?)
+        .headers(request.headers().await?)
+        .body(request.request_body()?);
+    if let Some(timeout) = bucket.request_timeout {
+        upload = upload.timeout(timeout);
+    }
+    let response = upload.send().await?;
+    let status = response.status().as_u16();
+    let body = response.bytes().await?.to_vec();
+    Ok(UploadResponse { status, body })
 }
 
 const fn is_retriable_status(status: u16) -> bool {
@@ -1497,6 +1519,8 @@ mod tests {
             let mut sink = S3Sink::new(1, config);
             sink.validate_and_parse_config()
                 .expect("Valid configuration");
+            sink.upload_client =
+                Some(crate::client::create_upload_client().expect("Create upload client"));
             let error = sink
                 .upload_with_retry(&bucket, "message.bin", b"payload")
                 .await
@@ -2288,6 +2312,142 @@ mod tests {
                 .expect_err("A refused upload fails the flush");
 
             assert!(error.is_permanent(), "{error:?}");
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_an_upload_is_redirected_should_fail_without_following_it() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for status in [301, 302, 303, 307, 308] {
+                let server = MockServer::start().await;
+                Mock::given(method("PUT"))
+                    .and(path(PARTITION_0_KEY))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("Location", format!("{}/elsewhere", server.uri())),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(path("/elsewhere"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                let sink = at_least_once_sink(&server, test_config()).await;
+                consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+                let error = sink
+                    .flush(&events_topic(), &up_to_offset_1(&[0]))
+                    .await
+                    .expect_err("A redirected upload fails the flush");
+
+                assert!(error.is_permanent(), "status {status}: {error:?}");
+                let followed: Vec<String> = server
+                    .received_requests()
+                    .await
+                    .expect("record requests")
+                    .iter()
+                    .filter(|request| request.url.path() == "/elsewhere")
+                    .map(|request| request.method.to_string())
+                    .collect();
+                assert!(followed.is_empty(), "status {status}: {followed:?}");
+                assert_eq!(data_uploads(&server).await.len(), 1, "status {status}");
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_most_once_when_an_upload_is_redirected_should_lose_the_file_without_following_it() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for status in [303, 307] {
+                let server = MockServer::start().await;
+                mock_write_probe(&server, "data/.iggy-sink-probe").await;
+                Mock::given(method("PUT"))
+                    .and(path(PARTITION_0_KEY))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("Location", format!("{}/elsewhere", server.uri())),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(path("/elsewhere"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                accept_uploads(&server).await;
+                let mut sink = S3Sink::new(
+                    1,
+                    S3SinkConfig {
+                        endpoint: Some(server.uri()),
+                        access_key_id: Some("test-access-key".into()),
+                        secret_access_key: Some("test-secret-key".into()),
+                        output_format: "raw".to_string(),
+                        file_rotation: FileRotation::Messages,
+                        max_messages_per_file: Some(2),
+                        ..test_config()
+                    },
+                );
+                sink.open().await.expect("Sink should initialize");
+
+                let error = consume_two(&sink, 0)
+                    .await
+                    .expect_err("The redirected rotation upload fails");
+
+                assert!(error.is_permanent(), "status {status}: {error:?}");
+                let requests = server.received_requests().await.expect("record requests");
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| request.url.path() != "/elsewhere"),
+                    "status {status}: the redirect was followed"
+                );
+                let uploads = data_uploads(&server).await;
+                let paths: Vec<&str> = uploads.iter().map(|upload| upload.url.path()).collect();
+                assert_eq!(
+                    paths,
+                    [PARTITION_0_KEY, &format!("{PARTITION_0_KEY}.lost")],
+                    "status {status}"
+                );
+                let state = sink.state.lock().await;
+                assert_eq!((state.uploaded, state.lost), (0, 2), "status {status}");
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_an_upload_is_not_answered_in_time_should_time_out_each_attempt() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+                .mount(&server)
+                .await;
+            let mut sink = at_least_once_sink(
+                &server,
+                S3SinkConfig {
+                    max_attempts: Some(2),
+                    retry_delay: Some("1ms".to_string()),
+                    ..test_config()
+                },
+            )
+            .await;
+            sink.bucket
+                .as_mut()
+                .expect("S3 client should be available")
+                .set_request_timeout(Some(Duration::from_millis(500)));
+            consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+            let error = sink
+                .flush(&events_topic(), &up_to_offset_1(&[0]))
+                .await
+                .expect_err("An upload that is not answered in time fails the flush");
+
+            assert!(!error.is_permanent(), "{error:?}");
+            assert_eq!(data_uploads(&server).await.len(), 2);
         });
     }
 

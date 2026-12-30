@@ -26,7 +26,7 @@ use integration::harness::seeds;
 use integration::harness::{TestBinaryError, TestFixture};
 use s3::Bucket;
 use tracing::info;
-use wiremock::matchers::{method, path_regex, query_param};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use iggy_connector_testing::{
@@ -68,6 +68,9 @@ const NO_ROTATION_MAX_MESSAGES_PER_FILE: usize = 1000;
 pub const DEFERRED_FLUSH_MAX_MESSAGES: usize = 6;
 /// Longer than a test runs, so a held upload is never answered.
 const HELD_UPLOAD_DELAY: Duration = Duration::from_secs(600);
+/// Where the mock S3 API sends a redirected upload. It answers every request there with 200,
+/// so an upload that follows the redirect reads as accepted.
+const REDIRECT_TARGET_PATH: &str = "/redirected";
 const POLL_ATTEMPTS: usize = 30;
 const POLL_INTERVAL_MS: u64 = 500;
 
@@ -455,6 +458,33 @@ impl S3SinkMockFixture {
             .up_to_n_times(times)
             .mount(&self.server)
             .await;
+    }
+
+    /// Answers every upload with the redirect `status` to a path that answers 200.
+    pub async fn redirect_uploads(&self, status: u16) {
+        // Mounted first, so a redirect that keeps the method is not redirected again.
+        Mock::given(path(REDIRECT_TARGET_PATH))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&self.server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(status).insert_header(
+                "Location",
+                format!("{}{REDIRECT_TARGET_PATH}", self.server.uri()),
+            ))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// The requests that followed a redirect of `redirect_uploads`.
+    pub async fn followed_redirects(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path() == REDIRECT_TARGET_PATH)
+            .count()
     }
 
     pub async fn accept_uploads(&self) {

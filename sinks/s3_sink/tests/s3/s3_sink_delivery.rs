@@ -251,6 +251,40 @@ async fn given_at_least_once_when_the_bucket_refuses_uploads_should_stop_and_del
     assert_each_offset_once(&accepted, 0..5);
 }
 
+/// A redirect is not followed. The `GET` that a 303 leads to answers 200, which would read
+/// as a written object, so the delivery stops and stores no offset.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/s3/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_at_least_once_when_an_upload_is_redirected_should_stop_and_store_no_offset(
+    harness: &TestHarness,
+    fixture: S3SinkMockFixture,
+) {
+    fixture.redirect_uploads(303).await;
+    let client = root_client(harness).await;
+    send(&client, json_messages(1, 5)).await;
+
+    wait_for_status(harness, ConnectorStatus::Error).await;
+    assert_eq!(
+        fixture.followed_redirects().await,
+        0,
+        "a redirected upload should not be followed"
+    );
+    let redirected = fixture.uploads().await;
+    assert_eq!(
+        redirected.len(),
+        1,
+        "a redirected upload should not be retried: {:?}",
+        keys(&redirected)
+    );
+    assert_eq!(
+        stored_offset(&client, 0).await,
+        None,
+        "a redirected upload should store no offset"
+    );
+}
+
 /// One flush lists both partitions and the upload of partition 1 fails, so the flush proves
 /// neither of them: no offset is stored and both are read again. Partition 0 then flushes
 /// alone, which writes its file again under the same key and stores its offset. Partition 1

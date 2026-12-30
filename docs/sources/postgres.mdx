@@ -130,7 +130,7 @@ Polling stages its cursor and processed-row count until the runtime forwards the
 
 The file state backend stores `source_postgres.state` under the runtime's state path (default `local_state`). Its MessagePack state contains per-table offsets, a last-poll time and a processed-row count. The HTTP state backend is also available. Polling starts fresh with missing or unreadable state. CDC refuses unreadable checkpoints. File access errors prevent startup. Stop the runtime before resetting its checkpoint. `initial_offset` is used only where saved offsets are absent.
 
-The plugin's retries cover transient polling `SELECT` failures, including connection I/O, pool timeouts, serialization failures and deadlocks. Transient CDC fetch failures also use this retry schedule. A poll error is logged and polling continues without incrementing the runtime's forwarding-error counter. Repeated delivery or checkpoint failures instead receive `Nack`. The SDK stops after five consecutive Nacks.
+The plugin's retries cover transient polling `SELECT` failures, including connection I/O, pool timeouts, serialization failures and deadlocks. Transient CDC fetch failures also use this retry schedule. A poll error is logged and counted in the runtime's `/stats` `errors`, and polling continues. Repeated delivery or checkpoint failures instead receive `Nack`. The SDK stops after five consecutive Nacks.
 
 Use a separate connector key and checkpoint when switching a polling source to a different database or replacing a table. Polling checkpoints identify their tables by configured name, and pending cleanup contains database-local row versions. Finish pending cleanup against the original database before retiring its checkpoint.
 

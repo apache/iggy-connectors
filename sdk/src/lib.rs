@@ -149,6 +149,9 @@ pub trait Source: Send + Sync {
     }
 
     /// Retrieves the next batch for the runtime to process and deliver.
+    ///
+    /// The SDK logs a returned error and polls again, and the runtime counts it in the errors of
+    /// the connector. A source without new data returns an empty batch instead.
     async fn poll(&self) -> Result<ProducedMessages, Error>;
 
     /// Invoked after the runtime has finished processing the most recently polled batch.

@@ -74,7 +74,7 @@ const FAILED_POLL_WINDOW: Duration = Duration::from_secs(5);
 /// The poll that finds the bucket, and one more in case its ranges could not be read at once.
 const BUCKET_SET_ASIDE_FAILURES: usize = 2;
 const POLL_FAILURE: &str = "failed to poll Apache Fluss";
-/// Logged by the SDK for every poll that returns an error, which it does not count otherwise.
+/// Logged by the SDK for every poll that returns an error.
 const SDK_POLL_FAILURE: &str = "Failed to poll messages for source connector";
 /// Logged by the Apache Fluss client when no server of the cluster answers.
 const CLUSTER_UNREACHABLE: &str = "Unable to initialize cluster from bootstrap servers";

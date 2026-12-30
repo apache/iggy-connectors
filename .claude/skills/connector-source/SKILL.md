@@ -150,15 +150,14 @@ Match `ProducedMessages.schema` to the bytes in `messages[i].payload`:
 | Row failed to serialize                     | `Error::Serialization(...)`                       |
 | State serialization failed                  | `Error::Serialization(...)`                       |
 
-Returning `Err` from `poll()` is only logged by the SDK's FFI bridge
-(`sdk/src/source.rs::handle_messages`) - the loop continues, the next
-`poll()` runs. Connector status does NOT flip to `Error` from a poll
-failure. Status `Error` is set by the runtime only on transform/encode
-failure, Iggy send failure, or state save failure
-(`runtime/src/source.rs::source_forwarding_loop` calls to
-`context.sources.set_error`). To surface a poll failure as unhealth,
-raise it through the metric counter or escalate to `Error::InitError`
-from `open()`.
+Returning `Err` from `poll()` is logged by the SDK's FFI bridge
+(`sdk/src/source.rs::handle_messages`) and counted once in the runtime's
+`errors` - the loop continues, the next `poll()` runs. Connector status
+does NOT flip to `Error` from a poll failure. The runtime sets `Error` on
+transform/encode failure, Iggy send failure, state save failure or a
+failed batch result, and when polling stops by itself, for example at the
+NACK limit (`runtime/src/source.rs::SourceForwarder`). To surface a
+failure at startup as unhealth, return `Error::InitError` from `open()`.
 
 ### Logging
 

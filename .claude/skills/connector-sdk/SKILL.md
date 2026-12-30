@@ -140,6 +140,7 @@ The macros (in `sink.rs` and `source.rs`) generate:
 - `iggy_<kind>_close(id) -> i32`
 - `iggy_<kind>_version() -> *const c_char` (static lifetime, from `env!("CARGO_PKG_VERSION")`, the version of the plugin crate)
 - `iggy_<kind>_interface_version() -> u32` (`PLUGIN_INTERFACE_VERSION` of the SDK). The runtime loads it as optional, refuses another version and warns when it is missing.
+- `iggy_source_register_stop_callback(id, callback) -> i32` / `iggy_source_register_poll_error_callback(id, callback) -> i32`. The runtime loads both as optional, registers them before the source starts to poll and warns when one is missing.
 
 Invariants:
 

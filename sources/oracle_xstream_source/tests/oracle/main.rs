@@ -32,6 +32,7 @@ mod cases;
 mod env;
 mod fixture;
 mod multi_pdb;
+mod network;
 mod runtime;
 mod scenarios;
 mod smoke;

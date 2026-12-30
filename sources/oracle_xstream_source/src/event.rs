@@ -20,7 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde_json::{Number, Value as Json};
 
-use crate::stream::{Change, Column, DdlChange, Operation, RowChange, Value};
+use crate::stream::{Column, DdlChange, Operation, RowChange, Value};
 
 const MESSAGE_ID_BYTES: usize = 16;
 pub const OP_DDL: &str = "ddl";
@@ -41,13 +41,6 @@ pub fn message_id(position: &[u8]) -> u128 {
     let mut id = [0u8; MESSAGE_ID_BYTES];
     id.copy_from_slice(&blake3::hash(position).as_bytes()[..MESSAGE_ID_BYTES]);
     u128::from_be_bytes(id)
-}
-
-pub fn build_message(change: Change) -> Result<StagedMessage, serde_json::Error> {
-    match change {
-        Change::Row(row) => build_row_message(row),
-        Change::Ddl(ddl) => build_ddl_message(ddl),
-    }
 }
 
 /// Keys are declared in alphabetical order, which is the order the payload had when it was built as a JSON map.
@@ -75,7 +68,7 @@ struct DdlEvent<'a> {
     xid: &'a str,
 }
 
-fn build_row_message(row: RowChange) -> Result<StagedMessage, serde_json::Error> {
+pub fn build_row_message(row: RowChange) -> Result<StagedMessage, serde_json::Error> {
     let id = message_id(&row.position);
     let op = row.operation.as_str();
     let (before, after) = match row.operation {
@@ -101,7 +94,7 @@ fn build_row_message(row: RowChange) -> Result<StagedMessage, serde_json::Error>
     })
 }
 
-fn build_ddl_message(ddl: DdlChange) -> Result<StagedMessage, serde_json::Error> {
+pub fn build_ddl_message(ddl: DdlChange) -> Result<StagedMessage, serde_json::Error> {
     let id = message_id(&ddl.position);
     let payload = serde_json::to_vec(&DdlEvent {
         command: &ddl.command,
@@ -188,7 +181,7 @@ mod tests {
 
     #[test]
     fn given_update_row_when_building_should_carry_before_after_and_position() {
-        let message = build_message(Change::Row(update_row())).expect("message");
+        let message = build_row_message(update_row()).expect("message");
         let event: Json = serde_json::from_slice(&message.payload).expect("json");
         assert_eq!(event["table"], "APP.ORDERS");
         assert_eq!(event["op"], "update");
@@ -203,9 +196,7 @@ mod tests {
 
     #[test]
     fn given_update_row_when_building_should_keep_the_payload_bytes_of_a_sorted_json_object() {
-        let payload = build_message(Change::Row(update_row()))
-            .expect("message")
-            .payload;
+        let payload = build_row_message(update_row()).expect("message").payload;
         let expected = concat!(
             r#"{"after":{"ID":7,"STATUS":"SHIPPED"},"before":{"ID":7,"STATUS":"NEW"},"#,
             r#""op":"update","position":"ABCD","source_database":"PDB1","#,
@@ -218,17 +209,14 @@ mod tests {
     fn given_insert_and_delete_when_building_should_leave_the_missing_side_null() {
         let mut row = update_row();
         row.operation = Operation::Insert;
-        let insert: Json = serde_json::from_slice(
-            &build_message(Change::Row(row.clone()))
-                .expect("message")
-                .payload,
-        )
-        .expect("json");
+        let insert: Json =
+            serde_json::from_slice(&build_row_message(row.clone()).expect("message").payload)
+                .expect("json");
         assert!(insert["before"].is_null());
         assert!(!insert["after"].is_null());
         row.operation = Operation::Delete;
         let delete: Json =
-            serde_json::from_slice(&build_message(Change::Row(row)).expect("message").payload)
+            serde_json::from_slice(&build_row_message(row).expect("message").payload)
                 .expect("json");
         assert!(delete["after"].is_null());
         assert!(!delete["before"].is_null());
@@ -245,7 +233,7 @@ mod tests {
             position: vec![0x01, 0xff],
             source_time: None,
         };
-        let message = build_message(Change::Ddl(ddl)).expect("message");
+        let message = build_ddl_message(ddl).expect("message");
         let event: Json = serde_json::from_slice(&message.payload).expect("json");
         assert_eq!(event["op"], "ddl");
         assert_eq!(event["command"], "ALTER TABLE");

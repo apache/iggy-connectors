@@ -44,6 +44,8 @@ pub(super) const ENV_SOURCE_BOOTSTRAP_SERVERS: &str =
     "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_BOOTSTRAP_SERVERS";
 pub(super) const ENV_SOURCE_DATABASE: &str = "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_DATABASE";
 pub(super) const ENV_SOURCE_TABLE: &str = "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_TABLE";
+pub(super) const ENV_SOURCE_TABLE_TYPE: &str =
+    "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_TABLE_TYPE";
 pub(super) const ENV_SOURCE_COLUMNS: &str = "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_COLUMNS";
 pub(super) const ENV_SOURCE_STARTING_OFFSET: &str =
     "IGGY_CONNECTORS_SOURCE_FLUSS_PLUGIN_CONFIG_STARTING_OFFSET";
@@ -129,11 +131,12 @@ impl FlussContainer {
     /// Keeps the log and its tiered copy under `storage_dir`, mounted at the same path inside
     /// the container. The client reads a tiered segment from the path the server reports, so
     /// the path has to reach the same files on both sides. Segments are kept small and tiered
-    /// every second, so a few appends reach remote storage within a test.
+    /// every second, so a few appends reach remote storage within a test. A primary-key table
+    /// keeps every local segment that its last snapshot does not cover, so it takes one as often.
     pub(super) async fn start_with_tiered_storage(
         storage_dir: &Path,
     ) -> Result<Self, TestBinaryError> {
-        Self::start_with(Some(storage_dir), "", None, false).await
+        Self::start_with(Some(storage_dir), "kv.snapshot.interval: 1s\n", None, false).await
     }
 
     async fn start_with(

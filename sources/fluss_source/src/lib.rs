@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Reads an Apache Fluss log table bucket by bucket and produces each row as a JSON message.
+//! Reads an Apache Fluss table bucket by bucket. Each row of a log table and each change of a
+//! primary-key table becomes one JSON message.
 
 mod mapping;
 #[cfg(test)]
@@ -27,7 +28,7 @@ use chrono::{DateTime, SecondsFormat};
 use fluss::client::{FlussConnection, LogScanner};
 use fluss::config::Config;
 use fluss::metadata::{DataField, RowType, TableInfo, TablePath};
-use fluss::record::ScanRecords;
+use fluss::record::{ChangeType, ScanRecord, ScanRecords};
 use fluss::row::InternalRow;
 use fluss::rpc::message::OffsetSpec;
 use futures::future::join_all;
@@ -35,6 +36,7 @@ use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source,
     retry::exponential_backoff, source::SourceBatchResult, source_connector,
 };
+use mapping::{ChangeEvent, ChangePosition, ChangeSource, JsonRow, Operation};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -79,6 +81,7 @@ const SET_ASIDE_ADVICE: &str = "A bucket past its end is read again when the tab
     offset. One before its earliest offset stays unread until the saved state is removed and the \
     connector starts again from a starting_offset that the table holds";
 const LOG_TABLE_TYPE: &str = "log";
+const PRIMARY_KEY_TABLE_TYPE: &str = "primary_key";
 const JSON_PAYLOAD_FORMAT: &str = "json";
 const METADATA_BUCKET: &str = "_fluss_bucket";
 const METADATA_OFFSET: &str = "_fluss_offset";
@@ -100,16 +103,16 @@ pub struct FlussSourceConfig {
     pub bootstrap_servers: String,
     /// Database of the table.
     pub database: String,
-    /// Log table to read.
+    /// Table to read.
     pub table: String,
-    /// Only `log` is accepted today. A primary-key table streams a changelog whose change
-    /// types need their own mapping onto messages, so the value is validated rather than
-    /// silently ignored.
+    /// `log` (default) or `primary_key`. It has to match the table, since the messages of the two
+    /// have different shapes.
     pub table_type: Option<String>,
     /// `earliest` (default), `latest`, or an explicit numeric offset applied to every bucket.
     pub starting_offset: Option<StartingOffsetValue>,
     /// Columns written to each message. Omit to write every column. An empty list or a repeated
-    /// name is rejected. The runtime encodes each JSON object again, so the order is not kept.
+    /// name is rejected, and so is a list that leaves out a primary-key column. The runtime
+    /// encodes each JSON object again, so the order is not kept.
     pub columns: Option<Vec<String>>,
     /// Delay before each poll, `1s` by default. It never runs past a planned reconnect.
     pub poll_interval: Option<String>,
@@ -123,8 +126,9 @@ pub struct FlussSourceConfig {
     /// Only `json` is accepted today. `arrow_ipc` needs the batch scanner and a different
     /// offset-tracking path, so it is rejected rather than quietly downgraded.
     pub payload_format: Option<String>,
-    /// Adds the bucket, offset and timestamp of each row under the `_fluss_` prefix, so a column
-    /// under that prefix is rejected while it is on. Off by default.
+    /// Adds the bucket, offset and timestamp of each row. For a log table they go under the
+    /// `_fluss_` prefix, so a column under that prefix is rejected while it is on. For a
+    /// primary-key table they go into `source`. Off by default.
     pub include_metadata: Option<bool>,
     /// Turns SASL/PLAIN on together with `sasl_password`.
     pub sasl_username: Option<String>,
@@ -309,6 +313,36 @@ impl std::fmt::Display for BootstrapServer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableType {
+    Log,
+    PrimaryKey,
+}
+
+impl FromStr for TableType {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            LOG_TABLE_TYPE => Ok(Self::Log),
+            PRIMARY_KEY_TABLE_TYPE => Ok(Self::PrimaryKey),
+            other => Err(Error::InitError(format!(
+                "invalid table_type '{other}' for {CONNECTOR_NAME}, expected '{LOG_TABLE_TYPE}' or \
+                 '{PRIMARY_KEY_TABLE_TYPE}'"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for TableType {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Log => LOG_TABLE_TYPE,
+            Self::PrimaryKey => PRIMARY_KEY_TABLE_TYPE,
+        })
+    }
+}
+
 /// A batch handed to the runtime and not acknowledged yet, kept with the records it was built
 /// from so that a rejected batch can be built again from the same rows.
 struct StagedBatch {
@@ -394,7 +428,7 @@ fn deserialize_password<'de, D: Deserializer<'de>>(
         .map_err(|_| D::Error::custom("sasl_password must be a string"))
 }
 
-/// Reads one Apache Fluss log table for one connector instance.
+/// Reads one Apache Fluss table for one connector instance.
 pub struct FlussSource {
     id: u32,
     config: FlussSourceConfig,
@@ -413,6 +447,7 @@ pub struct FlussSource {
     /// saves names its table, and offsets without one could have been read from another table.
     unreadable_state: bool,
     reader: Mutex<Option<Reader>>,
+    table_type: TableType,
     columns: Vec<mapping::Column>,
     state: Mutex<State>,
     staged: Mutex<Option<StagedBatch>>,
@@ -470,6 +505,7 @@ impl std::fmt::Debug for FlussSource {
             .debug_struct("FlussSource")
             .field("id", &self.id)
             .field("table_path", &self.table_path)
+            .field("table_type", &self.table_type)
             .field("poll_interval", &self.poll_interval)
             .field("poll_timeout", &self.poll_timeout)
             .field("include_metadata", &self.include_metadata)
@@ -546,6 +582,7 @@ impl FlussSource {
             verbose_logging,
             unreadable_state,
             reader: Mutex::new(None),
+            table_type: TableType::Log,
             columns: Vec::new(),
             state: Mutex::new(restored_state.unwrap_or_default()),
             staged: Mutex::new(None),
@@ -755,6 +792,13 @@ impl FlussSource {
             .filter(|name| !name.is_empty())
     }
 
+    fn configured_table_type(&self) -> Result<TableType, Error> {
+        self.config
+            .table_type
+            .as_deref()
+            .map_or(Ok(TableType::Log), str::parse)
+    }
+
     fn validate_config(&self) -> Result<StartingOffset, Error> {
         if self.bootstrap_names().next().is_none() {
             return Err(Error::InitError(format!(
@@ -772,13 +816,7 @@ impl FlussSource {
             }
         }
 
-        let table_type = self.config.table_type.as_deref().unwrap_or(LOG_TABLE_TYPE);
-        if table_type != LOG_TABLE_TYPE {
-            return Err(Error::InitError(format!(
-                "{CONNECTOR_NAME} supports only table_type '{LOG_TABLE_TYPE}', got '{table_type}'. \
-                 Primary-key changelog tables are not supported yet"
-            )));
-        }
+        let _: TableType = self.configured_table_type()?;
 
         let payload_format = self
             .config
@@ -886,6 +924,8 @@ impl FlussSource {
         start_offsets(bucket_count, tracked, &starts, &self.table_path)
     }
 
+    /// Builds one message per row of a log table, or per change of a primary-key table.
+    ///
     /// A row that cannot be converted fails the same way on every read, so failing the batch
     /// would read it again forever. That includes a failed column read, since the scanner hands
     /// rows over already decoded in memory. Such a row is dropped and logged with its position
@@ -898,18 +938,33 @@ impl FlussSource {
         let mut messages = Vec::with_capacity(records.count());
         let mut skipped = 0;
         // Rows of one table come out at about the same size, so each payload starts at the size
-        // of the one before it instead of growing from serde_json's 128 bytes.
+        // of the one before it instead of growing from serde_json's 128 bytes. An update holds two
+        // rows, so its payload can grow once.
         let mut payload_capacity = INITIAL_PAYLOAD_CAPACITY;
         for (bucket, bucket_records) in buckets {
             let bucket_id = bucket.bucket_id();
-            for record in bucket_records {
-                match self.build_message(
-                    bucket_id,
-                    record.offset(),
-                    record.timestamp(),
-                    record.row(),
-                    payload_capacity,
-                ) {
+            let mut unread = bucket_records.iter().peekable();
+            while let Some(record) = unread.next() {
+                let (record, built) = match self.table_type {
+                    TableType::Log => (
+                        record,
+                        self.build_message(
+                            bucket_id,
+                            record.offset(),
+                            record.timestamp(),
+                            record.row(),
+                            payload_capacity,
+                        ),
+                    ),
+                    TableType::PrimaryKey => {
+                        let replacement = unread.next_if(|next| is_update(record, next));
+                        (
+                            replacement.unwrap_or(record),
+                            self.build_change(bucket_id, record, replacement, payload_capacity),
+                        )
+                    }
+                };
+                match built {
                     Ok(message) => {
                         payload_capacity = message.payload.len();
                         messages.push(message);
@@ -966,21 +1021,74 @@ impl FlussSource {
             &[]
         };
 
-        let mut payload = Vec::with_capacity(payload_capacity);
-        serde_json::to_writer(
-            &mut payload,
-            &mapping::JsonRow::new(row, &self.columns, metadata),
-        )
-        .map_err(|error| Error::InvalidRecordValue(error.to_string()))?;
+        let payload = json_payload(
+            &JsonRow::new(row, &self.columns, metadata),
+            payload_capacity,
+        )?;
+        Ok(produced_message(bucket, offset, timestamp_millis, payload))
+    }
 
-        Ok(ProducedMessage {
-            id: Some(message_id(bucket, offset)),
-            headers: None,
-            checksum: None,
-            timestamp: None,
-            origin_timestamp: origin_timestamp_micros(timestamp_millis),
-            payload,
-        })
+    /// Builds the message of the change that `record` starts. `replacement` is the row after an
+    /// update when `record` is the row before it, and then the message takes its offset: a read
+    /// that starts between the two gives the same change the same id.
+    ///
+    /// An update whose previous row cannot be converted goes out without it. Dropping the update
+    /// would also drop the one that replaces such a value, and the key would never arrive.
+    fn build_change(
+        &self,
+        bucket: i32,
+        record: &ScanRecord,
+        replacement: Option<&ScanRecord>,
+        payload_capacity: usize,
+    ) -> Result<ProducedMessage, Error> {
+        let (op, before, after) = match (record.change_type(), replacement) {
+            (ChangeType::Insert | ChangeType::AppendOnly, _) => {
+                (Operation::Insert, None, Some(record))
+            }
+            (ChangeType::UpdateBefore, Some(_)) => (Operation::Update, Some(record), replacement),
+            (ChangeType::UpdateBefore, None) => {
+                return Err(Error::InvalidRecordValue(
+                    "it is the row before an update, and the row after it did not follow"
+                        .to_owned(),
+                ));
+            }
+            // Fluss sends no row before an update when the changelog image of the table is `WAL`,
+            // and a read can start between the two rows of an update.
+            (ChangeType::UpdateAfter, _) => (Operation::Update, None, Some(record)),
+            (ChangeType::Delete, _) => (Operation::Delete, Some(record), None),
+        };
+        let record = replacement.unwrap_or(record);
+        let (offset, timestamp_millis) = (record.offset(), record.timestamp());
+        let json_row = |side| JsonRow::new(ScanRecord::row(side), &self.columns, &[]);
+        let mut event = ChangeEvent {
+            source: ChangeSource {
+                database: &self.config.database,
+                table: &self.config.table,
+                position: self.include_metadata.then_some(ChangePosition {
+                    bucket,
+                    offset,
+                    timestamp: timestamp_millis,
+                }),
+            },
+            op,
+            before: before.map(json_row),
+            after: after.map(json_row),
+        };
+
+        let payload = match json_payload(&event, payload_capacity) {
+            Err(error) if event.before.is_some() && event.after.is_some() => {
+                event.before = None;
+                let payload = json_payload(&event, payload_capacity)?;
+                warn!(
+                    "{CONNECTOR_NAME} connector with ID: {} sends the update at bucket {bucket}, \
+                     offset {offset} without the row before it, which it cannot convert: {error}",
+                    self.id
+                );
+                payload
+            }
+            built => built?,
+        };
+        Ok(produced_message(bucket, offset, timestamp_millis, payload))
     }
 
     /// Builds the state a polled batch would leave behind, to be committed once the runtime
@@ -1514,6 +1622,7 @@ impl FlussSource {
 
     async fn open_inner(&mut self) -> Result<(), Error> {
         let start = self.validate_config()?;
+        self.table_type = self.configured_table_type()?;
         if self.unreadable_state {
             return Err(Error::InitError(
                 "the saved state cannot be decoded, does not name its table or holds no usable \
@@ -1617,15 +1726,20 @@ impl FlussSource {
     /// tiered before a column was added fails on every poll. A full scan aligns each batch to
     /// that schema instead, and the columns are picked from the result.
     fn readable_columns(&self, table_info: &TableInfo) -> Result<Vec<mapping::Column>, Error> {
-        if table_info.has_primary_key() {
-            return Err(Error::InitError(format!(
-                "table '{}' is a primary-key table. {CONNECTOR_NAME} supports log tables only",
-                self.table_path
-            )));
-        }
         if table_info.is_partitioned() {
             return Err(Error::InitError(format!(
                 "table '{}' is partitioned, which {CONNECTOR_NAME} does not support yet",
+                self.table_path
+            )));
+        }
+        let (found, matching) = if table_info.has_primary_key() {
+            ("primary-key", TableType::PrimaryKey)
+        } else {
+            ("log", TableType::Log)
+        };
+        if self.table_type != matching {
+            return Err(Error::InitError(format!(
+                "table '{}' is a {found} table. Set table_type to '{matching}' to read it",
                 self.table_path
             )));
         }
@@ -1642,8 +1756,9 @@ impl FlussSource {
                 field: table_row_type.fields()[position].clone(),
             })
             .collect();
+        ensure_key_columns(table_info.get_primary_keys(), &columns, &self.table_path)?;
         mapping::ensure_supported_types(columns.iter().map(|column| &column.field))?;
-        if self.include_metadata {
+        if self.include_metadata && self.table_type == TableType::Log {
             ensure_no_metadata_collision(columns.iter().map(|column| &column.field))?;
         }
         Ok(columns)
@@ -1759,6 +1874,37 @@ impl Source for FlussSource {
 /// low 64 bits, the bucket the next 32, and [`MESSAGE_ID_TAG`] keeps the id from being zero.
 fn message_id(bucket: i32, offset: i64) -> u128 {
     MESSAGE_ID_TAG | (u128::from(bucket.cast_unsigned()) << 64) | u128::from(offset.cast_unsigned())
+}
+
+fn produced_message(
+    bucket: i32,
+    offset: i64,
+    timestamp_millis: i64,
+    payload: Vec<u8>,
+) -> ProducedMessage {
+    ProducedMessage {
+        id: Some(message_id(bucket, offset)),
+        headers: None,
+        checksum: None,
+        timestamp: None,
+        origin_timestamp: origin_timestamp_micros(timestamp_millis),
+        payload,
+    }
+}
+
+fn json_payload(value: &impl Serialize, capacity: usize) -> Result<Vec<u8>, Error> {
+    let mut payload = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut payload, value)
+        .map_err(|error| Error::InvalidRecordValue(error.to_string()))?;
+    Ok(payload)
+}
+
+/// Whether the two records are the rows before and after one update. Fluss writes them at
+/// consecutive offsets, and fluss-rs 1.0 never ends a poll between them.
+fn is_update(record: &ScanRecord, next: &ScanRecord) -> bool {
+    *record.change_type() == ChangeType::UpdateBefore
+        && *next.change_type() == ChangeType::UpdateAfter
+        && next.offset() == record.offset() + 1
 }
 
 /// The offset after the last record of each bucket that has records.
@@ -2002,6 +2148,23 @@ fn ensure_same_columns(
         })
 }
 
+/// Without the whole key a consumer cannot tell which row an update or a delete is for.
+fn ensure_key_columns(
+    primary_keys: &[String],
+    columns: &[mapping::Column],
+    table_path: &TablePath,
+) -> Result<(), Error> {
+    primary_keys
+        .iter()
+        .find(|key| columns.iter().all(|column| column.field.name() != *key))
+        .map_or(Ok(()), |key| {
+            Err(Error::InitError(format!(
+                "columns leaves out '{key}', which is in the primary key of table '{table_path}'. \
+                 Add it to columns, so that each change names its row"
+            )))
+        })
+}
+
 /// `include_metadata` writes its fields into the same object as the columns, so a column under
 /// the reserved prefix would be overwritten.
 fn ensure_no_metadata_collision<'a>(
@@ -2036,9 +2199,9 @@ fn ensure_no_metadata_collision<'a>(
 mod tests {
     use super::*;
     use fluss::metadata::{DataType, DataTypes, Schema as TableSchema, TableBucket};
-    use fluss::record::{ArrowReader, ChangeType, RowAppendRecordBatchBuilder, ScanRecord};
+    use fluss::record::{ArrowReader, RowAppendRecordBatchBuilder};
     use fluss::row::{Date, GenericRow};
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -2456,16 +2619,27 @@ mod tests {
     }
 
     #[test]
-    fn given_primary_key_table_type_should_be_rejected() {
-        let mut config = test_config();
-        config.table_type = Some("primary_key".to_owned());
-        let source = FlussSource::new(1, config, None);
+    fn given_unknown_table_type_should_fail_to_open_and_name_the_accepted_ones() {
+        for table_type in ["", "Log", "primary-key", "kv"] {
+            let mut config = test_config();
+            config.table_type = Some(table_type.to_owned());
+            let mut source = FlussSource::new(1, config, None);
+            let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
-        let error = source
-            .validate_config()
-            .expect_err("Primary key tables are not supported yet");
+            let error = runtime
+                .block_on(source.open())
+                .expect_err("An unknown table_type should be rejected");
 
-        assert!(matches!(error, Error::InitError(message) if message.contains("primary_key")));
+            assert!(
+                matches!(
+                    &error,
+                    Error::InitError(message) if message.contains("table_type")
+                        && message.contains("'log'")
+                        && message.contains("'primary_key'")
+                ),
+                "{table_type}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -2662,13 +2836,22 @@ mod tests {
 
     /// A log table with these columns, as the cluster describes it.
     fn log_table(columns: &[(&str, DataType)]) -> TableInfo {
-        let schema = columns
+        table_with_key(columns, &[])
+    }
+
+    /// The same with a primary key, which an empty `key` leaves out.
+    fn table_with_key(columns: &[(&str, DataType)], key: &[&str]) -> TableInfo {
+        let mut schema = columns
             .iter()
             .fold(TableSchema::builder(), |schema, (name, data_type)| {
                 schema.column(*name, data_type.clone())
-            })
-            .build()
-            .expect("Failed to build the schema");
+            });
+        if !key.is_empty() {
+            schema = schema
+                .primary_key(key.iter().copied())
+                .expect("Failed to set the primary key");
+        }
+        let schema = schema.build().expect("Failed to build the schema");
         TableInfo::new(
             events_path(),
             1,
@@ -2726,6 +2909,83 @@ mod tests {
             let source = FlussSource::new(1, config, None);
 
             assert_eq!(source.readable_columns(&table).is_ok(), accepted, "{case}");
+        }
+    }
+
+    /// The metadata of a change goes into `source`, apart from the columns, so no name clashes.
+    #[test]
+    fn given_primary_key_table_with_a_column_named_like_metadata_should_accept_it() {
+        let table = table_with_key(
+            &[
+                ("id", DataTypes::int()),
+                ("_fluss_offset", DataTypes::bigint()),
+            ],
+            &["id"],
+        );
+        let mut config = test_config();
+        config.include_metadata = Some(true);
+        let mut source = FlussSource::new(1, config, None);
+        source.table_type = TableType::PrimaryKey;
+
+        assert!(source.readable_columns(&table).is_ok());
+    }
+
+    #[test]
+    fn given_table_type_that_does_not_match_the_table_should_name_the_one_to_set() {
+        let columns = [("id", DataTypes::int())];
+        for (configured, table, expected) in [
+            (
+                TableType::Log,
+                table_with_key(&columns, &["id"]),
+                "Set table_type to 'primary_key'",
+            ),
+            (
+                TableType::PrimaryKey,
+                log_table(&columns),
+                "Set table_type to 'log'",
+            ),
+        ] {
+            let mut source = FlussSource::new(1, test_config(), None);
+            source.table_type = configured;
+
+            let refused = source.readable_columns(&table).map(|columns| columns.len());
+
+            assert!(
+                matches!(&refused, Err(Error::InitError(message)) if message.contains(expected)),
+                "{configured}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_columns_without_the_whole_primary_key_should_be_rejected() {
+        let table = table_with_key(
+            &[
+                ("region", DataTypes::string()),
+                ("id", DataTypes::int()),
+                ("amount", DataTypes::int()),
+            ],
+            &["region", "id"],
+        );
+        for (columns, missing) in [
+            (vec!["id", "amount"], Some("'region'")),
+            (vec!["region"], Some("'id'")),
+            (vec!["id", "region"], None),
+        ] {
+            let mut config = test_config();
+            config.columns = Some(columns.iter().map(ToString::to_string).collect());
+            let mut source = FlussSource::new(1, config, None);
+            source.table_type = TableType::PrimaryKey;
+
+            let read = source.readable_columns(&table).map(|columns| columns.len());
+
+            match missing {
+                None => assert_eq!(read.ok(), Some(columns.len()), "{columns:?}"),
+                Some(key) => assert!(
+                    matches!(&read, Err(Error::InitError(message)) if message.contains(key)),
+                    "{columns:?}: {read:?}"
+                ),
+            }
         }
     }
 
@@ -3488,6 +3748,396 @@ mod tests {
         source.read_failed.store(true, Ordering::Release);
 
         assert_eq!(source.pause_before_poll(), Duration::from_secs(5));
+    }
+
+    const DAY: i32 = 19_782;
+    const NEXT_DAY: i32 = 19_783;
+    /// A date that `chrono` cannot represent, so a row that holds it cannot be converted.
+    const NO_SUCH_DAY: i32 = i32::MAX;
+
+    /// A source that reads a primary-key table with an `id` and a `day` column.
+    fn changelog_source(include_metadata: bool) -> FlussSource {
+        let mut config = test_config();
+        config.include_metadata = Some(include_metadata);
+        let mut source = FlussSource::new(1, config, None);
+        source.table_type = TableType::PrimaryKey;
+        source.columns = changelog_row_type()
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(position, field)| mapping::Column {
+                position,
+                field: field.clone(),
+            })
+            .collect();
+        source
+    }
+
+    fn changelog_row_type() -> RowType {
+        RowType::new(vec![
+            field("id"),
+            DataField::new("day", DataTypes::date(), None),
+        ])
+    }
+
+    /// Changelog records of one bucket, each given as its change type, offset, id and day.
+    fn changelog(bucket: i32, changes: &[(ChangeType, i64, i32, i32)]) -> ScanRecords {
+        ScanRecords::new(HashMap::from([changelog_of(bucket, changes)]))
+    }
+
+    fn changelog_of(
+        bucket: i32,
+        changes: &[(ChangeType, i64, i32, i32)],
+    ) -> (TableBucket, Vec<ScanRecord>) {
+        let rows: Vec<GenericRow> = changes
+            .iter()
+            .map(|(_, _, id, day)| {
+                let mut row = GenericRow::new(2);
+                row.set_field(0, *id);
+                row.set_field(1, Date::new(*day));
+                row
+            })
+            .collect();
+        let reader = arrow_reader(&changelog_row_type(), &rows);
+        let records = changes
+            .iter()
+            .enumerate()
+            .map(|(row_id, (change_type, offset, ..))| {
+                ScanRecord::new(
+                    reader.read(row_id),
+                    *offset,
+                    CREATED_TIME + offset,
+                    *change_type,
+                )
+            })
+            .collect();
+        (TableBucket::new(1, bucket), records)
+    }
+
+    /// The messages built from the records, each as its id and JSON, with how many rows the
+    /// batch skipped and the offset it saves for each bucket.
+    fn build_changes(
+        source: &FlussSource,
+        records: ScanRecords,
+    ) -> (Vec<(u128, Value)>, u64, HashMap<i32, i64>) {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        runtime.block_on(async {
+            let (messages, _) = source
+                .build_batch(records)
+                .await
+                .expect("The batch should build");
+            let staged = source.staged.lock().await;
+            let state = &staged.as_ref().expect("The batch should be staged").state;
+            assert_eq!(state.messages_produced, messages.len() as u64);
+            let messages = messages
+                .iter()
+                .map(|message| {
+                    (
+                        message.id.expect("Each message should carry an id"),
+                        serde_json::from_slice(&message.payload).expect("Each payload is JSON"),
+                    )
+                })
+                .collect();
+            (messages, state.rows_skipped, state.bucket_offsets.clone())
+        })
+    }
+
+    /// The event of one change. Compared as a whole, it also shows that a side without a row is
+    /// written as `null` and not left out.
+    fn event(op: &str, before: &Value, after: &Value) -> Value {
+        json!({
+            "source": {"database": "analytics", "table": "events"},
+            "op": op,
+            "before": before,
+            "after": after,
+        })
+    }
+
+    #[test]
+    fn given_changelog_records_should_write_one_event_per_change() {
+        let first = json!({"id": 1, "day": "2024-02-29"});
+        let second = json!({"id": 1, "day": "2024-03-01"});
+        let records = changelog(
+            3,
+            &[
+                (ChangeType::Insert, 10, 1, DAY),
+                (ChangeType::UpdateBefore, 11, 1, DAY),
+                (ChangeType::UpdateAfter, 12, 1, NEXT_DAY),
+                (ChangeType::UpdateBefore, 13, 1, NEXT_DAY),
+                (ChangeType::UpdateAfter, 14, 1, DAY),
+                (ChangeType::Delete, 15, 1, DAY),
+                (ChangeType::AppendOnly, 16, 1, DAY),
+            ],
+        );
+
+        let (messages, skipped, offsets) = build_changes(&changelog_source(false), records);
+
+        assert_eq!(
+            messages,
+            [
+                (message_id(3, 10), event("insert", &Value::Null, &first)),
+                (message_id(3, 12), event("update", &first, &second)),
+                (message_id(3, 14), event("update", &second, &first)),
+                (message_id(3, 15), event("delete", &first, &Value::Null)),
+                (message_id(3, 16), event("insert", &Value::Null, &first)),
+            ]
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(offsets, HashMap::from([(3, 17)]));
+    }
+
+    #[test]
+    fn given_selected_columns_should_write_only_them_on_both_sides() {
+        let mut source = changelog_source(false);
+        source.columns.truncate(1);
+        let records = changelog(
+            0,
+            &[
+                (ChangeType::UpdateBefore, 4, 1, DAY),
+                (ChangeType::UpdateAfter, 5, 1, NEXT_DAY),
+            ],
+        );
+
+        let (messages, ..) = build_changes(&source, records);
+
+        let id_only = json!({"id": 1});
+        assert_eq!(
+            messages,
+            [(message_id(0, 5), event("update", &id_only, &id_only))]
+        );
+    }
+
+    /// A table whose changelog image is `WAL` sends no row before an update, and a read can start
+    /// between the two rows of one. Neither may pair the update with a record of another change.
+    #[test]
+    fn given_update_without_the_row_before_it_should_write_a_null_before() {
+        let row = json!({"id": 1, "day": "2024-02-29"});
+        let records = changelog(
+            0,
+            &[
+                (ChangeType::UpdateAfter, 7, 1, DAY),
+                (ChangeType::UpdateAfter, 8, 1, DAY),
+                (ChangeType::Delete, 9, 1, DAY),
+                (ChangeType::UpdateAfter, 10, 1, DAY),
+            ],
+        );
+
+        let (messages, skipped, _) = build_changes(&changelog_source(false), records);
+
+        let update = event("update", &Value::Null, &row);
+        assert_eq!(
+            messages,
+            [
+                (message_id(0, 7), update.clone()),
+                (message_id(0, 8), update.clone()),
+                (message_id(0, 9), event("delete", &row, &Value::Null)),
+                (message_id(0, 10), update),
+            ]
+        );
+        assert_eq!(skipped, 0);
+    }
+
+    /// Read from the row before an update or from the row after it, a change keeps its id, so a
+    /// consumer can still match the two.
+    #[test]
+    fn given_update_read_from_its_second_row_should_keep_its_id() {
+        let source = changelog_source(false);
+        let pair = [
+            (ChangeType::UpdateBefore, 4, 1, DAY),
+            (ChangeType::UpdateAfter, 5, 1, NEXT_DAY),
+        ];
+
+        let (whole, _, whole_offsets) = build_changes(&source, changelog(0, &pair));
+        let (half, _, half_offsets) = build_changes(&source, changelog(0, &pair[1..]));
+
+        assert_eq!(whole[0].0, half[0].0);
+        assert_eq!(whole[0].1["after"], half[0].1["after"]);
+        assert_eq!(whole_offsets, half_offsets);
+    }
+
+    #[test]
+    fn given_row_before_an_update_when_the_row_after_it_does_not_follow_should_skip_it() {
+        let before = (ChangeType::UpdateBefore, 4, 1, DAY);
+        for (case, next, delivered) in [
+            ("nothing", None, vec![]),
+            (
+                "an insert",
+                Some((ChangeType::Insert, 5, 2, DAY)),
+                vec!["insert"],
+            ),
+            (
+                "an update at a later offset",
+                Some((ChangeType::UpdateAfter, 6, 2, DAY)),
+                vec!["update"],
+            ),
+            (
+                "a row before another update",
+                Some((ChangeType::UpdateBefore, 5, 2, DAY)),
+                vec![],
+            ),
+        ] {
+            let changes: Vec<_> = std::iter::once(before).chain(next).collect();
+            let skipped_rows = changes.len() - delivered.len();
+
+            let (messages, skipped, offsets) =
+                build_changes(&changelog_source(false), changelog(0, &changes));
+
+            let operations: Vec<&Value> = messages.iter().map(|(_, event)| &event["op"]).collect();
+            assert_eq!(operations, delivered, "{case}");
+            assert!(
+                messages.iter().all(|(_, event)| event["before"].is_null()),
+                "{case}: the row before should not pair with another change"
+            );
+            assert_eq!(skipped, skipped_rows as u64, "{case}");
+            let last = changes[changes.len() - 1].1;
+            assert_eq!(offsets, HashMap::from([(0, last + 1)]), "{case}");
+        }
+    }
+
+    #[test]
+    fn given_changes_in_two_buckets_should_not_pair_across_them() {
+        let records = ScanRecords::new(HashMap::from([
+            changelog_of(0, &[(ChangeType::UpdateBefore, 4, 1, DAY)]),
+            changelog_of(1, &[(ChangeType::UpdateAfter, 5, 1, NEXT_DAY)]),
+        ]));
+
+        let (messages, skipped, offsets) = build_changes(&changelog_source(false), records);
+
+        assert_eq!(
+            messages,
+            [(
+                message_id(1, 5),
+                event(
+                    "update",
+                    &Value::Null,
+                    &json!({"id": 1, "day": "2024-03-01"})
+                )
+            )]
+        );
+        assert_eq!(skipped, 1);
+        assert_eq!(offsets, HashMap::from([(0, 5), (1, 6)]));
+    }
+
+    /// An update that replaces a value the mapping cannot hold still has to reach the consumer,
+    /// which never got the row before it.
+    #[test]
+    fn given_change_with_an_unconvertible_row_should_drop_only_what_it_cannot_write() {
+        let good = json!({"id": 1, "day": "2024-02-29"});
+        let update = |before, after| {
+            vec![
+                (ChangeType::UpdateBefore, 4, 1, before),
+                (ChangeType::UpdateAfter, 5, 1, after),
+            ]
+        };
+        for (case, changes, expected) in [
+            (
+                "before",
+                update(NO_SUCH_DAY, DAY),
+                Some(event("update", &Value::Null, &good)),
+            ),
+            ("after", update(DAY, NO_SUCH_DAY), None),
+            ("before and after", update(NO_SUCH_DAY, NO_SUCH_DAY), None),
+            (
+                "insert",
+                vec![(ChangeType::Insert, 5, 1, NO_SUCH_DAY)],
+                None,
+            ),
+            (
+                "update without the row before it",
+                vec![(ChangeType::UpdateAfter, 5, 1, NO_SUCH_DAY)],
+                None,
+            ),
+            (
+                "delete",
+                vec![(ChangeType::Delete, 5, 1, NO_SUCH_DAY)],
+                None,
+            ),
+        ] {
+            let (messages, skipped, offsets) =
+                build_changes(&changelog_source(false), changelog(0, &changes));
+
+            assert_eq!(skipped, u64::from(expected.is_none()), "{case}");
+            let events: Vec<Value> = messages.into_iter().map(|(_, event)| event).collect();
+            assert_eq!(events, expected.into_iter().collect::<Vec<_>>(), "{case}");
+            assert_eq!(offsets, HashMap::from([(0, 6)]), "{case}");
+        }
+    }
+
+    #[test]
+    fn given_metadata_when_reading_a_changelog_should_add_it_to_the_source() {
+        let changes = [
+            (ChangeType::UpdateBefore, 4, 1, DAY),
+            (ChangeType::UpdateAfter, 5, 1, NEXT_DAY),
+        ];
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+
+        let (messages, _) = runtime
+            .block_on(changelog_source(true).build_batch(changelog(2, &changes)))
+            .expect("The batch should build");
+
+        let event: Value =
+            serde_json::from_slice(&messages[0].payload).expect("The payload is JSON");
+        assert_eq!(
+            event["source"],
+            json!({
+                "database": "analytics",
+                "table": "events",
+                "bucket": 2,
+                "offset": 5,
+                "timestamp": CREATED_TIME + 5,
+            })
+        );
+        assert_eq!(
+            event["after"],
+            json!({"id": 1, "day": "2024-03-01"}),
+            "The row itself should hold its columns only"
+        );
+        assert_eq!(
+            messages[0].origin_timestamp,
+            origin_timestamp_micros(CREATED_TIME + 5)
+        );
+    }
+
+    #[test]
+    fn given_nack_when_reading_a_changelog_should_send_the_same_changes_again() {
+        let source = changelog_source(false);
+        let changes = [
+            (ChangeType::Insert, 10, 1, DAY),
+            (ChangeType::UpdateBefore, 11, 1, DAY),
+            (ChangeType::UpdateAfter, 12, 1, NEXT_DAY),
+        ];
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
+        runtime.block_on(async {
+            let (rejected, _) = source
+                .build_batch(changelog(0, &changes))
+                .await
+                .expect("The batch should build");
+            source
+                .on_batch_result(SourceBatchResult::Nack)
+                .await
+                .expect("NACK should be applied");
+
+            let replayed = source
+                .poll()
+                .await
+                .expect("The rejected changes should be polled again");
+
+            let summary = |messages: &[ProducedMessage]| {
+                messages
+                    .iter()
+                    .map(|message| (message.id, message.payload.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rejected.len(), 2);
+            assert_eq!(summary(&replayed.messages), summary(&rejected));
+            source
+                .on_batch_result(SourceBatchResult::Ack)
+                .await
+                .expect("ACK should be applied");
+            let committed = source.state.lock().await;
+            assert_eq!(committed.bucket_offsets, HashMap::from([(0, 13)]));
+            assert_eq!(committed.messages_produced, 2);
+        });
     }
 
     fn field(name: &str) -> DataField {
@@ -4825,6 +5475,7 @@ mod tests {
         );
         assert!(!source.include_metadata);
         assert!(!source.client_config(&[]).is_sasl_enabled());
+        assert!(matches!(source.configured_table_type(), Ok(TableType::Log)));
         assert!(matches!(
             source.validate_config(),
             Ok(StartingOffset::Earliest)

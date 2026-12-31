@@ -18,7 +18,7 @@
 [package]
 name = "iggy_connector_fluss_source"
 version = "0.6.0"
-description = "Iggy Apache Fluss source connector for producing messages from Fluss log tables"
+description = "Iggy Apache Fluss source connector for producing messages from Fluss tables"
 edition = "2024"
 license = "Apache-2.0"
 keywords = ["iggy", "messaging", "streaming", "fluss", "source"]

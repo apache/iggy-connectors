@@ -33,6 +33,7 @@ batch_length = 100
 bootstrap_servers = "localhost:9123"
 database = "mydb"
 table = "events"
+# "primary_key" sends each change of a primary-key table.
 table_type = "log"
 starting_offset = "earliest"
 poll_interval = "1s"

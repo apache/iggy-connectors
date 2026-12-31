@@ -431,6 +431,76 @@ async fn given_sink_transform_error_when_batch_processed_should_not_count_filter
 
 #[iggy_harness(
     server(connectors_runtime(
+        config_path = "tests/runtime/sink_delivery_stop.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_at_least_once_sink_when_a_message_stops_its_delivery_should_count_one_error(
+    harness: &TestHarness,
+) {
+    const SINK_KEY: &str = "http_delivery_stop";
+    const STATS_TIMEOUT: Duration = Duration::from_secs(10);
+    const STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
+    let mut messages = vec![IggyMessage::from("not JSON")];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("messages should reach Iggy");
+
+    let stats_url = format!(
+        "{}/stats",
+        harness
+            .connectors_runtime()
+            .expect("connector runtime should be available")
+            .http_url()
+    );
+    let http_client = Client::new();
+    let sink = timeout(STATS_TIMEOUT, async {
+        loop {
+            let snapshot: ConnectorRuntimeStats = http_client
+                .get(&stats_url)
+                .send()
+                .await
+                .expect("stats request should complete")
+                .error_for_status()
+                .expect("stats endpoint should succeed")
+                .json()
+                .await
+                .expect("stats response should decode");
+            let sink = snapshot
+                .connectors
+                .into_iter()
+                .find(|connector| connector.key == SINK_KEY)
+                .expect("sink should be reported");
+            if sink.status == ConnectorStatus::Error {
+                break sink;
+            }
+            sleep(STATS_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the message that does not decode should stop the delivery");
+
+    assert_eq!(
+        sink.errors, 1,
+        "the message that stopped the delivery counts once"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
         config_path = "tests/runtime/sink_missing_stream.toml"
     )),
     seed = seeds::connector_stream
@@ -471,5 +541,185 @@ async fn given_sink_with_missing_stream_when_runtime_starts_should_expose_iggy_e
     assert!(
         valid_sink.last_error.is_none(),
         "Healthy sibling sink should have no last_error"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/sink_panic.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_sinks_that_panic_when_runtime_runs_should_keep_the_healthy_sink_running(
+    harness: &TestHarness,
+) {
+    const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    const STATS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client should connect");
+    let stream_id: Identifier = seeds::names::STREAM.try_into().expect("valid stream name");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("valid topic name");
+    let mut messages = vec![IggyMessage::from(r#"{"message":"valid"}"#)];
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("message should reach Iggy");
+
+    let api_address = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available")
+        .http_url();
+    let http_client = Client::new();
+    let stats_url = format!("{api_address}/stats");
+    timeout(DELIVERY_TIMEOUT, async {
+        loop {
+            let snapshot: ConnectorRuntimeStats = http_client
+                .get(&stats_url)
+                .send()
+                .await
+                .expect("stats request should complete")
+                .error_for_status()
+                .expect("stats endpoint should succeed")
+                .json()
+                .await
+                .expect("stats response should decode");
+            let connector = |key: &str| {
+                snapshot
+                    .connectors
+                    .iter()
+                    .find(|connector| connector.key == key)
+            };
+            let panicked = connector("faulty_consume").is_some_and(|sink| sink.errors > 0);
+            let delivered = connector("stdout_valid")
+                .is_some_and(|sink| sink.messages_processed.is_some_and(|count| count >= 1));
+            if panicked && delivered {
+                break;
+            }
+            sleep(STATS_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("both the healthy and the panicking sink should get the message");
+
+    assert_runtime_healthy(&http_client, &api_address).await;
+    let sinks = fetch_sinks(&http_client, &api_address).await;
+    let status_of = |key: &str| {
+        sinks
+            .iter()
+            .find(|sink| sink.key == key)
+            .unwrap_or_else(|| panic!("sink {key} should be reported"))
+    };
+    let failed_open = status_of("faulty_open");
+    assert_eq!(failed_open.status, ConnectorStatus::Error);
+    assert!(
+        failed_open.last_error.is_some(),
+        "the sink that panicked in open should expose a last_error"
+    );
+    assert_eq!(status_of("stdout_valid").status, ConnectorStatus::Running);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/runtime/source_interface.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_source_of_another_plugin_interface_when_runtime_starts_should_refuse_it(
+    harness: &TestHarness,
+) {
+    let api_address = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available")
+        .http_url();
+    let http_client = Client::new();
+
+    assert_runtime_healthy(&http_client, &api_address).await;
+    let sources = fetch_sources(&http_client, &api_address).await;
+
+    let foreign = sources
+        .iter()
+        .find(|source| source.key == "foreign_interface")
+        .expect("Source of another plugin interface should be reported");
+    assert_eq!(foreign.status, ConnectorStatus::Error);
+    let last_error = foreign
+        .last_error
+        .as_ref()
+        .expect("Source of another plugin interface should expose a last_error");
+    assert!(
+        last_error.message.contains("plugin interface version 2")
+            && last_error.message.contains("version 1"),
+        "last_error should name both plugin interface versions, got: {}",
+        last_error.message
+    );
+
+    let valid_source = sources
+        .iter()
+        .find(|source| source.key == "random_valid")
+        .expect("Healthy sibling source should be reported");
+    assert_eq!(valid_source.status, ConnectorStatus::Running);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/sink_missing_stream.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_sink_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sinks", "stdout_missing_stream").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(
+        config_path = "tests/runtime/source_invalid_config.toml"
+    )),
+    seed = seeds::connector_stream
+)]
+async fn given_source_whose_setup_failed_when_restarted_should_close_each_instance_once(
+    harness: &TestHarness,
+) {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connector runtime should be available");
+
+    restart_failing_connector(&runtime.http_url(), "sources", "random_invalid").await;
+
+    assert_no_second_close(&runtime.collect_logs().0);
+}
+
+/// Restarts a connector that cannot start twice. The setup that fails at startup and the one of
+/// each restart close their own plugin instance, so each stop finds nothing left to close.
+async fn restart_failing_connector(api_address: &str, kind: &str, key: &str) {
+    let http_client = Client::new();
+    for _ in 0..2 {
+        let response = http_client
+            .post(format!("{api_address}/{kind}/{key}/restart"))
+            .send()
+            .await
+            .expect("restart request should complete");
+        assert!(
+            !response.status().is_success(),
+            "{kind}/{key} cannot start, so its restart should fail"
+        );
+    }
+}
+
+fn assert_no_second_close(logs: &str) {
+    assert!(
+        !logs.contains("did not close cleanly")
+            && !logs.contains("is not open and cannot be closed"),
+        "a stop must not close an instance that its failed setup closed already: {logs}"
     );
 }

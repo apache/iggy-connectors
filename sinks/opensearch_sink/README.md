@@ -619,16 +619,20 @@ with a shard on that node read-only. Do setup steps 1 and 2, and check that
 `POST _index_template/_simulate_index/orders-000001` shows the template's
 mapping. Then:
 
-1. Stop the sink on every runtime that runs it. With the local config
-   provider, set `enabled = false` in the file of its active config version,
-   and in `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it
-   overrides the file. With the HTTP config provider, make a version with
-   `enabled = false` the active one on the config server. Then restart the
-   runtime process, or stop the runtime. Do not use
-   `POST /sinks/{key}/restart` for this: it never checks `enabled`, so it
-   starts the sink again. Wait for the log line
-   `Sink: <name> is disabled (<key>)` on each runtime, or for the process to
-   exit.
+1. Stop the sink on every runtime that runs it. With the local config provider,
+   set `enabled = false` in the file of its active config version, and in
+   `IGGY_CONNECTORS_SINK_<KEY>_ENABLED` if that is set, since it overrides the
+   file. With the HTTP config provider, make a version with `enabled = false`
+   the active one on the config server. Then restart the runtime process or stop
+   the runtime. To stop the sink without that, add a version with
+   `enabled = false` through `POST /sinks/{key}/configs`, select it with
+   `PUT /sinks/{key}/configs/active`, and call `POST /sinks/{key}/restart`. A
+   restart starts from the version that `PUT /sinks/{key}/configs/active`
+   selected last, and from the newest version only when none was ever selected,
+   so a newer version alone can leave the sink writing. Then check that
+   `GET /sinks/{key}` shows `"enabled": false` and `"status": "stopped"` on each
+   runtime, or wait for the log line `Sink: <name> is disabled (<key>)` or for
+   the process to exit.
 
    A sink still writing hits the write block set in migration step 2. With
    `at_most_once` it drops every batch until it stops, and logs their
@@ -872,9 +876,9 @@ indexed.
 adds one. The sink's own retries, up to `max_retries` for each bulk request,
 run inside one call, so a call that fails after them counts once. At least
 once, each redelivery by the runtime is a new call and counts again if it
-fails. When the delivery stops, for example on a permanent failure or once
-`retry_max_attempts` runs out, the runtime counts the stop as well, so the
-last failed call and the stop together add two.
+fails. Stopping the delivery on a permanent failure or once
+`retry_max_attempts` runs out does not add a second error beyond the failed
+call that triggered it.
 
 The sink's own counters, reported in its close-time log line, count documents:
 `documents_indexed` the messages OpenSearch indexed and `errors` the

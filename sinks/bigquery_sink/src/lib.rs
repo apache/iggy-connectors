@@ -503,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn given_timeout_past_the_clock_range_should_parse_and_overflow_an_instant() {
+        let mut config = test_config();
+        config.timeout = Some("500000000000y".into());
+        let settings = Settings::from_config(1, &config);
+
+        assert!(settings.timeout > Duration::from_secs(u64::from(u32::MAX)));
+        assert_eq!(
+            tokio::time::Instant::now().checked_add(settings.timeout),
+            None
+        );
+    }
+
+    #[test]
     fn given_debug_format_should_not_leak_inline_credentials() {
         let mut config = test_config();
         config.credentials_path = Some("/secrets/sensitive-project/key.json".into());

@@ -319,7 +319,7 @@ impl Display for HttpConnectorsConfig {
     }
 }
 
-fn default_from_secs() -> IggyDuration {
+const fn default_from_secs() -> IggyDuration {
     IggyDuration::new_from_secs(10)
 }
 
@@ -492,7 +492,7 @@ const fn default_state_save_method() -> HttpStateMethod {
     HttpStateMethod::Put
 }
 
-fn default_state_retry() -> RetryConfig {
+const fn default_state_retry() -> RetryConfig {
     RetryConfig {
         enabled: true,
         max_attempts: 4,

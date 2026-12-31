@@ -66,6 +66,8 @@ Public `GET /health` returns success only while every serving instance on the li
 
 HTTP 200 confirms an in-memory enqueue. It does not confirm an Iggy write or durable storage. Process crashes and shutdown can lose accepted events. Sender retries and replayed batches can also create duplicates.
 
+A restart or a shutdown drains the source before it closes it, and during that drain the listener still answers 200 to webhooks that the source then drops at close. `http_source_dropped_on_close_total` counts them. Pause the senders, or route them elsewhere, before you restart or stop the source.
+
 The source retains a negatively acknowledged batch and retries it with bounded backoff. There is no fixed NACK stop limit by default. Set `max_consecutive_nacks` only when accepted webhooks can be replayed externally after a restart. A stopped source can leave a buffer that no task drains.
 
 Forward the provider's delivery ID and use it for application deduplication. An Iggy message ID stays stable for a batch replay, but a new HTTP request receives a new ID. The [source reference](https://github.com/apache/iggy/blob/server-0.10.0/core/connectors/sources/http_source/README.md) describes endpoint management, persistence and metrics.

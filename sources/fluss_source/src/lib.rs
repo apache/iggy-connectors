@@ -18,6 +18,9 @@
 //! Reads an Apache Fluss log table bucket by bucket and produces each row as a JSON message.
 
 mod mapping;
+#[cfg(test)]
+#[path = "../tests/fluss/fixtures/nested_values.rs"]
+mod nested_values;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat};
@@ -36,7 +39,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
@@ -55,6 +60,10 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The client adds `poll_timeout` to the current instant and the connector adds the two limits
 /// together. Both additions panic on overflow, which this cap keeps out of reach.
 const MAX_TIMEOUT: Duration = Duration::from_hours(24);
+/// The stack that a poll of the scanner runs on. fluss-rs decodes a nested column one level per
+/// call, and in a debug build the deepest column that it loads takes more than the 2 MiB stack
+/// of a tokio worker thread. A release build takes less, so there this is a margin.
+const DECODE_STACK: usize = 8 * 1024 * 1024;
 const MIN_PAUSE_AFTER_FAILED_POLL: Duration = Duration::from_secs(1);
 /// The wait before connecting again doubles up to this. Every client replaced while a server
 /// stays silent is kept in memory by fluss-rs 1.0, so the attempts have to thin out.
@@ -220,7 +229,8 @@ struct ClusterTable {
 #[async_trait]
 impl TableClient for ClusterTable {
     async fn poll(&self, timeout: Duration) -> fluss::error::Result<ScanRecords> {
-        self.scanner.poll(timeout).await
+        let mut records = pin!(self.scanner.poll(timeout));
+        poll_fn(|context| stacker::grow(DECODE_STACK, || records.as_mut().poll(context))).await
     }
 
     async fn seek(&self, offsets: &HashMap<i32, i64>) -> fluss::error::Result<()> {
@@ -316,7 +326,10 @@ enum StartingOffset {
 /// `starting_offset` as written in the configuration. A TOML integer, or an environment
 /// override made of digits, reaches the connector as a number rather than a string.
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 through 9223372036854775807"
+)]
 pub enum StartingOffsetValue {
     /// An offset given as a number.
     Offset(i64),
@@ -365,7 +378,8 @@ impl TryFrom<&StartingOffsetValue> for StartingOffset {
 fn invalid_starting_offset(value: impl std::fmt::Display) -> Error {
     Error::InitError(format!(
         "invalid starting_offset '{value}' for {CONNECTOR_NAME}, expected 'earliest', 'latest' or \
-         a non-negative offset"
+         an offset from 0 through {}",
+        i64::MAX
     ))
 }
 
@@ -706,7 +720,9 @@ impl FlussSource {
             let addresses = match timeout(limit, lookup_host(name)).await {
                 Ok(Ok(addresses)) => Ok(addresses.collect()),
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err(format!("no answer within {limit:?}")),
+                Err(_) => Err(format!(
+                    "no answer within {limit:?} (half of request_timeout)"
+                )),
             };
             (name.to_owned(), addresses)
         }))
@@ -1032,6 +1048,7 @@ impl FlussSource {
                 self.answered(
                     "the rewind of its scanner",
                     self.request_timeout,
+                    "request_timeout",
                     reader.client.seek(&committed),
                 )
                 .await?
@@ -1056,6 +1073,7 @@ impl FlussSource {
             .answered(
                 "a poll",
                 self.poll_timeout + self.request_timeout,
+                "poll_timeout + request_timeout",
                 reader.client.poll(self.poll_timeout),
             )
             .await?;
@@ -1099,6 +1117,7 @@ impl FlussSource {
                     .answered(
                         "the new connection",
                         self.request_timeout,
+                        "request_timeout",
                         self.connect_at_committed_offsets(),
                     )
                     .await?;
@@ -1126,14 +1145,19 @@ impl FlussSource {
     }
 
     /// Waits for `call` up to `limit`. Past it the client is due for a reconnect, or for a check
-    /// at the cap.
+    /// at the cap. If `call` refused the table before it ran out of time, that refusal is the
+    /// error, since no later read connects.
     async fn answered<T>(
         &self,
         request: &str,
         limit: Duration,
+        limit_setting: &str,
         call: impl Future<Output = T>,
     ) -> Result<T, Error> {
         timeout(limit, call).await.map_err(|_| {
+            if let Some(refusal) = self.refusal.get() {
+                return Error::InitError(refusal.clone());
+            }
             let wait = self.plan_reconnect();
             let when = if wait.is_zero() {
                 "at the next poll".to_owned()
@@ -1146,8 +1170,8 @@ impl FlussSource {
                 "connects again"
             };
             Error::Connection(format!(
-                "Apache Fluss did not answer {request} within {limit:?}, so the connector {next} \
-                 {when}"
+                "Apache Fluss did not answer {request} within {limit:?} ({limit_setting}), so the \
+                 connector {next} {when}"
             ))
         })
     }
@@ -1237,6 +1261,7 @@ impl FlussSource {
             .answered(
                 "a request for its end offsets and table id",
                 self.request_timeout,
+                "request_timeout",
                 async {
                     tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Latest),
@@ -1312,6 +1337,7 @@ impl FlussSource {
             .answered(
                 "a request for the offsets its buckets hold",
                 self.request_timeout,
+                "request_timeout",
                 async {
                     tokio::join!(
                         reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
@@ -1366,6 +1392,7 @@ impl FlussSource {
             .answered(
                 "a request for the earliest offsets",
                 self.request_timeout,
+                "request_timeout",
                 reader.client.list_offsets(&buckets, OffsetSpec::Earliest),
             )
             .await;
@@ -1405,9 +1432,10 @@ impl FlussSource {
                     self.id
                 ),
                 Err(_) => warn!(
-                    "{CONNECTOR_NAME} connector with ID: {} got no answer when it fetched \
-                     {back_in_range:?} (bucket and offset) again and tries at the next check",
-                    self.id
+                    "{CONNECTOR_NAME} connector with ID: {} got no answer within {:?} \
+                     (request_timeout) when it fetched {back_in_range:?} (bucket and offset) \
+                     again and tries at the next check",
+                    self.id, self.request_timeout
                 ),
             }
         }
@@ -1630,7 +1658,7 @@ impl Source for FlussSource {
         let limit = self.request_timeout;
         timeout(limit, self.open_inner()).await.unwrap_or_else(|_| {
             Err(Error::Connection(format!(
-                "Apache Fluss did not answer within {limit:?}"
+                "Apache Fluss did not answer within {limit:?} (request_timeout)"
             )))
         })
     }
@@ -2096,21 +2124,26 @@ mod tests {
         ScanRecords::new(records)
     }
 
+    /// Writes the rows into an Arrow batch and reads it back, so a test gets them as the scanner
+    /// hands rows over.
+    pub fn arrow_reader(row_type: &RowType, rows: &[GenericRow<'_>]) -> ArrowReader {
+        let mut builder =
+            RowAppendRecordBatchBuilder::new(row_type).expect("Failed to create batch builder");
+        for row in rows {
+            assert!(builder.append(row).expect("Failed to append row"));
+        }
+        let batch = builder
+            .build_arrow_record_batch()
+            .expect("Failed to build record batch");
+        ArrowReader::new(batch, Arc::new(row_type.clone())).expect("Failed to read batch")
+    }
+
     fn bucket_records(
         row_type: &RowType,
         first_offset: i64,
         rows: &[GenericRow<'_>],
     ) -> Vec<ScanRecord> {
-        let mut builder =
-            RowAppendRecordBatchBuilder::new(row_type).expect("Failed to create batch builder");
-        for row in rows {
-            builder.append(row).expect("Failed to append row");
-        }
-        let batch = builder
-            .build_arrow_record_batch()
-            .expect("Failed to build record batch");
-        let reader =
-            ArrowReader::new(batch, Arc::new(row_type.clone())).expect("Failed to read batch");
+        let reader = arrow_reader(row_type, rows);
         (0..rows.len())
             .map(|row_id| {
                 ScanRecord::new(
@@ -2481,19 +2514,6 @@ mod tests {
         assert!(source.validate_config().is_err());
     }
 
-    #[test]
-    fn given_negative_starting_offset_should_be_rejected() {
-        let mut config = test_config();
-        config.starting_offset = Some(StartingOffsetValue::Name("-1".to_owned()));
-        let source = FlussSource::new(1, config, None);
-
-        let error = source
-            .validate_config()
-            .expect_err("A negative offset should be rejected");
-
-        assert!(matches!(error, Error::InitError(message) if message.contains("-1")));
-    }
-
     /// The runtime hands plugin configuration over as JSON, where a TOML integer and an
     /// environment override made of digits both become numbers.
     fn config_with_starting_offset(starting_offset: &Value) -> FlussSourceConfig {
@@ -2535,6 +2555,52 @@ mod tests {
         let start = source.validate_config().expect("latest should be accepted");
 
         assert!(matches!(start, StartingOffset::Latest));
+    }
+
+    /// serde reports a value that fits no variant of an untagged enum without the field name.
+    #[test]
+    fn given_starting_offset_of_another_type_should_name_the_setting() {
+        for starting_offset in [
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(u64::MAX),
+        ] {
+            let mut config = connection_settings();
+            config["starting_offset"] = starting_offset.clone();
+
+            let error = serde_json::from_value::<FlussSourceConfig>(config)
+                .expect_err("A starting_offset of another type should be rejected")
+                .to_string();
+
+            assert!(
+                error.contains(&format!(
+                    "invalid starting_offset, expected 'earliest', 'latest' or an offset from 0 \
+                     through {}",
+                    i64::MAX
+                )),
+                "{starting_offset}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_starting_offset_out_of_range_should_name_the_accepted_range() {
+        let above_the_maximum = (i64::MAX as u64 + 1).to_string();
+        for starting_offset in ["-1", above_the_maximum.as_str()] {
+            let error = starting_offset
+                .parse::<StartingOffset>()
+                .expect_err("An offset out of range should be rejected");
+
+            assert!(
+                matches!(&error, Error::InitError(message)
+                    if message.contains(&format!("'{starting_offset}'"))
+                        && message.contains(&format!("an offset from 0 through {}", i64::MAX))),
+                "{starting_offset}: {error}"
+            );
+        }
+
+        let maximum = i64::MAX.to_string().parse::<StartingOffset>();
+        assert!(matches!(maximum, Ok(StartingOffset::Explicit(i64::MAX))));
     }
 
     #[test]
@@ -2619,13 +2685,13 @@ mod tests {
         )
     }
 
-    /// The mapping cannot write a nested type, but only the columns that `columns` picks are
-    /// read, so such a column is a problem only once it is picked.
+    /// The client drops the digits of a `TIME` below a millisecond, but only the columns that
+    /// `columns` picks are written, so such a column is a problem only once it is picked.
     #[test]
     fn given_unsupported_column_should_be_rejected_only_when_selected() {
         let table = log_table(&[
             ("id", DataTypes::int()),
-            ("tags", DataTypes::array(DataTypes::string())),
+            ("tags", DataTypes::array(DataTypes::time_with_precision(6))),
         ]);
         for (case, columns, accepted) in [
             ("left out", Some(vec!["id".to_owned()]), true),
@@ -3223,23 +3289,17 @@ mod tests {
         source.state.get_mut().table = Some(events_table(1));
         let runtime = tokio::runtime::Runtime::new().expect("failed to create test runtime");
 
-        let error = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The end offsets should get no answer");
-        let refused = runtime
-            .block_on(source.read())
-            .err()
-            .expect("The next read should be refused");
-
-        assert!(
-            matches!(&error, Error::Connection(message) if message.contains("did not answer")),
-            "unexpected error: {error}"
-        );
-        assert!(
-            matches!(&refused, Error::InitError(message) if message.contains("not from table")),
-            "unexpected error: {refused}"
-        );
+        for read in ["the read that finds it", "the next read"] {
+            let error = runtime
+                .block_on(source.read())
+                .err()
+                .expect("A table created again should be refused");
+            assert!(
+                matches!(&error, Error::InitError(message) if message.contains("not from table")),
+                "{read}: unexpected error: {error}"
+            );
+            assert!(!source.reconnect_planned(), "{read}");
+        }
     }
 
     /// fluss-rs 1.0 keeps waiting on an offset request the connector gave up on, so a silent
@@ -3269,7 +3329,7 @@ mod tests {
             assert!(
                 first
                     .to_string()
-                    .contains("did not answer a request for the offsets its buckets hold"),
+                    .contains("did not answer a request for the offsets its buckets hold within 50ms (request_timeout)"),
                 "{case}: unexpected error: {first}"
             );
             assert_eq!(
@@ -3610,7 +3670,7 @@ mod tests {
             .expect("The attempt should get no answer");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer the new connection within 300ms")
+                if message.contains("did not answer the new connection within 300ms (request_timeout)")
                     && message.ends_with("connects again in 16s")),
             "unexpected error: {error}"
         );
@@ -3635,7 +3695,7 @@ mod tests {
             panic!("open() should fail by itself, got {opened:?}");
         };
         assert!(
-            matches!(&error, Error::Connection(message) if message.contains("did not answer within 300ms")),
+            matches!(&error, Error::Connection(message) if message.contains("did not answer within 300ms (request_timeout)")),
             "unexpected error: {error}"
         );
     }
@@ -3870,7 +3930,7 @@ mod tests {
             .expect("A poll that never ends should time out");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer a poll within 60ms")),
+                if message.contains("did not answer a poll within 60ms (poll_timeout + request_timeout)")),
             "unexpected error: {error}"
         );
 
@@ -4004,6 +4064,7 @@ mod tests {
                 .block_on(source.answered(
                     "a request",
                     Duration::from_millis(10),
+                    "request_timeout",
                     std::future::pending::<()>(),
                 ))
                 .expect_err("A request that never ends should time out")
@@ -4076,7 +4137,7 @@ mod tests {
             .expect("The first check of a reader should not get an answer");
         assert!(
             matches!(&error, Error::Connection(message)
-                if message.contains("did not answer a request for its end offsets and table id within 50ms")),
+                if message.contains("did not answer a request for its end offsets and table id within 50ms (request_timeout)")),
             "unexpected error: {error}"
         );
         assert_eq!(source.unanswered.load(Ordering::Acquire), 1);
@@ -4829,9 +4890,6 @@ mod tests {
     #[test]
     fn given_setting_of_the_wrong_type_should_fail_to_deserialize() {
         for (setting, value) in [
-            ("starting_offset", serde_json::json!(1.5)),
-            ("starting_offset", serde_json::json!(true)),
-            ("starting_offset", serde_json::json!(u64::MAX)),
             ("batch_size", serde_json::json!(-1)),
             ("batch_size", serde_json::json!("many")),
             ("batch_size", serde_json::json!(u64::MAX)),

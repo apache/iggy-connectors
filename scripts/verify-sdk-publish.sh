@@ -73,6 +73,7 @@ AUTO_INSTALL="${AUTO_INSTALL:-0}"
 CORE_CRATES=(
     iggy_binary_protocol
     iggy_common
+    iggy_ipc
     iggy
 )
 SDK_CRATE="iggy_connector_sdk"

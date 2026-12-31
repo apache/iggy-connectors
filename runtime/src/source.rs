@@ -18,6 +18,7 @@
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
 use flume::{Receiver, Sender};
+use futures::FutureExt;
 use iggy::prelude::StreamCreateOptions;
 use iggy::prelude::{
     Client, DirectConfig, HeaderKey, HeaderValue, Identifier, IggyClient, IggyDuration, IggyError,
@@ -29,14 +30,16 @@ use iggy_connector_sdk::{
     ConnectorState, DecodedMessage, Error as SdkError, ProducedMessages, Schema, StreamEncoder,
     TopicMetadata,
     source::{
-        BatchResultCallback, HandleCallback, SourceBatchResult, SourceStopReason,
-        SourceStoppedCallback,
+        BATCH_RESULT_STOPS_SOURCE, BatchResultCallback, HandleCallback, SourceBatchResult,
+        SourceStopReason, SourceStoppedCallback,
     },
     transforms::Transform,
 };
 use std::{
+    any::Any,
     collections::{BTreeMap, HashMap},
     future::Future,
+    panic::AssertUnwindSafe,
     str::FromStr,
     sync::{Arc, LazyLock, atomic::Ordering},
     time::Instant,
@@ -44,23 +47,23 @@ use std::{
 use tracing::{debug, error, info, trace, warn};
 
 use crate::benchmark;
-use crate::configs::connectors::SourceConfig;
+use crate::configs::connectors::{SourceConfig, StreamProducerConfig, TransformsConfig};
 use crate::context::RuntimeContext;
-use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
+use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, SendError, StoredState};
 use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
-use crate::metrics::SourceLabels;
+use crate::metrics::{ConnectorType, SourceLabels};
 use crate::plugin_instance::PluginInstanceGuard;
+use crate::shutdown::ShutdownSignal;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SourceApi, SourceConnector, SourceConnectorPlugin,
-    SourceConnectorProducer, SourceConnectorWrapper, resolve_plugin_path,
+    SourceConnectorProducer, SourceConnectorWrapper, check_plugin_interface, resolve_plugin_path,
     state::{StateStorage, StateStorageFactory},
     transform,
 };
-use iggy_connector_sdk::api::ConnectorStatus;
 use prometheus_client::metrics::counter::Counter;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 const MAX_FAILED_TAIL_RETRIES: u32 = 3;
@@ -88,6 +91,20 @@ pub fn cleanup_sender(plugin_id: u32) {
     let _: Option<_> = SOURCE_SENDERS.remove(&plugin_id);
 }
 
+#[cfg(test)]
+pub fn insert_test_sender(plugin_id: u32) {
+    let (sender, _receiver) = flume::unbounded();
+    let (stop_sender, _stop_receiver) = mpsc::unbounded_channel();
+    let _: Option<_> = SOURCE_SENDERS.insert(
+        plugin_id,
+        SourceSenderEntry {
+            sender,
+            stop_sender,
+            error_counter: Counter::default(),
+        },
+    );
+}
+
 extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
     if let Some(entry) = SOURCE_SENDERS.get(&plugin_id) {
         let _notified = entry.stop_sender.send(SourceStopReason::from(reason));
@@ -108,20 +125,21 @@ extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
 /// enabled source's state: the store is unhealthy, so the process must fail
 /// rather than rewind the source or mint a `FailedPlugin`. Unclassified
 /// state-load failures (the file backend) keep the per-connector path.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     source_configs: HashMap<String, SourceConfig>,
     iggy_client: &IggyClient,
     state_factory: &Arc<dyn StateStorageFactory>,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SourceConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut source_connectors: HashMap<String, SourceConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in source_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so source: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Source: {name} is disabled ({key})");
             continue;
@@ -153,16 +171,22 @@ pub async fn init(
         );
 
         let state_storage = state_factory.storage_for(&key)?;
-        let Some(stored) = load_plugin_state(
+        let load_outcome = load_plugin_state_until_shutdown(
             &state_storage,
             &key,
             plugin_id,
             &config,
             &mut failed_plugins,
+            shutdown,
         )
-        .await?
-        else {
-            continue;
+        .await?;
+        let stored = match load_outcome {
+            StateLoadOutcome::Loaded(stored) => stored,
+            StateLoadOutcome::Failed => continue,
+            StateLoadOutcome::Shutdown => {
+                info!("Shutting down, so source: {name} ({key}) is not started.");
+                break;
+            }
         };
         let connector = match source_connectors.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -170,15 +194,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SourceApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message =
-                            format!("Failed to load source container from {path}: {error}");
+                    Err(message) => {
                         error!("Source: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -200,7 +218,7 @@ pub async fn init(
                 })
             }
         };
-        let plugin = initialize_plugin(
+        let Some(plugin) = initialize_plugin(
             connector,
             plugin_id,
             &key,
@@ -208,12 +226,59 @@ pub async fn init(
             &config,
             iggy_client,
             (stored, state_storage),
+            shutdown,
         )
-        .await;
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
     Ok((source_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SourceApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SourceApi>::load(path) }
+        .map_err(|error| format!("Failed to load source container from {path}: {error}"))?;
+    let reported = container
+        .iggy_source_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Source, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
+}
+
+enum StateLoadOutcome {
+    Loaded(StoredState),
+    Failed,
+    Shutdown,
+}
+
+async fn load_plugin_state_until_shutdown(
+    state_storage: &StateStorage,
+    key: &str,
+    plugin_id: u32,
+    config: &SourceConfig,
+    failed_plugins: &mut Vec<FailedPlugin>,
+    shutdown: &ShutdownSignal,
+) -> Result<StateLoadOutcome, RuntimeError> {
+    let mut shutdown_rx = shutdown.clone();
+    let loaded = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return Ok(StateLoadOutcome::Shutdown),
+        loaded = load_plugin_state(state_storage, key, plugin_id, config, failed_plugins) => loaded?,
+    };
+    if shutdown.is_requested() {
+        return Ok(StateLoadOutcome::Shutdown);
+    }
+    Ok(loaded.map_or(StateLoadOutcome::Failed, StateLoadOutcome::Loaded))
 }
 
 async fn load_plugin_state(
@@ -288,7 +353,8 @@ async fn initialize_plugin(
     config: &SourceConfig,
     iggy_client: &IggyClient,
     (stored, state_storage): (StoredState, StateStorage),
-) -> SourceConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SourceConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = init_source(
@@ -317,7 +383,7 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Source container with name: {name} ({key}) failed to initialize: {error}");
-        return plugin;
+        return Some(plugin);
     }
 
     // A plugin left with `error` set is skipped by `handle`, so nothing
@@ -325,24 +391,52 @@ async fn initialize_plugin(
     let instance_guard =
         PluginInstanceGuard::for_source(connector.container.clone(), plugin_id, key);
 
-    match setup_source_producer(key, config, iggy_client, stored).await {
-        Ok((producer, transforms)) => {
+    let mut shutdown_rx = shutdown.clone();
+    let setup_result = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => None,
+        result = async {
+            let encoders = stream_encoders(&config.streams).await?;
+            let transforms = load_source_transforms(config.transforms.as_ref()).await?;
+            setup_source_producer(
+                key,
+                config,
+                SourceSettings {
+                    encoders,
+                    transforms,
+                },
+                iggy_client,
+                stored,
+            )
+            .await
+        } => Some(result),
+    };
+    match setup_result {
+        Some(Ok((producer, transforms))) => {
             plugin.producer = Some(producer);
             plugin.transforms = transforms;
             instance_guard.disarm();
             info!(
                 "Source container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             let message = format!("Failed to set up source producer: {error}");
             error!("Source: {name} ({key}) - {message}");
             instance_guard.close().await;
 
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        None => {
+            info!(
+                "Shutting down during setup of source: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            instance_guard.close().await;
+            None
         }
     }
-    plugin
 }
 
 #[expect(
@@ -388,6 +482,106 @@ pub fn init_source(
     }
 }
 
+/// Checks what of the streams, transforms, and schemas of a source needs no connection, so that
+/// a restart can refuse a configuration that cannot start before it stops the running instance.
+/// Returns the stream encoders and transforms, which the restart starts with.
+pub async fn check_source_settings(
+    streams: &[StreamProducerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<SourceSettings, RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "No streams configured for source".to_owned(),
+        ));
+    }
+    let transforms = load_source_transforms(transforms).await?;
+    for stream in streams {
+        let _: IggyDuration = parse_linger_time(stream)?;
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let _: Identifier = Identifier::named(&stream.topic).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid topic name {:?} for stream {:?}: {error}",
+                stream.topic, stream.stream
+            ))
+        })?;
+    }
+    let encoders = stream_encoders(streams).await?;
+    Ok(SourceSettings {
+        encoders,
+        transforms,
+    })
+}
+
+/// The encoder of each stream of a source, in the order of its streams.
+pub type StreamEncoders = Vec<Arc<dyn StreamEncoder>>;
+
+/// The validated encoders and transforms built before a source starts.
+pub struct SourceSettings {
+    pub encoders: StreamEncoders,
+    pub transforms: Vec<Arc<dyn Transform>>,
+}
+
+/// Builds the encoder of each of `streams` on the blocking pool, since an Avro encoder reads
+/// its schema file and a slow file would hold the worker, and with it the HTTP API.
+pub async fn stream_encoders(
+    streams: &[StreamProducerConfig],
+) -> Result<StreamEncoders, RuntimeError> {
+    let streams = streams.to_vec();
+    spawn_blocking(move || streams.iter().map(stream_encoder).collect())
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Failed to create the stream encoders: {error}"
+            ))
+        })?
+}
+
+async fn load_source_transforms(
+    transforms_config: Option<&TransformsConfig>,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    let Some(transforms_config) = transforms_config else {
+        return Ok(Vec::new());
+    };
+    transform::load(transforms_config).await.map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn parse_linger_time(stream: &StreamProducerConfig) -> Result<IggyDuration, RuntimeError> {
+    IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms")).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
+    })
+}
+
+fn stream_encoder(stream: &StreamProducerConfig) -> Result<Arc<dyn StreamEncoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroEncoderConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroEncoderConfig::default()
+            };
+            Ok(Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro encoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.encoder())
+        }
+    }
+}
+
 /// Returns the last stream's producer with its encoder, and the transforms.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
@@ -397,29 +591,23 @@ pub fn init_source(
 pub async fn setup_source_producer(
     key: &str,
     config: &SourceConfig,
+    settings: SourceSettings,
     iggy_client: &IggyClient,
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
-    let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
-        for t in &loaded {
-            info!("Loaded transform: {:?} for source: {key}", t.r#type());
-        }
-        loaded
-    } else {
-        vec![]
-    };
+    let SourceSettings {
+        encoders,
+        transforms,
+    } = settings;
+    for t in &transforms {
+        info!("Loaded transform: {:?} for source: {key}", t.r#type());
+    }
 
     let mut last_producer = None;
     let mut last_encoder = None;
     let mut last_target = None;
-    for stream in &config.streams {
-        let linger_time = IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms"))
-            .map_err(|error| {
-                RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
-            })?;
+    for (stream, encoder) in config.streams.iter().zip(encoders) {
+        let linger_time = parse_linger_time(stream)?;
         ensure_durable_source_topic(iggy_client, &stream.stream, &stream.topic).await?;
         let batch_length = stream.batch_length.unwrap_or(1000);
         let mut builder = iggy_client
@@ -447,26 +635,6 @@ pub async fn setup_source_producer(
             })
         } else {
             None
-        };
-        let encoder: Arc<dyn StreamEncoder> = match stream.schema {
-            Schema::Avro => {
-                let avro_config = AvroEncoderConfig {
-                    schema_json: stream.avro_schema_json.clone(),
-                    schema_path: stream.avro_schema_path.clone(),
-                    ..AvroEncoderConfig::default()
-                };
-                Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(|error| {
-                    RuntimeError::InvalidConfiguration(format!(
-                        "Failed to create Avro encoder for stream '{}': {error}",
-                        stream.stream
-                    ))
-                })?)
-            }
-            other @ (Schema::Json
-            | Schema::Raw
-            | Schema::Text
-            | Schema::Proto
-            | Schema::FlatBuffer) => other.encoder(),
         };
         last_encoder = Some(encoder);
         last_producer = Some(producer);
@@ -553,6 +721,11 @@ struct SourceForwarder {
     batch_result_callback: BatchResultCallback,
     context: Arc<RuntimeContext>,
     labels: Arc<SourceLabels>,
+    /// What caused the last error that forwarding recorded for the source.
+    error_cause: Option<ErrorCause>,
+    /// Whether the plugin reports through the stop callback that its polling stopped. Without
+    /// the callback, only a batch result that answers `BATCH_RESULT_STOPS_SOURCE` tells of it.
+    reports_stops: bool,
 }
 
 impl SourceForwarder {
@@ -572,11 +745,7 @@ impl SourceForwarder {
         }
         self.context
             .sources
-            .update_status(
-                plugin_key,
-                ConnectorStatus::Running,
-                Some(&self.context.metrics),
-            )
+            .record_started(plugin_key, plugin_id, Some(&self.context.metrics))
             .await;
 
         let mut number = 1u64;
@@ -585,15 +754,13 @@ impl SourceForwarder {
             topic: self.producer.producer.topic().to_string(),
         };
 
-        let mut stop_reason = None;
         let mut stop_receiver_open = true;
-        loop {
+        let end = loop {
             let produced_batch = tokio::select! {
                 biased;
                 stopped = stop_receiver.recv(), if stop_receiver_open => {
                     if let Some(reason) = stopped {
-                        stop_reason = Some(reason);
-                        break;
+                        break ForwardingEnd::PluginStopped(reason);
                     }
                     stop_receiver_open = false;
                     continue;
@@ -601,52 +768,74 @@ impl SourceForwarder {
                 batch = receiver.recv_async() => batch,
             };
             let Ok(produced_batch) = produced_batch else {
-                break;
+                break ForwardingEnd::Drained;
             };
 
-            self.forward(produced_batch, &topic_metadata, &mut number)
-                .await;
-        }
-        info!("Source connector with ID: {plugin_id} stopped.");
-        // A self-stopped source must release its sender even when no manager stop follows.
-        cleanup_sender(plugin_id);
-        if let Some(reason) = stop_reason {
-            let error_msg = format!(
-                "Source polling stopped for connector with ID: {plugin_id}: {reason}; restart required"
-            );
-            match self
-                .context
-                .sources
-                .report_unexpected_stop(&self.plugin_key, &error_msg, &self.context.metrics)
+            // A panic would end the task with the source shown as Running and nothing
+            // forwarding its batches.
+            match AssertUnwindSafe(self.forward(produced_batch, &topic_metadata, &mut number))
+                .catch_unwind()
                 .await
             {
-                StopReport::NewError => {
-                    error!("{error_msg}");
-                    self.context
-                        .metrics
-                        .inc_errors_with_labels(&self.labels.counter);
+                Ok(None) => {}
+                Ok(Some(reason)) => break ForwardingEnd::PluginStopped(reason),
+                Err(payload) => {
+                    break ForwardingEnd::Panicked(panic_message(payload.as_ref()).to_owned());
                 }
-                StopReport::AlreadyError => error!("{error_msg}"),
-                StopReport::Ignored => {}
             }
-        } else {
-            self.context
-                .sources
-                .update_status(
-                    &self.plugin_key,
-                    ConnectorStatus::Stopped,
-                    Some(&self.context.metrics),
-                )
-                .await;
+        };
+        info!("Source connector with ID: {plugin_id} stopped.");
+        // A self-stopped source must release its sender even when no manager stop follows.
+        if let Err(error) = tokio::task::spawn_blocking(move || cleanup_sender(plugin_id)).await {
+            warn!(
+                "The sender cleanup of source connector with ID: {plugin_id} did not run to completion: {error}"
+            );
+        }
+        let error_msg = match end {
+            ForwardingEnd::Drained => {
+                self.context
+                    .sources
+                    .record_drained(&self.plugin_key, plugin_id, Some(&self.context.metrics))
+                    .await;
+                return;
+            }
+            ForwardingEnd::PluginStopped(reason) => format!(
+                "Source polling stopped for connector with ID: {plugin_id}: {reason}; restart required"
+            ),
+            ForwardingEnd::Panicked(message) => format!(
+                "Source connector with ID: {plugin_id} stopped forwarding batches after a panic: {message}; restart required"
+            ),
+        };
+        match self
+            .context
+            .sources
+            .report_unexpected_stop(
+                &self.plugin_key,
+                plugin_id,
+                &error_msg,
+                &self.context.metrics,
+            )
+            .await
+        {
+            StopReport::NewError => {
+                error!("{error_msg}");
+                self.context
+                    .metrics
+                    .inc_errors_with_labels(&self.labels.counter);
+            }
+            StopReport::AlreadyError => error!("{error_msg}"),
+            StopReport::Ignored => {}
         }
     }
 
+    /// Forwards one batch and hands its result to the plugin. Returns why the plugin stopped
+    /// polling when only its answer to that result tells of the stop.
     async fn forward(
         &mut self,
         produced_batch: ProducedBatch,
         topic_metadata: &TopicMetadata,
         number: &mut u64,
-    ) {
+    ) -> Option<SourceStopReason> {
         let plugin_id = self.plugin_id;
         let context = &self.context;
         let labels = &self.labels;
@@ -691,7 +880,9 @@ impl SourceForwarder {
                 count,
             )
             .await;
-        self.report_result(batch_id, batch_result, sent_count).await;
+        let stopped = self
+            .report_result(batch_id, batch_result, sent_count, state_save_us.is_some())
+            .await;
         let total_elapsed = total_start.elapsed();
         self.context
             .metrics
@@ -711,6 +902,7 @@ impl SourceForwarder {
                 benchmark::as_micros(total_elapsed),
             );
         }
+        stopped
     }
 
     fn decode(
@@ -781,7 +973,7 @@ impl SourceForwarder {
 
         let iggy_send_start = Instant::now();
         let send_result = if state_unavailable {
-            Err(IggyError::Error)
+            Err(SendError::Iggy(IggyError::Error))
         } else if processing_errors == 0 {
             match self.producer.exactly_once.as_mut() {
                 Some(exactly_once) => {
@@ -790,24 +982,23 @@ impl SourceForwarder {
                         .send(&context.iggy_clients.producer, state_storage, &mut messages)
                         .await
                 }
-                None => {
-                    send_with_failed_tail_retries(
-                        outgoing,
-                        plugin_id,
-                        &context.iggy_clients.producer,
-                        |messages| self.producer.producer.send(messages),
-                        |op| {
-                            context
-                                .iggy_clients
-                                .producer
-                                .resolve_operation(op, Instant::now() + BINARY_OPERATION_TIMEOUT)
-                        },
-                    )
-                    .await
-                }
+                None => send_with_failed_tail_retries(
+                    outgoing,
+                    plugin_id,
+                    &context.iggy_clients.producer,
+                    |messages| self.producer.producer.send(messages),
+                    |op| {
+                        context
+                            .iggy_clients
+                            .producer
+                            .resolve_operation(op, Instant::now() + BINARY_OPERATION_TIMEOUT)
+                    },
+                )
+                .await
+                .map_err(SendError::Iggy),
             }
         } else {
-            Err(IggyError::Error)
+            Err(SendError::Iggy(IggyError::Error))
         };
         let sent_count = if send_result.is_ok() {
             prepared_count
@@ -822,30 +1013,14 @@ impl SourceForwarder {
         // Total histogram + emit (below) run regardless of send outcome.
 
         if let Err(error) = send_result {
-            let error_msg = match pending_state_error.as_ref() {
-                Some(state_error) => {
-                    format!(
-                        "Rejected source batch {batch_id} while resolving a pending checkpoint for source connector with ID: {plugin_id}. {state_error}"
-                    )
-                }
-                None if state_latched => {
-                    format!(
-                        "Rejected source batch {batch_id} because state storage is latched for source connector with ID: {plugin_id}"
-                    )
-                }
-                None if processing_errors > 0 => {
-                    format!(
-                        "Rejected source batch {batch_id} after {processing_errors} decode or processing errors for source connector with ID: {plugin_id}"
-                    )
-                }
-                None => {
-                    format!(
-                        "Failed to send {prepared_count} messages to stream: {}, topic: {} by source connector with ID: {plugin_id}. {error}",
-                        self.producer.producer.stream(),
-                        self.producer.producer.topic(),
-                    )
-                }
-            };
+            let (error_msg, cause) = self.describe_rejection(
+                batch_id,
+                prepared_count,
+                processing_errors,
+                pending_state_error.as_ref(),
+                state_latched,
+                &error,
+            );
             error!("{error_msg}");
             context.metrics.inc_errors_with_labels(&labels.counter);
             let preserve_original_error =
@@ -854,14 +1029,62 @@ impl SourceForwarder {
             if !preserve_original_error {
                 context
                     .sources
-                    .set_error(plugin_key, &error_msg, Some(&context.metrics))
+                    .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.note_error_cause(cause, 0);
             }
 
             (SourceBatchResult::Nack, 0, iggy_send_elapsed, None)
         } else {
             let (result, state_save_us) = self.save_state(state, count, sent_count).await;
             (result, sent_count, iggy_send_elapsed, state_save_us)
+        }
+    }
+
+    /// The error of a batch that did not go out, and what caused it.
+    fn describe_rejection(
+        &self,
+        batch_id: u64,
+        prepared_count: usize,
+        processing_errors: u64,
+        pending_state_error: Option<&SdkError>,
+        state_latched: bool,
+        error: &SendError,
+    ) -> (String, ErrorCause) {
+        let plugin_id = self.plugin_id;
+        match (pending_state_error, error) {
+            (Some(state_error), _) => (
+                format!(
+                    "Rejected source batch {batch_id} while resolving a pending checkpoint for source connector with ID: {plugin_id}. {state_error}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, _) if state_latched => (
+                format!(
+                    "Rejected source batch {batch_id} because state storage is latched for source connector with ID: {plugin_id}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, SendError::State(state_error)) => (
+                format!(
+                    "Rejected source batch {batch_id} because its producer could not be saved to the state storage for source connector with ID: {plugin_id}. {state_error}"
+                ),
+                ErrorCause::State,
+            ),
+            (None, SendError::Iggy(_)) if processing_errors > 0 => (
+                format!(
+                    "Rejected source batch {batch_id} after {processing_errors} decode or processing errors for source connector with ID: {plugin_id}"
+                ),
+                ErrorCause::Batch,
+            ),
+            (None, SendError::Iggy(send_error)) => (
+                format!(
+                    "Failed to send {prepared_count} messages to stream: {}, topic: {} by source connector with ID: {plugin_id}. {send_error}",
+                    self.producer.producer.stream(),
+                    self.producer.producer.topic(),
+                ),
+                ErrorCause::Batch,
+            ),
         }
     }
 
@@ -925,8 +1148,9 @@ impl SourceForwarder {
                 context.metrics.inc_errors_with_labels(&labels.counter);
                 context
                     .sources
-                    .set_error(plugin_key, &error_msg, Some(&context.metrics))
+                    .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.note_error_cause(ErrorCause::State, sent_count);
                 (SourceBatchResult::Nack, None)
             }
             None => {
@@ -936,12 +1160,28 @@ impl SourceForwarder {
         }
     }
 
+    /// Records `cause` for the error that forwarding just reported. A state failure of a batch
+    /// that sent no messages says nothing about the sends, so an error of a send stays the cause
+    /// until a batch with messages goes out.
+    fn note_error_cause(&mut self, cause: ErrorCause, sent_count: usize) {
+        if cause == ErrorCause::State
+            && sent_count == 0
+            && self.error_cause == Some(ErrorCause::Batch)
+        {
+            return;
+        }
+        self.error_cause = Some(cause);
+    }
+
+    /// Hands the result of a batch to the plugin. Returns why the plugin stopped polling when its
+    /// answer says that it stopped and no stop callback reports that.
     async fn report_result(
-        &self,
+        &mut self,
         batch_id: u64,
         batch_result: SourceBatchResult,
         sent_count: usize,
-    ) {
+        state_saved: bool,
+    ) -> Option<SourceStopReason> {
         let batch_result_callback = self.batch_result_callback;
         let plugin_id = self.plugin_id;
         let context = &self.context;
@@ -952,12 +1192,21 @@ impl SourceForwarder {
         })
         .await
         .unwrap_or(-1);
-        if result_code != 0 {
-            if context.sources.is_stopping_or_stopped(plugin_key).await {
-                trace!(
-                    "Source connector with ID: {plugin_id} stopped before {batch_result:?} could be delivered for batch ID: {batch_id}"
-                );
-            } else {
+        if result_code == BATCH_RESULT_STOPS_SOURCE {
+            debug!(
+                "Source connector with ID: {plugin_id} received {batch_result:?} for batch ID: {batch_id} and stops polling"
+            );
+            // Without the callback, this answer is the only word of the stop, and it names no
+            // reason.
+            if !self.reports_stops {
+                return Some(SourceStopReason::Unexpected);
+            }
+        } else if result_code != 0 {
+            if context
+                .sources
+                .is_current_instance(plugin_key, plugin_id)
+                .await
+            {
                 let error_msg = format!(
                     "Failed to deliver {batch_result:?} for source connector with ID: {plugin_id}, batch ID: {batch_id}. Plugin returned: {result_code}"
                 );
@@ -965,20 +1214,69 @@ impl SourceForwarder {
                 context.metrics.inc_errors_with_labels(&labels.counter);
                 context
                     .sources
-                    .set_error(plugin_key, &error_msg, Some(&context.metrics))
+                    .set_error(plugin_key, plugin_id, &error_msg, Some(&context.metrics))
                     .await;
+                self.error_cause = Some(ErrorCause::Batch);
+            } else {
+                trace!(
+                    "Source connector with ID: {plugin_id} stopped before {batch_result:?} could be delivered for batch ID: {batch_id}"
+                );
             }
-        } else if should_recover_source(batch_result, sent_count) {
+        } else if should_recover_source(batch_result, sent_count, state_saved, self.error_cause) {
             context
                 .sources
-                .recover_from_error(plugin_key, Some(&context.metrics))
+                .recover_from_error(plugin_key, plugin_id, Some(&context.metrics))
                 .await;
+            self.error_cause = None;
         }
+        None
     }
 }
 
-fn should_recover_source(batch_result: SourceBatchResult, sent_count: usize) -> bool {
-    batch_result == SourceBatchResult::Ack && sent_count > 0
+/// How the forwarding loop of a source ended.
+enum ForwardingEnd {
+    /// The plugin and the manager let go of the sender, and no batch is left.
+    Drained,
+    /// The plugin reported that its polling stopped.
+    PluginStopped(SourceStopReason),
+    /// Forwarding a batch panicked, with this message.
+    Panicked(String),
+}
+
+/// The text of a panic, which `panic!` and `assert!` give as `&str` or `String`.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("the panic carries no message")
+}
+
+/// What caused an error that forwarding recorded, which decides what clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorCause {
+    /// A state save failed or could not run, so a later save that succeeds shows that the state
+    /// storage works again.
+    State,
+    /// A send, a batch or its result failed. A batch without messages never reaches Iggy, so only
+    /// a batch whose messages went out clears it.
+    Batch,
+}
+
+fn should_recover_source(
+    batch_result: SourceBatchResult,
+    sent_count: usize,
+    state_saved: bool,
+    cause: Option<ErrorCause>,
+) -> bool {
+    if batch_result != SourceBatchResult::Ack {
+        return false;
+    }
+    match cause {
+        Some(ErrorCause::Batch) => sent_count > 0,
+        Some(ErrorCause::State) => sent_count > 0 || state_saved,
+        None => false,
+    }
 }
 
 #[expect(
@@ -1000,6 +1298,7 @@ pub fn spawn_source_handler(
 ) -> Vec<JoinHandle<()>> {
     let (sender, receiver) = flume::unbounded();
     let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+    let reports_stops = register_stop_callback.is_some();
     let plugin_key = plugin_key.to_string();
     let labels = Arc::new(SourceLabels::new(&plugin_key));
     let _: Option<_> = SOURCE_SENDERS.insert(
@@ -1026,6 +1325,8 @@ pub fn spawn_source_handler(
             batch_result_callback,
             context,
             labels,
+            error_cause: None,
+            reports_stops,
         }
         .run(receiver, stop_receiver)
         .await;
@@ -1361,16 +1662,21 @@ mod tests {
     use crate::manager::sink::SinkManager;
     use crate::manager::source::{SourceDetails, SourceInfo, SourceManager};
     use crate::metrics::Metrics;
-    use crate::state::FileStateFactory;
+    use crate::state::{FileStateFactory, HttpStateFactory};
     use crate::stream::IggyClients;
     use iggy_common::IggyTimestamp;
+    use iggy_connector_sdk::api::ConnectorStatus;
     use iggy_connector_sdk::source::SendCallback;
+    use iggy_connector_sdk::transforms::TransformType;
     use secrecy::SecretString;
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::{Ready, ready};
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1402,6 +1708,10 @@ mod tests {
         DRAINED_BATCH_RESULT.store(u32::from(result), Ordering::SeqCst);
         DRAINED_BATCH_ID.store(batch_id, Ordering::SeqCst);
         0
+    }
+
+    extern "C" fn stop_after_batch_result(_: u32, _: u64, _: u8) -> i32 {
+        BATCH_RESULT_STOPS_SOURCE
     }
 
     async fn test_source_runtime(
@@ -1437,7 +1747,7 @@ mod tests {
                     path: "test".to_string(),
                     version: "test".to_string(),
                     enabled: true,
-                    status: ConnectorStatus::Stopped,
+                    status: ConnectorStatus::Starting,
                     last_error: None,
                     plugin_config_format: None,
                 },
@@ -1447,6 +1757,7 @@ mod tests {
                 },
                 handler_tasks: vec![],
                 container: None,
+                instance: None,
                 restart_guard: Arc::new(tokio::sync::Mutex::new(())),
             }]),
             api_key: SecretString::from("test".to_string()),
@@ -1458,6 +1769,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
+            shutting_down: watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }
@@ -1752,6 +2064,8 @@ mod tests {
                 batch_result_callback: ignore_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::clone(&labels),
+                error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         );
@@ -1765,7 +2079,12 @@ mod tests {
         .expect("forwarding loop should reach Running");
         context
             .sources
-            .set_error(&plugin_key, "prior send failure", Some(&context.metrics))
+            .set_error(
+                &plugin_key,
+                plugin_id,
+                "prior send failure",
+                Some(&context.metrics),
+            )
             .await;
         sender
             .send(ProducedBatch {
@@ -1806,6 +2125,192 @@ mod tests {
         assert!(!SOURCE_SENDERS.contains_key(&plugin_id));
     }
 
+    fn empty_batch_with_state(id: u64, state: u8) -> ProducedBatch {
+        ProducedBatch {
+            id,
+            messages: ProducedMessages {
+                schema: Schema::Raw,
+                messages: vec![],
+                state: Some(ConnectorState(vec![state])),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_failed_save_of_an_empty_batch_when_the_next_save_succeeds_should_recover_the_source()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let blocked_tmp = directory
+            .path()
+            .join(format!("source_{plugin_key}.state.tmp"));
+        std::fs::create_dir(&blocked_tmp).expect("a directory blocks the temp file");
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+                reports_stops: true,
+            }
+            .run(receiver, stop_receiver),
+        );
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        sender
+            .send(empty_batch_with_state(1, 1))
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while source.lock().await.info.status != ConnectorStatus::Error {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed save should set the error");
+
+        std::fs::remove_dir(&blocked_tmp).expect("the temp file path should clear");
+        sender
+            .send(empty_batch_with_state(2, 2))
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+
+        let state_file = directory.path().join(format!("source_{plugin_key}.state"));
+        assert_eq!(
+            std::fs::read(state_file).expect("the state is saved"),
+            vec![2]
+        );
+        let source = source.lock().await;
+        assert!(
+            source.info.last_error.is_none(),
+            "the save that worked should clear the error of the failed one: {:?}",
+            source.info.last_error
+        );
+        assert_ne!(source.info.status, ConnectorStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn given_a_failed_batch_when_an_empty_checkpoint_fails_and_then_saves_should_keep_the_error()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let blocked_tmp = directory
+            .path()
+            .join(format!("source_{plugin_key}.state.tmp"));
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+                reports_stops: true,
+            }
+            .run(receiver, stop_receiver),
+        );
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        // A message that does not decode fails its batch, which sends nothing.
+        sender
+            .send(ProducedBatch {
+                id: 1,
+                messages: ProducedMessages {
+                    schema: Schema::Json,
+                    messages: vec![iggy_connector_sdk::ProducedMessage {
+                        id: None,
+                        checksum: None,
+                        timestamp: None,
+                        origin_timestamp: None,
+                        headers: None,
+                        payload: b"not json".to_vec(),
+                    }],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while source.lock().await.info.status != ConnectorStatus::Error {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed batch should set the error");
+
+        std::fs::create_dir(&blocked_tmp).expect("a directory blocks the temp file");
+        sender
+            .send(empty_batch_with_state(2, 2))
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !source
+                .lock()
+                .await
+                .info
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains("Failed to save state"))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed save should replace the error message");
+        std::fs::remove_dir(&blocked_tmp).expect("the temp file path should clear");
+        sender
+            .send(empty_batch_with_state(3, 3))
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+
+        let state_file = directory.path().join(format!("source_{plugin_key}.state"));
+        assert_eq!(
+            std::fs::read(state_file).expect("the state is saved"),
+            vec![3]
+        );
+        let source = source.lock().await;
+        assert_eq!(
+            source.info.status,
+            ConnectorStatus::Error,
+            "a saved checkpoint without messages does not show that batches go out again: {:?}",
+            source.info.last_error
+        );
+        assert!(source.info.last_error.is_some());
+    }
+
     #[tokio::test]
     async fn given_queued_batch_when_stop_channel_closes_should_deliver_result_before_stopping() {
         DRAINED_BATCH_ID.store(0, Ordering::SeqCst);
@@ -1843,6 +2348,8 @@ mod tests {
                 batch_result_callback: record_drained_batch_result,
                 context: Arc::clone(&context),
                 labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+                reports_stops: true,
             }
             .run(receiver, stop_receiver),
         )
@@ -1859,6 +2366,274 @@ mod tests {
             .get(&plugin_key)
             .expect("source should remain registered");
         assert_eq!(source.lock().await.info.status, ConnectorStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn given_a_result_that_stops_the_source_when_reported_should_not_count_a_delivery_error()
+    {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        sender
+            .send(ProducedBatch {
+                id: 3,
+                messages: ProducedMessages {
+                    schema: Schema::Raw,
+                    messages: vec![],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        drop(sender);
+        drop(stop_sender);
+        let labels = Arc::new(SourceLabels::new(&plugin_key));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: stop_after_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::clone(&labels),
+                error_cause: None,
+                reports_stops: true,
+            }
+            .run(receiver, stop_receiver),
+        )
+        .await
+        .expect("forwarding loop should drain and stop");
+
+        assert_eq!(context.metrics.error_counter(&labels.counter).get(), 0);
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should remain registered");
+        let source = source.lock().await;
+        assert!(
+            source.info.last_error.is_none(),
+            "the plugin received the result, so no delivery failed: {:?}",
+            source.info.last_error
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_plugin_without_a_stop_callback_when_a_result_stops_it_should_report_the_stop_once()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        SOURCE_SENDERS.insert(
+            plugin_id,
+            SourceSenderEntry {
+                sender: sender.clone(),
+                stop_sender,
+                error_counter: Counter::default(),
+            },
+        );
+        let labels = Arc::new(SourceLabels::new(&plugin_key));
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: stop_after_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::clone(&labels),
+                error_cause: None,
+                reports_stops: false,
+            }
+            .run(receiver, stop_receiver),
+        );
+
+        sender
+            .send(ProducedBatch {
+                id: 1,
+                messages: ProducedMessages {
+                    schema: Schema::Raw,
+                    messages: vec![],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("a result that stops the plugin should end the forwarding loop")
+            .expect("forwarding task should complete");
+
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should remain registered");
+        let source = source.lock().await;
+        assert_eq!(source.info.status, ConnectorStatus::Error);
+        assert!(
+            source
+                .info
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.message.contains("restart required")),
+            "the stop should leave its reason: {:?}",
+            source.info.last_error
+        );
+        assert_eq!(context.metrics.error_counter(&labels.counter).get(), 1);
+        assert_eq!(context.metrics.get_sources_running(), 0);
+        assert!(!SOURCE_SENDERS.contains_key(&plugin_id));
+    }
+
+    #[tokio::test]
+    async fn given_a_stopping_source_when_its_forwarder_starts_should_not_mark_it_running() {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        source.lock().await.info.status = ConnectorStatus::Stopping;
+        let (sender, receiver) = flume::unbounded::<ProducedBatch>();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+                reports_stops: true,
+            }
+            .run(receiver, stop_receiver),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(source.lock().await.info.status, ConnectorStatus::Stopping);
+        assert_eq!(context.metrics.get_sources_running(), 0);
+        drop(sender);
+        drop(stop_sender);
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+    }
+
+    struct PanickingTransform;
+
+    impl Transform for PanickingTransform {
+        fn r#type(&self) -> iggy_connector_sdk::transforms::TransformType {
+            iggy_connector_sdk::transforms::TransformType::FilterFields
+        }
+
+        fn transform(
+            &self,
+            _metadata: &TopicMetadata,
+            _message: DecodedMessage,
+        ) -> Result<Option<DecodedMessage>, SdkError> {
+            panic!("the transform fails as the test asks");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_panicking_transform_when_a_batch_is_forwarded_should_stop_the_source_with_an_error()
+     {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let (sender, receiver) = flume::unbounded();
+        let (stop_sender, stop_receiver) = mpsc::unbounded_channel();
+        SOURCE_SENDERS.insert(
+            plugin_id,
+            SourceSenderEntry {
+                sender: sender.clone(),
+                stop_sender,
+                error_counter: Counter::default(),
+            },
+        );
+        let forwarding = tokio::spawn(
+            SourceForwarder {
+                plugin_id,
+                plugin_key: plugin_key.clone(),
+                verbose: false,
+                benchmark: false,
+                producer,
+                transforms: vec![Arc::new(PanickingTransform)],
+                state_storage,
+                batch_result_callback: ignore_batch_result,
+                context: Arc::clone(&context),
+                labels: Arc::new(SourceLabels::new(&plugin_key)),
+                error_cause: None,
+                reports_stops: true,
+            }
+            .run(receiver, stop_receiver),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context.metrics.get_sources_running() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("forwarding loop should reach Running");
+
+        sender
+            .send(ProducedBatch {
+                id: 1,
+                messages: ProducedMessages {
+                    schema: Schema::Raw,
+                    messages: vec![iggy_connector_sdk::ProducedMessage {
+                        id: None,
+                        checksum: None,
+                        timestamp: None,
+                        origin_timestamp: None,
+                        headers: None,
+                        payload: vec![1],
+                    }],
+                    state: None,
+                },
+            })
+            .expect("batch should enter the queue");
+        tokio::time::timeout(Duration::from_secs(2), forwarding)
+            .await
+            .expect("forwarding loop should stop")
+            .expect("forwarding task should complete");
+
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should remain registered");
+        let source = source.lock().await;
+        assert_eq!(source.info.status, ConnectorStatus::Error);
+        assert!(
+            source.info.last_error.is_some(),
+            "the panic should leave its reason"
+        );
+        assert_eq!(context.metrics.get_sources_running(), 0);
+        assert!(!SOURCE_SENDERS.contains_key(&plugin_id));
     }
 
     #[test]
@@ -1909,17 +2684,96 @@ mod tests {
 
     #[test]
     fn given_acknowledged_nonempty_batch_when_recovering_should_restore_source_status() {
-        assert!(should_recover_source(SourceBatchResult::Ack, 1));
+        assert!(should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
+            Some(ErrorCause::Batch)
+        ));
+        assert!(should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
+            Some(ErrorCause::State)
+        ));
+    }
+
+    #[test]
+    fn given_no_recorded_error_when_nonempty_batch_is_acked_should_skip_recovery() {
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            false,
+            None
+        ));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            1,
+            true,
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_healthy_source_when_nonempty_batch_is_acked_should_not_lock_manager() {
+        let plugin_id = next_plugin_id();
+        let plugin_key = format!("source_{plugin_id}");
+        let directory = tempfile::tempdir().expect("test directory should exist");
+        let (context, state_storage, producer) =
+            test_source_runtime(plugin_id, &plugin_key, directory.path()).await;
+        let source = context
+            .sources
+            .get(&plugin_key)
+            .expect("source should be registered");
+        let _details_guard = source.lock().await;
+        let mut forwarder = SourceForwarder {
+            plugin_id,
+            plugin_key,
+            verbose: false,
+            benchmark: false,
+            producer,
+            transforms: vec![],
+            state_storage,
+            batch_result_callback: ignore_batch_result,
+            context,
+            labels: Arc::new(SourceLabels::new("healthy")),
+            error_cause: None,
+            reports_stops: true,
+        };
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            forwarder.report_result(1, SourceBatchResult::Ack, 1, false),
+        )
+        .await
+        .expect("an ACK with no error to clear must not take the manager lock");
+        assert_eq!(stopped, None);
     }
 
     #[test]
     fn given_acknowledged_empty_batch_when_recovering_should_preserve_source_error() {
-        assert!(!should_recover_source(SourceBatchResult::Ack, 0));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            0,
+            false,
+            None
+        ));
+        assert!(!should_recover_source(
+            SourceBatchResult::Ack,
+            0,
+            true,
+            Some(ErrorCause::Batch)
+        ));
     }
 
     #[test]
     fn given_rejected_nonempty_batch_when_recovering_should_preserve_source_error() {
-        assert!(!should_recover_source(SourceBatchResult::Nack, 1));
+        assert!(!should_recover_source(
+            SourceBatchResult::Nack,
+            1,
+            false,
+            Some(ErrorCause::Batch)
+        ));
     }
 
     #[test]
@@ -2258,5 +3112,134 @@ mod tests {
             assert_eq!(result, Ok(()));
             assert_eq!(attempts, [vec![1, 2, 3]]);
         });
+    }
+
+    #[tokio::test]
+    async fn given_shutdown_during_checkpoint_read_when_initializing_sources_should_skip_opening() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind state server");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _bytes = stream.read(&mut buf).await.expect("read request");
+            // Signal shutdown while the HTTP checkpoint read is in flight, then
+            // reply 404 so load_plugin_state completes right as shutdown is set.
+            let _: bool = shutdown_tx.send_replace(true);
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 404");
+        });
+
+        let http_config = crate::configs::runtime::HttpStateConfig {
+            url: format!("http://{addr}/state"),
+            ..Default::default()
+        };
+        let factory: Arc<dyn StateStorageFactory> =
+            Arc::new(HttpStateFactory::new(&http_config).expect("http state factory"));
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        // An existing non-library file passes `resolve_plugin_path`, so if
+        // `source::init` fails to re-check shutdown after the checkpoint read,
+        // it reaches `load_container` and pushes a `FailedPlugin`.
+        let fake_plugin = dir.path().join("fake_source.so");
+        std::fs::write(&fake_plugin, b"not a shared library").expect("write fake plugin");
+
+        let mut source_configs = HashMap::new();
+        let _: Option<_> = source_configs.insert(
+            "random".to_owned(),
+            SourceConfig {
+                key: "random".to_owned(),
+                enabled: true,
+                name: "Random Source".to_owned(),
+                path: fake_plugin.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+
+        let (connectors, failed) =
+            init(source_configs, &IggyClient::default(), &factory, &shutdown)
+                .await
+                .expect("source init should return cleanly on shutdown");
+        server.await.expect("state server task");
+
+        assert!(
+            connectors.is_empty(),
+            "source must not be opened after shutdown arrived during checkpoint read"
+        );
+        assert!(
+            failed.is_empty(),
+            "source must skip container loading after shutdown arrived during checkpoint read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_a_proto_convert_schema_file_that_blocks_when_checking_source_settings_should_leave_the_worker_free()
+     {
+        const BLOCKED_SCHEMA_RELEASE: Duration = Duration::from_secs(2);
+        let directory = tempfile::TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.proto");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamProducerConfig {
+            stream: "test_stream".to_owned(),
+            topic: "test_topic".to_owned(),
+            ..StreamProducerConfig::default()
+        };
+        let transforms = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::ProtoConvert,
+                serde_json::json!({
+                    "enabled": true,
+                    "source_format": "json",
+                    "target_format": "proto",
+                    "schema_path": schema_path,
+                    "include_paths": [directory.path()],
+                    "message_type": "Event",
+                    "preserve_unknown_fields": false,
+                    "conversion_options": {
+                        "validate_messages": true,
+                        "pretty_json": false,
+                        "include_metadata": false,
+                        "type_url_prefix": "type.googleapis.com",
+                        "strict_mode": false
+                    }
+                }),
+            )]),
+        };
+        let check =
+            tokio::spawn(async move { check_source_settings(&[stream], Some(&transforms)).await });
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(
+                &schema_path,
+                "syntax = \"proto3\";\nmessage Event { string id = 1; }\n",
+            )
+            .expect("the proto schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while proto_convert compiles its schema file, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let settings = check
+            .await
+            .expect("the check should finish")
+            .expect("the proto transform should load");
+        assert_eq!(settings.transforms.len(), 1);
     }
 }

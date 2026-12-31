@@ -87,8 +87,8 @@ pub enum InvalidMessages {
 pub struct SinkDeliveryConfig {
     #[config_env(leaf)]
     pub guarantee: DeliveryGuarantee,
-    /// Attempts of a batch that fails transiently before the delivery stops. Unset retries until
-    /// the destination recovers.
+    /// Failed attempts in a row to deliver the messages of a partition, in `consume` and `flush`
+    /// alike, before the delivery stops. Unset retries until the destination recovers.
     #[config_env(leaf)]
     pub retry_max_attempts: Option<NonZeroU32>,
     pub retry_initial_backoff: String,
@@ -124,7 +124,7 @@ const DEFAULT_FLUSH_MAX_MESSAGES: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 /// path component. Requiring a leading letter or digit is what rules out `.`,
 /// `..` and hidden-file names outright, instead of relying on the `sink_` /
 /// `source_` filename prefix to neutralize them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConnectorKey(String);
 
 impl ConnectorKey {

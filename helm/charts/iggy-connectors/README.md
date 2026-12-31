@@ -49,7 +49,7 @@ Run `kubectl logs statefulset/iggy-connectors`. Look for `test_field` and `messa
 | `podSecurityContext`, `securityContext` | Pod and container permissions. To let the cluster assign IDs, set the Pod's `runAsUser`, `runAsGroup` and `fsGroup` to `null`. |
 | `startupProbe` | Defaults to `periodSeconds: 5`, `failureThreshold: 30` and `timeoutSeconds: 3`. Increase the failure threshold for slow plugins. |
 | `podAnnotations` | Extra Pod annotations. |
-| `terminationGracePeriodSeconds` | Time to drain and save state. Defaults to 60 seconds. |
+| `terminationGracePeriodSeconds` | Time to drain and save state. Defaults to 120 seconds. Sources and sinks stop at the same time. A source stops once its batch in flight is sent and its state saved, and a sink once its running plugin call returns and its consumers shut down, which alone takes about 70 seconds with the default `max_wait`. At most once, a consumer shutdown also moves the offset of each partition back, one partition after another with up to 30 seconds each. Set it above that sum for the slowest connector, as the [runtime shutdown guide](https://github.com/apache/iggy-connectors/blob/master/runtime/README.md#shutdown) describes. |
 
 ## Keep state across upgrades
 

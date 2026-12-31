@@ -396,7 +396,11 @@ impl ProtoStreamDecoder {
                     Type::Bool => {
                         simd_json::OwnedValue::Static(simd_json::StaticNode::Bool(value != 0))
                     }
-                    Type::Int32 | Type::Sfixed32 => simd_json::OwnedValue::from(value as i32),
+                    // An enum number is an int32 on the wire, so a negative one arrives as a
+                    // ten-byte varint like any other negative int32.
+                    Type::Int32 | Type::Sfixed32 | Type::Enum => {
+                        simd_json::OwnedValue::from(value as i32)
+                    }
                     Type::Int64 | Type::Sfixed64 => {
                         simd_json::OwnedValue::from(value.cast_signed())
                     }
@@ -417,8 +421,7 @@ impl ProtoStreamDecoder {
                     | Type::String
                     | Type::Group
                     | Type::Message
-                    | Type::Bytes
-                    | Type::Enum => simd_json::OwnedValue::from(value),
+                    | Type::Bytes => simd_json::OwnedValue::from(value),
                 };
                 Ok((json_value, new_cursor))
             }

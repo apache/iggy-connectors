@@ -74,4 +74,4 @@ podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
-terminationGracePeriodSeconds: 60
+terminationGracePeriodSeconds: 120

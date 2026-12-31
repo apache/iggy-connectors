@@ -20,8 +20,23 @@ use crate::configs::connectors::{SharedTransformConfig, TransformsConfig};
 use iggy_connector_sdk::transforms::Transform;
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::task::spawn_blocking;
 
-pub fn load(config: &TransformsConfig) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+/// Loads the enabled transforms on the blocking pool, because transforms such as
+/// `proto_convert` read and compile schema files synchronously.
+pub async fn load(config: &TransformsConfig) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    if config.transforms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = config.clone();
+    spawn_blocking(move || load_sync(&config))
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+        })?
+}
+
+fn load_sync(config: &TransformsConfig) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
     let mut transforms: Vec<Arc<dyn Transform>> = vec![];
     for (r#type, transform_config) in &config.transforms {
         let shared_config = if transform_config.is_null() {

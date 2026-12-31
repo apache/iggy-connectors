@@ -127,7 +127,7 @@ The `Error` enum (in `lib.rs`) is `Clone + PartialEq + Eq + Hash`. New variants 
 1. Document migration in the SDK changelog (and `sdk/README.md`).
 2. Update every in-tree plugin in the same PR. CI builds them all.
 3. Bump SDK minor version.
-4. Note in PR description: dynamic plugins compiled against the old SDK version will fail to load with mismatched FFI symbols.
+4. If a plugin built with the old SDK would misread what the runtime sends, bump `PLUGIN_INTERFACE_VERSION` in `sdk/src/lib.rs`, so the runtime refuses such a plugin. Note it in the PR description. A changed meaning with unchanged symbols loads without any FFI error, and only this version tells the runtime.
 
 Non-breaking additions (new default method, new struct field with `#[serde(default)]`, new variant on a non-exhaustive enum) are preferable.
 
@@ -138,13 +138,15 @@ The macros (in `sink.rs` and `source.rs`) generate:
 - `iggy_<kind>_open(id, config_ptr, config_len, [state_ptr, state_len,] log_callback) -> i32`
 - `iggy_sink_consume(id, ...)` / `iggy_source_handle(id, callback) -> i32`
 - `iggy_<kind>_close(id) -> i32`
-- `iggy_<kind>_version() -> *const c_char` (static lifetime, from `env!("CARGO_PKG_VERSION")`)
+- `iggy_<kind>_version() -> *const c_char` (static lifetime, from `env!("CARGO_PKG_VERSION")`, the version of the plugin crate)
+- `iggy_<kind>_interface_version() -> u32` (`PLUGIN_INTERFACE_VERSION` of the SDK). The runtime loads it as optional, refuses another version and warns when it is missing.
 
 Invariants:
 
-- **Duplicate-ID guard** returns `-1` if the caller reopens an ID without closing first. Don't remove this - it prevents silent buffered-data loss.
+- **Panic guard.** Every generated function runs its body in `connector_macro_support::catch_panic`, which logs a panic and returns `-1`. A panic cannot unwind out of `extern "C"`, so a new exported function without it aborts the runtime.
+- **Duplicate-ID guard** returns `-1` if the caller reopens an ID without closing first, or while an open of it still runs (`connector_macro_support::open_instance` reserves the ID first). Don't remove this - it prevents silent buffered-data loss.
 - `INSTANCES: Lazy<DashMap<u32, SinkContainer<$type>>>` (and `SourceContainer<$type>` mirror) is the only mutable global the macro introduces - keep it that way.
-- Return codes: `0` success, `-1` invalid call, `1` open failure. Don't repurpose.
+- Return codes: `0` success, `-1` invalid call or caught panic, `1` open or close failure of the plugin. Don't repurpose.
 
 Changes to the FFI signature must update `runtime/src/main.rs::{SourceApi, SinkApi}` in the same PR.
 

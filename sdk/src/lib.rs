@@ -62,9 +62,15 @@ pub use log::LogCallback;
 pub use transforms::Transform;
 
 #[doc(hidden)]
-pub mod connector_macro_support {
-    pub use dashmap::DashMap;
-}
+pub mod connector_macro_support;
+
+/// The version of the interface between the runtime and a plugin library.
+///
+/// The interface is the set of functions that `sink_connector!` and `source_connector!` export,
+/// and the meaning of the data they exchange. It changes when a plugin built with an older SDK
+/// would misread what the runtime sends, so the runtime refuses a plugin that reports another
+/// version.
+pub const PLUGIN_INTERFACE_VERSION: u32 = 1;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -304,10 +310,10 @@ impl Payload {
     ///
     /// A `Payload::Json` is borrowed as it is. A `Payload::Proto` is parsed,
     /// because `proto_convert` puts the JSON text it was handed there whenever
-    /// it has no descriptor or the encode fails, and puts arbitrary text there
-    /// on its text and raw paths. The parse can therefore fail by design, and
-    /// `None` means the text has to be treated as text. Every other variant is
-    /// `None`.
+    /// it has no descriptor or the document is not an object, and puts
+    /// arbitrary text there on its text and raw paths. The parse can therefore
+    /// fail by design, and `None` means the text has to be treated as text.
+    /// Every other variant is `None`.
     ///
     /// Proto text is parsed from a copy: `simd_json` mutates its buffer even when
     /// the parse fails, and the text has to survive for the fallback.

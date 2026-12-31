@@ -20,7 +20,7 @@ description: Rust pre-merge testing and linting github iggy actions
 
 inputs:
   task:
-    description: "Task to run (check, check-msrv, fmt, clippy, sort, machete, doctest, verify-publish, build-aarch64-gnu, build-aarch64-musl, build-macos-aarch64, clippy-macos-aarch64, test-server, test-build, test-cache, test)"
+    description: "Task to run (check, check-msrv, fmt, clippy, sort, machete, deny, doctest, verify-publish, build-aarch64-gnu, build-aarch64-musl, build-macos-aarch64, clippy-macos-aarch64, test-server, test-build, test-cache, test)"
     required: true
   component:
     description: "Component name (for context)"
@@ -51,10 +51,10 @@ runs:
         coverage: ${{ inputs.task == 'test-build' || inputs.task == 'test-cache' || inputs.task == 'test' }}
         # These tasks do not compile workspace crates and need no native
         # libraries. All compiling tasks keep the existing dependency setup.
-        install-system-dependencies: ${{ inputs.task != 'fmt' && inputs.task != 'sort' && inputs.task != 'machete' }}
+        install-system-dependencies: ${{ inputs.task != 'fmt' && inputs.task != 'sort' && inputs.task != 'machete' && inputs.task != 'deny' }}
         # Shards download the build artifact, and the test server has a cache
         # of its own. Metadata-only tasks need no target cache.
-        read-cache: ${{ (inputs.task == 'fmt' || inputs.task == 'sort' || inputs.task == 'machete' || inputs.task == 'test' || inputs.task == 'test-server') && 'false' || 'true' }}
+        read-cache: ${{ (inputs.task == 'fmt' || inputs.task == 'sort' || inputs.task == 'machete' || inputs.task == 'deny' || inputs.task == 'test' || inputs.task == 'test-server') && 'false' || 'true' }}
         save-cache: ${{ inputs.save-cache }}
         # The other tasks fit within the runner's available disk space.
         free-disk-space: ${{ (inputs.task == 'verify-publish' || inputs.task == 'build-aarch64-gnu' || inputs.task == 'build-aarch64-musl' || inputs.task == 'build-macos-aarch64' || inputs.task == 'clippy-macos-aarch64') && 'true' || 'false' }}
@@ -78,6 +78,12 @@ runs:
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-machete
+
+    - name: Install cargo-deny
+      if: inputs.task == 'deny'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-deny@0.22.0
 
     # cargo-http-registry has no prebuilt artifact in taiki-e/install-action,
     # so it stays a source build. verify-publish is a low-frequency task.
@@ -141,6 +147,26 @@ runs:
       if: inputs.task == 'machete'
       run: cargo machete --with-metadata
       shell: bash
+
+    - name: Cargo deny
+      if: inputs.task == 'deny'
+      run: ./scripts/ci/cargo-deny.sh
+      shell: bash
+
+    # RustSec updates must not fail the fail-fast Rust PR matrix.
+    - name: Cargo deny advisories (informational)
+      if: inputs.task == 'deny'
+      continue-on-error: true
+      shell: bash
+      run: |
+        status=0
+        timeout --kill-after=10s 5m ./scripts/ci/cargo-deny.sh advisories --format json 2>&1 \
+          | tee advisory-output.log || status=$?
+        if (( status != 0 )); then
+          advisory_ids=$(./scripts/ci/cargo-deny.sh advisory-ids < advisory-output.log) || advisory_ids=""
+          echo "::warning title=cargo-deny advisories::${advisory_ids:-Advisory scan failed. See the step log.}"
+        fi
+        exit "$status"
 
     - name: Doc test
       if: inputs.task == 'doctest'

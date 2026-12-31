@@ -283,7 +283,7 @@ mod tests {
         );
     }
 
-    /// A `proto_convert` transform that cannot encode falls back to proto text,
+    /// A `proto_convert` transform without a descriptor falls back to proto text,
     /// and the runtime tags that run `Schema::Proto`. Passthrough mode takes it
     /// as text, the way it reached this sink before batches were tagged from
     /// the payload.

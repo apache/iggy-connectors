@@ -55,7 +55,7 @@ include_metadata = true
 | `max_request_bytes` | usize | `8388608` | Upper bound for one `AppendRows` request, clamped to 64 KiB..9 MiB |
 | `max_retries` | u32 | `3` | Total attempts per call, including the first |
 | `retry_delay` | string | `"1s"` | Base retry delay |
-| `max_retry_delay` | string | `"30s"` | Upper bound for one retry delay |
+| `max_retry_delay` | string | `"30s"` | Upper bound for one retry delay. A `Retry-After` header on `tables.get` can lengthen a delay up to this bound, never past it |
 | `timeout` | string | `"30s"` | Overall startup timeout and deadline for each `tables.get`, write-stream setup and `AppendRows` operation |
 | `verbose_logging` | bool | `false` | Log each batch at info level instead of debug |
 | `emulator_endpoint` | string | none | REST endpoint override for local fakes and emulators. Must be set with `emulator_grpc_endpoint`; no credentials are used |
@@ -154,6 +154,11 @@ UTF-8 is written with replacement characters.
 - `UNAVAILABLE`, `UNKNOWN`, `CANCELLED`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `RESOURCE_EXHAUSTED` and `UNAUTHENTICATED` are retried up to `max_retries` attempts in total. This covers connection resets and transient token refresh failures; the configured timeout keeps permanently invalid credentials bounded.
 - Every other gRPC error, including `INVALID_ARGUMENT` and `PERMISSION_DENIED`, fails the request without a retry.
 - `tables.get` retries HTTP 429, 5xx and transport errors. A 403 or 404 fails `open()` immediately.
+- When a retried `tables.get` response carries a `Retry-After` header in whole seconds, the sink waits at least that long before the next attempt. A value shorter than the computed backoff keeps the backoff. A value longer than `max_retry_delay` is not followed: the wait is then just under `max_retry_delay`, within 20% below it.
+- `timeout` still bounds the whole `open()`. When the requested delay, cut to `max_retry_delay`, cannot end before the deadline and attempts remain, `open()` fails at once with the HTTP error, without waiting for the timeout.
+- With the defaults, `max_retry_delay` and `timeout` are both 30 s, so a `Retry-After` of about 30 s or more fails `open()` on the first throttled answer. To wait through it, give `timeout` one `max_retry_delay` of headroom for each throttled retry you expect, plus the time the requests and the write stream setup take. `timeout` is also the deadline for each request, including `AppendRows`, so raising it also delays the detection of a stalled write.
+- The runtime opens connectors one after another, so while this sink waits in `open()`, the connectors after it wait too, for up to `timeout`.
+- `AppendRows` and the write stream setup use gRPC and have no `Retry-After`.
 
 ### Bad rows
 
@@ -163,10 +168,10 @@ Every dropped row is logged at `warn` with its stream, topic, partition and offs
 
 ### Delivery semantics
 
-The connector runtime commits consumer group offsets when messages are polled, before `consume()` runs. If `consume()` returns an error, that batch is not redelivered and the affected consumer task stops until an operator restarts the connector. As a result:
+The connector runtime commits consumer group offsets when messages are polled, before `consume()` runs. If `consume()` returns an error, the runtime logs it, increments `iggy_connector_errors_total`, and continues consuming without redelivering that batch. As a result:
 
 - Rows in a request that hits a permanent error are lost. Requests split from the same polled batch are attempted independently, so earlier or later chunks may still be written.
-- When the retry budget is exhausted after an ambiguous transport failure, the connector cannot know whether that request was written. Its rows may be absent or duplicated and are counted as unconfirmed. The runtime increments `iggy_connector_errors_total`, marks the connector as errored and stops the affected consumer task.
+- When the retry budget is exhausted after an ambiguous transport failure, the connector cannot know whether that request was written. Its rows may be absent or duplicated and are counted as unconfirmed. The runtime logs the error, increments `iggy_connector_errors_total`, and continues to the next batch.
 - A process crash between the offset commit and a successful append also loses that batch.
 - The `_default` stream has no append offsets. When an append result is lost and the request is retried, rows can be written twice. Deduplicate downstream on `iggy_stream`, `iggy_topic`, `iggy_partition_id` and `iggy_offset`, for example:
 

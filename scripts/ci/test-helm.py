@@ -98,7 +98,9 @@ class ConnectorsChart(unittest.TestCase):
         host, port = http["address"].split(":")
         docs = self.render(DEMO, "--kube-version", "1.19.0")
         self.assertEqual(self.image, "apache/iggy-connect:" + metadata["appVersion"])
-        (container,) = docs["StatefulSet"]["spec"]["template"]["spec"]["containers"]
+        pod = docs["StatefulSet"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["terminationGracePeriodSeconds"], 120)
+        (container,) = pod["containers"]
         for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
             self.assertIn(
                 f"/dev/tcp/{host}/{port}\n", container[probe]["exec"]["command"][2]

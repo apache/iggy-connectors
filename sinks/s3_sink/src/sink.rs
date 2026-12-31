@@ -169,12 +169,13 @@ impl Sink for S3Sink {
             .ok_or_else(|| Error::InitError("S3 client not initialized".to_string()))?;
 
         let mut failure = None;
+        let mut key = BufferKey {
+            stream: topic_metadata.stream.clone(),
+            topic: topic_metadata.topic.clone(),
+            partition_id: 0,
+        };
         for partition in partitions {
-            let key = BufferKey {
-                stream: topic_metadata.stream.clone(),
-                topic: topic_metadata.topic.clone(),
-                partition_id: partition.partition_id,
-            };
+            key.partition_id = partition.partition_id;
             if failure.is_none() {
                 match self.upload_buffer(bucket, &key).await {
                     Ok(()) => continue,

@@ -58,6 +58,11 @@ const MIN_DURATION: Duration = Duration::from_millis(1);
 /// Smallest accepted request budget. Anything lower makes most real rows
 /// unwritable.
 const MIN_REQUEST_BYTES: usize = 64 * 1024;
+/// The scheme both Databricks URLs must have. With `http://`, the gRPC channel
+/// ignores its TLS settings without an error and sends the access token and
+/// the rows in plaintext.
+const HTTPS: &str = "https://";
+const HTTP: &str = "http://";
 
 /// Plugin configuration, deserialized from `[plugin_config]`.
 ///
@@ -93,8 +98,8 @@ pub struct DatabricksSinkConfig {
     pub max_retries: Option<u32>,
     /// Delay between attempts, e.g. `"1s"` (default `1s`).
     pub retry_delay: Option<String>,
-    /// Timeout of one attempt, from sending until the rows are durable
-    /// (default `30s`).
+    /// Timeout of one attempt until the rows are durable, with the request for
+    /// an access token when it needs one (default `30s`).
     pub timeout: Option<String>,
     /// Log every batch at info level instead of debug (default `false`).
     pub verbose_logging: Option<bool>,
@@ -126,7 +131,8 @@ pub struct DatabricksSink {
     config: DatabricksSinkConfig,
     settings: Settings,
     client: Option<UnaryClient>,
-    tls_config: Option<Arc<dyn TlsConfig>>,
+    /// Channel settings for a fake server without TLS. Only tests set them.
+    plaintext: Option<Arc<dyn TlsConfig>>,
     at_least_once: bool,
     counters: Counters,
 }
@@ -145,19 +151,28 @@ impl DatabricksSink {
             config,
             settings,
             client: None,
-            tls_config: None,
+            plaintext: None,
             at_least_once: false,
             counters: Counters::default(),
         }
     }
 
-    /// Replaces the TLS settings of the Zerobus channel. Lets a test reach a
-    /// plaintext fake server, which the runtime configuration cannot select.
+    /// Lets a test reach a fake server over `http://` with these channel
+    /// settings. The runtime builds the sink with `new`, so no configuration
+    /// can turn HTTPS off.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_tls_config(mut self, tls_config: Arc<dyn TlsConfig>) -> Self {
-        self.tls_config = Some(tls_config);
+    pub fn with_plaintext(mut self, tls_config: Arc<dyn TlsConfig>) -> Self {
+        self.plaintext = Some(tls_config);
         self
+    }
+
+    const fn scheme(&self) -> &'static str {
+        if self.plaintext.is_some() {
+            HTTP
+        } else {
+            HTTPS
+        }
     }
 }
 
@@ -168,7 +183,7 @@ impl fmt::Debug for DatabricksSink {
             .field("table", &self.config.table)
             .field("settings", &self.settings)
             .field("open", &self.client.is_some())
-            .field("custom_tls", &self.tls_config.is_some())
+            .field("plaintext", &self.plaintext.is_some())
             .field("at_least_once", &self.at_least_once)
             .field("counters", &self.counters)
             .finish_non_exhaustive()
@@ -212,8 +227,8 @@ impl Settings {
 
 impl DatabricksSinkConfig {
     /// Structural checks that need no network. Called from `open()` because
-    /// `new()` cannot fail.
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    /// `new()` cannot fail. `scheme` is the one both URLs must have.
+    pub(crate) fn validate(&self, scheme: &str) -> Result<(), Error> {
         for (name, value) in [
             ("workspace_url", self.workspace_url.as_str()),
             ("zerobus_endpoint", self.zerobus_endpoint.as_str()),
@@ -227,7 +242,8 @@ impl DatabricksSinkConfig {
                 )));
             }
         }
-        check_workspace_url(&self.workspace_url)?;
+        check_workspace_url(&self.workspace_url, scheme)?;
+        let _: &str = strip_scheme("zerobus_endpoint", &self.zerobus_endpoint, scheme)?;
         let parts: Vec<&str> = self.table.split('.').collect();
         let [_, _, table_name] = parts.as_slice() else {
             return Err(table_format_error(&self.table));
@@ -256,21 +272,20 @@ fn table_format_error(table: &str) -> Error {
 /// The workspace URL must be an origin only. The SDK reads it as a URL for
 /// the startup check but appends paths to it as text for writes, so a path or
 /// a query such as `?o=123` passes `open()` and breaks every write.
-fn check_workspace_url(url: &str) -> Result<(), Error> {
-    let Some(host) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return Err(Error::InvalidConfigValue(format!(
-            "workspace_url must start with https://, got '{url}'"
-        )));
-    };
+fn check_workspace_url(url: &str, scheme: &str) -> Result<(), Error> {
+    let host = strip_scheme("workspace_url", url, scheme)?;
     if host.is_empty() || host.contains(['/', '?', '#']) {
         return Err(Error::InvalidConfigValue(format!(
             "workspace_url must be the workspace origin without a path or query, such as https://dbc-1234abcd-5678.cloud.databricks.com, got '{url}'"
         )));
     }
     Ok(())
+}
+
+fn strip_scheme<'a>(name: &str, url: &'a str, scheme: &str) -> Result<&'a str, Error> {
+    url.strip_prefix(scheme).ok_or_else(|| {
+        Error::InvalidConfigValue(format!("{name} must start with {scheme}, got '{url}'"))
+    })
 }
 
 fn parse_duration(id: u32, name: &str, input: Option<&str>, default: Duration) -> Duration {
@@ -347,7 +362,7 @@ mod tests {
             "#,
         )
         .expect("minimal config should parse");
-        assert!(config.validate().is_ok());
+        assert!(config.validate(HTTPS).is_ok());
     }
 
     #[test]
@@ -374,7 +389,7 @@ mod tests {
             let mut config = test_config();
             config.table = table.into();
             assert!(
-                matches!(config.validate(), Err(Error::InvalidConfigValue(_))),
+                matches!(config.validate(HTTPS), Err(Error::InvalidConfigValue(_))),
                 "table {table} passed validation"
             );
         }
@@ -390,13 +405,13 @@ mod tests {
             let mut config = test_config();
             config.table = table.into();
             assert!(
-                matches!(config.validate(), Err(Error::InvalidConfigValue(_))),
+                matches!(config.validate(HTTPS), Err(Error::InvalidConfigValue(_))),
                 "table {table} passed validation"
             );
         }
         let mut config = test_config();
         config.table = "dev-catalog.raw_data.events_2026".into();
-        assert!(config.validate().is_ok());
+        assert!(config.validate(HTTPS).is_ok());
     }
 
     #[test]
@@ -404,7 +419,7 @@ mod tests {
         let mut config = test_config();
         config.client_secret = SecretString::from(" ");
         assert!(matches!(
-            config.validate(),
+            config.validate(HTTPS),
             Err(Error::InvalidConfigValue(_))
         ));
     }
@@ -414,7 +429,7 @@ mod tests {
         let mut config = test_config();
         config.workspace_url = "dbc-test.cloud.databricks.com".into();
         let error = config
-            .validate()
+            .validate(HTTPS)
             .expect_err("a workspace_url without a scheme must fail validation");
         assert!(matches!(error, Error::InvalidConfigValue(_)), "{error}");
         let message = error.to_string();
@@ -422,11 +437,33 @@ mod tests {
     }
 
     #[test]
+    fn given_http_urls_should_fail_validation() {
+        let mut http_workspace = test_config();
+        http_workspace.workspace_url = "http://dbc-test.cloud.databricks.com".into();
+        let mut http_endpoint = test_config();
+        http_endpoint.zerobus_endpoint =
+            "http://1234.zerobus.us-east-2.cloud.databricks.com".into();
+        for (name, config) in [
+            ("workspace_url", http_workspace),
+            ("zerobus_endpoint", http_endpoint),
+        ] {
+            let Err(error) = config.validate(HTTPS) else {
+                panic!("{name} passed validation over http");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{name} must start with https://")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn given_empty_endpoint_should_fail_validation() {
         let mut config = test_config();
         config.zerobus_endpoint = " ".into();
         assert!(matches!(
-            config.validate(),
+            config.validate(HTTPS),
             Err(Error::InvalidConfigValue(_))
         ));
     }
@@ -444,7 +481,7 @@ mod tests {
         let config: DatabricksSinkConfig = plugin_config
             .try_into()
             .expect("example plugin_config keys must all be known");
-        assert!(config.validate().is_ok());
+        assert!(config.validate(HTTPS).is_ok());
     }
 
     #[test]
@@ -475,7 +512,7 @@ mod tests {
             let mut config = test_config();
             config.workspace_url = url.into();
             assert!(
-                matches!(config.validate(), Err(Error::InvalidConfigValue(_))),
+                matches!(config.validate(HTTPS), Err(Error::InvalidConfigValue(_))),
                 "workspace_url {url} passed validation"
             );
         }
@@ -490,7 +527,7 @@ mod tests {
             sink.config.workspace_url,
             "https://dbc-test.cloud.databricks.com"
         );
-        assert!(sink.config.validate().is_ok());
+        assert!(sink.config.validate(HTTPS).is_ok());
     }
 
     #[test]

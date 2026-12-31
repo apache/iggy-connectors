@@ -17,10 +17,10 @@
 
 //! Failure classification for Zerobus calls.
 //!
-//! The SDK already retries a retryable failure `max_retries - 1` times, and
-//! a rejected access token once with a fresh one, so a failure that reaches
-//! the sink is either still transient, and the runtime may hand the messages
-//! over again, or permanent, and retrying the same rows cannot succeed.
+//! The SDK already made up to `max_retries` attempts. A rejected access token
+//! gets one of them with a fresh token, if one is left. A failure that reaches
+//! the sink is therefore either still transient, and the runtime may hand the
+//! messages over again, or permanent, and an at-least-once delivery stops.
 
 use databricks_zerobus_ingest_sdk::{GrpcCode, ZerobusError};
 use iggy_connector_sdk::Error;

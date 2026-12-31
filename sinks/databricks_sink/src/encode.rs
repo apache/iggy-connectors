@@ -18,8 +18,11 @@
 //! `ConsumedMessage`s to JSON rows, grouped into `InsertRecords` requests.
 //!
 //! Zerobus matches the fields of each JSON object to table columns by name
-//! and rejects a row with a field the table does not have, so the metadata
-//! and header fields are written only when the configuration asks for them.
+//! and by default rejects a row with a field the table does not have, so the
+//! metadata and header fields are written only when the configuration asks for
+//! them.
+
+use std::vec;
 
 use iggy_connector_sdk::{ConsumedMessage, JsonHeaders, MessagesMetadata, Payload, TopicMetadata};
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -44,7 +47,7 @@ const METADATA_COLUMNS: [&str; 6] = [
     ID_COLUMN,
 ];
 
-/// Everything `encode` needs besides the messages.
+/// Everything `Chunks` needs besides the messages.
 pub struct RowContext<'a> {
     pub topic: &'a TopicMetadata,
     pub messages: &'a MessagesMetadata,
@@ -64,17 +67,40 @@ pub struct Chunk {
     row_bytes: usize,
 }
 
+impl Chunk {
+    fn starting_with(row: EncodedRow, capacity: usize) -> Self {
+        let mut chunk = Self {
+            rows: Vec::with_capacity(capacity),
+            first_offset: row.offset,
+            last_offset: row.offset,
+            row_bytes: 0,
+        };
+        chunk.push(row);
+        chunk
+    }
+
+    /// Whether the request body stays within the limit with `row` added.
+    const fn has_room_for(&self, row: &EncodedRow, max_request_bytes: usize) -> bool {
+        body_len(self.row_bytes + row.json.len(), self.rows.len() + 1) <= max_request_bytes
+    }
+
+    fn push(&mut self, row: EncodedRow) {
+        self.row_bytes += row.json.len();
+        self.last_offset = row.offset;
+        self.rows.push(row.json);
+    }
+}
+
+struct EncodedRow {
+    offset: u64,
+    json: String,
+}
+
 /// A message that cannot become a row.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Rejected {
     pub offset: u64,
     pub reason: String,
-}
-
-#[derive(Debug)]
-pub struct Encoded {
-    pub chunks: Vec<Chunk>,
-    pub rejected: Vec<Rejected>,
 }
 
 /// The columns the table must have for the configured fields.
@@ -90,57 +116,71 @@ pub fn required_columns(settings: &Settings) -> Vec<&'static str> {
 }
 
 /// Turns messages into rows and groups them into chunks whose request body
-/// stays within `max_request_bytes`. A message that cannot become a row, or
-/// whose row alone is over the limit, is returned as rejected.
-pub fn encode(ctx: &RowContext<'_>, messages: Vec<ConsumedMessage>) -> Encoded {
-    let max_request_bytes = ctx.settings.max_request_bytes;
-    let mut chunks = Vec::new();
-    let mut rejected = Vec::new();
-    let mut current: Option<Chunk> = None;
-    // Most batches fit one request, so the first chunk gets room for all rows.
-    let mut first_capacity = messages.len();
+/// stays within `max_request_bytes`.
+///
+/// Encodes a chunk only when it is asked for, so that a large batch does not
+/// sit in memory as rows while its first request is on the way, and so that
+/// the caller can leave the rest unencoded after a failed write.
+pub struct Chunks<'a> {
+    ctx: RowContext<'a>,
+    messages: vec::IntoIter<ConsumedMessage>,
+    /// The row that did not fit into the last chunk and starts the next one.
+    carried: Option<EncodedRow>,
+    rejected: Vec<Rejected>,
+}
 
-    for message in messages {
-        let offset = message.offset;
-        let row = row(ctx, message).and_then(|row| {
-            if body_len(row.len(), 1) > max_request_bytes {
-                Err(format!(
-                    "row of {} bytes does not fit in max_request_bytes ({max_request_bytes})",
-                    row.len()
-                ))
-            } else {
-                Ok(row)
-            }
-        });
-        let row = match row {
-            Ok(row) => row,
-            Err(reason) => {
-                rejected.push(Rejected { offset, reason });
-                if ctx.stop_at_rejected {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        let fits = current.as_ref().is_none_or(|chunk| {
-            body_len(chunk.row_bytes + row.len(), chunk.rows.len() + 1) <= max_request_bytes
-        });
-        if !fits {
-            chunks.extend(current.take());
+impl<'a> Chunks<'a> {
+    pub fn new(ctx: RowContext<'a>, messages: Vec<ConsumedMessage>) -> Self {
+        Self {
+            ctx,
+            messages: messages.into_iter(),
+            carried: None,
+            rejected: Vec::new(),
         }
-        let chunk = current.get_or_insert_with(|| Chunk {
-            rows: Vec::with_capacity(std::mem::take(&mut first_capacity).max(1)),
-            first_offset: offset,
-            last_offset: offset,
-            row_bytes: 0,
-        });
-        chunk.row_bytes += row.len();
-        chunk.last_offset = offset;
-        chunk.rows.push(row);
     }
-    chunks.extend(current);
-    Encoded { chunks, rejected }
+
+    /// The messages met so far that cannot become a row, or whose row alone is
+    /// over the limit.
+    pub fn into_rejected(self) -> Vec<Rejected> {
+        self.rejected
+    }
+
+    fn next_row(&mut self) -> Option<EncodedRow> {
+        if let Some(row) = self.carried.take() {
+            return Some(row);
+        }
+        while let Some(message) = self.messages.next() {
+            let offset = message.offset;
+            match row(&self.ctx, message) {
+                Ok(json) => return Some(EncodedRow { offset, json }),
+                Err(reason) => {
+                    self.rejected.push(Rejected { offset, reason });
+                    if self.ctx.stop_at_rejected {
+                        self.messages = Vec::new().into_iter();
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Iterator for Chunks<'_> {
+    type Item = Chunk;
+
+    fn next(&mut self) -> Option<Chunk> {
+        let first = self.next_row()?;
+        // Most batches fit one request, so a chunk gets room for all that is left.
+        let mut chunk = Chunk::starting_with(first, self.messages.len() + 1);
+        while let Some(row) = self.next_row() {
+            if !chunk.has_room_for(&row, self.ctx.settings.max_request_bytes) {
+                self.carried = Some(row);
+                break;
+            }
+            chunk.push(row);
+        }
+        Some(chunk)
+    }
 }
 
 /// Length of the JSON array body the SDK sends: the rows, a comma between
@@ -149,6 +189,7 @@ const fn body_len(row_bytes: usize, rows: usize) -> usize {
     row_bytes + rows + 1
 }
 
+/// The JSON text of one row, or the reason why the message cannot become one.
 fn row(ctx: &RowContext<'_>, message: ConsumedMessage) -> Result<String, String> {
     let ConsumedMessage {
         id,
@@ -172,7 +213,15 @@ fn row(ctx: &RowContext<'_>, message: ConsumedMessage) -> Result<String, String>
         timestamp,
         headers,
     };
-    simd_json::to_string(&row).map_err(|e| format!("cannot serialize the row: {e}"))
+    let json = simd_json::to_string(&row).map_err(|e| format!("cannot serialize the row: {e}"))?;
+    let max_request_bytes = ctx.settings.max_request_bytes;
+    if body_len(json.len(), 1) > max_request_bytes {
+        return Err(format!(
+            "row of {} bytes does not fit in max_request_bytes ({max_request_bytes})",
+            json.len()
+        ));
+    }
+    Ok(json)
 }
 
 /// Serializes one row from borrowed parts, so that a row copies neither the
@@ -289,6 +338,11 @@ mod tests {
         Payload::Json(iggy_connector_sdk::json::to_owned_value(&mut bytes).expect("valid json"))
     }
 
+    struct Encoded {
+        chunks: Vec<Chunk>,
+        rejected: Vec<Rejected>,
+    }
+
     fn encode_with(settings: &Settings, messages: Vec<ConsumedMessage>) -> Encoded {
         encode_stopping(settings, messages, false)
     }
@@ -306,7 +360,11 @@ mod tests {
             settings,
             stop_at_rejected,
         };
-        encode(&ctx, messages)
+        let mut chunks = Chunks::new(ctx, messages);
+        Encoded {
+            chunks: chunks.by_ref().collect(),
+            rejected: chunks.into_rejected(),
+        }
     }
 
     fn parse(row: &str) -> serde_json::Map<String, Value> {
@@ -404,22 +462,38 @@ mod tests {
     #[test]
     fn given_payloads_that_are_not_json_objects_should_reject_them() {
         let settings = settings(false, false);
+        // One call each, because the runtime never mixes schemas in a call.
+        for payload in [
+            Payload::Raw(vec![1, 2, 3]),
+            Payload::Text("plain text".into()),
+            Payload::Proto("plain text".into()),
+            Payload::Avro(vec![0]),
+            Payload::FlatBuffer(vec![0]),
+            json("[1,2]"),
+            json("null"),
+        ] {
+            let name = format!("{payload:?}");
+            let encoded = encode_with(&settings, vec![message(1, payload)]);
+            assert_eq!(encoded.rejected.len(), 1, "{name}");
+            assert!(encoded.chunks.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn given_an_array_between_objects_should_reject_it_and_keep_the_others() {
+        let settings = settings(false, false);
         let encoded = encode_with(
             &settings,
             vec![
-                message(1, Payload::Raw(vec![1, 2, 3])),
-                message(2, Payload::Text("plain text".into())),
-                message(3, json("[1,2]")),
-                message(4, Payload::Avro(vec![0])),
-                message(5, Payload::FlatBuffer(vec![0])),
-                message(6, json(r#"{"ok":true}"#)),
+                message(1, json(r#"{"a":1}"#)),
+                message(2, json("[]")),
+                message(3, json(r#"{"a":3}"#)),
             ],
         );
         let offsets: Vec<u64> = encoded.rejected.iter().map(|r| r.offset).collect();
-        assert_eq!(offsets, vec![1, 2, 3, 4, 5]);
+        assert_eq!(offsets, vec![2]);
         assert_eq!(encoded.chunks.len(), 1);
-        assert_eq!(encoded.chunks[0].rows.len(), 1);
-        assert_eq!(encoded.chunks[0].first_offset, 6);
+        assert_eq!(encoded.chunks[0].rows, [r#"{"a":1}"#, r#"{"a":3}"#]);
     }
 
     #[test]
@@ -430,9 +504,9 @@ mod tests {
             vec![
                 message(1, json(r#"{"a":1}"#)),
                 message(2, json(r#"{"a":2}"#)),
-                message(3, Payload::Raw(vec![1, 2, 3])),
+                message(3, json("[]")),
                 message(4, json(r#"{"a":4}"#)),
-                message(5, Payload::Raw(vec![4, 5, 6])),
+                message(5, json("[]")),
             ],
             true,
         );
@@ -448,14 +522,68 @@ mod tests {
         let settings = settings(false, false);
         let encoded = encode_stopping(
             &settings,
-            vec![
-                message(1, Payload::Raw(vec![1])),
-                message(2, json(r#"{"a":2}"#)),
-            ],
+            vec![message(1, json("[]")), message(2, json(r#"{"a":2}"#))],
             true,
         );
         assert_eq!(encoded.rejected.len(), 1);
         assert!(encoded.chunks.is_empty());
+    }
+
+    #[test]
+    fn given_rejected_message_after_a_full_chunk_should_keep_the_row_in_between() {
+        let mut settings = settings(false, false);
+        settings.max_request_bytes = body_len(r#"{"a":1}"#.len() * 2, 2);
+        let encoded = encode_stopping(
+            &settings,
+            vec![
+                message(1, json(r#"{"a":1}"#)),
+                message(2, json(r#"{"a":2}"#)),
+                message(3, json(r#"{"a":3}"#)),
+                message(4, json("[]")),
+                message(5, json(r#"{"a":5}"#)),
+            ],
+            true,
+        );
+        let rows: Vec<&[String]> = encoded.chunks.iter().map(|c| c.rows.as_slice()).collect();
+        assert_eq!(
+            rows,
+            [
+                vec![r#"{"a":1}"#.to_owned(), r#"{"a":2}"#.to_owned()],
+                vec![r#"{"a":3}"#.to_owned()]
+            ]
+        );
+        let offsets: Vec<u64> = encoded.rejected.iter().map(|r| r.offset).collect();
+        assert_eq!(offsets, vec![4]);
+    }
+
+    #[test]
+    fn given_batch_over_the_budget_when_one_chunk_is_taken_should_not_encode_the_rest() {
+        let mut settings = settings(false, false);
+        settings.max_request_bytes = body_len(r#"{"a":1}"#.len() * 2, 2);
+        let topic = topic();
+        let metadata = messages_metadata();
+        let ctx = RowContext {
+            topic: &topic,
+            messages: &metadata,
+            settings: &settings,
+            stop_at_rejected: false,
+        };
+        let messages = (0..6)
+            .map(|offset| message(offset, json(r#"{"a":1}"#)))
+            .collect();
+        let mut chunks = Chunks::new(ctx, messages);
+
+        let chunk = chunks.next().expect("the batch has rows");
+
+        assert_eq!((chunk.first_offset, chunk.last_offset), (0, 1));
+        // Offset 2 had to be encoded to find out that it does not fit.
+        let left: Vec<u64> = chunks
+            .messages
+            .as_slice()
+            .iter()
+            .map(|m| m.offset)
+            .collect();
+        assert_eq!(left, vec![3, 4, 5]);
     }
 
     #[test]

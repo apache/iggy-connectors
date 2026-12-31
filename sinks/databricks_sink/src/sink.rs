@@ -30,7 +30,7 @@ use secrecy::ExposeSecret;
 use tracing::{debug, error, info, warn};
 
 use crate::DatabricksSink;
-use crate::encode::{self, Chunk, Encoded, RowContext, required_columns};
+use crate::encode::{Chunk, Chunks, Rejected, RowContext, required_columns};
 use crate::error::IngestFailure;
 
 /// Upper bound for the backoff between attempts of the table lookup in
@@ -50,7 +50,7 @@ impl Sink for DatabricksSink {
             "Opening Databricks sink connector ID: {} for table {}",
             self.id, self.config.table
         );
-        self.config.validate()?;
+        self.config.validate(self.scheme())?;
         install_crypto_provider();
         let sdk = self.build_sdk()?;
         self.check_table().await?;
@@ -85,11 +85,11 @@ impl Sink for DatabricksSink {
             // message without losing the others.
             stop_at_rejected: self.at_least_once,
         };
-        let Encoded { chunks, rejected } = encode::encode(&ctx, messages);
+        let mut chunks = Chunks::new(ctx, messages);
 
         let mut written = 0u64;
         let mut write_error = None;
-        for chunk in chunks {
+        for chunk in &mut chunks {
             match self
                 .write_chunk(client, chunk, topic_metadata, &messages_metadata)
                 .await
@@ -97,8 +97,9 @@ impl Sink for DatabricksSink {
                 Ok(rows) => written += rows,
                 Err(e) => {
                     write_error = Some(e);
-                    // The runtime hands this whole call over again, so writing
-                    // the rest now would only add duplicates.
+                    // At least once, the runtime hands this whole call over
+                    // again, so writing the rest now would only add duplicates.
+                    // At most once, this is the only chance for the rest.
                     if self.at_least_once {
                         break;
                     }
@@ -135,8 +136,12 @@ impl Sink for DatabricksSink {
         {
             return Err(error);
         }
-        let rejected_result =
-            self.handle_rejected(&rejected, received, topic_metadata, &messages_metadata);
+        let rejected_result = self.handle_rejected(
+            &chunks.into_rejected(),
+            received,
+            topic_metadata,
+            &messages_metadata,
+        );
         write_error.map_or(rejected_result, Err)
     }
 
@@ -172,7 +177,7 @@ impl DatabricksSink {
             .endpoint(self.config.zerobus_endpoint.as_str())
             .unity_catalog_url(self.config.workspace_url.as_str())
             .application_name(APPLICATION_NAME);
-        if let Some(tls_config) = &self.tls_config {
+        if let Some(tls_config) = &self.plaintext {
             builder = builder.tls_config(Arc::clone(tls_config));
         }
         builder
@@ -183,10 +188,10 @@ impl DatabricksSink {
     /// Proves the credentials, the workspace URL and the read grants on the
     /// table (`USE CATALOG`, `USE SCHEMA`, `SELECT`) before any message is
     /// consumed, and checks that the table has the columns the configuration
-    /// writes. Zerobus would reject every row otherwise. The read token does
-    /// not cover `MODIFY`, so a missing `MODIFY` fails the first write. When
-    /// Unity Catalog answers the table read with 403, the read grants and the
-    /// columns stay unchecked, and the first write finds what is missing.
+    /// writes. By default, Zerobus would reject every row otherwise. The read
+    /// token does not cover `MODIFY`, so a missing `MODIFY` fails the first
+    /// write. When Unity Catalog answers the table read with 403, the read
+    /// grants and the columns stay unchecked until the first write.
     async fn check_table(&self) -> Result<(), Error> {
         let workspace_url = self.config.workspace_url.as_str();
         let table = self.config.table.as_str();
@@ -221,7 +226,7 @@ impl DatabricksSink {
                         ..
                     }) => {
                         warn!(
-                            "Databricks sink ID: {} cannot read the columns of table {table}, so a missing column fails the first write instead of open: {message}",
+                            "Databricks sink ID: {} cannot read the columns of table {table} and starts without checking them: {message}",
                             self.id
                         );
                         Ok(None)
@@ -272,14 +277,15 @@ impl DatabricksSink {
         }
     }
 
-    /// At most once, skips the messages that cannot become rows. At least
-    /// once, `encode` stopped at the first of them, and the call fails there
-    /// after the rows in front of it were written, because the delivery
-    /// contract forbids dropping a message the configuration does not tell
-    /// the sink to skip.
+    /// Fails the call when some of its messages cannot become rows. At least
+    /// once, that is the first of them: encoding stopped there, because the
+    /// delivery contract forbids dropping a message the configuration does not
+    /// tell the sink to skip, and the rows in front of it are written. At most
+    /// once, the other messages are written, and only a failed call makes the
+    /// runtime count the dropped ones.
     fn handle_rejected(
         &self,
-        rejected: &[encode::Rejected],
+        rejected: &[Rejected],
         received: usize,
         topic: &TopicMetadata,
         messages: &MessagesMetadata,
@@ -317,13 +323,10 @@ impl DatabricksSink {
                 message.reason
             );
         }
-        if rejected.len() == received {
-            return Err(Error::InvalidRecordValue(format!(
-                "{} of {received} messages cannot be written as table rows",
-                rejected.len()
-            )));
-        }
-        Ok(())
+        Err(Error::InvalidRecordValue(format!(
+            "{} of {received} messages cannot be written as table rows",
+            rejected.len()
+        )))
     }
 
     /// Sends one chunk and returns the number of rows written.
@@ -349,7 +352,7 @@ impl DatabricksSink {
                 let outcome = if error.is_permanent() {
                     "is permanent"
                 } else {
-                    "may be retried"
+                    "is transient"
                 };
                 error!(
                     "Databricks sink ID: {} failed to write {count} rows (offsets {first_offset}..={last_offset}) of {}/{} partition {}, the failure {outcome}: {error}",
@@ -381,8 +384,8 @@ const fn token_retry_after(error: &ZerobusError) -> Option<Duration> {
     }
 }
 
-/// Columns of `required` that `schema` does not have. Unity Catalog stores
-/// column names in lower case and compares them without case.
+/// Columns of `required` that `schema` does not have. Unity Catalog keeps the
+/// case of a column name but ignores it when it compares names.
 fn missing_columns(schema: &UcTableSchema, required: &[&'static str]) -> Vec<&'static str> {
     required
         .iter()

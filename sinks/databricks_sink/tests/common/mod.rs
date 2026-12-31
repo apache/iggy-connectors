@@ -23,9 +23,10 @@
 //!   server stubs are published for this service, so the routing and the two
 //!   prost messages below are written by hand from `zerobus_service.proto`.
 //!
-//! Each `InsertRecords` call takes the next scripted failure (default:
-//! success) and records the rows it carried, so tests can assert on exactly
-//! what the sink sent.
+//! Each `InsertRecords` call takes the next scripted failure, or else rejects
+//! a field that the table has no column for, as Zerobus does by default. Every
+//! call is recorded with its rows, so tests can assert on exactly what the
+//! sink sent.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -245,6 +246,15 @@ async fn table(
     .into_response()
 }
 
+/// The failure for the first field that the table has no column for.
+fn unknown_column(state: &FakeState, rows: &[Map<String, Value>]) -> Option<Status> {
+    let columns = state.columns.lock().unwrap();
+    rows.iter()
+        .flat_map(Map::keys)
+        .find(|field| !columns.contains(field))
+        .map(|field| Status::invalid_argument(format!("the table has no column {field}")))
+}
+
 #[derive(Clone)]
 struct ZerobusService {
     state: Arc<FakeState>,
@@ -300,17 +310,17 @@ impl UnaryService<InsertRecordsRequest> for InsertRecordsHandler {
                 body.records_json.as_deref().map_or_else(Vec::new, |bytes| {
                     serde_json::from_slice(bytes).expect("body is a JSON array of objects")
                 });
-            let failure = state.script.lock().unwrap().pop_front();
+            let scripted = state.script.lock().unwrap().pop_front();
+            let failure = scripted
+                .map(|code| Status::new(code, "scripted InsertRecords failure"))
+                .or_else(|| unknown_column(&state, &rows));
             state.inserts.lock().unwrap().push(ReceivedInsert {
                 table_name: body.table_name,
                 authorization,
                 rows,
                 stored: failure.is_none(),
             });
-            failure.map_or_else(
-                || Ok(tonic::Response::new(InsertRecordsResponse {})),
-                |code| Err(Status::new(code, "scripted InsertRecords failure")),
-            )
+            failure.map_or_else(|| Ok(tonic::Response::new(InsertRecordsResponse {})), Err)
         })
     }
 }

@@ -18,7 +18,7 @@
 //! Behavior of `start_scn` against a real `XStream` outbound server.
 
 use iggy_connector_oracle_xstream_source::OracleSource;
-use iggy_connector_sdk::{Error, Source};
+use iggy_connector_sdk::{ConnectorState, Error, Source};
 use serial_test::serial;
 
 use crate::env::OracleEnv;
@@ -46,6 +46,21 @@ fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
     let scns = commit_scns(&fixture, &table);
     assert_eq!(scns.len(), ROWS, "expected one commit SCN per row");
     (fixture, scns)
+}
+
+/// Inserts the row after the committed ones and checks that the source delivers it.
+async fn insert_and_collect_new_row(
+    fixture: &OracleFixture,
+    source: &OracleSource,
+    state: &mut Option<ConnectorState>,
+) {
+    let new_row = ROWS + 1;
+    fixture.sql(&format!(
+        "INSERT INTO {} VALUES ({new_row});\nCOMMIT;\n",
+        fixture.table("T")
+    ));
+    let events = collect(source, state, 1).await;
+    assert_eq!(events[0].1["after"]["ID"], new_row);
 }
 
 /// A start SCN equal to the commit SCN of a transaction includes that transaction.
@@ -86,14 +101,8 @@ async fn given_start_scn_after_the_last_change_when_opening_should_deliver_only_
     config.start_scn = Some(scns[2] + 1);
     let mut source = OracleSource::new(1, config, None);
     source.open().await.expect("open");
-    let new_row = ROWS + 1;
-    fixture.sql(&format!(
-        "INSERT INTO {} VALUES ({new_row});\nCOMMIT;\n",
-        fixture.table("T")
-    ));
     let mut state = None;
-    let events = collect(&source, &mut state, 1).await;
-    assert_eq!(events[0].1["after"]["ID"], new_row);
+    insert_and_collect_new_row(&fixture, &source, &mut state).await;
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
@@ -121,13 +130,7 @@ async fn given_saved_position_and_start_scn_when_restarting_should_continue_from
     again.start_scn = Some(scns[0]);
     let mut restarted = OracleSource::new(1, again, state.take());
     restarted.open().await.expect("reopen");
-    let new_row = ROWS + 1;
-    fixture.sql(&format!(
-        "INSERT INTO {} VALUES ({new_row});\nCOMMIT;\n",
-        fixture.table("T")
-    ));
-    let events = collect(&restarted, &mut state, 1).await;
-    assert_eq!(events[0].1["after"]["ID"], new_row);
+    insert_and_collect_new_row(&fixture, &restarted, &mut state).await;
     settle(&restarted, &mut state).await;
     restarted.close().await.expect("close");
 }
@@ -171,14 +174,8 @@ async fn given_start_scn_below_the_low_position_when_opening_should_stop_unless_
     allowed.allow_position_reset = Some(true);
     let mut resumed = OracleSource::new(1, allowed, None);
     resumed.open().await.expect("open with position reset");
-    let new_row = ROWS + 1;
-    fixture.sql(&format!(
-        "INSERT INTO {} VALUES ({new_row});\nCOMMIT;\n",
-        fixture.table("T")
-    ));
     let mut resumed_state = None;
-    let events = collect(&resumed, &mut resumed_state, 1).await;
-    assert_eq!(events[0].1["after"]["ID"], new_row);
+    insert_and_collect_new_row(&fixture, &resumed, &mut resumed_state).await;
     settle(&resumed, &mut resumed_state).await;
     resumed.close().await.expect("close");
 }

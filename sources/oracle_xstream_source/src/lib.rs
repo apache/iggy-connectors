@@ -124,7 +124,7 @@ struct Staged {
 }
 
 impl OracleSource {
-    /// Restores the last acknowledged position, or starts at the outbound server position.
+    /// Restores the last acknowledged position, or starts at `start_scn` or at the outbound server position.
     #[must_use]
     pub fn new(id: u32, config: OracleSourceConfig, state: Option<ConnectorState>) -> Self {
         let state_given = state.is_some();
@@ -215,8 +215,8 @@ impl OracleSource {
         Ok((receiving, session))
     }
 
-    /// A saved position below the server's processed low position stops the connector, because resuming from the
-    /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
+    /// A saved position or `start_scn` below the server's processed low position stops the connector, because
+    /// resuming from the server's own start skips the changes in between. `allow_position_reset` accepts that skip.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login and a refused setup are not
     /// retried: neither can succeed, and a login can lock the account. The attached session is stored in
@@ -268,15 +268,19 @@ impl OracleSource {
                 Ok(()) => return Ok(receiving),
                 Err(error) => error,
             };
-            if let (true, Some(name)) = (
-                error.is_position_below_low_position(),
-                start.rejected_name(),
-            ) {
+            if error.is_position_below_low_position()
+                && let Some(name) = start.rejected_name()
+            {
                 if !settings.allow_position_reset {
+                    let remedy = if matches!(start, Start::Scn(_)) {
+                        ", or set start_scn to a later SCN or remove it"
+                    } else {
+                        ""
+                    };
                     return Err(Error::Connection(format!(
                         "the {name} is below the processed low position of the outbound server, so the \
                          changes in between are no longer available. Set allow_position_reset = true to resume \
-                         from the server's position and skip them: {error}"
+                         from the server's position and skip them{remedy}: {error}"
                     )));
                 }
                 warn!(

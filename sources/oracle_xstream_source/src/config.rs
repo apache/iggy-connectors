@@ -61,7 +61,8 @@ pub struct OracleSourceConfig {
     /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Start a source that has no saved position at this SCN, as the commit SCN of the first change to deliver.
-    /// The outbound server must still hold the changes from this SCN on. A saved position takes precedence.
+    /// The outbound server must still hold the changes from this SCN on. A saved state takes precedence, also one that
+    /// cannot be decoded.
     pub start_scn: Option<u64>,
     /// Resume from the server's own position when the saved position, or `start_scn`, is below its processed low
     /// position. That skips every change in between, so it is off by default and the connector stops instead.

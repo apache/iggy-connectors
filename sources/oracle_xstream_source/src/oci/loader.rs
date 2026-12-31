@@ -103,11 +103,11 @@ oci_functions! {
     bind_by_pos: "OCIBindByPos", unsafe extern "C" fn(
         Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32, *mut u32,
         u32) -> Sword;
+    define_by_pos: "OCIDefineByPos", unsafe extern "C" fn(
+        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32) -> Sword;
     number_from_int: "OCINumberFromInt", unsafe extern "C" fn(Handle, *const c_void, u32, u32, *mut c_void) -> Sword;
     scn_to_position: "OCILCRSCNToPosition2", unsafe extern "C" fn(
         Handle, Handle, *mut u8, *mut u16, *const c_void, u8, u32) -> Sword;
-    define_by_pos: "OCIDefineByPos", unsafe extern "C" fn(
-        Handle, *mut Handle, Handle, u32, *mut c_void, i32, u16, *mut c_void, *mut u16, *mut u16, u32) -> Sword;
 }
 
 /// `name` ends with a NUL byte, as `libloading` expects for a C symbol.

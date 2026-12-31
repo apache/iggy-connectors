@@ -50,11 +50,11 @@ After a DBA runs `xstream_setup_19c.sql`, and `create_second_pdb.sql` for the te
 - `max_batch_events`: changes (rows and schema changes) per batch. Defaults to `1000`. Must be greater than zero.
 - `reattach_backoff`, `max_reattach_attempts`: pause and attempt limit for re-attaching after a stale session, a database or outbound server that is down or restarting, or any other attach error. Default `"5s"` and `5`. `max_reattach_attempts` must be greater than zero. When the attempts are used up the connector stops instead of trying again on the next poll.
 - A rejected login (wrong password, locked or expired account, a user without `CREATE SESSION` (ORA-01045), or a wallet that cannot be opened, ORA-12578) stops the connector at once, because retrying could lock the account. A receive that fails `max_reattach_attempts` times in a row stops it too, but only after those attempts.
-- `verbose_logging`: log every batch.
 - `start_scn`: optional. A connector without a saved position attaches at this SCN instead of the outbound server's own position, and the first change it delivers is the transaction that committed at this SCN or the first one after it (measured on 19.3). Must be greater than zero. A saved state takes precedence, also one that cannot be decoded, and `open` logs that the setting is ignored.
   The setting skips forward only. An SCN below the processed low position of the outbound server is rejected like a saved position below it, so a replay of older changes needs an outbound server with its own `start_scn`, set by a DBA with `CREATE_OUTBOUND` or `ALTER_OUTBOUND` as the Oracle reference documents, and the archived redo from that SCN still on disk.
 - `allow_position_reset`: defaults to `false`. When the saved position, or `start_scn`, is below the outbound server's processed low position (Oracle rejects the attach, which was `ORA-21560` on 19.3), the connector stops with an error. Set it to `true` to attach from the server's own position instead, which skips every change in between. The saved position stays until the next acknowledged commit replaces it, so a restart before then resets again, from the same server position.
   It also lets the connector start from the server's own position when the saved state cannot be decoded.
+- `verbose_logging`: log every batch.
 
 ```toml
 [plugin_config]

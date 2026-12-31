@@ -458,7 +458,10 @@ impl OracleSource {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
         self.reset_for_open();
-        let saved_position = locked(&self.state).last_acked_position.is_some();
+        // An undecodable state with `allow_position_reset` starts from the server's position, which lies before any
+        // change that made a named table unsupported, so it counts as a saved position like the ORA-21560 reset does.
+        let saved_position =
+            locked(&self.state).last_acked_position.is_some() || self.state_unreadable;
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));

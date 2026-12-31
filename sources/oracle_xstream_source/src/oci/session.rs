@@ -29,7 +29,8 @@ use tracing::warn;
 
 use super::checks;
 use super::connection::{
-    Connection, Credentials, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS, succeeded,
+    CHECK_CALL_TIMEOUT_MS, Connection, Credentials, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS,
+    RECEIVE_CALL_TIMEOUT_MS, succeeded,
 };
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
@@ -60,8 +61,9 @@ const COMMAND_DELETE: &str = "DELETE";
 
 /// Why a session attaches. Only `Open` checks the outbound server and the tables, and a `Reattach` after a lost
 /// session does not repeat the checks. `saved_position` tells whether the state of the open holds a position. It stays
-/// true when a position reset drops the position for the retry, because the commits since the processed low position
-/// still lie before any change that made a named table unsupported.
+/// true when a position reset drops the position for the retry, and it is true for an undecodable state that
+/// `allow_position_reset` lets start, because the commits since the processed low position still lie before any
+/// change that made a named table unsupported. The checks then only warn, and a check that fails is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attach {
     Open { saved_position: bool },
@@ -185,25 +187,37 @@ impl Session {
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
         if let Attach::Open { saved_position } = attach {
+            connection.set_call_timeout(CHECK_CALL_TIMEOUT_MS)?;
             let server = checks::outbound_server(&connection, &config.outbound_server)?;
-            if source_database.is_empty() {
-                source_database = server.source_database.unwrap_or_default();
+            match server.source_database {
+                Some(reported) if source_database.is_empty() => source_database = reported,
+                Some(reported) if reported != source_database => warn!(
+                    "the saved state holds database {source_database}, but outbound server {} reports {reported} now: open continues, and a change of {reported} stops the connector ({connector})",
+                    config.outbound_server
+                ),
+                _ => {}
             }
             if let Some(root) = server.remote_root {
                 warn!(
                     "outbound server {} captures from another CDB ({root}), so the `tables` entries are not checked at open: the dictionary of the connected CDB does not describe its tables ({connector})",
                     config.outbound_server
                 );
-            } else {
-                checks::tables(
-                    &connection,
-                    config.tables.as_deref().unwrap_or(&[]),
-                    &source_database,
-                    !saved_position,
-                    connector,
-                )?;
+            } else if let Err(error) = checks::tables(
+                &connection,
+                config.tables.as_deref().unwrap_or(&[]),
+                &source_database,
+                !saved_position,
+                connector,
+            ) {
+                if !saved_position {
+                    return Err(error);
+                }
+                warn!(
+                    "the table checks failed and are skipped, because a saved position exists and they could only warn: {error} ({connector})"
+                );
             }
         }
+        connection.set_call_timeout(RECEIVE_CALL_TIMEOUT_MS)?;
         let session = Self {
             connection,
             buffers: ColumnBuffers::new(),

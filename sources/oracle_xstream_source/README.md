@@ -88,7 +88,8 @@ END;
 ```
 
 `source_database` is the global name of the PDB. Oracle appends `DB_DOMAIN` when you give no domain, so the connector can report a name such as `PDB1.EXAMPLE.COM`. The checks at open use the part before the first dot, while the payload and the saved state keep the full name. On a non-CDB leave `source_database` out: Oracle assumes downstream capture when it differs from the global name of the database.
-When the outbound server captures from another CDB (downstream capture, `SOURCE_ROOT_NAME` differs from the connected CDB), the table checks at open are skipped with a warning, because the dictionary of the connected CDB does not describe those tables. Downstream capture itself is not tested. All containers of the CDB must be open read/write while `CREATE_OUTBOUND` runs.
+When the outbound server captures from another CDB (downstream capture, `SOURCE_ROOT_NAME` differs from the connected CDB), the table checks at open are skipped with a warning, because the dictionary of the connected CDB does not describe those tables. Downstream capture itself is not tested.
+An outbound server created without `source_database` reports the root of the CDB as its source database (measured on 19.3): the connector then treats the database as unknown, skips the table checks with a warning, and binds the database of the first change. All containers of the CDB must be open read/write while `CREATE_OUTBOUND` runs.
 
 The database must be in `ARCHIVELOG` mode. `CREATE_OUTBOUND` configures supplemental logging for its rules. For full before images of updates, the tests also run `ALTER TABLE <table> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` on every captured table. Oracle documents that this logs the fixed-length maximum size columns of the row, so a LOB column is not covered. With it, `before` and `after` of an update hold every column of the tested tables, as tested on 19c.
 Without it, Oracle can log only the changed columns and the key, and `after` then omits the others. Table rules match owner and table name, and schema rules match the owner, so a table that is created later is captured only under a schema rule. In our tests a table rule also stopped following a renamed table, which Oracle does not document.
@@ -100,7 +101,7 @@ Without it, Oracle can log only the changed columns and the key, and `after` the
 `open` reads `DBA_XSTREAM_OUTBOUND` and, when `tables` has entries and a source database is known, `CDB_XSTREAM_OUT_SUPPORT_MODE`, `CDB_TAB_COLUMNS` and `CDB_PDBS`. The administrator of step 3 reads them. A login user must also be the connect user of the outbound server (the `connect_user` of `CREATE_OUTBOUND`, which is the creator when it is NULL).
 Oracle also requires that the connect user holds `EXECUTE` on the rule sets of the outbound server and on every rule-based transformation function that they use (see `CREATE_OUTBOUND` in the PL/SQL Packages reference, and `DBMS_RULE_ADM.GRANT_OBJECT_PRIVILEGE`). Without it, the outbound server cannot evaluate its rules for that user.
 For another common user, run `GRANT SELECT ON sys.<view> TO <user> CONTAINER = ALL` for each of the four views, and `ALTER USER <user> SET CONTAINER_DATA = ALL CONTAINER = CURRENT`. Without `CONTAINER_DATA`, the CDB views return no row for the PDBs, and the table checks only warn.
-Set it as the default attribute, as shown, or for each of the four views: Oracle also accepts the attribute for single views, and a view that hides the PDB while the support view shows it makes `open` refuse a named table and warn for a wildcard entry.
+Set it as the default attribute, as shown, or for each of the three `CDB_` views. Oracle accepts the attribute for single views only when they are container data objects, and `DBA_XSTREAM_OUTBOUND` is not one (it has no `CON_ID` column, checked on 19.3). When `CDB_PDBS` or `CDB_XSTREAM_OUT_SUPPORT_MODE` hides the PDB, the checks find no table and only warn. When `CDB_TAB_COLUMNS` hides it while the support view shows the tables, `open` refuses a named table and warns for a wildcard entry.
 
 Tested on 19.3: a common user with these grants and `CONTAINER_DATA = ALL` reads all four views, and without `CONTAINER_DATA` it sees no PDB. A full connector run with such a user, including the grants on the rule sets, was not tested.
 
@@ -115,7 +116,7 @@ It delivers the changes of the PDB that the outbound server reports as its sourc
 
 ## Checks at open
 
-At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix. Every other error at `open`, for example a listener that is down, is retried like an attach error, and the checks run again.
+At `open` the connector refuses a setup that cannot work and does not retry it. The error names the fix. Every other error at `open`, for example a listener that is down, is retried like an attach error, and the checks run again. With a saved position, a table check that fails, for example on a missing grant or a timed out query, is logged and skipped, because it could only warn.
 
 - On Linux, when `oci_library_path` is a path with a directory part and the file exists, the connector refuses an Oracle client installation that would crash the whole process at the first OCI call.
   This covers an Instant Client whose data library (`libociei.so`, or `libociicus.so` for Basic Light) the loader does not find through `LD_LIBRARY_PATH` or the loader cache. It also covers a database home where `ORACLE_HOME` is not set or lacks `nls/data/lx00001.nlb`, `nls/data/lx20001.nlb` or the directory `oracore/zoneinfo` (a directory where a file belongs, or the reverse, counts as missing).
@@ -184,7 +185,7 @@ The database name is compared byte for byte with the name that the outbound serv
 
 This was checked only on 19.3, where both names are the same. The name can carry the `DB_DOMAIN`, for example `PDB1.EXAMPLE.COM`. If the domain changes between runs, the saved name and the reported name differ, and the connector stops at the first change.
 
-A saved checkpoint is not compared with the database that the outbound server reports now.
+When the saved checkpoint holds a database other than the one that the outbound server reports now, `open` logs a warning with both names and continues. The connector stops at the first change, not at `open`.
 
 A checkpoint of another database fails at the first change of the stream, not at `open`. A checkpoint written for another outbound server fails `open`, and so does one with the same layout and another version number. A checkpoint that cannot be decoded also fails the start, unless `allow_position_reset` is `true`: the connector then starts from the outbound server's own position, which replays everything after its processed low position.
 
@@ -231,7 +232,7 @@ Not tested: RAC, Data Guard, Standard Edition 2 and managed cloud databases. Tes
   The connector sets a 10 second call timeout (`OCI_ATTR_CALL_TIMEOUT`, which Oracle applies to each round trip to the database), so a receive on a connection that died without a reset ends with the Oracle error for a timed out call (`ORA-03156`, and `ORA-03113` or `ORA-03114` can follow) and the connector attaches again.
   Oracle documents the attribute for client release 18c and later, and documents an acknowledgement interval of 30 seconds for XStream Out, after which the server ends a call at a transaction boundary. Oracle does not say whether a receive that runs longer than 10 seconds counts as one round trip. The tests on 19.3 did not show a timeout of a healthy receive, and a timeout of a dead connection was not reproduced.
   The timeout is set after the login, so a connect to a host that does not answer is limited only by the network timeouts of the connector host.
-  The queries of the checks at `open` run under the same limit for each round trip. A query whose single round trip runs longer fails with `ORA-03156` and is retried like any other attach error. A query that needs several round trips has no deadline for the whole. No query was measured above the limit, and a very large dictionary was not tested.
+  The queries of the checks at `open` run under a call timeout of 60 seconds for each round trip, and the 10 second timeout is set before the attach. A query whose single round trip runs longer fails with `ORA-03156` and is retried like any other attach error, or skipped with a saved position. A query that needs several round trips has no deadline for the whole. No query was measured above the limit, and a very large dictionary was not tested.
   If a receive still does not end, close returns without detaching, and that receive detaches its session when it ends.
 - An excluded row can carry LOB data. Oracle requires all pending chunks of an LCR before the next LCR, so the connector reads them first, and a very large excluded LOB can keep the drain past `poll_budget` until the chunks end. Commits read before it are held back for that time.
 - Retention and high availability: see [Retention and recovery](#retention-and-recovery).

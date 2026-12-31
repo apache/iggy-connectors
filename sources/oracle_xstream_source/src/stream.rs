@@ -288,7 +288,9 @@ pub enum Unsupported {
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },
     #[error(
-        "changes of more than one source database ({first} and {other}), capture one PDB per outbound server"
+        "a change of database {other} arrived, but this connector is bound to {first}: the outbound server captures \
+         more than one database, or the saved state belongs to another database. Capture one PDB per outbound server, \
+         and start a connector only with the state of its own database"
     )]
     Database { first: String, other: String },
 }

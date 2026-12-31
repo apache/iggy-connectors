@@ -47,11 +47,14 @@ const CRED_EXT: u32 = 2;
 /// Oracle character set id of AL32UTF8. Passing it to `OCIEnvNlsCreate` makes the client independent of `NLS_LANG`.
 const CHARSET_AL32UTF8: u16 = 873;
 const ERROR_MESSAGE_CAPACITY: u32 = 1024;
-/// Longest time one round trip to the database waits. Oracle applies it to each round trip, so a call with several
-/// round trips has no deadline for the whole. Without it a receive on a connection that died without a reset
-/// blocks until the host's TCP timeouts end it. An idle receive returns after about 2 seconds, so 10 seconds is no
-/// limit on a healthy one (measured on 19c).
-const CALL_TIMEOUT_MS: u32 = 10_000;
+/// Longest time one round trip to the database waits while the session streams. Oracle applies it to each round
+/// trip, so a call with several round trips has no deadline for the whole. Without it a receive on a connection that
+/// died without a reset blocks until the host's TCP timeouts end it. An idle receive returns after about 2 seconds, so
+/// 10 seconds is no limit on a healthy one (measured on 19c).
+pub(super) const RECEIVE_CALL_TIMEOUT_MS: u32 = 10_000;
+/// Longest time one round trip of a dictionary query at `open` waits. A large dictionary needs longer than a receive,
+/// and a query that fails here fails every attempt.
+pub(super) const CHECK_CALL_TIMEOUT_MS: u32 = 60_000;
 
 /// One logged-in OCI service context. All raw handles are owned here and released in `Drop`.
 ///
@@ -191,20 +194,24 @@ impl Connection {
                 "OCISessionBegin",
             )?;
             self.session_begun = true;
-            self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")?;
-            let mut call_timeout = CALL_TIMEOUT_MS;
-            self.check(
-                (client.attr_set)(
-                    self.service,
-                    HTYPE_SVCCTX,
-                    (&raw mut call_timeout).cast(),
-                    0,
-                    ATTR_CALL_TIMEOUT,
-                    self.error,
-                ),
-                "OCIAttrSet call timeout",
-            )
+            self.set_service_attr(self.user, ATTR_SESSION, "OCIAttrSet session")
         }
+    }
+
+    /// Sets how long one round trip to the database may take from now on.
+    pub(super) fn set_call_timeout(&self, mut milliseconds: u32) -> Result<(), StreamError> {
+        // SAFETY: the service and error handles are live, and OCI copies the value before it returns.
+        let rc = unsafe {
+            (self.client.attr_set)(
+                self.service,
+                HTYPE_SVCCTX,
+                (&raw mut milliseconds).cast(),
+                0,
+                ATTR_CALL_TIMEOUT,
+                self.error,
+            )
+        };
+        self.check(rc, "OCIAttrSet call timeout")
     }
 
     fn set_service_attr(

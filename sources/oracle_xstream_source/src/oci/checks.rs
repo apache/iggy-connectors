@@ -430,10 +430,19 @@ fn judge_outbound(name: &str, row: Option<OutboundRow>) -> Result<OutboundServer
             connect_user,
         });
     }
+    let source_database = row
+        .source_database
+        .filter(|database| !names_root(database, row.source_root.as_deref()));
     Ok(OutboundServer {
-        source_database: row.source_database,
+        source_database,
         remote_root: remote_root(row.source_root, row.connected_root.as_deref()),
     })
+}
+
+/// An outbound server created without `source_database` reports the root of its CDB (measured on 19.3), which names
+/// no PDB and matches no change, so the database stays unknown until the first change binds it.
+fn names_root(database: &str, source_root: Option<&str>) -> bool {
+    source_root.is_some_and(|root| pdb_name(database).eq_ignore_ascii_case(pdb_name(root)))
 }
 
 /// The source root of a local capture is the connected CDB. Either name can carry a domain, and a missing name, as on
@@ -649,6 +658,16 @@ mod tests {
             judge_outbound("IGGY", Some(row("DETACHED", None))).is_ok(),
             "no connect user restricts nothing"
         );
+    }
+
+    #[test]
+    fn given_a_server_that_reports_its_root_as_source_database_when_judging_should_leave_the_database_unknown()
+     {
+        let mut root = row("DETACHED", None);
+        root.source_database = Some("ORCLCDB.EXAMPLE.COM".to_owned());
+        let accepted = judge_outbound("IGGY", Some(root)).expect("the root is no refusal");
+        assert_eq!(accepted.source_database, None);
+        assert_eq!(accepted.remote_root, None);
     }
 
     #[test]

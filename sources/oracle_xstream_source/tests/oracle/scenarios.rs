@@ -697,7 +697,8 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
 }
 
 /// A saved position can lie before the change that made a named table unsupported, so the refusal becomes a warning
-/// and the commits before that change are still delivered.
+/// and the commits before that change are still delivered. An undecodable state that `allow_position_reset` lets
+/// start counts the same way, because the server's position lies before that change too.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -735,6 +736,15 @@ async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still
     );
     settle(&restarted, &mut state).await;
     restarted.close().await.expect("close");
+
+    let mut unreadable_config = fixture.config(None, Some(&[&plain, &with_clob]));
+    unreadable_config.allow_position_reset = Some(true);
+    let unreadable = Some(ConnectorState(b"not a saved state".to_vec()));
+    let mut reset = OracleSource::new(1, unreadable_config, unreadable);
+    reset.open().await.expect(
+        "an undecodable state with allow_position_reset must only warn about the named table",
+    );
+    reset.close().await.expect("close");
 }
 
 /// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and

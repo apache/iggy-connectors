@@ -28,4 +28,4 @@ mod statement;
 mod value;
 
 pub use loader::Client;
-pub use session::{Attach, Session};
+pub use session::{Attach, Session, Start};

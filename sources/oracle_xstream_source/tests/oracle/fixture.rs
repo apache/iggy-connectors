@@ -101,6 +101,14 @@ impl OracleFixture {
         self.sql_in(&self.env.pdb, script);
     }
 
+    /// Like `sql`, and returns what the script printed.
+    pub fn query(&self, script: &str) -> String {
+        self.query_root(&format!(
+            "ALTER SESSION SET CONTAINER = {};\n{script}",
+            self.env.pdb
+        ))
+    }
+
     /// Runs the script in a DBA session of the CDB root, for statements that act on sessions of every container, and
     /// returns what the script printed.
     pub fn query_root(&self, script: &str) -> String {

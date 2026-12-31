@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Attach, Client, Session};
+use oci::{Attach, Client, Session, Start};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -230,7 +230,7 @@ impl OracleSource {
         let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
         };
-        let (mut position, database) = {
+        let (position, database) = {
             let state = locked(&self.state);
             (
                 state.last_acked_position.clone(),
@@ -238,14 +238,14 @@ impl OracleSource {
             )
         };
         let connector = format!("{CONNECTOR_NAME} ID: {}", self.id);
-        let mut start_scn = self.config.start_scn.filter(|_| position.is_none());
+        let mut start = Start::new(position, self.config.start_scn, self.state_unreadable);
         let mut attempt = 0u32;
         loop {
             attempt += 1;
             let (client, config, from, database, connector) = (
                 Arc::clone(client),
                 Arc::clone(&self.config),
-                position.clone(),
+                start.clone(),
                 database.clone(),
                 connector.clone(),
             );
@@ -254,8 +254,7 @@ impl OracleSource {
                 let outcome = Session::connect(
                     client,
                     &config,
-                    from.as_deref(),
-                    start_scn,
+                    from,
                     database.as_deref(),
                     attach,
                     &connector,
@@ -269,27 +268,23 @@ impl OracleSource {
                 Ok(()) => return Ok(receiving),
                 Err(error) => error,
             };
-            if error.is_position_below_low_position() && (position.is_some() || start_scn.is_some())
-            {
-                let start = if position.is_some() {
-                    "saved position"
-                } else {
-                    "start_scn"
-                };
+            if let (true, Some(name)) = (
+                error.is_position_below_low_position(),
+                start.rejected_name(),
+            ) {
                 if !settings.allow_position_reset {
                     return Err(Error::Connection(format!(
-                        "the {start} is below the processed low position of the outbound server, so the \
+                        "the {name} is below the processed low position of the outbound server, so the \
                          changes in between are no longer available. Set allow_position_reset = true to resume \
                          from the server's position and skip them: {error}"
                     )));
                 }
                 warn!(
-                    "The {start} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
+                    "The {name} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
                      resuming from the server's position: {error}",
                     self.id
                 );
-                position = None;
-                start_scn = None;
+                start = Start::Server;
                 continue;
             }
             if !error.is_permanent() && attempt < settings.max_reattach_attempts {
@@ -472,8 +467,8 @@ impl OracleSource {
         let saved_position =
             locked(&self.state).last_acked_position.is_some() || self.state_unreadable;
         if saved_position && self.config.start_scn.is_some() {
-            warn!(
-                "{CONNECTOR_NAME} ID: {} has a saved position, so start_scn is ignored",
+            info!(
+                "{CONNECTOR_NAME} ID: {} has a saved state, so start_scn is ignored",
                 self.id
             );
         }
@@ -814,9 +809,9 @@ mod tests {
             max_batch_events: None,
             reattach_backoff: Some("1ms".to_owned()),
             max_reattach_attempts: Some(2),
+            start_scn: None,
             allow_position_reset: None,
             verbose_logging: None,
-            start_scn: None,
         }
     }
 

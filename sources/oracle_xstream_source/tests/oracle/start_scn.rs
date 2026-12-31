@@ -25,34 +25,30 @@ use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
 use crate::support::{SavedState, collect, settle};
 
-const ROWS: i64 = 3;
+const ROWS: usize = 3;
 
 /// The commit SCNs of the rows 1 to `ROWS`. The table has `ROWDEPENDENCIES`, so `ORA_ROWSCN` is the exact commit SCN of
 /// the row and not the SCN of its block.
-fn commit_scns(fixture: &OracleFixture, pdb: &str, table: &str) -> Vec<u64> {
+fn commit_scns(fixture: &OracleFixture, table: &str) -> Vec<u64> {
     fixture
-        .query_root(&format!(
-            "ALTER SESSION SET CONTAINER = {pdb};\nSET HEADING OFF\nSELECT ORA_ROWSCN FROM {table} ORDER BY ID;\n"
-        ))
+        .query(&format!("SELECT ORA_ROWSCN FROM {table} ORDER BY ID;\n"))
         .split_whitespace()
         .map(|scn| scn.parse().expect("numeric SCN"))
         .collect()
 }
 
 fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
-    let pdb = env.pdb.clone();
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
     let table = fixture.table("T");
     for id in 1..=ROWS {
         fixture.sql(&format!("INSERT INTO {table} VALUES ({id});\nCOMMIT;\n"));
     }
-    let scns = commit_scns(&fixture, &pdb, &table);
-    assert_eq!(scns.len(), 3, "expected one commit SCN per row");
+    let scns = commit_scns(&fixture, &table);
+    assert_eq!(scns.len(), ROWS, "expected one commit SCN per row");
     (fixture, scns)
 }
 
-/// A start SCN equal to the commit SCN of a transaction includes that transaction. The snapshot of a later release
-/// reads `AS OF SCN S`, which includes the same transaction, so it starts the stream at `S + 1`.
+/// A start SCN equal to the commit SCN of a transaction includes that transaction.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]

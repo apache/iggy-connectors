@@ -55,9 +55,9 @@ pub(super) const RECEIVE_CALL_TIMEOUT_MS: u32 = 10_000;
 /// Longest time one round trip of a dictionary query at `open` waits. A large dictionary needs longer than a receive,
 /// and a query that fails here fails every attempt.
 pub(super) const CHECK_CALL_TIMEOUT_MS: u32 = 60_000;
-/// Oracle documents `OCI_LCR_MAX_POSITION_LEN` as the size of the buffer for a position, and the value is not in a
-/// header that the crate can read. The buffer is larger than any position that Oracle has produced.
-const POSITION_CAPACITY: usize = 128;
+/// Oracle's `ocixstream.h` defines `OCI_LCR_MAX_POSITION_LEN`, the longest position, as 64 bytes. The buffers for a
+/// received position and for a position built from an SCN hold more.
+pub(super) const POSITION_CAPACITY: u16 = 256;
 /// `sizeof(OCINumber)`.
 const OCI_NUMBER_BYTES: usize = 22;
 /// `OCI_NUMBER_UNSIGNED`: the integer that `OCINumberFromInt` reads has no sign.
@@ -242,7 +242,7 @@ impl Connection {
     /// committed at `scn` is still sent (measured on 19c).
     pub(super) fn position_for_scn(&self, scn: u64) -> Result<Vec<u8>, StreamError> {
         let mut number = [0u8; OCI_NUMBER_BYTES];
-        let mut position = [0u8; POSITION_CAPACITY];
+        let mut position = [0u8; POSITION_CAPACITY as usize];
         let mut length = 0u16;
         // SAFETY: `scn`, `number` and `position` outlive both calls, and `number` and `position` have the size that
         // Oracle documents for an `OCINumber` and a position.
@@ -267,14 +267,16 @@ impl Connection {
                     OCI_LCRID_V2,
                     OCI_DEFAULT,
                 ),
-                "OCILCRSCNToPosition2",
+                "OCILCRSCNToPosition2 for start_scn",
             )?;
         }
         position
             .get(..usize::from(length))
             .map(<[u8]>::to_vec)
             .ok_or_else(|| {
-                StreamError::Protocol("OCILCRSCNToPosition2 returned a bad length".to_owned())
+                StreamError::Protocol(
+                    "OCILCRSCNToPosition2 for start_scn returned a bad length".to_owned(),
+                )
             })
     }
 

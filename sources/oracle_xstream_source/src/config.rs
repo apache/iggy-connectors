@@ -228,9 +228,9 @@ mod tests {
             max_batch_events: None,
             reattach_backoff: None,
             max_reattach_attempts: None,
+            start_scn: None,
             allow_position_reset: None,
             verbose_logging: None,
-            start_scn: None,
         }
     }
 

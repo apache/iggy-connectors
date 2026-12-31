@@ -30,7 +30,7 @@ use tracing::warn;
 use super::checks;
 use super::connection::{
     CHECK_CALL_TIMEOUT_MS, Connection, Credentials, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS,
-    RECEIVE_CALL_TIMEOUT_MS, succeeded,
+    POSITION_CAPACITY, RECEIVE_CALL_TIMEOUT_MS, succeeded,
 };
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
@@ -48,7 +48,6 @@ const COLUMN_VALUE_OLD: u16 = 0;
 const COLUMN_VALUE_NEW: u16 = 1;
 const MORE_ROW_DATA: u64 = 1;
 const COLUMN_AL16UTF16: u64 = 0x10;
-const POSITION_CAPACITY: u16 = 256;
 /// Oracle allows at most 1000 columns per table.
 const MAX_COLUMNS: u16 = 1000;
 const OCI_DATE_BUFFER: usize = 16;
@@ -68,6 +67,39 @@ const COMMAND_DELETE: &str = "DELETE";
 pub enum Attach {
     Open { saved_position: bool },
     Reattach,
+}
+
+/// Where the attach begins. A saved position always wins. `start_scn` applies only to a source without a saved
+/// state, so an undecodable state that `allow_position_reset` lets start ignores it and starts at the server's own
+/// position, as the documentation of that reset promises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// The saved position of the last acknowledged commit.
+    Saved(Vec<u8>),
+    /// The configured `start_scn`.
+    Scn(u64),
+    /// The processed low position of the outbound server.
+    Server,
+}
+
+impl Start {
+    pub fn new(position: Option<Vec<u8>>, start_scn: Option<u64>, state_unreadable: bool) -> Self {
+        match (position, start_scn) {
+            (Some(position), _) => Self::Saved(position),
+            (None, Some(scn)) if !state_unreadable => Self::Scn(scn),
+            (None, _) => Self::Server,
+        }
+    }
+
+    /// The name of the start in an error about a position below the processed low position of the server, which
+    /// the server's own start cannot be.
+    pub const fn rejected_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Saved(_) => Some("saved position"),
+            Self::Scn(_) => Some("start_scn"),
+            Self::Server => None,
+        }
+    }
 }
 
 /// One attached `XStream` Out session. The raw handles belong to `Connection`, which releases them in `Drop`.
@@ -159,8 +191,7 @@ impl PendingDetails {
 }
 
 impl Session {
-    /// Connects and attaches to the outbound server. `position` is the saved position. Without one, the attach starts
-    /// at `start_scn`, or else the server derives the start from its processed low position. `expected_database` is the database that the saved
+    /// Connects and attaches to the outbound server at `start`. `expected_database` is the database that the saved
     /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
     /// database ends the stream with an error. With a saved position, a named table that the checks refuse is
     /// named in a warning instead. `connector` names the source in the warnings of the checks, because the SDK
@@ -168,8 +199,7 @@ impl Session {
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
-        position: Option<&[u8]>,
-        start_scn: Option<u64>,
+        start: Start,
         expected_database: Option<&str>,
         attach: Attach,
         connector: &str,
@@ -219,19 +249,17 @@ impl Session {
             }
         }
         connection.set_call_timeout(RECEIVE_CALL_TIMEOUT_MS)?;
-        let start_position = match (position, start_scn) {
-            (None, Some(scn)) => Some(connection.position_for_scn(scn)?),
-            _ => None,
+        let position = match start {
+            Start::Saved(position) => Some(position),
+            Start::Scn(scn) => Some(connection.position_for_scn(scn)?),
+            Start::Server => None,
         };
         let session = Self {
             connection,
             buffers: ColumnBuffers::new(),
             source_database,
         };
-        session.attach(
-            &config.outbound_server,
-            start_position.as_deref().or(position),
-        )?;
+        session.attach(&config.outbound_server, position.as_deref())?;
         Ok(session)
     }
 
@@ -798,5 +826,26 @@ mod tests {
     fn given_null_pointer_when_reading_text_should_return_an_empty_string() {
         // SAFETY: a null pointer is allowed by the contract.
         assert_eq!(unsafe { text_long(null_mut(), 5) }, "");
+    }
+
+    #[test]
+    fn given_a_saved_position_when_choosing_the_start_should_ignore_start_scn() {
+        let start = Start::new(Some(vec![1, 2]), Some(500), false);
+        assert_eq!(start, Start::Saved(vec![1, 2]));
+        assert_eq!(start.rejected_name(), Some("saved position"));
+    }
+
+    #[test]
+    fn given_no_saved_state_when_choosing_the_start_should_use_start_scn() {
+        let start = Start::new(None, Some(500), false);
+        assert_eq!(start, Start::Scn(500));
+        assert_eq!(start.rejected_name(), Some("start_scn"));
+    }
+
+    #[test]
+    fn given_an_undecodable_state_when_choosing_the_start_should_ignore_start_scn() {
+        assert_eq!(Start::new(None, Some(500), true), Start::Server);
+        assert_eq!(Start::new(None, None, false), Start::Server);
+        assert_eq!(Start::Server.rejected_name(), None);
     }
 }

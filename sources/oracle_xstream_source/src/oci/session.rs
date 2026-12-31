@@ -159,8 +159,8 @@ impl PendingDetails {
 }
 
 impl Session {
-    /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
-    /// server derive the start from its processed low position. `expected_database` is the database that the saved
+    /// Connects and attaches to the outbound server. `position` is the saved position. Without one, the attach starts
+    /// at `start_scn`, or else the server derives the start from its processed low position. `expected_database` is the database that the saved
     /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
     /// database ends the stream with an error. With a saved position, a named table that the checks refuse is
     /// named in a warning instead. `connector` names the source in the warnings of the checks, because the SDK
@@ -169,6 +169,7 @@ impl Session {
         client: Arc<Client>,
         config: &OracleSourceConfig,
         position: Option<&[u8]>,
+        start_scn: Option<u64>,
         expected_database: Option<&str>,
         attach: Attach,
         connector: &str,
@@ -218,12 +219,19 @@ impl Session {
             }
         }
         connection.set_call_timeout(RECEIVE_CALL_TIMEOUT_MS)?;
+        let start_position = match (position, start_scn) {
+            (None, Some(scn)) => Some(connection.position_for_scn(scn)?),
+            _ => None,
+        };
         let session = Self {
             connection,
             buffers: ColumnBuffers::new(),
             source_database,
         };
-        session.attach(&config.outbound_server, position)?;
+        session.attach(
+            &config.outbound_server,
+            start_position.as_deref().or(position),
+        )?;
         Ok(session)
     }
 

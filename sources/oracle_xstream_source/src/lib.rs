@@ -238,6 +238,7 @@ impl OracleSource {
             )
         };
         let connector = format!("{CONNECTOR_NAME} ID: {}", self.id);
+        let mut start_scn = self.config.start_scn.filter(|_| position.is_none());
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -254,6 +255,7 @@ impl OracleSource {
                     client,
                     &config,
                     from.as_deref(),
+                    start_scn,
                     database.as_deref(),
                     attach,
                     &connector,
@@ -267,20 +269,27 @@ impl OracleSource {
                 Ok(()) => return Ok(receiving),
                 Err(error) => error,
             };
-            if error.is_position_below_low_position() && position.is_some() {
+            if error.is_position_below_low_position() && (position.is_some() || start_scn.is_some())
+            {
+                let start = if position.is_some() {
+                    "saved position"
+                } else {
+                    "start_scn"
+                };
                 if !settings.allow_position_reset {
                     return Err(Error::Connection(format!(
-                        "the saved position is below the processed low position of the outbound server, so the \
+                        "the {start} is below the processed low position of the outbound server, so the \
                          changes in between are no longer available. Set allow_position_reset = true to resume \
                          from the server's position and skip them: {error}"
                     )));
                 }
                 warn!(
-                    "Saved position is below the processed low position of {CONNECTOR_NAME} ID: {}, \
+                    "The {start} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
                      resuming from the server's position: {error}",
                     self.id
                 );
                 position = None;
+                start_scn = None;
                 continue;
             }
             if !error.is_permanent() && attempt < settings.max_reattach_attempts {
@@ -462,6 +471,12 @@ impl OracleSource {
         // change that made a named table unsupported, so it counts as a saved position like the ORA-21560 reset does.
         let saved_position =
             locked(&self.state).last_acked_position.is_some() || self.state_unreadable;
+        if saved_position && self.config.start_scn.is_some() {
+            warn!(
+                "{CONNECTOR_NAME} ID: {} has a saved position, so start_scn is ignored",
+                self.id
+            );
+        }
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -801,6 +816,7 @@ mod tests {
             max_reattach_attempts: Some(2),
             allow_position_reset: None,
             verbose_logging: None,
+            start_scn: None,
         }
     }
 

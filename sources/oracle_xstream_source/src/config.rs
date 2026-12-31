@@ -60,8 +60,11 @@ pub struct OracleSourceConfig {
     pub reattach_backoff: Option<String>,
     /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
-    /// Resume from the server's own position when the saved position is below its processed low position. That
-    /// skips every change in between, so it is off by default and the connector stops instead.
+    /// Start a source that has no saved position at this SCN, as the commit SCN of the first change to deliver.
+    /// The outbound server must still hold the changes from this SCN on. A saved position takes precedence.
+    pub start_scn: Option<u64>,
+    /// Resume from the server's own position when the saved position, or `start_scn`, is below its processed low
+    /// position. That skips every change in between, so it is off by default and the connector stops instead.
     pub allow_position_reset: Option<bool>,
     /// Enable per-batch diagnostics.
     pub verbose_logging: Option<bool>,
@@ -131,6 +134,9 @@ impl OracleSourceConfig {
         let max_batch_events = self.max_batch_events.unwrap_or(DEFAULT_MAX_BATCH_EVENTS);
         if max_batch_events == 0 {
             return Err(invalid("max_batch_events must be greater than zero"));
+        }
+        if self.start_scn == Some(0) {
+            return Err(invalid("start_scn must be greater than zero"));
         }
         if let Some(tables) = &self.tables {
             tables
@@ -224,6 +230,7 @@ mod tests {
             max_reattach_attempts: None,
             allow_position_reset: None,
             verbose_logging: None,
+            start_scn: None,
         }
     }
 
@@ -311,7 +318,7 @@ mod tests {
 
     #[test]
     fn given_invalid_values_when_building_settings_should_name_the_field() {
-        let cases: [(&str, Mutation); 11] = [
+        let cases: [(&str, Mutation); 12] = [
             ("connect_string", |c| c.connect_string = " ".to_owned()),
             ("username", |c| c.username = Some(String::new())),
             ("password", |c| {
@@ -327,6 +334,7 @@ mod tests {
             ("poll_budget", |c| c.poll_budget = Some("soon".to_owned())),
             ("poll_budget", |c| c.poll_budget = Some("0s".to_owned())),
             ("tables", |c| c.tables = Some(vec!["ORDERS".to_owned()])),
+            ("start_scn", |c| c.start_scn = Some(0)),
         ];
         for (field, mutate) in cases {
             let mut config = config();

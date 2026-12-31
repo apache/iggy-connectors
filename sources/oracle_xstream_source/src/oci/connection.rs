@@ -55,6 +55,17 @@ pub(super) const RECEIVE_CALL_TIMEOUT_MS: u32 = 10_000;
 /// Longest time one round trip of a dictionary query at `open` waits. A large dictionary needs longer than a receive,
 /// and a query that fails here fails every attempt.
 pub(super) const CHECK_CALL_TIMEOUT_MS: u32 = 60_000;
+/// Oracle documents `OCI_LCR_MAX_POSITION_LEN` as the size of the buffer for a position, and the value is not in a
+/// header that the crate can read. The buffer is larger than any position that Oracle has produced.
+const POSITION_CAPACITY: usize = 128;
+/// `sizeof(OCINumber)`.
+const OCI_NUMBER_BYTES: usize = 22;
+/// `OCI_NUMBER_UNSIGNED`: the integer that `OCINumberFromInt` reads has no sign.
+const OCI_NUMBER_UNSIGNED: u32 = 0;
+const SCN_BYTES: u32 = u64::BITS / 8;
+/// `OCI_LCRID_V2`. A 19c outbound server sends version 2 positions and delivers nothing after a version 1 position
+/// (measured), which `OCILCRSCNToPosition` would build.
+const OCI_LCRID_V2: u8 = 2;
 
 /// One logged-in OCI service context. All raw handles are owned here and released in `Drop`.
 ///
@@ -225,6 +236,46 @@ impl Connection {
             (self.client.attr_set)(self.service, HTYPE_SVCCTX, value, 0, kind, self.error)
         };
         self.check(rc, operation)
+    }
+
+    /// The position that makes an outbound server skip every change with a commit SCN below `scn`. A transaction that
+    /// committed at `scn` is still sent (measured on 19c).
+    pub(super) fn position_for_scn(&self, scn: u64) -> Result<Vec<u8>, StreamError> {
+        let mut number = [0u8; OCI_NUMBER_BYTES];
+        let mut position = [0u8; POSITION_CAPACITY];
+        let mut length = 0u16;
+        // SAFETY: `scn`, `number` and `position` outlive both calls, and `number` and `position` have the size that
+        // Oracle documents for an `OCINumber` and a position.
+        unsafe {
+            self.check(
+                (self.client.number_from_int)(
+                    self.error,
+                    (&raw const scn).cast(),
+                    SCN_BYTES,
+                    OCI_NUMBER_UNSIGNED,
+                    number.as_mut_ptr().cast(),
+                ),
+                "OCINumberFromInt",
+            )?;
+            self.check(
+                (self.client.scn_to_position)(
+                    self.service,
+                    self.error,
+                    position.as_mut_ptr(),
+                    &raw mut length,
+                    number.as_ptr().cast(),
+                    OCI_LCRID_V2,
+                    OCI_DEFAULT,
+                ),
+                "OCILCRSCNToPosition2",
+            )?;
+        }
+        position
+            .get(..usize::from(length))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                StreamError::Protocol("OCILCRSCNToPosition2 returned a bad length".to_owned())
+            })
     }
 
     pub(super) fn check(&self, rc: Sword, operation: &'static str) -> Result<(), StreamError> {

@@ -92,6 +92,8 @@ struct TableResponse {
     retry_after: Option<&'static str>,
     /// The body stops after its first chunk and the connection drops.
     truncated: bool,
+    /// The handler never answers.
+    hang: bool,
 }
 
 #[derive(Debug, Default)]
@@ -164,6 +166,7 @@ impl FakeBigQuery {
                 body: (*body).to_owned(),
                 retry_after: None,
                 truncated: false,
+                hang: false,
             });
         }
         if let Some(last) = last {
@@ -179,6 +182,7 @@ impl FakeBigQuery {
             body: String::new(),
             retry_after: Some(retry_after),
             truncated: false,
+            hang: false,
         });
     }
 
@@ -191,6 +195,41 @@ impl FakeBigQuery {
             body: "busy".to_owned(),
             retry_after: Some(retry_after),
             truncated: true,
+            hang: false,
+        });
+    }
+
+    /// Answer the next `tables.get` with `status` and `body`, then never answer
+    /// another one.
+    pub fn table_response_then_hang(&self, status: u16, body: &str) {
+        let mut table = self.state.table.lock().unwrap();
+        table.clear();
+        table.push_back(TableResponse {
+            status,
+            body: body.to_owned(),
+            retry_after: None,
+            truncated: false,
+            hang: false,
+        });
+        table.push_back(TableResponse {
+            status: 200,
+            body: String::new(),
+            retry_after: None,
+            truncated: false,
+            hang: true,
+        });
+    }
+
+    /// Never answer a `tables.get`.
+    pub fn table_response_hangs(&self) {
+        let mut table = self.state.table.lock().unwrap();
+        table.clear();
+        table.push_back(TableResponse {
+            status: 200,
+            body: String::new(),
+            retry_after: None,
+            truncated: false,
+            hang: true,
         });
     }
 
@@ -235,25 +274,33 @@ impl TableResponse {
             body: format!(r#"{{"schema":{{"fields":[{fields}]}}}}"#),
             retry_after: None,
             truncated: false,
+            hang: false,
         }
     }
 }
 
 async fn tables_get(State(state): State<Arc<FakeState>>) -> HttpResponse {
     *state.table_calls.lock().unwrap() += 1;
-    let mut table = state.table.lock().unwrap();
-    let response = if table.len() > 1 {
-        table.pop_front().unwrap()
-    } else {
-        let only = table.front().unwrap();
-        TableResponse {
-            status: only.status,
-            body: only.body.clone(),
-            retry_after: only.retry_after,
-            truncated: only.truncated,
-        }
+    let response = {
+        let mut table = state.table.lock().unwrap();
+        let response = if table.len() > 1 {
+            table.pop_front().unwrap()
+        } else {
+            let only = table.front().unwrap();
+            TableResponse {
+                status: only.status,
+                body: only.body.clone(),
+                retry_after: only.retry_after,
+                truncated: only.truncated,
+                hang: only.hang,
+            }
+        };
+        drop(table);
+        response
     };
-    drop(table);
+    if response.hang {
+        future::pending::<()>().await;
+    }
     let mut headers = HeaderMap::new();
     if let Some(retry_after) = response.retry_after {
         headers.insert(RETRY_AFTER, HeaderValue::from_static(retry_after));

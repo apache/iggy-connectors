@@ -54,6 +54,8 @@ SDK 0.5.1-edge.2 adds `Source::batch_policy()` with a default implementation, so
 
 Rebuild source plugins to export `iggy_source_register_stop_callback`; the runtime warns when an older plugin lacks it. The callback reports why polling stopped so the runtime can mark the source `Error` and update its running gauge. A plugin without it that answers a batch result with `BATCH_RESULT_STOPS_SOURCE` is still marked `Error`, without a reason for the stop.
 
+Source plugins also export the optional `iggy_source_register_poll_error_callback`. The SDK calls the registered callback once for each error that `poll()` returns, and the runtime counts it in `errors` while the source keeps polling. No source needs a code change, only a rebuild with an SDK that has this export. An older runtime ignores the export, and a runtime that supports it warns when a plugin lacks it.
+
 The original batch-acknowledgment contract introduced a breaking FFI change. Source plugins built before it must be rebuilt with the matching SDK. The runtime loads `iggy_source_handle_v2`, which supplies a batch ID to the runtime callback, and source plugins export `iggy_source_batch_result` for the corresponding ACK or NACK. SDK 0.5.1-edge.2 also adds the optional stop-callback export; older plugins cannot report an unexpected poll-task exit.
 
 Moreover, it contains both, the `decoders` and `encoders` modules, implementing either `StreamDecoder` or `StreamEncoder` traits, which are used when consuming or producing data from/to Iggy streams.

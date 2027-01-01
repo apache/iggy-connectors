@@ -191,7 +191,7 @@ The source uses a layered design with version-specific modules:
 
 The runtime checkpoint holds the cursor, processed-row count and version-specific skip/offset state. V2 accepts versioned V2 or legacy unversioned V2 state; V3 accepts only versioned V3 state. Corrupt state, invalid saved timestamps and version mismatches prevent startup. With the default file backend, the entry above uses `local_state/source_influxdb.state`. Stop the runtime before removing that checkpoint to reset progress; the runtime also supports an HTTP state backend.
 
-Successful empty polls return checkpoints. Open-breaker polls return empty messages without a checkpoint, and cooldown expiry permits another query. Query and parsing errors preserve acknowledged progress and are logged by the SDK; they do not increment the runtime's forwarding-error metric or change its running status. V3 treats a database-not-found query response as an empty result. Both response readers cap buffered successful query bodies at 256 MiB.
+Successful empty polls return checkpoints. Open-breaker polls return empty messages without a checkpoint, and cooldown expiry permits another query. Query and parsing errors preserve acknowledged progress and are logged by the SDK; the runtime counts each one in its `/stats` `errors`, and the status does not change. V3 treats a database-not-found query response as an empty result. Both response readers cap buffered successful query bodies at 256 MiB.
 
 ### V2 vs V3 API Comparison
 

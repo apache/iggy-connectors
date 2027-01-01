@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A source plugin that is slow on request. The runtime tests load it to check what a source
-//! whose plugin calls take time does to the runtime and to the sources next to it. The SDK
-//! macros leave the exported functions out of test builds, so these tests need a library of
-//! their own.
+//! A source plugin that is slow or fails on request. The runtime tests load it to check what a
+//! source whose plugin calls take time or fail does to the runtime and to the sources next to it.
+//! The SDK macros leave the exported functions out of test builds, so these tests need a library
+//! of their own.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -39,10 +39,6 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Configuration of a [`SlowSource`]. Without any field it polls one message every 50 ms.
 #[derive(Debug, Deserialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "Each field names the unit that the configuration gives it in"
-)]
 pub struct SlowSourceConfig {
     /// How long `open` takes, in milliseconds.
     open_delay_ms: Option<u64>,
@@ -52,6 +48,8 @@ pub struct SlowSourceConfig {
     batch_result_delay_ms: Option<u64>,
     /// How long each `poll` waits before it returns a message, in milliseconds.
     poll_interval_ms: Option<u64>,
+    /// How many of the first polls of each instance return an error.
+    failing_polls: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +66,7 @@ pub struct SlowSource {
     close_delay: Duration,
     batch_result_delay: Duration,
     poll_interval: Duration,
+    failing_polls: AtomicU64,
     delivered: AtomicU64,
     pending: Mutex<Option<u64>>,
 }
@@ -94,6 +93,7 @@ impl SlowSource {
             poll_interval: config
                 .poll_interval_ms
                 .map_or(DEFAULT_POLL_INTERVAL, Duration::from_millis),
+            failing_polls: AtomicU64::new(config.failing_polls.unwrap_or_default()),
             delivered: AtomicU64::new(delivered),
             pending: Mutex::new(None),
         }
@@ -114,6 +114,15 @@ impl Source for SlowSource {
 
     async fn poll(&self) -> Result<ProducedMessages, Error> {
         tokio::time::sleep(self.poll_interval).await;
+        if self
+            .failing_polls
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Error::Storage("the test asked this poll to fail".into()));
+        }
         let number = self.delivered.load(Ordering::SeqCst) + 1;
         let state =
             ConnectorState::serialize(&State { delivered: number }, CONNECTOR_NAME, self.id)

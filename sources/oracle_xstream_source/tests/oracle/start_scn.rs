@@ -148,7 +148,7 @@ async fn given_start_scn_below_the_low_position_when_opening_should_stop_unless_
     let mut state = None;
     collect(&source, &mut state, 3).await;
     settle(&source, &mut state).await;
-    source.close().await.expect("close");
+    fixture.close(source).await;
     let acked = SavedState::acked_position(state.as_ref().expect("state"));
     fixture.wait_until_processed(&acked);
 

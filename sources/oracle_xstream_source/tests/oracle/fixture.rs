@@ -238,7 +238,7 @@ impl OracleFixture {
                 "Oracle did not restart the apply coordinator of {} within {PROGRESS_DEADLINE:?}, last seen {identity} {state}",
                 self.name
             );
-            std::thread::sleep(COORDINATOR_INTERVAL);
+            tokio::time::sleep(COORDINATOR_INTERVAL).await;
         }
     }
 

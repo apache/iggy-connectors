@@ -106,7 +106,7 @@ Oracle also requires that the connect user holds `EXECUTE` on the rule sets of t
 For another common user, run `GRANT SELECT ON sys.<view> TO <user> CONTAINER = ALL` for each of the four views, and `ALTER USER <user> SET CONTAINER_DATA = ALL CONTAINER = CURRENT`. Without `CONTAINER_DATA`, the CDB views return no row for the PDBs, and the table checks only warn.
 Set it as the default attribute, as shown, or for each of the three `CDB_` views. Oracle accepts the attribute for single views only when they are container data objects, and `DBA_XSTREAM_OUTBOUND` is not one (it has no `CON_ID` column, checked on 19.3). When `CDB_PDBS` or `CDB_XSTREAM_OUT_SUPPORT_MODE` hides the PDB, the checks find no table and only warn. When `CDB_TAB_COLUMNS` hides it while the support view shows the tables, `open` refuses a named table and warns for a wildcard entry.
 
-Tested on 19.3: a common user with these grants and `CONTAINER_DATA = ALL` reads all four views, and without `CONTAINER_DATA` it sees no PDB. The live test `given_a_connect_user_with_the_documented_grants` runs the connector as such a user, with `start_scn`, and delivers. On that database `CREATE_OUTBOUND` with `connect_user` failed with `ORA-01722: invalid number`, and `ALTER_OUTBOUND` with the same `connect_user` set it.
+Tested on 19.3: a common user with these grants and `CONTAINER_DATA = ALL` reads all four views, and without `CONTAINER_DATA` it sees no PDB. The live test `given_a_connect_user_with_the_documented_grants_when_opening_at_start_scn_should_deliver_from_there` runs the connector as such a user, with `start_scn`, and delivers. On that database `CREATE_OUTBOUND` with `connect_user` failed with `ORA-01722: invalid number`, and `ALTER_OUTBOUND` with the same `connect_user` set it.
 
 ### Several PDBs
 
@@ -273,7 +273,7 @@ This project publishes no performance figures. The notes below describe how the 
 `cargo nextest run -p iggy_connector_oracle_xstream_source` needs no Oracle. PR CI runs it: the unit tests of the library and the 5 unit tests of `tests/oracle`. The live tests are ignored.
 
 The live tests in `tests/oracle/` and four tests of the statement layer in `src/oci/statement.rs` run against a real database and are ignored by default. The command below runs both sets. The unit tests of the `sqlplus` output parser and of the deadline helper need no database and run by default. Each test creates its own schema and outbound server, with names that start with `IGGYT_`, and removes them at the end. A test removes only what it created itself.
-The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` exist, names them, and prints the `xstream_teardown.sql` command that removes each one. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
+The suite never removes the objects of a run that died, because a name does not prove who owns an object. It refuses to start while objects named `IGGYT_<number>` or common users named `C##IGGYT_<number>` exist, names them, and prints the `xstream_teardown.sql` command that removes each one. Run only one suite at a time on a database. A second suite would see the objects of the first as leftovers.
 Run the live tests with `cargo test`, as below, and not with `cargo nextest`: nextest starts one process for each test, every process names its first fixture `IGGYT_0`, and the processes would see each other's objects as leftovers.
 
 ```bash
@@ -298,12 +298,12 @@ Run with one test thread: the tests share one database, and two of them at once 
 - `ORACLE_XSTREAM_WALLET_CONNECT`: optional. A connect string or alias whose login the client takes from a wallet, with `TNS_ADMIN` set for the test process. Only the wallet login test uses it, and that test skips without it, also under `ORACLE_XSTREAM_REQUIRE_ALL`.
 - `ORACLE_XSTREAM_REQUIRE_ALL`: set it to `1` to make a test with a missing variable fail and name the variable. In `tests/oracle`, any other value than `0` or `1` fails the test. The workflow sets it.
 
-Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints a line that starts with `skipped:` and passes, so search the output of a run for that line. The runtime test skips the same way.
+Without `ORACLE_XSTREAM_REQUIRE_ALL=1`, a test whose variable is missing prints a line that starts with `skipped:` and passes, so search the output of a run for that line. The runtime tests skip the same way.
 
 **What the tests do not cover.** These cases are not tested yet, so test them against your own database if they matter to you:
 
 - A restart in the middle of the 300,000-row transaction. The restart test uses 350 rows and passes the last checkpoint it saw, which is probably none, so it shows that Oracle replays the transaction with the same message ids. It does not show a restart from a saved checkpoint.
-- A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. The runtime test stops the source and starts it again through the runtime, which is an orderly stop and not a kill.
+- A killed connector process. The kill test ends the session of the connector inside Oracle, and the same connector attaches again. The runtime tests stop the source and start it again through the runtime, which is an orderly stop and not a kill.
 - A saved state of another database with a real second PDB. The saved-state test uses a made-up database name. The multi-PDB tests use the real second PDB, without a saved state.
 - The order in which the changes of two PDBs arrive. The connector binds to the PDB that the outbound server reports, and the multi-PDB test shows that it stops at the change of the second one, but which change arrives first depends on the order of the changes.
 
@@ -319,15 +319,16 @@ The workflow has not run on GitHub yet, so expect to fix small things on the fir
 
 ```bash
 sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql server IGGYT_3
+sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql user C##IGGYT_3
 sqlplus / as sysdba @scripts/oracle/xstream_teardown.sql schema IGGYT_3 ORCLPDB1
 ```
 
-A suite that finds leftovers prints these commands with the right names, servers first. The script drops only the object that you name, and only when its name has the form `IGGYT_<number>`. It never matches by pattern, so an object of another run, another PDB or another connector stays. The `schema` command drops the user with `CASCADE`, so the tables of the test go with it. Do not run it while a suite runs.
+A suite that finds leftovers prints these commands with the right names, servers first. The script drops only the object that you name, and only when its name has the form `IGGYT_<number>`, or `C##IGGYT_<number>` for the `user` command. It never matches by pattern, so an object of another run, another PDB or another connector stays. The `schema` and `user` commands drop their user with `CASCADE`, so the tables of the test go with the schema. Do not run it while a suite runs.
 The script never drops the administrator, because the suite needs it to log in and other connectors may use it. To remove the setup, drop the account yourself with `DROP USER c##xstrmadmin CASCADE`, after the servers and schemas and after you have checked that nothing else uses it.
 
 **Apple silicon.** The tests ran only with a Linux Instant Client, so run them in a Linux container on a Mac. The 19c image is x86_64 and runs under emulation, which is slow.
 
-In one full run of the 28 tests and the 4 statement tests on 19.3 the suite took 3322 seconds (about 55 minutes).
+In one full run of the 36 tests and the 4 statement tests on 19.3 the suite took 4653 seconds (about 78 minutes). After every close the fixture waits until Oracle restarts the apply coordinator of the server, which 19.3 does after each detach. On a release that keeps the coordinator, that wait fails after 120 seconds.
 
 Build the tests in a Linux container with [`scripts/oracle/runner/Dockerfile`](scripts/oracle/runner/Dockerfile). The image has no Oracle client. Download the Instant Client Basic for Linux, for the CPU of the container, from Oracle and mount it:
 
@@ -345,6 +346,6 @@ docker run --rm --network container:iggy-test-oracle-19c --security-opt seccomp=
 
 The container shares the network of the database container, so the connect string is `localhost:1521`.
 
-The runtime test starts `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. The runner image has the packages that build and run `iggy-server`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`. Unset `IGGY_TEST_VERBOSE`, because the runtime test reads the runtime log and fails when it is set.
+The runtime tests start `iggy-server` and `iggy-connectors` from `target/debug`. Build them first with `scripts/build-test-server.sh` and `cargo build -p iggy-connectors -p iggy_connector_oracle_xstream_source`. The runner image has the packages that build and run `iggy-server`, and Docker must not block io_uring: start the container with `--security-opt seccomp=unconfined`. Unset `IGGY_TEST_VERBOSE`, because the runtime tests read the runtime log and fail when it is set.
 
 The `unsafe` OCI code in `src/oci/` is exercised only by these tests and by manual runs.

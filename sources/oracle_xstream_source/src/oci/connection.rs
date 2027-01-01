@@ -239,7 +239,7 @@ impl Connection {
     }
 
     /// The position that makes an outbound server skip every change with a commit SCN below `scn`. A transaction that
-    /// committed at `scn` is still sent (measured on 19c).
+    /// committed at `scn` is still sent with all its rows (measured on 19c).
     pub(super) fn position_for_scn(&self, scn: u64) -> Result<Vec<u8>, StreamError> {
         let mut number = [0u8; OCI_NUMBER_BYTES];
         let mut position = [0u8; POSITION_CAPACITY as usize];

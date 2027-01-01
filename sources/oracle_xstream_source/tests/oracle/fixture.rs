@@ -223,14 +223,25 @@ impl OracleFixture {
     /// Closes `source` and waits until Oracle has restarted the apply coordinator of this server. Oracle 19.3 restarts
     /// the coordinator after every detach. An attach that arrives during that restart makes the new coordinator time
     /// out on an exclusive lock, and Oracle leaves the server ABORTED (measured: 10 of 92 reopens within milliseconds
-    /// of a detach). A connector restart in production takes longer than this restart.
+    /// of a detach). A restart of the connectors runtime attaches about a second after the detach, inside that window.
     pub async fn close(&self, mut source: OracleSource) {
-        let before = self.coordinator();
+        let before = self.coordinator_identity();
         source.close().await.expect("close");
+        self.wait_for_coordinator_restart(&before).await;
+    }
+
+    /// The session identity of the apply coordinator, to read before a detach for `wait_for_coordinator_restart`.
+    pub fn coordinator_identity(&self) -> String {
+        self.coordinator().0
+    }
+
+    /// Waits until the apply coordinator of this server is a session other than `before` and idle, so that the next
+    /// attach does not meet the restart that follows a detach.
+    pub async fn wait_for_coordinator_restart(&self, before: &str) {
         let deadline = Instant::now() + PROGRESS_DEADLINE;
         loop {
             let (identity, state) = self.coordinator();
-            if !identity.is_empty() && identity != before.0 && state == COORDINATOR_IDLE {
+            if !identity.is_empty() && identity != before && state == COORDINATOR_IDLE {
                 return;
             }
             assert!(

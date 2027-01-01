@@ -355,7 +355,7 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
     assert_eq!(collect(&source, &mut state, 1).await.len(), 1);
     settle(&source, &mut state).await;
-    source.close().await.expect("close");
+    fixture.close(source).await;
 
     fixture.wait_until_processed(&SavedState::acked_position(
         &state.take().expect("checkpoint of the second commit"),
@@ -445,7 +445,7 @@ async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attac
         "open finished within one poll, so the test checks nothing"
     );
     wait_for_attached(&fixture, true);
-    source.close().await.expect("close");
+    fixture.close(source).await;
     wait_for_attached(&fixture, false);
 
     let mut restarted = OracleSource::new(1, fixture.config(None, None), None);
@@ -601,7 +601,7 @@ async fn given_a_columns_view_that_hides_the_pdb_when_opening_should_refuse_a_na
             .open()
             .await
             .expect("a wildcard entry only warns when the columns cannot be read");
-        source.close().await.expect("close");
+        fixture.close(source).await;
     }
 
     let mut source = OracleSource::new(1, fixture.config(None, Some(&[&table])), None);
@@ -694,7 +694,7 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
         source.open().await.expect("open");
-        source.close().await.expect("close");
+        fixture.close(source).await;
     }
 }
 

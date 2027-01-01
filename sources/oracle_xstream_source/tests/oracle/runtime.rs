@@ -253,6 +253,7 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         !runtime_logs(runtime).contains(RESTORED_STATE),
         "the first run must start without a saved state, or the restart below proves nothing"
     );
+    let coordinator = oracle.coordinator_identity();
     stop_gracefully(runtime);
 
     let saved = saved_position(&state_file);
@@ -260,6 +261,7 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         saved >= acknowledged,
         "the state file lost the acknowledged position"
     );
+    oracle.wait_for_coordinator_restart(&coordinator).await;
     runtime.start().expect("start the runtime");
 
     let first_new = ROW_COUNT + 1;
@@ -360,7 +362,9 @@ async fn given_start_scn_in_the_runtime_configuration_when_the_runtime_restarts_
         !runtime_logs(runtime).contains(START_SCN_IGNORED),
         "the first run has no saved state, so start_scn must not be ignored"
     );
+    let coordinator = oracle.coordinator_identity();
     stop_gracefully(runtime);
+    oracle.wait_for_coordinator_restart(&coordinator).await;
     runtime.start().expect("start the runtime");
 
     let first_new = ROW_COUNT + 1;

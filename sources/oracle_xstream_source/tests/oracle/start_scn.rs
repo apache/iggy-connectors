@@ -83,6 +83,52 @@ async fn given_start_scn_equal_to_a_commit_scn_when_opening_should_deliver_that_
     source.close().await.expect("close");
 }
 
+/// The rows of a transaction carry change SCNs below its commit SCN when other transactions commit in between. A start
+/// SCN equal to that commit SCN delivers every row of the transaction and nothing that committed before it.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_start_scn_equal_to_the_commit_scn_of_a_multi_row_transaction_when_opening_should_deliver_all_its_rows()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
+    let table = fixture.table("T");
+    // The autonomous transactions advance the SCN between the two inserts, so the change SCNs of rows 1 and 2 lie below
+    // the commit SCN of their transaction.
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\n\
+         DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN INSERT INTO {table} VALUES (100); COMMIT; END;\n/\n\
+         INSERT INTO {table} VALUES (2);\n\
+         DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN INSERT INTO {table} VALUES (101); COMMIT; END;\n/\n\
+         COMMIT;\n\
+         INSERT INTO {table} VALUES (3);\nCOMMIT;\n"
+    ));
+    let scns = fixture.commit_scns(&table);
+    assert!(
+        scns[0] == scns[1] && scns[3] < scns[0] && scns[4] < scns[0],
+        "{scns:?}: rows 1 and 2 share a commit SCN above the autonomous commits of rows 100 and 101"
+    );
+    let mut config = fixture.config(None, None);
+    config.start_scn = Some(scns[0]);
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    let mut state = None;
+    let events = collect(&source, &mut state, 3).await;
+    let ids: Vec<_> = events
+        .iter()
+        .map(|(_, event)| event["after"]["ID"].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [1, 2, 3],
+        "the whole transaction committed at the start SCN, then the next one"
+    );
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
 /// A start SCN above the last change delivers nothing from before it.
 #[tokio::test]
 #[serial]

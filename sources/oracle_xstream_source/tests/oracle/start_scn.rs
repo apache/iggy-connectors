@@ -17,25 +17,20 @@
 
 //! Behavior of `start_scn` against a real `XStream` outbound server.
 
+use std::time::{Duration, Instant};
+
 use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
 use serial_test::serial;
 
 use crate::env::OracleEnv;
 use crate::fixture::OracleFixture;
-use crate::support::{SavedState, collect, settle};
+use crate::support::{DEFAULT_DEADLINE, SavedState, collect, poll_before, row_id, settle};
 
 const ROWS: usize = 3;
-
-/// The commit SCNs of the rows 1 to `ROWS`. The table has `ROWDEPENDENCIES`, so `ORA_ROWSCN` is the exact commit SCN of
-/// the row and not the SCN of its block.
-fn commit_scns(fixture: &OracleFixture, table: &str) -> Vec<u64> {
-    fixture
-        .query(&format!("SELECT ORA_ROWSCN FROM {table} ORDER BY ID;\n"))
-        .split_whitespace()
-        .map(|scn| scn.parse().expect("numeric SCN"))
-        .collect()
-}
+/// Long enough for several idle receives, which return after about 2 seconds each on 19c.
+const QUIET_OBSERVATION: Duration = Duration::from_secs(20);
 
 fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
@@ -43,7 +38,7 @@ fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
     for id in 1..=ROWS {
         fixture.sql(&format!("INSERT INTO {table} VALUES ({id});\nCOMMIT;\n"));
     }
-    let scns = commit_scns(&fixture, &table);
+    let scns = fixture.commit_scns(&table);
     assert_eq!(scns.len(), ROWS, "expected one commit SCN per row");
     (fixture, scns)
 }
@@ -124,7 +119,7 @@ async fn given_saved_position_and_start_scn_when_restarting_should_continue_from
     let mut state = None;
     collect(&source, &mut state, 3).await;
     settle(&source, &mut state).await;
-    source.close().await.expect("close");
+    fixture.close(source).await;
 
     let mut again = fixture.config(None, None);
     again.start_scn = Some(scns[0]);
@@ -178,4 +173,131 @@ async fn given_start_scn_below_the_low_position_when_opening_should_stop_unless_
     insert_and_collect_new_row(&fixture, &resumed, &mut resumed_state).await;
     settle(&resumed, &mut resumed_state).await;
     resumed.close().await.expect("close");
+}
+
+/// A session lost before the first acknowledgement leaves no saved position, so the connector attaches at `start_scn`
+/// again and delivers the rows from there once.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_killed_session_before_the_first_acknowledgement_when_polling_should_attach_at_start_scn_again()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let (fixture, scns) = fixture_with_committed_rows(env);
+    let mut config = fixture.config(None, None);
+    config.start_scn = Some(scns[1]);
+    config.reattach_backoff = Some("1s".to_owned());
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    fixture.kill_outbound_session();
+
+    let (mut failures, mut rows, mut last_error) = (0, Vec::new(), None);
+    let deadline = Instant::now() + DEFAULT_DEADLINE;
+    while rows.len() < ROWS - 1 && Instant::now() < deadline {
+        match poll_before(&source, deadline).await {
+            Ok(batch) => {
+                rows.extend(
+                    batch
+                        .messages
+                        .iter()
+                        .map(|message| row_id(&message.payload)),
+                );
+                source
+                    .on_batch_result(SourceBatchResult::Ack)
+                    .await
+                    .expect("acknowledgement");
+            }
+            Err(error) => {
+                failures += 1;
+                last_error = Some(error);
+            }
+        }
+    }
+    assert!(
+        failures > 0,
+        "the connector did not notice the killed session"
+    );
+    assert_eq!(
+        rows,
+        [2, 3],
+        "{failures} polls failed, the last error was {last_error:?}"
+    );
+    let mut state = None;
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
+/// The connect user of the outbound server is a common user with only the grants that the README lists for a login user
+/// other than the administrator. The strict checks of a first start, the conversion of the SCN and the attach all work
+/// with those grants.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_connect_user_with_the_documented_grants_when_opening_at_start_scn_should_deliver_from_there()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start_as_connect_user(
+        env,
+        &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")],
+    );
+    let table = fixture.table("T");
+    for id in 1..=ROWS {
+        fixture.sql(&format!("INSERT INTO {table} VALUES ({id});\nCOMMIT;\n"));
+    }
+    let scns = fixture.commit_scns(&table);
+    let mut config = fixture.config(None, Some(&[&table]));
+    config.start_scn = Some(scns[1]);
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open as the connect user");
+    let mut state = None;
+    let events = collect(&source, &mut state, ROWS - 1).await;
+    let ids: Vec<_> = events
+        .iter()
+        .map(|(_, event)| event["after"]["ID"].clone())
+        .collect();
+    assert_eq!(ids, [2, 3], "rows from the start SCN on");
+    insert_and_collect_new_row(&fixture, &source, &mut state).await;
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
+}
+
+/// Oracle accepts a start SCN above its current SCN, also the largest 64 bit value, and delivers nothing until the
+/// database reaches it. A row committed after the open does not arrive.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_start_scn_ahead_of_the_database_when_opening_should_deliver_nothing() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let (fixture, _) = fixture_with_committed_rows(env);
+    let mut config = fixture.config(None, None);
+    config.start_scn = Some(u64::MAX);
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open");
+    fixture.sql(&format!(
+        "INSERT INTO {} VALUES ({});\nCOMMIT;\n",
+        fixture.table("T"),
+        ROWS + 1
+    ));
+    let deadline = Instant::now() + QUIET_OBSERVATION;
+    while Instant::now() < deadline {
+        let batch = poll_before(&source, deadline + DEFAULT_DEADLINE)
+            .await
+            .expect("poll");
+        assert!(
+            batch.messages.is_empty(),
+            "a start SCN ahead of the database must hold every change back: {}",
+            String::from_utf8_lossy(&batch.messages[0].payload)
+        );
+        source
+            .on_batch_result(SourceBatchResult::Ack)
+            .await
+            .expect("acknowledgement");
+    }
+    source.close().await.expect("close");
 }

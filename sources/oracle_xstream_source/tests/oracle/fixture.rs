@@ -84,7 +84,15 @@ impl OracleFixture {
     /// logging, so updates carry their before image.
     pub fn start(env: OracleEnv, tables: &[(&str, &str)]) -> Self {
         let mut fixture = Self::new(env, tables);
-        fixture.create_outbound_server();
+        fixture.create_outbound_server(None);
+        fixture
+    }
+
+    /// Like `start`, with an outbound server that uses the given LCR ID version. Oracle picks version 2 when
+    /// `COMPATIBLE` is 12.2 or higher, so only version 1 is worth asking for.
+    pub fn start_with_lcrid_version(env: OracleEnv, tables: &[(&str, &str)], version: u8) -> Self {
+        let mut fixture = Self::new(env, tables);
+        fixture.create_outbound_server(Some(version));
         fixture
     }
 
@@ -92,7 +100,7 @@ impl OracleFixture {
     /// that the README lists for a login user other than the administrator. `config` logs in as that user.
     pub fn start_as_connect_user(env: OracleEnv, tables: &[(&str, &str)]) -> Self {
         let mut fixture = Self::new(env, tables);
-        fixture.create_outbound_server();
+        fixture.create_outbound_server(None);
         let user = fixture.create_connect_user();
         fixture.set_connect_user(&user);
         fixture
@@ -152,11 +160,11 @@ impl OracleFixture {
             .expect("numeric SCN")
     }
 
-    /// The first SCN of the capture process of this server. A new server delivers from it when the start SCN lies
-    /// just below it.
-    pub fn capture_first_scn(&self) -> u64 {
+    /// `START_SCN` of this server, from which its capture process captures. It equals `FIRST_SCN` of a new capture
+    /// process on 19.3 (measured).
+    pub fn capture_start_scn(&self) -> u64 {
         self.query_root(&format!(
-            "SELECT c.first_scn FROM dba_capture c JOIN dba_xstream_outbound o ON o.capture_name = c.capture_name WHERE o.server_name = '{}';\n",
+            "SELECT start_scn FROM dba_xstream_outbound WHERE server_name = '{}';\n",
             self.name
         ))
         .trim()
@@ -409,9 +417,12 @@ impl OracleFixture {
     /// Creates the server. Server names are shared by all PDBs, so a run in another PDB can hold the same name, and
     /// `CREATE_OUTBOUND` then fails. The flag is set only after the call succeeded, so `Drop` never removes the server
     /// of another run. A call that fails after it made the server leaves it for the teardown script.
-    fn create_outbound_server(&mut self) {
+    fn create_outbound_server(&mut self, lcrid_version: Option<u8>) {
+        let version = lcrid_version.map_or(String::new(), |version| {
+            format!(", lcrid_version => {version}")
+        });
         let script = format!(
-            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE);\nEND;\n/\n",
+            "BEGIN\n  DBMS_XSTREAM_ADM.CREATE_OUTBOUND(server_name => '{name}', source_database => '{pdb}', schema_names => '{name}', include_ddl => TRUE{version});\nEND;\n/\n",
             name = self.name,
             pdb = self.env.pdb
         );

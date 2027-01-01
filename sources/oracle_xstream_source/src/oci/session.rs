@@ -60,8 +60,10 @@ const COMMAND_INSERT: &str = "INSERT";
 const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
-/// Why a session attaches. Only `Open` checks the outbound server and the tables, and a `Reattach` after a lost
-/// session does not repeat the checks. `saved_position` tells whether the state of the open holds a position. It stays
+/// Why a session attaches. Every attach reads the row of the outbound server, because a start at `start_scn` needs
+/// the position format of the server, and a server that is missing, `ABORTED` or has another connect user cannot be
+/// attached anyway. Only `Open` checks the tables, and a `Reattach` after a lost session does not repeat that
+/// check. `saved_position` tells whether the state of the open holds a position. It stays
 /// true when a position reset drops the position for the retry, and it is true for an undecodable state that
 /// `allow_position_reset` lets start, because the commits since the processed low position still lie before any
 /// change that made a named table unsupported. The checks then only warn, and a check that fails is skipped.
@@ -93,19 +95,25 @@ impl Start {
         }
     }
 
-    /// The advice for an operator whose start lies below the processed low position of the server, which the
-    /// server's own start cannot.
-    pub const fn reset_advice(&self) -> Option<&'static str> {
+    /// The advice for a start that Oracle rejects because it lies below the processed low position of the server,
+    /// which the server's own position cannot.
+    pub const fn low_position_advice(&self) -> Option<&'static str> {
         match self {
             Self::Saved(_) => Some(
                 "Set allow_position_reset = true to resume from the server's position and skip them",
             ),
             Self::Scn(_) => Some(
-                "Set allow_position_reset = true to start from the server's position and skip them, or set \
-                 start_scn to a later SCN or remove it",
+                "Set start_scn to at least PROCESSED_LOW_SCN of ALL_XSTREAM_OUTBOUND_PROGRESS, or remove it to \
+                 start from the server's position",
             ),
             Self::Server => None,
         }
+    }
+
+    /// Only a saved position may be reset to the server's position. A rejected `start_scn` is a configuration
+    /// mistake, and removing it gives the same start without a standing `allow_position_reset`.
+    pub const fn resettable(&self) -> bool {
+        matches!(self, Self::Saved(_))
     }
 }
 
@@ -233,19 +241,21 @@ impl Session {
             }
         };
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
+        connection.set_call_timeout(CHECK_CALL_TIMEOUT_MS)?;
+        let server = checks::outbound_server(&connection, &config.outbound_server)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
         if let Attach::Open { saved_position } = attach {
-            connection.set_call_timeout(CHECK_CALL_TIMEOUT_MS)?;
-            let server = checks::outbound_server(&connection, &config.outbound_server)?;
-            match server.source_database {
-                Some(reported) if source_database.is_empty() => source_database = reported,
-                Some(reported) if reported != source_database => warn!(
+            match &server.source_database {
+                Some(reported) if source_database.is_empty() => {
+                    source_database.clone_from(reported);
+                }
+                Some(reported) if *reported != source_database => warn!(
                     "the saved state holds database {source_database}, but outbound server {} reports {reported} now: open continues, and a change of {reported} stops the connector ({connector})",
                     config.outbound_server
                 ),
                 _ => {}
             }
-            if let Some(root) = server.remote_root {
+            if let Some(root) = &server.remote_root {
                 warn!(
                     "outbound server {} captures from another CDB ({root}), so the `tables` entries are not checked at open: the dictionary of the connected CDB does not describe its tables ({connector})",
                     config.outbound_server
@@ -268,7 +278,11 @@ impl Session {
         connection.set_call_timeout(RECEIVE_CALL_TIMEOUT_MS)?;
         let position = match start {
             Start::Saved(position) => Some(position),
-            Start::Scn(scn) => Some(connection.position_for_scn(scn)?),
+            Start::Scn(scn) => {
+                let format = checks::start_scn_format(&server, &config.outbound_server, scn)
+                    .map_err(StreamError::Setup)?;
+                Some(connection.position_for_scn(scn, format)?)
+            }
             Start::Server => None,
         };
         let session = Self {
@@ -850,7 +864,8 @@ mod tests {
         let start = Start::new(Some(vec![1, 2]), Some(500), false);
         assert_eq!(start, Start::Saved(vec![1, 2]));
         assert_eq!(start.to_string(), "saved position");
-        assert!(start.reset_advice().is_some());
+        assert!(start.low_position_advice().is_some());
+        assert!(start.resettable());
     }
 
     #[test]
@@ -860,15 +875,18 @@ mod tests {
         assert_eq!(start.to_string(), "start_scn 500");
         assert!(
             start
-                .reset_advice()
-                .is_some_and(|advice| advice.contains("start_scn"))
+                .low_position_advice()
+                .is_some_and(|advice| advice.contains("PROCESSED_LOW_SCN")
+                    && !advice.contains("allow_position_reset"))
         );
+        assert!(!start.resettable());
     }
 
     #[test]
     fn given_an_undecodable_state_when_choosing_the_start_should_ignore_start_scn() {
         assert_eq!(Start::new(None, Some(500), true), Start::Server);
         assert_eq!(Start::new(None, None, false), Start::Server);
-        assert_eq!(Start::Server.reset_advice(), None);
+        assert_eq!(Start::Server.low_position_advice(), None);
+        assert!(!Start::Server.resettable());
     }
 }

@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 
-use super::connection::Connection;
+use super::connection::{Connection, OCI_LCRID_V1, OCI_LCRID_V2};
 use tracing::warn;
 
 use super::statement::{Select, Statement};
@@ -33,9 +33,9 @@ const OUTBOUND_VIEW: &str = "DBA_XSTREAM_OUTBOUND";
 const STATUS_ABORTED: &str = "ABORTED";
 const OUTBOUND_SERVER: Select = Select::new(
     c"SELECT status, source_database, connect_user, SYS_CONTEXT('USERENV', 'SESSION_USER'), \
-     source_root_name, SYS_CONTEXT('USERENV', 'CDB_NAME') \
+     source_root_name, SYS_CONTEXT('USERENV', 'CDB_NAME'), lcrid_version, start_scn \
      FROM dba_xstream_outbound WHERE UPPER(server_name) = UPPER(:1)",
-    6,
+    8,
 );
 
 const CHECK_VIEWS: &str = "CDB_XSTREAM_OUT_SUPPORT_MODE, CDB_TAB_COLUMNS and CDB_PDBS";
@@ -86,6 +86,8 @@ struct OutboundRow {
     login_user: String,
     source_root: Option<String>,
     connected_root: Option<String>,
+    lcrid_version: Option<String>,
+    capture_start_scn: Option<String>,
 }
 
 /// What `outbound_server` accepted.
@@ -96,6 +98,10 @@ pub(super) struct OutboundServer {
     /// The root of another CDB that the server captures from (downstream capture). The dictionary of the connected
     /// CDB then says nothing about the captured tables.
     pub remote_root: Option<String>,
+    /// `LCRID_VERSION`, the format of the positions of the server, as the view reports it.
+    pub lcrid_version: Option<String>,
+    /// `START_SCN`, from which the capture process of the server captures. Nothing before it is ever delivered.
+    pub capture_start_scn: Option<u64>,
 }
 
 /// Refuses an outbound server that does not exist, is aborted, or belongs to another connect user.
@@ -122,9 +128,38 @@ pub(super) fn outbound_server(
                 login_user: next().unwrap_or_default(),
                 source_root: next(),
                 connected_root: next(),
+                lcrid_version: next(),
+                capture_start_scn: next(),
             }
         });
     judge_outbound(name, row).map_err(StreamError::Setup)
+}
+
+/// The position format for a start at `scn`, which must not lie below the start SCN of the capture process: on 19.3
+/// the server accepted such a start and delivered from the capture start without an error.
+pub(super) fn start_scn_format(
+    server: &OutboundServer,
+    name: &str,
+    scn: u64,
+) -> Result<u8, SetupError> {
+    if let Some(capture_start) = server.capture_start_scn
+        && scn < capture_start
+    {
+        return Err(SetupError::StartScnBeforeCapture {
+            name: name.to_owned(),
+            scn,
+            capture_start,
+        });
+    }
+    server
+        .lcrid_version
+        .as_deref()
+        .and_then(|version| version.parse().ok())
+        .filter(|version| [OCI_LCRID_V1, OCI_LCRID_V2].contains(version))
+        .ok_or_else(|| SetupError::UnknownPositionFormat {
+            name: name.to_owned(),
+            version: server.lcrid_version.clone().unwrap_or_default(),
+        })
 }
 
 /// Refuses a table that a `tables` entry names when its support mode is not `FULL` or when it has a column that the
@@ -436,6 +471,8 @@ fn judge_outbound(name: &str, row: Option<OutboundRow>) -> Result<OutboundServer
     Ok(OutboundServer {
         source_database,
         remote_root: remote_root(row.source_root, row.connected_root.as_deref()),
+        lcrid_version: row.lcrid_version,
+        capture_start_scn: row.capture_start_scn.and_then(|scn| scn.parse().ok()),
     })
 }
 
@@ -465,6 +502,8 @@ mod tests {
             login_user: "C##XSTRMADMIN".to_owned(),
             source_root: Some("ORCLCDB".to_owned()),
             connected_root: Some("ORCLCDB".to_owned()),
+            lcrid_version: Some("2".to_owned()),
+            capture_start_scn: Some("1000".to_owned()),
         }
     }
 
@@ -658,6 +697,38 @@ mod tests {
             judge_outbound("IGGY", Some(row("DETACHED", None))).is_ok(),
             "no connect user restricts nothing"
         );
+    }
+
+    #[test]
+    fn given_a_start_scn_when_choosing_the_position_format_should_refuse_one_below_the_capture_start()
+     {
+        let server = judge_outbound("IGGY", Some(row("DETACHED", None))).expect("accepted");
+        assert_eq!(server.capture_start_scn, Some(1000));
+        assert_eq!(start_scn_format(&server, "IGGY", 1000), Ok(OCI_LCRID_V2));
+        assert_eq!(start_scn_format(&server, "IGGY", 5000), Ok(OCI_LCRID_V2));
+        let below = start_scn_format(&server, "IGGY", 999).unwrap_err();
+        assert!(matches!(
+            below,
+            SetupError::StartScnBeforeCapture {
+                scn: 999,
+                capture_start: 1000,
+                ..
+            }
+        ));
+        assert!(below.to_string().contains("ALTER_OUTBOUND"));
+
+        let mut version_1 = row("DETACHED", None);
+        version_1.lcrid_version = Some("1".to_owned());
+        version_1.capture_start_scn = None;
+        let old_format = judge_outbound("IGGY", Some(version_1)).expect("accepted");
+        assert_eq!(start_scn_format(&old_format, "IGGY", 1), Ok(OCI_LCRID_V1));
+
+        let mut unknown = row("DETACHED", None);
+        unknown.lcrid_version = Some("3".to_owned());
+        let unknown_format = judge_outbound("IGGY", Some(unknown)).expect("accepted");
+        let error = start_scn_format(&unknown_format, "IGGY", 1000).unwrap_err();
+        assert!(matches!(error, SetupError::UnknownPositionFormat { .. }));
+        assert!(error.to_string().contains("LCRID_VERSION 3"));
     }
 
     #[test]

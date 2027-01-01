@@ -30,6 +30,7 @@ use crate::fixture::OracleFixture;
 use crate::support::{DEFAULT_DEADLINE, SavedState, collect, poll_before, row_id, settle};
 
 const ROWS: usize = 3;
+const ROW_TABLE: (&str, &str) = ("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES");
 /// Long enough for several idle receives, which return after about 2 seconds each on 19c.
 const QUIET_OBSERVATION: Duration = Duration::from_secs(20);
 
@@ -41,14 +42,20 @@ fn ids(events: &[(u128, Value)]) -> Vec<Value> {
 }
 
 fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
-    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
+    let fixture = OracleFixture::start(env, &[ROW_TABLE]);
+    let scns = commit_rows(&fixture);
+    (fixture, scns)
+}
+
+/// Commits `ROWS` rows into `T`, one transaction each, and returns their commit SCNs.
+fn commit_rows(fixture: &OracleFixture) -> Vec<u64> {
     let table = fixture.table("T");
     for id in 1..=ROWS {
         fixture.sql(&format!("INSERT INTO {table} VALUES ({id});\nCOMMIT;\n"));
     }
     let scns = fixture.commit_scns(&table);
     assert_eq!(scns.len(), ROWS, "expected one commit SCN per row");
-    (fixture, scns)
+    scns
 }
 
 /// Inserts the row after the committed ones and checks that the source delivers it.
@@ -180,13 +187,13 @@ async fn given_saved_position_and_start_scn_when_restarting_should_continue_from
     restarted.close().await.expect("close");
 }
 
-/// A new outbound server has no processed low position yet. Oracle accepts a start SCN just below the first SCN of its
-/// capture process and delivers from that first SCN on without an error, so nothing in between arrives. SCNs far
-/// below were rejected with ORA-21560 (measured on 19.3 with SCN 1 and with one half way to the resetlogs SCN).
+/// A new outbound server has no processed low position yet, and on 19.3 it accepted a start SCN below the start SCN
+/// of its capture process and delivered from that start SCN on, without an error. The connector refuses such a start
+/// at `open`, and a start at the capture start delivers every row.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_start_scn_below_the_capture_start_of_a_new_server_when_opening_should_deliver_from_the_capture_start()
+async fn given_start_scn_below_the_capture_start_when_opening_should_refuse_it_and_deliver_from_the_capture_start()
  {
     let Some(env) = OracleEnv::require() else {
         return;
@@ -196,13 +203,23 @@ async fn given_start_scn_below_the_capture_start_of_a_new_server_when_opening_sh
     fixture.sql(&format!(
         "INSERT INTO {table} VALUES (1);\nCOMMIT;\nINSERT INTO {table} VALUES (2);\nCOMMIT;\n"
     ));
-    let mut config = fixture.config(None, None);
-    config.start_scn = Some(fixture.capture_first_scn() - 1);
-    let mut source = OracleSource::new(1, config, None);
-    source
+    let capture_start = fixture.capture_start_scn();
+    let mut below = fixture.config(None, None);
+    below.start_scn = Some(capture_start - 1);
+    let mut refused = OracleSource::new(1, below, None);
+    let error = refused
         .open()
         .await
-        .expect("open just below the capture start");
+        .expect_err("start_scn below the capture start");
+    assert!(
+        matches!(&error, Error::InitError(reason) if reason.contains(&capture_start.to_string()) && reason.contains("ALTER_OUTBOUND")),
+        "{error:?}"
+    );
+
+    let mut at_start = fixture.config(None, None);
+    at_start.start_scn = Some(capture_start);
+    let mut source = OracleSource::new(1, at_start, None);
+    source.open().await.expect("open at the capture start");
     let mut state = None;
     let events = collect(&source, &mut state, 2).await;
     assert_eq!(ids(&events), [1, 2], "every row since the capture start");
@@ -210,12 +227,13 @@ async fn given_start_scn_below_the_capture_start_of_a_new_server_when_opening_sh
     source.close().await.expect("close");
 }
 
-/// Oracle rejects a position below the processed low position, which an acknowledged batch advances. The same rule as
-/// for a saved position applies: stop with advice, or skip the gap when `allow_position_reset` says so.
+/// Oracle rejects a position below the processed low position, which an acknowledged batch advances. A `start_scn`
+/// below it stops the connector with the advice to raise or remove it, also with `allow_position_reset`, which covers
+/// a saved position only. Without `start_scn` the connector starts at the server's position.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_start_scn_below_the_low_position_when_opening_should_stop_unless_the_position_reset_is_allowed()
+async fn given_start_scn_below_the_low_position_when_opening_should_stop_even_with_the_position_reset_allowed()
  {
     let Some(env) = OracleEnv::require() else {
         return;
@@ -239,16 +257,21 @@ async fn given_start_scn_below_the_low_position_when_opening_should_stop_unless_
         .open()
         .await
         .expect_err("start_scn below the low position");
-    assert!(
-        matches!(&error, Error::InitError(reason) if reason.contains("start_scn") && reason.contains("allow_position_reset")),
-        "{error:?}"
-    );
+    let rejected = |error: &Error| matches!(error, Error::InitError(reason) if reason.contains("start_scn") && reason.contains("PROCESSED_LOW_SCN") && !reason.contains("allow_position_reset"));
+    assert!(rejected(&error), "{error:?}");
 
     let mut allowed = fixture.config(None, None);
     allowed.start_scn = Some(scns[0]);
     allowed.allow_position_reset = Some(true);
-    let mut resumed = OracleSource::new(1, allowed, None);
-    resumed.open().await.expect("open with position reset");
+    let mut still_refused = OracleSource::new(1, allowed, None);
+    let error = still_refused
+        .open()
+        .await
+        .expect_err("allow_position_reset does not cover start_scn");
+    assert!(rejected(&error), "{error:?}");
+
+    let mut resumed = OracleSource::new(1, fixture.config(None, None), None);
+    resumed.open().await.expect("open without start_scn");
     let mut resumed_state = None;
     insert_and_collect_new_row(&fixture, &resumed, &mut resumed_state).await;
     settle(&resumed, &mut resumed_state).await;
@@ -320,15 +343,9 @@ async fn given_a_connect_user_with_the_documented_grants_when_opening_at_start_s
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let fixture = OracleFixture::start_as_connect_user(
-        env,
-        &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")],
-    );
+    let fixture = OracleFixture::start_as_connect_user(env, &[ROW_TABLE]);
+    let scns = commit_rows(&fixture);
     let table = fixture.table("T");
-    for id in 1..=ROWS {
-        fixture.sql(&format!("INSERT INTO {table} VALUES ({id});\nCOMMIT;\n"));
-    }
-    let scns = fixture.commit_scns(&table);
     let mut config = fixture.config(None, Some(&[&table]));
     config.start_scn = Some(scns[1]);
     let mut source = OracleSource::new(1, config, None);
@@ -342,15 +359,17 @@ async fn given_a_connect_user_with_the_documented_grants_when_opening_at_start_s
 }
 
 /// Oracle accepts a start SCN above its current SCN, also the largest 64 bit value, and delivers nothing until the
-/// database reaches it. A row committed after the open does not arrive.
+/// database reaches it. A row committed after the open does not arrive, and the position of the server does not move,
+/// so a later start at an earlier SCN still delivers every row (measured on 19.3).
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
-async fn given_start_scn_ahead_of_the_database_when_opening_should_deliver_nothing() {
+async fn given_start_scn_ahead_of_the_database_when_opening_should_deliver_nothing_and_keep_the_position()
+ {
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let (fixture, _) = fixture_with_committed_rows(env);
+    let (fixture, scns) = fixture_with_committed_rows(env);
     let mut config = fixture.config(None, None);
     config.start_scn = Some(u64::MAX);
     let mut source = OracleSource::new(1, config, None);
@@ -375,5 +394,54 @@ async fn given_start_scn_ahead_of_the_database_when_opening_should_deliver_nothi
             .await
             .expect("acknowledgement");
     }
-    source.close().await.expect("close");
+    fixture.close(source).await;
+
+    let mut again = fixture.config(None, None);
+    again.start_scn = Some(scns[0]);
+    let mut reopened = OracleSource::new(1, again, None);
+    reopened.open().await.expect("reopen at the first commit");
+    let mut state = None;
+    let events = collect(&reopened, &mut state, ROWS + 1).await;
+    assert_eq!(
+        ids(&events),
+        [1, 2, 3, 4],
+        "the attach ahead of the database must leave every change in place"
+    );
+    settle(&reopened, &mut state).await;
+    reopened.close().await.expect("close");
+}
+
+/// The position for `start_scn` is built in the format that the outbound server reports as `LCRID_VERSION`. A server
+/// with version 1 positions delivers from the start SCN, and a restart with its saved position continues after it.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_an_outbound_server_with_version_1_positions_when_opening_at_start_scn_should_deliver_from_there()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start_with_lcrid_version(env, &[ROW_TABLE], 1);
+    let scns = commit_rows(&fixture);
+    let mut config = fixture.config(None, None);
+    config.start_scn = Some(scns[1]);
+    let mut source = OracleSource::new(1, config, None);
+    source
+        .open()
+        .await
+        .expect("open at start_scn on a version 1 server");
+    let mut state = None;
+    let events = collect(&source, &mut state, ROWS - 1).await;
+    assert_eq!(ids(&events), [2, 3], "rows from the start SCN on");
+    settle(&source, &mut state).await;
+    fixture.close(source).await;
+
+    let mut restarted = OracleSource::new(1, fixture.config(None, None), state.take());
+    restarted
+        .open()
+        .await
+        .expect("reopen with a version 1 saved position");
+    insert_and_collect_new_row(&fixture, &restarted, &mut state).await;
+    settle(&restarted, &mut state).await;
+    restarted.close().await.expect("close");
 }

@@ -63,9 +63,11 @@ const OCI_NUMBER_BYTES: usize = 22;
 /// `OCI_NUMBER_UNSIGNED`: the integer that `OCINumberFromInt` reads has no sign.
 const OCI_NUMBER_UNSIGNED: u32 = 0;
 const SCN_BYTES: u32 = u64::BITS / 8;
-/// `OCI_LCRID_V2`. A 19c outbound server sends version 2 positions and delivers nothing after a version 1 position
-/// (measured), which `OCILCRSCNToPosition` would build.
-const OCI_LCRID_V2: u8 = 2;
+/// `OCI_LCRID_V1` and `OCI_LCRID_V2`, the two position formats. A position for `start_scn` must use the format of
+/// the outbound server, `LCRID_VERSION` in `DBA_XSTREAM_OUTBOUND`: a 19c server with version 2 positions delivered
+/// nothing after a version 1 position (measured).
+pub(super) const OCI_LCRID_V1: u8 = 1;
+pub(super) const OCI_LCRID_V2: u8 = 2;
 
 /// One logged-in OCI service context. All raw handles are owned here and released in `Drop`.
 ///
@@ -238,9 +240,9 @@ impl Connection {
         self.check(rc, operation)
     }
 
-    /// The position that makes an outbound server skip every change with a commit SCN below `scn`. A transaction that
-    /// committed at `scn` is still sent with all its rows (measured on 19c).
-    pub(super) fn position_for_scn(&self, scn: u64) -> Result<Vec<u8>, StreamError> {
+    /// The position, in the format `version` of the outbound server, that makes it skip every change with a commit SCN
+    /// below `scn`. A transaction that committed at `scn` is still sent with all its rows (measured on 19c).
+    pub(super) fn position_for_scn(&self, scn: u64, version: u8) -> Result<Vec<u8>, StreamError> {
         let mut number = [0u8; OCI_NUMBER_BYTES];
         let mut position = [0u8; POSITION_CAPACITY as usize];
         let mut length = 0u16;
@@ -264,7 +266,7 @@ impl Connection {
                     position.as_mut_ptr(),
                     &raw mut length,
                     number.as_ptr().cast(),
-                    OCI_LCRID_V2,
+                    version,
                     OCI_DEFAULT,
                 ),
                 "OCILCRSCNToPosition2 for start_scn",

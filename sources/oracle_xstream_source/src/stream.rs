@@ -169,6 +169,22 @@ pub enum SetupError {
         connect_user: String,
     },
     #[error(
+        "start_scn {scn} is below the start SCN {capture_start} of the capture process of outbound server {name}, so \
+         the changes before it were never captured. Set start_scn to at least {capture_start} or remove it. A replay \
+         from an earlier SCN needs a DBA to move the capture process with DBMS_XSTREAM_ADM.ALTER_OUTBOUND start_scn, \
+         which Oracle accepts from the first SCN of the capture process on"
+    )]
+    StartScnBeforeCapture {
+        name: String,
+        scn: u64,
+        capture_start: u64,
+    },
+    #[error(
+        "outbound server {name} reports LCRID_VERSION {version} in DBA_XSTREAM_OUTBOUND, and the connector builds the \
+         position for start_scn only in the formats 1 and 2"
+    )]
+    UnknownPositionFormat { name: String, version: String },
+    #[error(
         "the login user cannot read {view} (ORA-{code:05}). Grant SELECT on {view} to the user, see the README, \
          Database setup"
     )]

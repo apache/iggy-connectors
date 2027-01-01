@@ -215,8 +215,10 @@ impl OracleSource {
         Ok((receiving, session))
     }
 
-    /// A saved position or `start_scn` below the server's processed low position stops the connector, because
-    /// resuming from the server's own start skips the changes in between. `allow_position_reset` accepts that skip.
+    /// A saved position below the server's processed low position stops the connector, because resuming from the
+    /// server's own start skips the changes in between, and `allow_position_reset` accepts that skip. A `start_scn`
+    /// below it stops the connector too, with the advice to raise or remove it, because removing it gives the same
+    /// start without a standing reset.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login and a refused setup are not
     /// retried: neither can succeed, and a login can lock the account. The attached session is stored in
@@ -272,9 +274,9 @@ impl OracleSource {
                 Err(error) => error,
             };
             if error.is_position_below_low_position()
-                && let Some(advice) = start.reset_advice()
+                && let Some(advice) = start.low_position_advice()
             {
-                if !settings.allow_position_reset {
+                if !(settings.allow_position_reset && start.resettable()) {
                     return Err(Error::Connection(format!(
                         "the {start} is below the processed low position of the outbound server, so the \
                          changes in between are no longer available. {advice}: {error}"

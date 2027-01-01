@@ -64,11 +64,11 @@ retry_delay = "1s"
 | ------ | ---- | ------- | ----------- |
 | `bucket` | String | **required** | S3 bucket name |
 | `region` | String | **required** | AWS region (e.g. `us-east-1`) |
-| `prefix` | String | `None` | Prefix for data objects and loss markers; outer slashes are removed |
+| `prefix` | String | `None` | Prefix for data objects and loss markers; outer slashes are removed; `.` or `..` segments are rejected at startup |
 | `endpoint` | String | `None` | Custom S3 endpoint for MinIO, R2, etc. |
 | `access_key_id` | String | `None` | AWS access key; omit for env/instance profile |
 | `secret_access_key` | String | `None` | AWS secret key; omit for env/instance profile |
-| `path_template` | String | `{stream}/{topic}/{date}/{hour}` | Template for S3 key directory structure |
+| `path_template` | String | `{stream}/{topic}/{date}/{hour}` | Template for S3 key directory structure; `.` or `..` segments are rejected at startup |
 | `file_rotation` | String | `size` | Rotation strategy: `size` or `messages` |
 | `max_file_size` | String | `8MiB` | Size rotation threshold, positive and at most `5GiB`; validated in both modes |
 | `max_messages_per_file` | Integer | `None` | Positive count required in `messages` mode; ignored by size rotation |
@@ -83,6 +83,8 @@ retry_delay = "1s"
 Each stream/topic/partition has its own buffer across polls. Rotation checks run after appending a record. Size mode counts formatted record bytes without JSON delimiters/brackets, so the threshold is not a hard object-size limit. Message-count mode does not also enforce the size threshold. There is no timer flush: partial buffers wait for the threshold or close. Uploads use one `PutObject`, not multipart upload, and must fit the destination's single-upload limit.
 
 Format names are case-insensitive; `jsonl` and `jsonlines` alias `json_lines`.
+
+Stream and topic names keep `[a-zA-Z0-9._-]`; all other characters become `_`. Ordinary dotted names such as `my.stream` are unchanged. A name that is exactly `.` or `..` is encoded as `~` or `~~` so S3 key parsers cannot drop it as a dot segment and it cannot collide with `_` or `__`. A `.` or `..` segment in `prefix` or `path_template` prevents the connector from starting.
 
 ### Compression
 

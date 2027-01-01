@@ -260,6 +260,18 @@ impl S3Sink {
                 "path_template must not be empty".to_owned(),
             ));
         }
+        if let Some(prefix) = self.config.prefix.as_deref()
+            && path::contains_dot_segment(prefix.trim_matches('/'))
+        {
+            return Err(Error::InvalidConfigValue(
+                "prefix must not contain '.' or '..' path segments".to_owned(),
+            ));
+        }
+        if path::contains_dot_segment(&self.config.path_template) {
+            return Err(Error::InvalidConfigValue(
+                "path_template must not contain '.' or '..' path segments".to_owned(),
+            ));
+        }
 
         let output_format = self.config.output_format.parse()?;
         let max_file_size_bytes = parse_file_size(&self.config.max_file_size)?;

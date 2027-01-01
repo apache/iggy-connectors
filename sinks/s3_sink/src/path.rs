@@ -77,9 +77,12 @@ fn render_template(template: &str, ctx: &PathContext<'_>) -> Result<String, Erro
 }
 
 /// Replace characters that produce ambiguous or hard-to-list S3 key segments.
-/// Keeps `[a-zA-Z0-9._-]`, replaces everything else with `_`.
+/// Keeps `[a-zA-Z0-9._-]`, replaces everything else with `_`. Whole names `.`
+/// and `..` are encoded as `~` and `~~` because S3 key parsers drop dot
+/// segments and `~` cannot be produced from any other name.
 fn sanitize_key_segment(s: &str) -> String {
-    s.chars()
+    let sanitized: String = s
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
                 c
@@ -87,7 +90,23 @@ fn sanitize_key_segment(s: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+
+    // S3 key parsers drop `.` and `..` segments, so such a name would either
+    // move the object out of its prefix or collide with another stream. Use
+    // characters outside the sanitized alphabet so other names cannot collide.
+    match sanitized.as_str() {
+        "." => "~".to_owned(),
+        ".." => "~~".to_owned(),
+        _ => sanitized,
+    }
+}
+
+/// Tells whether a path contains a `.` or `..` segment, which S3 key parsers
+/// remove.
+pub fn contains_dot_segment(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment == "." || segment == "..")
 }
 
 pub fn timestamp_to_datetime(micros: u64) -> Result<DateTime<Utc>, Error> {
@@ -299,6 +318,130 @@ mod tests {
         )
         .unwrap();
         assert!(key_small < key_large, "Lexicographic sort must be correct");
+    }
+
+    #[test]
+    fn given_a_parent_directory_name_when_rendering_a_key_should_encode_the_dots() {
+        let ctx = PathContext {
+            stream: "..",
+            topic: "..",
+            partition_id: 0,
+            first_timestamp_micros: 1_710_597_600_000_000,
+        };
+        let key = render_s3_key(
+            Some("base/p"),
+            "{stream}/{topic}",
+            &ctx,
+            0,
+            0,
+            OutputFormat::Raw,
+            Compression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            key,
+            "base/p/~~/~~/00000-00000000000000000000-00000000000000000000.bin"
+        );
+        assert!(
+            !contains_dot_segment(&key),
+            "Rendered key must not contain a '.' or '..' segment: {key}"
+        );
+    }
+
+    #[test]
+    fn given_a_current_directory_name_when_rendering_a_key_should_encode_the_dot() {
+        let ctx = PathContext {
+            stream: ".",
+            topic: "t",
+            partition_id: 0,
+            first_timestamp_micros: 1_710_597_600_000_000,
+        };
+        let key = render_s3_key(
+            Some("base/p"),
+            "{stream}/{topic}",
+            &ctx,
+            0,
+            0,
+            OutputFormat::Raw,
+            Compression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            key,
+            "base/p/~/t/00000-00000000000000000000-00000000000000000000.bin"
+        );
+    }
+
+    #[test]
+    fn dot_only_names_do_not_collide_with_underscore_names() {
+        for (dot_name, underscore_name) in [(".", "_"), ("..", "__")] {
+            for (dot_stream, dot_topic, underscore_stream, underscore_topic) in [
+                (dot_name, "t", underscore_name, "t"),
+                ("s", dot_name, "s", underscore_name),
+            ] {
+                let render = |stream: &str, topic: &str| {
+                    render_s3_key(
+                        Some("base/p"),
+                        crate::DEFAULT_PATH_TEMPLATE,
+                        &PathContext {
+                            stream,
+                            topic,
+                            partition_id: 0,
+                            first_timestamp_micros: 1_710_597_600_000_000,
+                        },
+                        0,
+                        0,
+                        OutputFormat::Raw,
+                        Compression::None,
+                    )
+                    .unwrap()
+                };
+                let dot_key = render(dot_stream, dot_topic);
+                let underscore_key = render(underscore_stream, underscore_topic);
+                assert_ne!(
+                    dot_key, underscore_key,
+                    "Names '{dot_name}' and '{underscore_name}' must not share a key"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_name_with_dots_when_rendering_a_key_should_keep_the_name() {
+        let ctx = PathContext {
+            stream: "my.stream",
+            topic: "...",
+            partition_id: 0,
+            first_timestamp_micros: 1_710_597_600_000_000,
+        };
+        let key = render_s3_key(
+            None,
+            "{stream}/{topic}",
+            &ctx,
+            0,
+            0,
+            OutputFormat::Raw,
+            Compression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            key,
+            "my.stream/.../00000-00000000000000000000-00000000000000000000.bin"
+        );
+    }
+
+    #[test]
+    fn contains_dot_segment_detects_dot_segments_only() {
+        assert!(contains_dot_segment("."));
+        assert!(contains_dot_segment(".."));
+        assert!(contains_dot_segment("base/../p"));
+        assert!(contains_dot_segment("base/./p"));
+        assert!(contains_dot_segment("base/p/.."));
+
+        assert!(!contains_dot_segment("base/p"));
+        assert!(!contains_dot_segment("base/my.stream/p"));
+        assert!(!contains_dot_segment("base/.../p"));
+        assert!(!contains_dot_segment(""));
     }
 
     #[test]

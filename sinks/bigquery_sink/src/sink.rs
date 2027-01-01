@@ -16,7 +16,9 @@
 // under the License.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use iggy_connector_sdk::retry::{
@@ -28,7 +30,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::client::{AppendOutcome, BigQueryClient};
 use crate::encode::{self, Chunk, RunContext};
-use crate::error::{AppendError, TableError};
+use crate::error::{AppendError, TableError, WriteStreamError};
 use crate::schema::{TableLayout, parse_table_schema};
 use crate::{BigQuerySink, OpenState};
 
@@ -158,19 +160,30 @@ impl BigQuerySink {
     async fn try_open(&mut self) -> Result<(), Error> {
         self.config.validate()?;
         let timeout_duration = self.settings.timeout;
+        let last_failure = LastFailure::default();
         // A timeout past the clock's range means no deadline. Adding it unchecked
         // panics, and a panic in `open()` aborts the runtime.
         let deadline = Instant::now().checked_add(timeout_duration);
-        timeout(timeout_duration, self.try_open_inner(deadline))
-            .await
-            .map_err(|_| {
-                Error::InitError(format!(
-                    "opening BigQuery sink timed out after {timeout_duration:?}"
-                ))
-            })?
+        timeout(
+            timeout_duration,
+            self.try_open_inner(deadline, &last_failure),
+        )
+        .await
+        .map_err(|_| {
+            let failure = last_failure
+                .take()
+                .map_or_default(|failure| format!(". Last failure: {failure}"));
+            Error::InitError(format!(
+                "opening BigQuery sink timed out after {timeout_duration:?}{failure}"
+            ))
+        })?
     }
 
-    async fn try_open_inner(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
+    async fn try_open_inner(
+        &mut self,
+        deadline: Option<Instant>,
+        last_failure: &LastFailure,
+    ) -> Result<(), Error> {
         let mut client = BigQueryClient::connect(self.id, &self.config, &self.settings).await?;
         let policy = self.retry_policy();
         let startup_timeout = self.settings.timeout;
@@ -192,7 +205,21 @@ impl BigQuerySink {
             &context,
             |error: &TableError| error.is_retryable() && can_wait(error),
             TableError::retry_after,
-            || client.fetch_table(),
+            || async {
+                if !begin_attempt(last_failure, deadline) {
+                    // The startup deadline passed while a backoff sleep was
+                    // overdue. Keep the recorded failure for the timeout error
+                    // and do not start another request.
+                    std::future::pending::<()>().await;
+                }
+                match client.fetch_table().await {
+                    Ok(body) => Ok(body),
+                    Err(error) => {
+                        record_attempt_failure(last_failure, deadline, &error);
+                        Err(error)
+                    }
+                }
+            },
         )
         .await
         .map_err(|failure| {
@@ -229,9 +256,25 @@ impl BigQuerySink {
             .map_err(|e| Error::InitError(e.to_string()))?;
 
         let stream_context = format!("BigQuery sink ID: {} write stream setup", self.id);
-        let stream = retry_async(policy, &stream_context, AppendError::is_retryable, || {
-            client.resolve_write_stream()
-        })
+        let stream = retry_async(
+            policy,
+            &stream_context,
+            WriteStreamError::is_retryable,
+            || async {
+                if !begin_attempt(last_failure, deadline) {
+                    std::future::pending::<()>().await;
+                }
+                match client.resolve_write_stream().await {
+                    Ok(stream) => Ok(stream),
+                    Err(error) => {
+                        if !matches!(&error, WriteStreamError::TimedOut(_)) {
+                            record_attempt_failure(last_failure, deadline, &error);
+                        }
+                        Err(error)
+                    }
+                }
+            },
+        )
         .await
         .map_err(|failure| Error::InitError(format!("cannot open the write stream: {failure}")))?;
         client.set_write_stream(stream);
@@ -404,6 +447,49 @@ impl BigQuerySink {
     }
 }
 
+fn startup_deadline_elapsed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn begin_attempt(last_failure: &LastFailure, deadline: Option<Instant>) -> bool {
+    if startup_deadline_elapsed(deadline) {
+        return false;
+    }
+    last_failure.clear();
+    true
+}
+
+fn record_attempt_failure(
+    last_failure: &LastFailure,
+    deadline: Option<Instant>,
+    failure: &impl fmt::Display,
+) {
+    if !startup_deadline_elapsed(deadline) {
+        last_failure.record(failure);
+    }
+}
+
+#[derive(Default)]
+struct LastFailure(Mutex<Option<String>>);
+
+impl LastFailure {
+    fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    fn record(&self, failure: &impl fmt::Display) {
+        *self.lock() = Some(failure.to_string());
+    }
+
+    fn take(&self) -> Option<String> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 fn validate_row_errors(
     row_errors: Vec<(usize, String)>,
     row_count: usize,
@@ -444,5 +530,35 @@ mod tests {
             validate_row_errors(vec![(3, "bad".into())], 3),
             Err(Error::PermanentHttpError(_))
         ));
+    }
+
+    #[test]
+    fn given_passed_startup_deadline_should_keep_last_failure() {
+        let last_failure = LastFailure::default();
+        last_failure.record(&"tables.get returned HTTP 429: rate limited");
+        let deadline = Some(Instant::now() - std::time::Duration::from_millis(1));
+
+        assert!(!begin_attempt(&last_failure, deadline));
+        record_attempt_failure(&last_failure, deadline, &"late failure");
+        assert_eq!(
+            last_failure.take().as_deref(),
+            Some("tables.get returned HTTP 429: rate limited")
+        );
+    }
+
+    #[test]
+    fn given_open_startup_deadline_should_clear_and_record_failures() {
+        let last_failure = LastFailure::default();
+        last_failure.record(&"old failure");
+        let deadline = Instant::now().checked_add(std::time::Duration::from_secs(60));
+
+        assert!(begin_attempt(&last_failure, deadline));
+        assert_eq!(last_failure.take(), None);
+        record_attempt_failure(&last_failure, deadline, &"new failure");
+        assert_eq!(last_failure.take().as_deref(), Some("new failure"));
+
+        assert!(begin_attempt(&last_failure, None));
+        record_attempt_failure(&last_failure, None, &"no deadline failure");
+        assert_eq!(last_failure.take().as_deref(), Some("no deadline failure"));
     }
 }

@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use iggy_connector_oracle_xstream_source::OracleSource;
+use iggy_connector_oracle_xstream_source::{OracleSource, OracleSourceConfig};
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
 use serde_json::Value;
@@ -39,6 +39,9 @@ const LARGE_TRANSACTION_ROWS: usize = 350;
 const EXCLUDED_ROWS: usize = 20_000;
 const UNSUPPORTED_COLUMN: &str = "C";
 const STATUS_ATTACHED: &str = "ATTACHED";
+/// Far above `DEFAULT_DEADLINE`, so a refusal that is retried waits for the backoff and fails by the deadline, however
+/// slow the first login and the dictionary queries are.
+const REFUSAL_BACKOFF: &str = "1h";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -321,7 +324,7 @@ async fn given_state_of_another_database_when_polling_should_stop_without_delive
 
 /// With the checkpoint of the first commit, saved after the first commit was acknowledged, a restart after the second
 /// commit finds that position below the server's processed low position. It must fail unless `allow_position_reset` is
-/// set, and then it must attach.
+/// set, and then it must attach, also when a named table has a column that the first open would refuse.
 #[tokio::test]
 #[serial]
 #[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
@@ -330,8 +333,14 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
-    let table = fixture.table("T");
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("T", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let (table, with_clob) = (fixture.table("T"), fixture.table("WITH_CLOB"));
     fixture.sql(&format!("INSERT INTO {table} VALUES (1);\nCOMMIT;\n"));
 
     let mut source = OracleSource::new(1, fixture.config(None, None), None);
@@ -358,7 +367,7 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
         "{error}"
     );
 
-    let mut allowed_config = fixture.config(None, None);
+    let mut allowed_config = fixture.config(None, Some(&[&table, &with_clob]));
     allowed_config.allow_position_reset = Some(true);
     let mut allowed = OracleSource::new(1, allowed_config, saved());
     allowed
@@ -505,4 +514,262 @@ async fn given_test_objects_of_an_earlier_run_when_checking_should_name_them_and
     fixture
         .find_leftovers(Some(fixture.server()))
         .expect("nothing is left after the drop");
+}
+
+async fn open_refused(mut config: OracleSourceConfig) -> Error {
+    config.reattach_backoff = Some(REFUSAL_BACKOFF.to_owned());
+    tokio::time::timeout(DEFAULT_DEADLINE, OracleSource::new(1, config, None).open())
+        .await
+        .expect("open did not return within the deadline: a retried refusal or a slow login")
+        .expect_err("open must fail")
+}
+
+/// A missing outbound server is a setup error. The connector must name the fix and stop at once, not retry the attach.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_missing_outbound_server_when_opening_should_fail_with_the_create_hint() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.outbound_server = format!("{}_MISSING", fixture.server());
+
+    let error = open_refused(config).await;
+
+    assert!(
+        matches!(&error, Error::InitError(message)
+            if message.contains("does not exist") && message.contains("CREATE_OUTBOUND")),
+        "unexpected error: {error}"
+    );
+}
+
+/// `CDB_TAB_COLUMNS` also lists the columns of views. A view that has the name of a table in other letters, and a column
+/// that the connector cannot decode, must not make the table refused.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_view_named_like_a_table_when_opening_should_not_check_the_columns_of_the_view() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("ORDERS", "(ID NUMBER PRIMARY KEY)")]);
+    fixture.sql(&format!(
+        "CREATE VIEW {} AS SELECT ID, TO_CLOB('x') AS C FROM {};\n",
+        fixture.table("\"Orders\""),
+        fixture.table("ORDERS")
+    ));
+    let config = fixture.config(None, Some(&[&fixture.table("ORDERS")]));
+
+    let mut source = OracleSource::new(1, config, None);
+    source
+        .open()
+        .await
+        .expect("the CLOB column of the view must not refuse the table");
+    source.close().await.expect("close");
+}
+
+/// Oracle can show a PDB in one CDB view and hide it in another when `CONTAINER_DATA` is set for single views. A named
+/// table whose columns cannot be read is refused, because its column types cannot be checked. A wildcard entry only
+/// warns, and the check works again when the attribute is removed.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_columns_view_that_hides_the_pdb_when_opening_should_refuse_a_named_table_and_name_the_fix()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("PLAIN");
+    let wildcard = format!("{}.*", fixture.server());
+    {
+        let _hidden = fixture.hide_pdbs_in_columns_view();
+
+        let error = open_refused(fixture.config(None, Some(&[&table]))).await;
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains("CONTAINER_DATA") && message.contains(&table)),
+            "unexpected error: {error}"
+        );
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&[&wildcard])), None);
+        source
+            .open()
+            .await
+            .expect("a wildcard entry only warns when the columns cannot be read");
+        source.close().await.expect("close");
+    }
+
+    let mut source = OracleSource::new(1, fixture.config(None, Some(&[&table])), None);
+    source
+        .open()
+        .await
+        .expect("the table opens again when the attribute is removed");
+    source.close().await.expect("close");
+}
+
+/// A named table is refused when its support mode is not FULL or when it has a column that the connector cannot decode.
+/// A table with only a LOB column has support mode NONE, and one with a ROWID column has support mode ID KEY (both
+/// measured on 19.3). The NONE refusal also proves that the table check found the table in the PDB of the outbound
+/// server, which a check that matches no row would not.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_a_named_table_the_connector_cannot_capture_when_opening_should_refuse_and_name_it() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("\"Mixed\"", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let refused = [
+        ("ONLY_LOB", "support mode NONE"),
+        ("WITH_ROWID", "support mode ID KEY"),
+        ("WITH_CLOB", ".C (CLOB)"),
+    ];
+
+    for (name, expected) in refused {
+        let table = fixture.table(name);
+        let config = fixture.config(None, Some(&[&fixture.table("PLAIN"), &table]));
+
+        let error = open_refused(config).await;
+
+        assert!(
+            matches!(&error, Error::InitError(message)
+                if message.contains(&table) && message.contains(expected)),
+            "{name}: unexpected error: {error}"
+        );
+    }
+
+    let config = fixture.config(None, Some(&[&fixture.table("MIXED")]));
+    let error = OracleSource::new(1, config, None)
+        .open()
+        .await
+        .expect_err("open must fail");
+    assert!(
+        matches!(&error, Error::InitError(message) if message.contains("Mixed.C (CLOB)")),
+        "a quoted mixed-case table: unexpected error: {error}"
+    );
+}
+
+/// Entries that only warn must still open: a schema wildcard that also matches a table with support mode NONE or ID KEY
+/// or a column that the connector cannot decode (the entry does not name them, and it also covers tables created
+/// later), and a table of decodable types by name. The test proves that these entries do not refuse. It does not prove
+/// that the check found the tables: the check reports only through log lines, and the refusal test covers the same
+/// queries for named entries. Unit tests cover the text of the warnings.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_entries_that_only_warn_when_opening_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY, T TIMESTAMP)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+            ("WITH_ROWID", "(ID NUMBER PRIMARY KEY, R ROWID)"),
+            ("ONLY_LOB", "(BODY CLOB)"),
+        ],
+    );
+    let schema_wildcard = format!(
+        "{}.*",
+        fixture.table("PLAIN").split('.').next().unwrap_or_default()
+    );
+    let entry_lists = [vec![fixture.table("PLAIN")], vec![schema_wildcard]];
+
+    for entries in &entry_lists {
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
+        source.open().await.expect("open");
+        source.close().await.expect("close");
+    }
+}
+
+/// A saved position can lie before the change that made a named table unsupported, so the refusal becomes a warning
+/// and the commits before that change are still delivered. An undecodable state that `allow_position_reset` lets
+/// start counts the same way, because the server's position lies before that change too.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still_open() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(
+        env,
+        &[
+            ("PLAIN", "(ID NUMBER PRIMARY KEY)"),
+            ("WITH_CLOB", "(ID NUMBER PRIMARY KEY, C CLOB)"),
+        ],
+    );
+    let (plain, with_clob) = (fixture.table("PLAIN"), fixture.table("WITH_CLOB"));
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (1);\nCOMMIT;\n"));
+    let mut first = OracleSource::new(1, fixture.config(None, Some(&[&plain])), None);
+    first.open().await.expect("open");
+    let mut state = None;
+    collect(&first, &mut state, 1).await;
+    settle(&first, &mut state).await;
+    first.close().await.expect("close");
+
+    let config = fixture.config(None, Some(&[&plain, &with_clob]));
+    let mut restarted = OracleSource::new(1, config, state.take());
+    restarted
+        .open()
+        .await
+        .expect("a saved position must turn the refusal into a warning");
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (2);\nCOMMIT;\n"));
+    let delivered = collect(&restarted, &mut state, 1).await;
+    assert_eq!(
+        delivered[0].1["after"]["ID"], 2,
+        "the restart must resume after row 1 and deliver row 2: {delivered:?}"
+    );
+    settle(&restarted, &mut state).await;
+    restarted.close().await.expect("close");
+
+    let mut unreadable_config = fixture.config(None, Some(&[&plain, &with_clob]));
+    unreadable_config.allow_position_reset = Some(true);
+    let unreadable = Some(ConnectorState(b"not a saved state".to_vec()));
+    let mut reset = OracleSource::new(1, unreadable_config, unreadable);
+    reset.open().await.expect(
+        "an undecodable state with allow_position_reset must only warn about the named table",
+    );
+    reset.close().await.expect("close");
+}
+
+/// The login comes from a secure external password store: `TNS_ADMIN` holds a `sqlnet.ora` with the wallet location and
+/// `SQLNET.WALLET_OVERRIDE = TRUE`, and the wallet maps the alias in `ORACLE_XSTREAM_WALLET_CONNECT` to the `XStream`
+/// administrator. It skips when the variable is missing, also under `ORACLE_XSTREAM_REQUIRE_ALL`, because a wallet is
+/// extra setup that the other tests do not need.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a wallet, see the README"]
+async fn given_external_auth_with_a_wallet_when_opening_should_attach_without_a_password() {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let Some(wallet_connect_string) = env.wallet_connect_string.clone() else {
+        eprintln!("skipped: set ORACLE_XSTREAM_WALLET_CONNECT to run the wallet login");
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("PLAIN", "(ID NUMBER PRIMARY KEY)")]);
+    let mut config = fixture.config(None, None);
+    config.connect_string = wallet_connect_string;
+    config.username = None;
+    config.password = None;
+    config.external_auth = Some(true);
+
+    let mut source = OracleSource::new(1, config, None);
+    source.open().await.expect("open with the wallet login");
+    source.close().await.expect("close");
 }

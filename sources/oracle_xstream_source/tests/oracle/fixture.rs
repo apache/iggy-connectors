@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 
 use crate::env::OracleEnv;
 
+const COLUMNS_VIEW: &str = "SYS.CDB_TAB_COLUMNS";
+
 /// Every schema and outbound server of the tests is named `IGGYT_<number>`. Names are unique because only one suite
 /// runs on a database at a time and `OracleFixture::start` refuses to run while an object of that form exists. The
 /// name is the only mark of a test object. `xstream_teardown.sql` repeats `NAME_PATTERN`,
@@ -129,6 +131,36 @@ impl OracleFixture {
             Ok(output) => output,
             Err(error) => panic!("SQL failed for {}: {error}", self.name),
         }
+    }
+
+    /// Kills the session of the outbound server client on the database side.
+    pub fn kill_outbound_session(&self) {
+        self.query_root(&format!(
+            "BEGIN\n  FOR s IN (SELECT sid, serial# FROM v$xstream_outbound_server WHERE server_name = '{}') LOOP\n    EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.serial# || ''' IMMEDIATE';\n  END LOOP;\nEND;\n/\n",
+            self.name
+        ));
+    }
+
+    /// Hides the PDBs from the login user in `CDB_TAB_COLUMNS` only, so that the support view still shows them. The
+    /// attribute is removed when the guard drops, which resets it to the default. A setting that the user already has
+    /// for that view would be lost with it, so the fixture stops when it finds one.
+    pub fn hide_pdbs_in_columns_view(&self) -> ColumnsViewGuard<'_> {
+        let existing = self.query_root(&format!(
+            "SELECT all_containers || ' ' || NVL(container_name, '-') FROM dba_container_data \
+             WHERE username = UPPER('{}') AND owner = 'SYS' AND object_name = 'CDB_TAB_COLUMNS' AND default_attr = 'N';\n",
+            self.env.user
+        ));
+        assert!(
+            existing.trim().is_empty(),
+            "CONTAINER_DATA of {} already has an entry for {COLUMNS_VIEW}, and the test would reset it: {}",
+            self.env.user,
+            existing.trim()
+        );
+        self.query_root(&format!(
+            "ALTER USER {} SET CONTAINER_DATA = (CDB$ROOT) FOR {COLUMNS_VIEW} CONTAINER = CURRENT;\n",
+            self.env.user
+        ));
+        ColumnsViewGuard { fixture: self }
     }
 
     /// Waits until Oracle's processed low position for this server covers `position`, the commit position that a saved
@@ -315,6 +347,31 @@ impl OracleFixture {
             .chain(schemas)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+/// Restores the `CONTAINER_DATA` attribute of the login user for `CDB_TAB_COLUMNS`.
+pub struct ColumnsViewGuard<'fixture> {
+    fixture: &'fixture OracleFixture,
+}
+
+impl Drop for ColumnsViewGuard<'_> {
+    fn drop(&mut self) {
+        let env = &self.fixture.env;
+        let script = format!(
+            "ALTER USER {} SET CONTAINER_DATA = DEFAULT FOR {COLUMNS_VIEW} CONTAINER = CURRENT;\n",
+            env.user
+        );
+        if let Err(error) = env.sqlplus.run(&env.dba_login, &script) {
+            let message = format!(
+                "restoring CONTAINER_DATA failed, run as SYSDBA in the CDB root:\n{script}{error}"
+            );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 

@@ -20,6 +20,7 @@
     reason = "The session owns OCI handles and copies borrowed data before the next receive"
 )]
 
+use std::fmt;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +40,8 @@ use super::value::{
 };
 use crate::config::OracleSourceConfig;
 use crate::stream::{
-    Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
+    ATTACH_OPERATION, Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError,
+    Value, forwards_ddl,
 };
 
 const OCI_STILL_EXECUTING: Sword = -3123;
@@ -91,13 +93,28 @@ impl Start {
         }
     }
 
-    /// The name of the start in an error about a position below the processed low position of the server, which
-    /// the server's own start cannot be.
-    pub const fn rejected_name(&self) -> Option<&'static str> {
+    /// The advice for an operator whose start lies below the processed low position of the server, which the
+    /// server's own start cannot.
+    pub const fn reset_advice(&self) -> Option<&'static str> {
         match self {
-            Self::Saved(_) => Some("saved position"),
-            Self::Scn(_) => Some("start_scn"),
+            Self::Saved(_) => Some(
+                "Set allow_position_reset = true to resume from the server's position and skip them",
+            ),
+            Self::Scn(_) => Some(
+                "Set allow_position_reset = true to start from the server's position and skip them, or set \
+                 start_scn to a later SCN or remove it",
+            ),
             Self::Server => None,
+        }
+    }
+}
+
+impl fmt::Display for Start {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved(_) => f.write_str("saved position"),
+            Self::Scn(scn) => write!(f, "start_scn {scn}"),
+            Self::Server => f.write_str("outbound server's position"),
         }
     }
 }
@@ -285,7 +302,7 @@ impl Session {
                     position_len,
                     OCI_DEFAULT,
                 ),
-                "OCIXStreamOutAttach",
+                ATTACH_OPERATION,
             )
         }
     }
@@ -832,20 +849,26 @@ mod tests {
     fn given_a_saved_position_when_choosing_the_start_should_ignore_start_scn() {
         let start = Start::new(Some(vec![1, 2]), Some(500), false);
         assert_eq!(start, Start::Saved(vec![1, 2]));
-        assert_eq!(start.rejected_name(), Some("saved position"));
+        assert_eq!(start.to_string(), "saved position");
+        assert!(start.reset_advice().is_some());
     }
 
     #[test]
     fn given_no_saved_state_when_choosing_the_start_should_use_start_scn() {
         let start = Start::new(None, Some(500), false);
         assert_eq!(start, Start::Scn(500));
-        assert_eq!(start.rejected_name(), Some("start_scn"));
+        assert_eq!(start.to_string(), "start_scn 500");
+        assert!(
+            start
+                .reset_advice()
+                .is_some_and(|advice| advice.contains("start_scn"))
+        );
     }
 
     #[test]
     fn given_an_undecodable_state_when_choosing_the_start_should_ignore_start_scn() {
         assert_eq!(Start::new(None, Some(500), true), Start::Server);
         assert_eq!(Start::new(None, None, false), Start::Server);
-        assert_eq!(Start::Server.rejected_name(), None);
+        assert_eq!(Start::Server.reset_advice(), None);
     }
 }

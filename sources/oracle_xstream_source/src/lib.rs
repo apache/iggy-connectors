@@ -265,27 +265,24 @@ impl OracleSource {
             .await?;
             receiving = guard;
             let error = match outcome {
-                Ok(()) => return Ok(receiving),
+                Ok(()) => {
+                    info!("{CONNECTOR_NAME} ID: {} attached at the {start}", self.id);
+                    return Ok(receiving);
+                }
                 Err(error) => error,
             };
             if error.is_position_below_low_position()
-                && let Some(name) = start.rejected_name()
+                && let Some(advice) = start.reset_advice()
             {
                 if !settings.allow_position_reset {
-                    let remedy = if matches!(start, Start::Scn(_)) {
-                        ", or set start_scn to a later SCN or remove it"
-                    } else {
-                        ""
-                    };
                     return Err(Error::Connection(format!(
-                        "the {name} is below the processed low position of the outbound server, so the \
-                         changes in between are no longer available. Set allow_position_reset = true to resume \
-                         from the server's position and skip them{remedy}: {error}"
+                        "the {start} is below the processed low position of the outbound server, so the \
+                         changes in between are no longer available. {advice}: {error}"
                     )));
                 }
                 warn!(
-                    "The {name} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
-                     resuming from the server's position: {error}",
+                    "The {start} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
+                     continuing from the server's position: {error}",
                     self.id
                 );
                 start = Start::Server;

@@ -272,6 +272,7 @@ impl Connection {
         }
         position
             .get(..usize::from(length))
+            .filter(|position| !position.is_empty())
             .map(<[u8]>::to_vec)
             .ok_or_else(|| {
                 StreamError::Protocol(

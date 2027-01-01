@@ -25,6 +25,9 @@ use thiserror::Error;
 /// opened (ORA-12578, measured with a missing wallet on 19c). Retrying these cannot succeed, and can lock the account.
 const ORA_REJECTED_LOGIN: [i32; 5] = [1017, 1045, 12578, 28000, 28001];
 pub const ORA_POSITION_BELOW_LOW_POSITION: i32 = 21560;
+/// The OCI call that rejects a position below the processed low position. The same code from another call is an
+/// invalid argument, not an old position.
+pub const ATTACH_OPERATION: &str = "OCIXStreamOutAttach";
 /// ORA-00942 and ORA-01031: the account cannot read a dictionary view. A grant does not appear by itself.
 const ORA_MISSING_PRIVILEGE: [i32; 2] = [942, 1031];
 
@@ -231,7 +234,14 @@ impl StreamError {
     }
 
     pub fn is_position_below_low_position(&self) -> bool {
-        self.ora_code() == Some(ORA_POSITION_BELOW_LOW_POSITION)
+        matches!(
+            self,
+            Self::Oci {
+                operation: ATTACH_OPERATION,
+                code: ORA_POSITION_BELOW_LOW_POSITION,
+                ..
+            }
+        )
     }
 }
 
@@ -968,7 +978,7 @@ mod tests {
     #[test]
     fn given_ora_codes_when_classifying_should_flag_rejected_logins_and_old_position() {
         let oci = |code| StreamError::Oci {
-            operation: "attach",
+            operation: ATTACH_OPERATION,
             code,
             message: String::new(),
         };
@@ -979,6 +989,14 @@ mod tests {
             assert!(!oci(code).is_permanent(), "ORA-{code}");
         }
         assert!(oci(ORA_POSITION_BELOW_LOW_POSITION).is_position_below_low_position());
+        assert!(
+            !StreamError::Oci {
+                operation: "OCILCRSCNToPosition2",
+                code: ORA_POSITION_BELOW_LOW_POSITION,
+                message: String::new(),
+            }
+            .is_position_below_low_position()
+        );
         assert!(!StreamError::Library("x".to_owned()).is_permanent());
     }
 

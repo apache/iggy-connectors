@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use iggy_connector_oracle_xstream_source::OracleSource;
 use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{ConnectorState, Error, Source};
+use serde_json::Value;
 use serial_test::serial;
 
 use crate::env::OracleEnv;
@@ -31,6 +32,13 @@ use crate::support::{DEFAULT_DEADLINE, SavedState, collect, poll_before, row_id,
 const ROWS: usize = 3;
 /// Long enough for several idle receives, which return after about 2 seconds each on 19c.
 const QUIET_OBSERVATION: Duration = Duration::from_secs(20);
+
+fn ids(events: &[(u128, Value)]) -> Vec<Value> {
+    events
+        .iter()
+        .map(|(_, event)| event["after"]["ID"].clone())
+        .collect()
+}
 
 fn fixture_with_committed_rows(env: OracleEnv) -> (OracleFixture, Vec<u64>) {
     let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
@@ -74,11 +82,11 @@ async fn given_start_scn_equal_to_a_commit_scn_when_opening_should_deliver_that_
     source.open().await.expect("open");
     let mut state = None;
     let events = collect(&source, &mut state, 2).await;
-    let ids: Vec<_> = events
-        .iter()
-        .map(|(_, event)| event["after"]["ID"].clone())
-        .collect();
-    assert_eq!(ids, [2, 3], "rows from the start SCN on, in commit order");
+    assert_eq!(
+        ids(&events),
+        [2, 3],
+        "rows from the start SCN on, in commit order"
+    );
     settle(&source, &mut state).await;
     source.close().await.expect("close");
 }
@@ -116,12 +124,8 @@ async fn given_start_scn_equal_to_the_commit_scn_of_a_multi_row_transaction_when
     source.open().await.expect("open");
     let mut state = None;
     let events = collect(&source, &mut state, 3).await;
-    let ids: Vec<_> = events
-        .iter()
-        .map(|(_, event)| event["after"]["ID"].clone())
-        .collect();
     assert_eq!(
-        ids,
+        ids(&events),
         [1, 2, 3],
         "the whole transaction committed at the start SCN, then the next one"
     );
@@ -174,6 +178,36 @@ async fn given_saved_position_and_start_scn_when_restarting_should_continue_from
     insert_and_collect_new_row(&fixture, &restarted, &mut state).await;
     settle(&restarted, &mut state).await;
     restarted.close().await.expect("close");
+}
+
+/// A new outbound server has no processed low position yet. Oracle accepts a start SCN just below the first SCN of its
+/// capture process and delivers from that first SCN on without an error, so nothing in between arrives. SCNs far
+/// below were rejected with ORA-21560 (measured on 19.3 with SCN 1 and with one half way to the resetlogs SCN).
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_start_scn_below_the_capture_start_of_a_new_server_when_opening_should_deliver_from_the_capture_start()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY)")]);
+    let table = fixture.table("T");
+    fixture.sql(&format!(
+        "INSERT INTO {table} VALUES (1);\nCOMMIT;\nINSERT INTO {table} VALUES (2);\nCOMMIT;\n"
+    ));
+    let mut config = fixture.config(None, None);
+    config.start_scn = Some(fixture.capture_first_scn() - 1);
+    let mut source = OracleSource::new(1, config, None);
+    source
+        .open()
+        .await
+        .expect("open just below the capture start");
+    let mut state = None;
+    let events = collect(&source, &mut state, 2).await;
+    assert_eq!(ids(&events), [1, 2], "every row since the capture start");
+    settle(&source, &mut state).await;
+    source.close().await.expect("close");
 }
 
 /// Oracle rejects a position below the processed low position, which an acknowledged batch advances. The same rule as
@@ -301,11 +335,7 @@ async fn given_a_connect_user_with_the_documented_grants_when_opening_at_start_s
     source.open().await.expect("open as the connect user");
     let mut state = None;
     let events = collect(&source, &mut state, ROWS - 1).await;
-    let ids: Vec<_> = events
-        .iter()
-        .map(|(_, event)| event["after"]["ID"].clone())
-        .collect();
-    assert_eq!(ids, [2, 3], "rows from the start SCN on");
+    assert_eq!(ids(&events), [2, 3], "rows from the start SCN on");
     insert_and_collect_new_row(&fixture, &source, &mut state).await;
     settle(&source, &mut state).await;
     source.close().await.expect("close");

@@ -134,7 +134,9 @@ impl OracleFixture {
     }
 
     /// The commit SCNs of the rows of `table`, in `ID` order. The table needs `ROWDEPENDENCIES`, so that
-    /// `ORA_ROWSCN` is the exact commit SCN of the row and not the SCN of its block.
+    /// `ORA_ROWSCN` is the SCN of the row and not of its block. Oracle documents it as not guaranteed exact. The tests
+    /// that use it deliver from that SCN, so an inexact value fails them instead of passing them, and on 19.3 it was the
+    /// commit SCN in every run. A flashback version query returned no `VERSIONS_STARTSCN` for fresh rows on 19.3.
     pub fn commit_scns(&self, table: &str) -> Vec<u64> {
         self.query(&format!("SELECT ORA_ROWSCN FROM {table} ORDER BY ID;\n"))
             .split_whitespace()
@@ -148,6 +150,18 @@ impl OracleFixture {
             .trim()
             .parse()
             .expect("numeric SCN")
+    }
+
+    /// The first SCN of the capture process of this server. A new server delivers from it when the start SCN lies
+    /// just below it.
+    pub fn capture_first_scn(&self) -> u64 {
+        self.query_root(&format!(
+            "SELECT c.first_scn FROM dba_capture c JOIN dba_xstream_outbound o ON o.capture_name = c.capture_name WHERE o.server_name = '{}';\n",
+            self.name
+        ))
+        .trim()
+        .parse()
+        .expect("numeric SCN")
     }
 
     /// Like `sql`, and returns what the script printed.
@@ -232,7 +246,7 @@ impl OracleFixture {
 
     /// The session identity of the apply coordinator, to read before a detach for `wait_for_coordinator_restart`.
     pub fn coordinator_identity(&self) -> String {
-        self.coordinator().0
+        self.coordinator(Instant::now() + PROGRESS_DEADLINE).0
     }
 
     /// Waits until the apply coordinator of this server is a session other than `before` and idle, so that the next
@@ -240,7 +254,7 @@ impl OracleFixture {
     pub async fn wait_for_coordinator_restart(&self, before: &str) {
         let deadline = Instant::now() + PROGRESS_DEADLINE;
         loop {
-            let (identity, state) = self.coordinator();
+            let (identity, state) = self.coordinator(deadline);
             if !identity.is_empty() && identity != before && state == COORDINATOR_IDLE {
                 return;
             }
@@ -254,11 +268,14 @@ impl OracleFixture {
     }
 
     /// The session identity and the state of the apply coordinator of this server, both empty while it has none.
-    fn coordinator(&self) -> (String, String) {
-        let row = self.query_root(&format!(
-            "SELECT sid || ',' || serial# || ' ' || state FROM v$xstream_apply_coordinator WHERE apply_name = '{}';\n",
-            self.name
-        ));
+    fn coordinator(&self, deadline: Instant) -> (String, String) {
+        let row = self.query_root_until(
+            &format!(
+                "SELECT sid || ',' || serial# || ' ' || state FROM v$xstream_apply_coordinator WHERE apply_name = '{}';\n",
+                self.name
+            ),
+            deadline,
+        );
         let (identity, state) = row.trim().split_once(' ').unwrap_or_default();
         (identity.to_owned(), state.to_owned())
     }

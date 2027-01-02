@@ -593,10 +593,9 @@ impl S3Sink {
                     // status costs one file and is not retried.
                     let retriable = is_retriable_status(status)
                         || (self.at_least_once
-                            && matches!(status, 307 | 400)
-                            && response.body.as_deref().is_none_or(|_| {
-                                is_retriable_bad_request(status, code)
-                                    || is_retriable_redirect(status, code)
+                            && retriable_codes(status).is_some_and(|codes| {
+                                response.body.is_none()
+                                    || code.is_some_and(|code| codes.contains(&code))
                             }));
                     let code = match (code, &response.body) {
                         (Some(code), _) => code,
@@ -689,12 +688,12 @@ fn error_code(body: &[u8]) -> Option<&str> {
     Some(code)
 }
 
-fn is_retriable_bad_request(status: u16, code: Option<&str>) -> bool {
-    status == 400 && code.is_some_and(|code| RETRIABLE_BAD_REQUEST_CODES.contains(&code))
-}
-
-fn is_retriable_redirect(status: u16, code: Option<&str>) -> bool {
-    status == 307 && code.is_some_and(|code| RETRIABLE_REDIRECT_CODES.contains(&code))
+const fn retriable_codes(status: u16) -> Option<&'static [&'static str]> {
+    match status {
+        307 => Some(&RETRIABLE_REDIRECT_CODES),
+        400 => Some(&RETRIABLE_BAD_REQUEST_CODES),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2781,19 +2780,18 @@ mod tests {
     }
 
     #[test]
-    fn given_a_bad_request_when_its_body_has_another_code_should_not_be_retriable() {
-        assert!(!is_retriable_bad_request(400, Some("InvalidDigest")));
-        assert!(!is_retriable_bad_request(400, None));
-        assert!(!is_retriable_bad_request(403, Some("RequestTimeout")));
-        assert!(!is_retriable_bad_request(403, Some("ExpiredToken")));
-    }
-
-    #[test]
-    fn given_a_redirect_when_its_status_or_code_is_another_should_not_be_retriable() {
-        assert!(!is_retriable_redirect(307, Some("PermanentRedirect")));
-        assert!(!is_retriable_redirect(307, None));
-        assert!(!is_retriable_redirect(301, Some("Redirect")));
-        assert!(!is_retriable_redirect(400, Some("TemporaryRedirect")));
+    fn given_a_status_when_reading_its_retriable_codes_should_name_only_its_own() {
+        assert_eq!(
+            retriable_codes(307),
+            Some(["Redirect", "TemporaryRedirect"].as_slice())
+        );
+        assert_eq!(
+            retriable_codes(400),
+            Some(["RequestTimeout", "ExpiredToken"].as_slice())
+        );
+        for status in [301, 302, 303, 308, 403, 404] {
+            assert_eq!(retriable_codes(status), None, "{status}");
+        }
     }
 
     #[test]

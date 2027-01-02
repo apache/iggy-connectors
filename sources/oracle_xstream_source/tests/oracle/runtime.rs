@@ -102,13 +102,7 @@ impl TestFixture for OracleStartScnRuntimeFixture {
                 start_scn: 0,
             });
         };
-        let oracle = OracleFixture::start(
-            env,
-            &[(
-                "T",
-                "(ID NUMBER PRIMARY KEY, V VARCHAR2(50)) ROWDEPENDENCIES",
-            )],
-        );
+        let oracle = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")]);
         let table = oracle.table("T");
         for id in 1..=ROW_COUNT {
             oracle.sql(&insert_script(&table, id..=id));

@@ -30,7 +30,9 @@ use crate::fixture::OracleFixture;
 use crate::support::{DEFAULT_DEADLINE, SavedState, collect, poll_before, row_id, settle};
 
 const ROWS: usize = 3;
-const ROW_TABLE: (&str, &str) = ("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES");
+const ROW_TABLE: (&str, &str) = ("T", "(ID NUMBER PRIMARY KEY)");
+/// The largest SCN that a version 1 position holds, the same value as in the connector.
+const VERSION_1_MAX_SCN: u64 = (1 << 47) - 1;
 /// Long enough for several idle receives, which return after about 2 seconds each on 19c.
 const QUIET_OBSERVATION: Duration = Duration::from_secs(20);
 
@@ -108,7 +110,7 @@ async fn given_start_scn_equal_to_the_commit_scn_of_a_multi_row_transaction_when
     let Some(env) = OracleEnv::require() else {
         return;
     };
-    let fixture = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY) ROWDEPENDENCIES")]);
+    let fixture = OracleFixture::start(env, &[ROW_TABLE]);
     let table = fixture.table("T");
     // The autonomous transactions advance the SCN between the two inserts, so the change SCNs of rows 1 and 2 lie below
     // the commit SCN of their transaction.
@@ -257,7 +259,7 @@ async fn given_start_scn_below_the_low_position_when_opening_should_stop_even_wi
         .open()
         .await
         .expect_err("start_scn below the low position");
-    let rejected = |error: &Error| matches!(error, Error::InitError(reason) if reason.contains("start_scn") && reason.contains("PROCESSED_LOW_SCN") && !reason.contains("allow_position_reset"));
+    let rejected = |error: &Error| matches!(error, Error::InitError(reason) if reason.contains("start_scn") && reason.contains("Remove start_scn") && !reason.contains("allow_position_reset"));
     assert!(rejected(&error), "{error:?}");
 
     let mut allowed = fixture.config(None, None);
@@ -444,4 +446,37 @@ async fn given_an_outbound_server_with_version_1_positions_when_opening_at_start
     insert_and_collect_new_row(&fixture, &restarted, &mut state).await;
     settle(&restarted, &mut state).await;
     restarted.close().await.expect("close");
+}
+
+/// A version 1 position holds an SCN up to 2^47 - 1. The 19.33 client aborted the process for a larger SCN instead of
+/// returning an error, so `open` refuses it before the conversion. The largest SCN that fits attaches and waits.
+#[tokio::test]
+#[serial]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_an_outbound_server_with_version_1_positions_when_opening_beyond_its_largest_scn_should_refuse_it()
+ {
+    let Some(env) = OracleEnv::require() else {
+        return;
+    };
+    let fixture = OracleFixture::start_with_lcrid_version(env, &[ROW_TABLE], 1);
+    let mut beyond = fixture.config(None, None);
+    beyond.start_scn = Some(VERSION_1_MAX_SCN + 1);
+    let mut refused = OracleSource::new(1, beyond, None);
+    let error = refused
+        .open()
+        .await
+        .expect_err("start_scn beyond a version 1 position");
+    assert!(
+        matches!(&error, Error::InitError(reason) if reason.contains(&VERSION_1_MAX_SCN.to_string()) && reason.contains("version 1")),
+        "{error:?}"
+    );
+
+    let mut largest = fixture.config(None, None);
+    largest.start_scn = Some(VERSION_1_MAX_SCN);
+    let mut source = OracleSource::new(1, largest, None);
+    source
+        .open()
+        .await
+        .expect("open at the largest SCN of a version 1 position");
+    fixture.close(source).await;
 }

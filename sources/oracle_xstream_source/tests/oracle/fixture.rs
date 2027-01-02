@@ -141,13 +141,16 @@ impl OracleFixture {
         self.sql_in(&self.env.pdb, script);
     }
 
-    /// The commit SCNs of the rows of `table`, in `ID` order. The table needs `ROWDEPENDENCIES`, so that
-    /// `ORA_ROWSCN` is the SCN of the row and not of its block. Oracle documents it as not guaranteed exact. The tests
-    /// that use it deliver from that SCN, so an inexact value fails them instead of passing them, and on 19.3 it was the
-    /// commit SCN in every run. A flashback version query returned no `VERSIONS_STARTSCN` for fresh rows on 19.3.
+    /// The commit SCNs of the rows of `table`, in `ID` order, from `COMMIT_SCN` of `FLASHBACK_TRANSACTION_QUERY`.
+    /// `ORA_ROWSCN` is only an upper bound of the commit SCN, also with `ROWDEPENDENCIES`. The view needs minimal
+    /// supplemental logging, which the setup script enables, and the `SELECT ANY TRANSACTION` privilege of the DBA login.
     pub fn commit_scns(&self, table: &str) -> Vec<u64> {
-        self.query(&format!("SELECT ORA_ROWSCN FROM {table} ORDER BY ID;\n"))
-            .split_whitespace()
+        let (owner, name) = table.split_once('.').expect("OWNER.TABLE");
+        self.query(&format!(
+            "SELECT f.commit_scn FROM {table} t JOIN flashback_transaction_query f ON f.row_id = ROWIDTOCHAR(t.ROWID) \
+             WHERE f.table_owner = '{owner}' AND f.table_name = '{name}' AND f.operation = 'INSERT' ORDER BY t.ID;\n"
+        ))
+        .split_whitespace()
             .map(|scn| scn.parse().expect("numeric SCN"))
             .collect()
     }

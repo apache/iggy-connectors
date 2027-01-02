@@ -43,7 +43,7 @@ use tokio::time::timeout;
 use tracing::info;
 
 use crate::encode::Chunk;
-use crate::error::{AppendError, TableError};
+use crate::error::{AppendError, TableError, WriteStreamError};
 use crate::{BigQuerySinkConfig, Settings};
 
 const BIGQUERY_REST_ENDPOINT: &str = "https://bigquery.googleapis.com";
@@ -238,7 +238,7 @@ impl BigQueryClient {
 
     /// Resolve the table's `_default` write stream. Also proves the
     /// credentials can reach the Storage Write API.
-    pub(crate) async fn resolve_write_stream(&self) -> Result<DefaultStream, AppendError> {
+    pub(crate) async fn resolve_write_stream(&self) -> Result<DefaultStream, WriteStreamError> {
         timeout(
             self.timeout,
             self.write_client
@@ -246,8 +246,8 @@ impl BigQueryClient {
                 .create_write_stream(&self.table_path),
         )
         .await
-        .map_err(|_| deadline_exceeded("write stream setup", self.timeout))?
-        .map_err(AppendError::from)
+        .map_err(|_| WriteStreamError::TimedOut(self.timeout))?
+        .map_err(WriteStreamError::from)
     }
 
     pub(crate) fn set_write_stream(&mut self, stream: DefaultStream) {

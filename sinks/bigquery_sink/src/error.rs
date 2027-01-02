@@ -39,6 +39,15 @@ pub enum AppendError {
     ResponseStreamClosed,
 }
 
+/// A write stream setup call that did not return a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteStreamError {
+    /// The call failed with a gRPC status.
+    Rpc { code: Code, message: String },
+    /// The call did not finish within its deadline.
+    TimedOut(Duration),
+}
+
 /// A `tables.get` call that did not return a usable schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
@@ -60,6 +69,15 @@ impl AppendError {
             // duplicate, which the delivery guarantees allow.
             Self::ResponseStreamClosed => true,
             Self::MissingStream => false,
+        }
+    }
+}
+
+impl WriteStreamError {
+    pub(crate) const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Rpc { code, .. } => is_retryable_code(*code),
+            Self::TimedOut(_) => true,
         }
     }
 }
@@ -105,6 +123,15 @@ impl From<Status> for AppendError {
     }
 }
 
+impl From<Status> for WriteStreamError {
+    fn from(status: Status) -> Self {
+        Self::Rpc {
+            code: status.code(),
+            message: status.message().to_owned(),
+        }
+    }
+}
+
 impl From<AppendError> for Error {
     fn from(error: AppendError) -> Self {
         if error.is_retryable() {
@@ -122,6 +149,19 @@ impl fmt::Display for AppendError {
             Self::MissingStream => write!(f, "AppendRows write stream is not initialized"),
             Self::ResponseStreamClosed => {
                 write!(f, "AppendRows stream closed without a response")
+            }
+        }
+    }
+}
+
+impl fmt::Display for WriteStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rpc { code, message } => {
+                write!(f, "write stream setup {code:?}: {message}")
+            }
+            Self::TimedOut(duration) => {
+                write!(f, "write stream setup timed out after {duration:?}")
             }
         }
     }
@@ -221,6 +261,30 @@ mod tests {
         assert!(!http(404).is_retryable());
         assert!(TableError::Transport("reset".into()).is_retryable());
         assert!(TableError::Token("token service unavailable".into()).is_retryable());
+    }
+
+    #[test]
+    fn given_write_stream_error_should_use_its_own_label() {
+        let transient = WriteStreamError::from(Status::unavailable("try later"));
+        assert!(transient.is_retryable());
+        assert_eq!(
+            transient.to_string(),
+            "write stream setup Unavailable: try later"
+        );
+
+        let permanent = WriteStreamError::from(Status::permission_denied("no access"));
+        assert!(!permanent.is_retryable());
+        assert_eq!(
+            permanent.to_string(),
+            "write stream setup PermissionDenied: no access"
+        );
+
+        let timed_out = WriteStreamError::TimedOut(Duration::from_millis(250));
+        assert!(timed_out.is_retryable());
+        assert_eq!(
+            timed_out.to_string(),
+            "write stream setup timed out after 250ms"
+        );
     }
 
     #[test]

@@ -95,8 +95,8 @@ Iggy ID from this plugin, so consumers must allow for duplicates.
 HTTP/search/JSON failures, `timed_out: true` and nonzero `_shards.failed` return a
 poll error without advancing progress. The next poll retries after the configured
 delay. There is no per-query retry loop or configured HTTP request timeout.
-Poll errors are logged by the SDK; they do not change runtime connector status
-or increment the runtime forwarding-error counter.
+The SDK logs each poll error and the runtime counts it in its `/stats` `errors`;
+the connector status does not change.
 
 ## State Information
 

@@ -31,7 +31,7 @@ use iggy_connector_sdk::{
     TopicMetadata,
     source::{
         BATCH_RESULT_STOPS_SOURCE, BatchResultCallback, HandleCallback, SourceBatchResult,
-        SourceStopReason, SourceStoppedCallback,
+        SourcePollErrorCallback, SourceStopReason, SourceStoppedCallback,
     },
     transforms::Transform,
 };
@@ -70,6 +70,7 @@ const MAX_FAILED_TAIL_RETRIES: u32 = 3;
 const SOURCE_TOPIC_MESSAGES_REQUIRED_TO_SAVE: u32 = 1;
 
 pub type RegisterStopCallback = extern "C" fn(u32, SourceStoppedCallback) -> i32;
+pub type RegisterPollErrorCallback = extern "C" fn(u32, SourcePollErrorCallback) -> i32;
 
 pub struct SourceSenderEntry {
     pub(crate) sender: Sender<ProducedBatch>,
@@ -108,6 +109,14 @@ pub fn insert_test_sender(plugin_id: u32) {
 extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
     if let Some(entry) = SOURCE_SENDERS.get(&plugin_id) {
         let _notified = entry.stop_sender.send(SourceStopReason::from(reason));
+    }
+}
+
+/// Counts one failed `poll()`. The status does not change, because the source keeps polling.
+/// The entry is missing once the source stops or its forwarding ends, and errors no longer count.
+extern "C" fn source_poll_failed(plugin_id: u32) {
+    if let Some(entry) = SOURCE_SENDERS.get(&plugin_id) {
+        let _: u64 = entry.error_counter.inc();
     }
 }
 
@@ -1293,6 +1302,7 @@ pub fn spawn_source_handler(
     state_storage: StateStorage,
     handle_callback: HandleCallback,
     register_stop_callback: Option<RegisterStopCallback>,
+    register_poll_error_callback: Option<RegisterPollErrorCallback>,
     batch_result_callback: BatchResultCallback,
     context: Arc<RuntimeContext>,
 ) -> Vec<JoinHandle<()>> {
@@ -1311,7 +1321,12 @@ pub fn spawn_source_handler(
     );
 
     let blocking_handle = tokio::task::spawn_blocking(move || {
-        start_source_polling(plugin_id, handle_callback, register_stop_callback);
+        start_source_polling(
+            plugin_id,
+            handle_callback,
+            register_stop_callback,
+            register_poll_error_callback,
+        );
     });
     let handler_task = tokio::spawn(async move {
         SourceForwarder {
@@ -1339,6 +1354,7 @@ fn start_source_polling(
     plugin_id: u32,
     handle_callback: HandleCallback,
     register_stop_callback: Option<RegisterStopCallback>,
+    register_poll_error_callback: Option<RegisterPollErrorCallback>,
 ) {
     let registration_failed = register_stop_callback.map_or_else(|| {
         warn!(
@@ -1346,6 +1362,16 @@ fn start_source_polling(
         );
         false
     },|register|register(plugin_id, source_stopped)!=0);
+    // Without the count the source still delivers, so a failure here does not stop it.
+    match register_poll_error_callback {
+        None => warn!(
+            "Source connector with ID: {plugin_id} has no poll error callback export, so its poll errors are not counted; rebuild it with the current connector SDK to count them"
+        ),
+        Some(register) if register(plugin_id, source_poll_failed) != 0 => warn!(
+            "Source connector with ID: {plugin_id} refused the poll error callback, so its poll errors are not counted"
+        ),
+        Some(_) => {}
+    }
     let stop_reason = if registration_failed {
         Some(SourceStopReason::RegistrationFailed)
     } else if handle_callback(plugin_id, handle_produced_messages) != 0 {
@@ -1391,6 +1417,7 @@ pub fn handle(
                 plugin.state_storage,
                 source.handle_callback,
                 source.register_stop_callback,
+                source.register_poll_error_callback,
                 source.batch_result_callback,
                 context.clone(),
             );
@@ -1691,6 +1718,10 @@ mod tests {
         0
     }
 
+    extern "C" fn reject_poll_error_registration(_: u32, _: SourcePollErrorCallback) -> i32 {
+        -1
+    }
+
     extern "C" fn reject_source_handle(_: u32, _: SendCallback) -> i32 {
         HANDLE_CALLS.fetch_add(1, Ordering::SeqCst);
         -1
@@ -1794,6 +1825,7 @@ mod tests {
             state_storage,
             reject_source_handle_untracked,
             register_stop_callback,
+            None,
             ignore_batch_result,
             Arc::clone(&context),
         );
@@ -1940,6 +1972,35 @@ mod tests {
     }
 
     #[test]
+    fn given_poll_errors_when_callback_runs_should_count_them_until_the_source_stops() {
+        let plugin_id = next_plugin_id();
+        let error_counter = Counter::default();
+        let (sender, _receiver) = flume::unbounded();
+        let (stop_sender, mut stop_receiver) = mpsc::unbounded_channel();
+        SOURCE_SENDERS.insert(
+            plugin_id,
+            SourceSenderEntry {
+                sender,
+                stop_sender,
+                error_counter: error_counter.clone(),
+            },
+        );
+
+        source_poll_failed(plugin_id);
+        source_poll_failed(plugin_id);
+        assert_eq!(error_counter.get(), 2);
+        assert_eq!(
+            stop_receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "a poll error must not stop the source"
+        );
+
+        cleanup_sender(plugin_id);
+        source_poll_failed(plugin_id);
+        assert_eq!(error_counter.get(), 2);
+    }
+
+    #[test]
     fn given_registration_failure_should_stop_without_starting_handle() {
         let plugin_id = next_plugin_id();
         let (sender, _receiver) = flume::unbounded();
@@ -1958,6 +2019,7 @@ mod tests {
             plugin_id,
             reject_source_handle,
             Some(reject_stop_registration),
+            None,
         );
         assert_eq!(
             stop_receiver.try_recv(),
@@ -1985,6 +2047,7 @@ mod tests {
             plugin_id,
             reject_source_handle_untracked,
             Some(accept_stop_registration),
+            None,
         );
         assert_eq!(
             stop_receiver.try_recv(),
@@ -1994,7 +2057,7 @@ mod tests {
     }
 
     #[test]
-    fn given_old_plugin_without_stop_export_should_still_start_handle() {
+    fn given_poll_error_registration_failure_should_still_start_handle() {
         let plugin_id = next_plugin_id();
         let (sender, _receiver) = flume::unbounded();
         let (stop_sender, mut stop_receiver) = mpsc::unbounded_channel();
@@ -2007,7 +2070,34 @@ mod tests {
             },
         );
 
-        start_source_polling(plugin_id, reject_source_handle_untracked, None);
+        start_source_polling(
+            plugin_id,
+            reject_source_handle_untracked,
+            Some(accept_stop_registration),
+            Some(reject_poll_error_registration),
+        );
+        assert_eq!(
+            stop_receiver.try_recv(),
+            Ok(SourceStopReason::HandlerFailed)
+        );
+        cleanup_sender(plugin_id);
+    }
+
+    #[test]
+    fn given_old_plugin_without_callback_exports_should_still_start_handle() {
+        let plugin_id = next_plugin_id();
+        let (sender, _receiver) = flume::unbounded();
+        let (stop_sender, mut stop_receiver) = mpsc::unbounded_channel();
+        SOURCE_SENDERS.insert(
+            plugin_id,
+            SourceSenderEntry {
+                sender,
+                stop_sender,
+                error_counter: Counter::default(),
+            },
+        );
+
+        start_source_polling(plugin_id, reject_source_handle_untracked, None, None);
         assert_eq!(
             stop_receiver.try_recv(),
             Ok(SourceStopReason::HandlerFailed)

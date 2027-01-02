@@ -330,6 +330,7 @@ impl SourceManager {
 
         let handle_callback = container.iggy_source_handle_v2;
         let register_stop_callback = container.iggy_source_register_stop_callback;
+        let register_poll_error_callback = container.iggy_source_register_poll_error_callback;
         let batch_result_callback = container.iggy_source_batch_result;
 
         // The lock is taken before the spawn so nothing can await between
@@ -358,6 +359,7 @@ impl SourceManager {
                 state_storage,
                 handle_callback,
                 register_stop_callback,
+                register_poll_error_callback,
                 batch_result_callback,
                 context.clone(),
             );

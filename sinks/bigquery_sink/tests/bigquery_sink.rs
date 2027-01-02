@@ -683,6 +683,73 @@ async fn given_timeout_past_the_clock_range_should_open_without_panic() {
 }
 
 #[tokio::test]
+async fn given_table_lookup_keeps_retrying_429_should_include_last_failure_in_open_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_responses(&[(429, "rate limited")]);
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("5s".into());
+    sink_config.max_retry_delay = Some("30s".into());
+    sink_config.timeout = Some("500ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("timed out after 500ms"), "{reason}");
+    assert!(
+        reason.contains("Last failure: tables.get returned HTTP 429: rate limited"),
+        "{reason}"
+    );
+    assert_eq!(fake.table_calls(), 1);
+}
+
+#[tokio::test]
+async fn given_table_lookup_hangs_on_first_attempt_should_report_plain_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_hangs();
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("10ms".into());
+    sink_config.max_retry_delay = Some("20ms".into());
+    sink_config.timeout = Some("200ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert_eq!(reason, "opening BigQuery sink timed out after 200ms");
+    assert_eq!(fake.table_calls(), 1);
+}
+
+#[tokio::test]
+async fn given_table_lookup_hangs_after_a_retried_failure_should_report_plain_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_then_hang(429, "rate limited");
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("10ms".into());
+    sink_config.max_retry_delay = Some("20ms".into());
+    sink_config.timeout = Some("200ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert_eq!(reason, "opening BigQuery sink timed out after 200ms");
+    assert_eq!(fake.table_calls(), 2);
+}
+
+#[tokio::test]
 async fn given_write_stream_permission_denied_should_fail_open() {
     let fake = FakeBigQuery::start(EVENTS_TABLE).await;
     fake.fail_get_write_stream(Code::PermissionDenied);
@@ -690,7 +757,14 @@ async fn given_write_stream_permission_denied_should_fail_open() {
 
     let result = sink.open().await;
 
-    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(
+        reason.contains("write stream setup PermissionDenied: scripted GetWriteStream failure"),
+        "{reason}"
+    );
+    assert!(!reason.contains("AppendRows"), "{reason}");
 }
 
 #[tokio::test]
@@ -705,7 +779,37 @@ async fn given_write_stream_setup_keeps_retrying_should_hit_overall_open_timeout
         .await
         .expect("open deadline should finish before the test timeout");
 
-    assert!(matches!(result, Err(Error::InitError(_))), "{result:?}");
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert_eq!(reason, "opening BigQuery sink timed out after 100ms");
+}
+
+#[tokio::test]
+async fn given_write_stream_setup_retries_should_include_last_failure_in_open_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.fail_get_write_stream(Code::Cancelled);
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("5s".into());
+    sink_config.max_retry_delay = Some("30s".into());
+    sink_config.timeout = Some("500ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert!(reason.contains("timed out after 500ms"), "{reason}");
+    assert!(
+        reason.contains(
+            "Last failure: write stream setup Cancelled: scripted GetWriteStream failure"
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains("AppendRows"), "{reason}");
 }
 
 #[tokio::test]

@@ -185,6 +185,11 @@ pub enum SetupError {
     )]
     UnknownPositionFormat { name: String, version: String },
     #[error(
+        "start_scn {scn} does not fit a version 1 position, which holds an SCN up to {max}, and outbound server {name} \
+         uses version 1 positions (LCRID_VERSION in DBA_XSTREAM_OUTBOUND). Set start_scn to at most {max} or remove it"
+    )]
+    StartScnBeyondFormat { name: String, scn: u64, max: u64 },
+    #[error(
         "the login user cannot read {view} (ORA-{code:05}). Grant SELECT on {view} to the user, see the README, \
          Database setup"
     )]

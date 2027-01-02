@@ -96,16 +96,14 @@ impl Start {
     }
 
     /// The advice for a start that Oracle rejects because it lies below the processed low position of the server,
-    /// which the server's own position cannot.
+    /// which the server's own position cannot. The advice for `start_scn` names no lower bound: on 19.3 Oracle also
+    /// rejected an SCN equal to `PROCESSED_LOW_SCN` of `ALL_XSTREAM_OUTBOUND_PROGRESS` and the one above it.
     pub const fn low_position_advice(&self) -> Option<&'static str> {
         match self {
             Self::Saved(_) => Some(
                 "Set allow_position_reset = true to resume from the server's position and skip them",
             ),
-            Self::Scn(_) => Some(
-                "Set start_scn to at least PROCESSED_LOW_SCN of ALL_XSTREAM_OUTBOUND_PROGRESS, or remove it to \
-                 start from the server's position",
-            ),
+            Self::Scn(_) => Some("Remove start_scn to start from the server's position"),
             Self::Server => None,
         }
     }
@@ -876,7 +874,7 @@ mod tests {
         assert!(
             start
                 .low_position_advice()
-                .is_some_and(|advice| advice.contains("PROCESSED_LOW_SCN")
+                .is_some_and(|advice| advice.starts_with("Remove start_scn")
                     && !advice.contains("allow_position_reset"))
         );
         assert!(!start.resettable());

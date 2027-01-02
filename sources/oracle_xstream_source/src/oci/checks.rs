@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 
-use super::connection::{Connection, OCI_LCRID_V1, OCI_LCRID_V2};
+use super::connection::{Connection, OCI_LCRID_V1, OCI_LCRID_V1_MAX_SCN, OCI_LCRID_V2};
 use tracing::warn;
 
 use super::statement::{Select, Statement};
@@ -136,7 +136,8 @@ pub(super) fn outbound_server(
 }
 
 /// The position format for a start at `scn`, which must not lie below the start SCN of the capture process: on 19.3
-/// the server accepted such a start and delivered from the capture start without an error.
+/// the server accepted such a start and delivered from the capture start without an error. A version 1 position holds
+/// an SCN up to [`OCI_LCRID_V1_MAX_SCN`], and the check runs before the conversion, which the client does not survive.
 pub(super) fn start_scn_format(
     server: &OutboundServer,
     name: &str,
@@ -151,7 +152,7 @@ pub(super) fn start_scn_format(
             capture_start,
         });
     }
-    server
+    let version = server
         .lcrid_version
         .as_deref()
         .and_then(|version| version.parse().ok())
@@ -159,7 +160,15 @@ pub(super) fn start_scn_format(
         .ok_or_else(|| SetupError::UnknownPositionFormat {
             name: name.to_owned(),
             version: server.lcrid_version.clone().unwrap_or_default(),
-        })
+        })?;
+    if version == OCI_LCRID_V1 && scn > OCI_LCRID_V1_MAX_SCN {
+        return Err(SetupError::StartScnBeyondFormat {
+            name: name.to_owned(),
+            scn,
+            max: OCI_LCRID_V1_MAX_SCN,
+        });
+    }
+    Ok(version)
 }
 
 /// Refuses a table that a `tables` entry names when its support mode is not `FULL` or when it has a column that the
@@ -706,6 +715,10 @@ mod tests {
         assert_eq!(server.capture_start_scn, Some(1000));
         assert_eq!(start_scn_format(&server, "IGGY", 1000), Ok(OCI_LCRID_V2));
         assert_eq!(start_scn_format(&server, "IGGY", 5000), Ok(OCI_LCRID_V2));
+        assert_eq!(
+            start_scn_format(&server, "IGGY", u64::MAX),
+            Ok(OCI_LCRID_V2)
+        );
         let below = start_scn_format(&server, "IGGY", 999).unwrap_err();
         assert!(matches!(
             below,
@@ -722,6 +735,19 @@ mod tests {
         version_1.capture_start_scn = None;
         let old_format = judge_outbound("IGGY", Some(version_1)).expect("accepted");
         assert_eq!(start_scn_format(&old_format, "IGGY", 1), Ok(OCI_LCRID_V1));
+        assert_eq!(
+            start_scn_format(&old_format, "IGGY", OCI_LCRID_V1_MAX_SCN),
+            Ok(OCI_LCRID_V1)
+        );
+        let beyond = start_scn_format(&old_format, "IGGY", OCI_LCRID_V1_MAX_SCN + 1).unwrap_err();
+        assert!(matches!(
+            beyond,
+            SetupError::StartScnBeyondFormat {
+                max: OCI_LCRID_V1_MAX_SCN,
+                ..
+            }
+        ));
+        assert!(beyond.to_string().contains("140737488355327"));
 
         let mut unknown = row("DETACHED", None);
         unknown.lcrid_version = Some("3".to_owned());

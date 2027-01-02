@@ -67,6 +67,9 @@ const SCN_BYTES: u32 = u64::BITS / 8;
 /// the outbound server, `LCRID_VERSION` in `DBA_XSTREAM_OUTBOUND`: a 19c server with version 2 positions delivered
 /// nothing after a version 1 position (measured).
 pub(super) const OCI_LCRID_V1: u8 = 1;
+/// The largest SCN that a version 1 position holds. For a larger SCN the 19.33 client aborted the process inside
+/// `OCILCRSCNToPosition2` (OCI-21500, "kgepop: no error frame to pop to") instead of returning an error (measured).
+pub(super) const OCI_LCRID_V1_MAX_SCN: u64 = (1 << 47) - 1;
 pub(super) const OCI_LCRID_V2: u8 = 2;
 
 /// One logged-in OCI service context. All raw handles are owned here and released in `Drop`.

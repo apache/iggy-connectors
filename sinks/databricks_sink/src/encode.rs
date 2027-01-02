@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn given_rejected_message_after_a_full_chunk_should_keep_the_row_in_between() {
         let mut settings = settings(false, false);
-        settings.max_request_bytes = body_len(r#"{"a":1}"#.len() * 2, 2);
+        settings.max_request_bytes = r#"[{"a":1},{"a":1}]"#.len();
         let encoded = encode_stopping(
             &settings,
             vec![
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn given_batch_over_the_budget_when_one_chunk_is_taken_should_not_encode_the_rest() {
         let mut settings = settings(false, false);
-        settings.max_request_bytes = body_len(r#"{"a":1}"#.len() * 2, 2);
+        settings.max_request_bytes = r#"[{"a":1},{"a":1}]"#.len();
         let topic = topic();
         let metadata = messages_metadata();
         let ctx = RowContext {
@@ -646,16 +646,39 @@ mod tests {
     }
 
     #[test]
-    fn given_rows_that_fill_the_budget_exactly_should_keep_them_in_one_chunk() {
-        let mut settings = settings(false, false);
-        let row_len = r#"{"v":1}"#.len();
-        settings.max_request_bytes = body_len(row_len * 3, 3);
-        let messages = (0..3)
-            .map(|offset| message(offset, json(r#"{"v":1}"#)))
-            .collect();
-        let encoded = encode_with(&settings, messages);
-        assert_eq!(encoded.chunks.len(), 1);
-        assert_eq!(encoded.chunks[0].rows.len(), 3);
+    fn given_rows_that_fill_the_budget_should_split_when_it_is_one_byte_smaller() {
+        let rows_per_chunk = |max_request_bytes: usize| -> Vec<usize> {
+            let mut settings = settings(false, false);
+            settings.max_request_bytes = max_request_bytes;
+            let messages = (0..3)
+                .map(|offset| message(offset, json(r#"{"v":1}"#)))
+                .collect();
+            let encoded = encode_with(&settings, messages);
+            encoded
+                .chunks
+                .iter()
+                .map(|chunk| chunk.rows.len())
+                .collect()
+        };
+        let body = r#"[{"v":1},{"v":1},{"v":1}]"#;
+
+        assert_eq!(rows_per_chunk(body.len()), [3]);
+        assert_eq!(rows_per_chunk(body.len() - 1), [2, 1]);
+    }
+
+    #[test]
+    fn given_row_that_fills_the_budget_should_reject_it_when_it_is_one_byte_smaller() {
+        let rejected = |max_request_bytes: usize| -> usize {
+            let mut settings = settings(false, false);
+            settings.max_request_bytes = max_request_bytes;
+            let encoded = encode_with(&settings, vec![message(1, json(r#"{"v":1}"#))]);
+            assert_eq!(encoded.chunks.len() + encoded.rejected.len(), 1);
+            encoded.rejected.len()
+        };
+        let body = r#"[{"v":1}]"#;
+
+        assert_eq!(rejected(body.len()), 0);
+        assert_eq!(rejected(body.len() - 1), 1);
     }
 
     #[test]

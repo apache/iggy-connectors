@@ -336,6 +336,31 @@ async fn given_table_without_metadata_columns_when_opening_should_fail() {
 }
 
 #[tokio::test]
+async fn given_metadata_column_in_upper_case_when_opening_should_fail() {
+    let fake = FakeDatabricks::start(&[
+        "user",
+        "iggy_stream",
+        "iggy_topic",
+        "iggy_partition_id",
+        "IGGY_OFFSET",
+        "iggy_timestamp",
+        "iggy_id",
+    ])
+    .await;
+    let mut sink = sink(config(&fake, CLIENT_SECRET, ""));
+
+    let error = sink
+        .open()
+        .await
+        .expect_err("the rows name the column in lower case");
+
+    let Error::InitError(reason) = error else {
+        panic!("expected InitError, got {error}");
+    };
+    assert!(reason.contains("has no column iggy_offset."), "{reason}");
+}
+
+#[tokio::test]
 async fn given_unreadable_table_without_metadata_columns_when_consumed_should_fail_permanently() {
     let fake = FakeDatabricks::start(&["user"]).await;
     fake.hide_columns();

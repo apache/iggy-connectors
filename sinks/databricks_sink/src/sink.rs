@@ -246,7 +246,7 @@ impl DatabricksSink {
             Ok(())
         } else {
             Err(Error::InitError(format!(
-                "table {table} has no column {}. Add the column(s) or turn off include_metadata or include_headers",
+                "table {table} has no column {}. Create the column(s) with exactly these lower-case names, or turn off include_metadata or include_headers",
                 missing.join(", ")
             )))
         }
@@ -384,18 +384,14 @@ const fn token_retry_after(error: &ZerobusError) -> Option<Duration> {
     }
 }
 
-/// Columns of `required` that `schema` does not have. Unity Catalog keeps the
-/// case of a column name but ignores it when it compares names.
+/// Columns of `required` that `schema` does not have under exactly that name.
+/// Unity Catalog ignores the case of column names, but Databricks does not
+/// document that Zerobus does, and the rows always use the lower-case names.
 fn missing_columns(schema: &UcTableSchema, required: &[&'static str]) -> Vec<&'static str> {
     required
         .iter()
         .copied()
-        .filter(|column| {
-            !schema
-                .columns
-                .iter()
-                .any(|present| present.name.eq_ignore_ascii_case(column))
-        })
+        .filter(|column| !schema.columns.iter().any(|present| present.name == *column))
         .collect()
 }
 
@@ -419,7 +415,7 @@ mod tests {
 
     #[test]
     fn given_table_with_every_column_should_report_none_missing() {
-        let table = schema(&["id", "IGGY_OFFSET", "iggy_stream"]);
+        let table = schema(&["id", "iggy_offset", "iggy_stream"]);
         assert_eq!(
             missing_columns(&table, &["iggy_offset", "iggy_stream"]),
             [] as [&str; 0]

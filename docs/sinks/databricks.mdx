@@ -3,7 +3,7 @@ title: Databricks Sink
 description: "Write Iggy messages into a Unity Catalog table through Databricks Zerobus Ingest."
 ---
 
-The Databricks sink writes Iggy messages as rows into a Unity Catalog managed Delta table. It uses [Zerobus Ingest](https://docs.databricks.com/aws/en/ingestion/zerobus-overview), which pushes rows straight into the table, so no SQL warehouse or cluster runs for the ingestion. Each batch goes out as one or more `InsertRecords` calls, and each call returns once Zerobus has made its rows durable. Rows can be queried a few seconds later.
+The Databricks sink writes Iggy messages as rows into a Unity Catalog managed Delta table. It uses [Zerobus Ingest](https://docs.databricks.com/aws/en/ingestion/zerobus-overview), which pushes rows straight into the table, so no SQL warehouse or cluster runs for the ingestion. Each batch goes out as one or more `InsertRecords` calls, and each call returns once Zerobus has made its rows durable. Rows can usually be queried a few seconds later.
 
 ## Before you start
 
@@ -80,11 +80,11 @@ export IGGY_CONNECTORS_SINK_DATABRICKS_PLUGIN_CONFIG_CLIENT_SECRET='<oauth secre
 
 ## Table layout
 
-Each payload must be a JSON object. Its top-level fields map to table columns by name. Nullable columns that a row leaves out are written as `NULL`. By default, Zerobus rejects the whole call when one of its rows has a field without a column, has a value of the wrong type or leaves out a `NOT NULL` column.
+Each payload must be a JSON object. Its top-level fields map to table columns by name. The values must have the format that Zerobus [takes for the column type](https://docs.databricks.com/aws/en/ingestion/zerobus-concepts#supported-data-types). A `TIMESTAMP` column, for example, takes epoch microseconds, and a `DATE` column takes days since the epoch. Nullable columns that a row leaves out are written as `NULL`. By default, Zerobus rejects the whole call when one of its rows has a field without a column, has a value of the wrong type or leaves out a `NOT NULL` column.
 
 A table with a [rescue column](https://docs.databricks.com/aws/en/ingestion/zerobus-rescue-column) accepts more. Zerobus then writes the row and puts fields without a column, and values of the wrong type for nullable columns, into the rescue column.
 
-With `include_metadata = true`, the table also needs these columns, with exactly these names. The sink checks for them, and for `iggy_headers` with `include_headers = true`, when it starts and fails with the names of the missing ones. The check reads the table through Unity Catalog. If Unity Catalog refuses that read with a 403, which it does for a service principal without a workspace entitlement, the sink logs a warning and starts without the check. A missing column then fails the first write instead, unless a rescue column takes the value. The fallback covers only the check and does not replace the Workspace access entitlement.
+With `include_metadata = true`, the table also needs these columns, with exactly these lower-case names. The sink checks for them, and for `iggy_headers` with `include_headers = true`, when it starts and fails with the names of the missing ones. A column named `IGGY_OFFSET` counts as missing. The check covers the names, not the types. It reads the table through Unity Catalog. If Unity Catalog refuses that read with a 403, which it does for a service principal without a workspace entitlement, the sink logs a warning and starts without the check. A missing column then fails the first write instead, unless a rescue column takes the value. The fallback covers only the check and does not replace the Workspace access entitlement.
 
 | Column | Type | Value |
 | ------ | ---- | ----- |
@@ -133,6 +133,8 @@ These limits come from Zerobus, not from the sink. The Databricks pages on [tabl
 
 Use `[delivery].guarantee = "at_least_once"` for a table that must not lose rows. The sink returns from a batch only after Zerobus confirmed every row of it durable, so the runtime stores offsets only for confirmed rows and hands a failed batch over again. A message that cannot become a row stops the delivery of its topic. See [Rejected messages](#rejected-messages).
 
+The guarantee covers the messages that the Iggy server still holds, and it ends when Zerobus confirms their rows. Zerobus writes confirmed rows to the table afterwards. While it cannot, for example after the table was renamed, it holds them, and after 28 days it [deletes them for good](https://docs.databricks.com/aws/en/ingestion/zerobus-quotas#buffered-data-retention). The runtime has already stored their offsets, so it does not hand them over again. Check that new rows keep arriving in the table.
+
 Without the `[delivery]` table, the runtime delivers at most once and never hands a batch over again. The sink then skips a message that cannot become a row, logs its offset and writes the others. It still reports the batch as failed, so the runtime counts an error and no processed messages for it, although the other rows are in the table. When Zerobus rejects a call because one of its rows does not fit the table, every row of that call is lost, up to `max_request_bytes`.
 
 At most once, the sink also goes on after a failed call, so a batch can land in part: other calls of the same batch can still succeed. If you replay the whole batch, their rows are written a second time.
@@ -147,11 +149,11 @@ Each call gets up to `max_retries` attempts. The sink retries network failures, 
 
 What a failed call does depends on the guarantee. At least once, the runtime hands the batch over again after an outage. A token rejection, any other failure that retrying cannot fix, or an outage past `retry_max_attempts` stops the delivery of the topic. The runtime stores no offset for the batch in either case. At most once, which is the default, the runtime logs the error and goes on with the next batch.
 
-When the sink starts, it requests a token for the table with the service principal's credentials, so a wrong secret or workspace URL stops it before any message is consumed.
+When the sink starts, it requests a token for the table with the service principal's credentials, so a wrong secret or workspace URL stops it before any message is consumed. It writes nothing at that point, so a missing `MODIFY` grant or a wrong `zerobus_endpoint` shows only at the first write.
 
 ### Deduplicate replayed rows
 
-Stream, topic, partition and offset identify a message, and a replayed row carries the same values as the first one. Keep the table that the sink writes to as the landing table, and read it through a view that keeps one row per message:
+Stream, topic, partition and offset identify a message within one Iggy cluster, and a replayed row carries the same values as the first one. Keep the table that the sink writes to as the landing table, and read it through a view that keeps one row per message:
 
 ```sql
 CREATE VIEW main.iggy.events_deduplicated AS
@@ -160,12 +162,18 @@ FROM main.iggy.events
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY iggy_stream, iggy_topic, iggy_partition_id, iggy_offset
   ORDER BY iggy_timestamp
-) = 1;
+) = 1
+  OR iggy_stream IS NULL
+  OR iggy_topic IS NULL
+  OR iggy_partition_id IS NULL
+  OR iggy_offset IS NULL;
 ```
 
-The view scans the landing table on each read. For a large table, build a deduplicated table from it instead, for example with [AUTO CDC](https://docs.databricks.com/aws/en/ldp/cdc) and the same four columns as keys.
+A row that misses one of the four values has no complete key, for example a row written before `include_metadata` was on. The view keeps all of these rows, because nothing tells which of them are duplicates.
 
-A topic that is deleted and created again starts its offsets from 0, so its messages reuse the keys of the old ones, and the view hides them. If that can happen, add `iggy_timestamp` to the `PARTITION BY` columns. A replayed row keeps its timestamp, so replays are still removed.
+The view ignores columns that you add to the landing table later, so create it again after you add one. It scans the landing table on each read. For a large table, build a deduplicated table from it instead, for example with [AUTO CDC](https://docs.databricks.com/aws/en/ldp/cdc) and the same four columns as keys. Filter out the rows without a complete key first.
+
+A topic that is deleted and created again starts its offsets from 0, and a second Iggy cluster can use the same stream and topic names. Their messages then reuse keys, and the view hides them. If either can happen, add `iggy_timestamp` to the `PARTITION BY` columns. A replayed row keeps its timestamp, so replays are still removed.
 
 This needs the metadata columns. With `include_metadata = false`, no column identifies a duplicate row, and the sink logs a warning when at-least-once delivery starts.
 

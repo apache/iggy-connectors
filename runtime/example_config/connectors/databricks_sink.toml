@@ -46,7 +46,8 @@ table = "main.iggy.events"
 client_id = "00000000-0000-0000-0000-000000000000"
 
 # Writes iggy_stream, iggy_topic, iggy_partition_id, iggy_offset,
-# iggy_timestamp and iggy_id. The table must have these columns.
+# iggy_timestamp and iggy_id. The table must have columns with exactly these
+# names.
 include_metadata = true
 # Writes message headers as JSON text into an iggy_headers STRING column.
 include_headers = false

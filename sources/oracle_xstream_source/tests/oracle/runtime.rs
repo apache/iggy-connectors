@@ -57,6 +57,10 @@ const STATE_FILE: &str = "source_oracle.state";
 const CONNECTOR_KEY: &str = "oracle";
 const SHUTDOWN_COMPLETE: &str = "Runtime shutdown complete";
 const RESTORED_STATE: &str = "Restored state for";
+const START_SCN_IGNORED: &str = "has a saved state, so start_scn is ignored";
+const START_SCN_SETTING: &str = "START_SCN";
+/// The row whose commit SCN is the `start_scn` of the second runtime test, so the rows before it stay out.
+const FIRST_ROW_FROM_START_SCN: usize = 2;
 const VERBOSE_ENV: &str = "IGGY_TEST_VERBOSE";
 const STATS_TIMEOUT: Duration = Duration::from_secs(10);
 const LATE_DUPLICATE_WINDOW: Duration = Duration::from_secs(10);
@@ -76,18 +80,63 @@ impl TestFixture for OracleRuntimeFixture {
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
-        let mut envs = HashMap::new();
-        let Some(oracle) = &self.oracle else {
-            return envs;
-        };
-        for (field, value) in oracle.plugin_settings(&[&oracle.table("T")]) {
-            envs.insert(format!("{ENV_PREFIX}_{field}"), value);
-        }
-        envs.insert(ENV_STREAM.to_string(), seeds::names::STREAM.to_string());
-        envs.insert(ENV_TOPIC.to_string(), seeds::names::TOPIC.to_string());
-        envs.insert(ENV_SCHEMA.to_string(), STREAM_SCHEMA.to_string());
-        envs
+        self.oracle
+            .as_ref()
+            .map_or_else(HashMap::new, |oracle| runtime_envs(oracle, &[]))
     }
+}
+
+/// Like `OracleRuntimeFixture`, with `ROW_COUNT` rows committed one by one before the runtime starts and `start_scn`
+/// at the commit of row `FIRST_ROW_FROM_START_SCN`.
+struct OracleStartScnRuntimeFixture {
+    oracle: Option<OracleFixture>,
+    start_scn: u64,
+}
+
+#[async_trait]
+impl TestFixture for OracleStartScnRuntimeFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let Some(env) = OracleEnv::require() else {
+            return Ok(Self {
+                oracle: None,
+                start_scn: 0,
+            });
+        };
+        let oracle = OracleFixture::start(env, &[("T", "(ID NUMBER PRIMARY KEY, V VARCHAR2(50))")]);
+        let table = oracle.table("T");
+        for id in 1..=ROW_COUNT {
+            oracle.sql(&insert_script(&table, id..=id));
+        }
+        let start_scn = oracle.commit_scns(&table)[FIRST_ROW_FROM_START_SCN - 1];
+        Ok(Self {
+            oracle: Some(oracle),
+            start_scn,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        self.oracle.as_ref().map_or_else(HashMap::new, |oracle| {
+            runtime_envs(oracle, &[(START_SCN_SETTING, self.start_scn.to_string())])
+        })
+    }
+}
+
+/// The environment of a runtime that reads the plugin settings of `oracle` and `extra` and writes to the seeded
+/// stream.
+fn runtime_envs(oracle: &OracleFixture, extra: &[(&str, String)]) -> HashMap<String, String> {
+    let mut envs = HashMap::new();
+    let settings = oracle.plugin_settings(&[&oracle.table("T")]);
+    for (field, value) in settings
+        .iter()
+        .map(|(field, value)| (*field, value))
+        .chain(extra.iter().map(|(field, value)| (*field, value)))
+    {
+        envs.insert(format!("{ENV_PREFIX}_{field}"), value.clone());
+    }
+    envs.insert(ENV_STREAM.to_string(), seeds::names::STREAM.to_string());
+    envs.insert(ENV_TOPIC.to_string(), seeds::names::TOPIC.to_string());
+    envs.insert(ENV_SCHEMA.to_string(), STREAM_SCHEMA.to_string());
+    envs
 }
 
 /// Polls the topic once as the test consumer. The consumer commits on read, so a later call starts after the events
@@ -198,6 +247,7 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         !runtime_logs(runtime).contains(RESTORED_STATE),
         "the first run must start without a saved state, or the restart below proves nothing"
     );
+    let coordinator = oracle.coordinator_identity();
     stop_gracefully(runtime);
 
     let saved = saved_position(&state_file);
@@ -205,6 +255,7 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         saved >= acknowledged,
         "the state file lost the acknowledged position"
     );
+    oracle.wait_for_coordinator_restart(&coordinator).await;
     runtime.start().expect("start the runtime");
 
     let first_new = ROW_COUNT + 1;
@@ -212,13 +263,10 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         oracle.sql(&insert_script(&table, id..=id));
     }
     let resumed = poll_events(&client, ROWS_AFTER_RESTART).await;
-    let ids: Vec<u64> = resumed
-        .iter()
-        .map(|event| event["after"]["ID"].as_u64().expect("numeric ID"))
-        .collect();
     let expected: Vec<u64> = (first_new as u64..).take(ROWS_AFTER_RESTART).collect();
     assert_eq!(
-        ids, expected,
+        ids(&resumed),
+        expected,
         "after the restart the source must continue behind the saved position, without a replay, in commit order"
     );
 
@@ -263,6 +311,76 @@ async fn given_committed_rows_when_runtime_restarts_the_source_should_write_each
         late.is_empty(),
         "the topic holds events after the last row: {late:?}"
     );
+}
+
+/// The runtime reads `start_scn` from its configuration and hands it to the plugin, which starts there on the first run.
+/// After a restart the saved position wins, and the plugin logs that the setting is ignored.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/oracle/runtime.toml")),
+    seed = seeds::connector_stream
+)]
+#[ignore = "needs a licensed Oracle with an XStream administrator, see the README"]
+async fn given_start_scn_in_the_runtime_configuration_when_the_runtime_restarts_should_prefer_the_saved_position(
+    harness: &mut TestHarness,
+    fixture: OracleStartScnRuntimeFixture,
+) {
+    let Some(oracle) = &fixture.oracle else {
+        return;
+    };
+    assert!(
+        std::env::var_os(VERBOSE_ENV).is_none(),
+        "this test reads the runtime log, and {VERBOSE_ENV} sends that log to the terminal: unset it"
+    );
+    let table = oracle.table("T");
+    let client = harness.root_client().await.expect("root client");
+    let from_start_scn = ROW_COUNT - FIRST_ROW_FROM_START_SCN + 1;
+    let events = poll_events(&client, from_start_scn).await;
+    let expected: Vec<u64> = (FIRST_ROW_FROM_START_SCN as u64..)
+        .take(from_start_scn)
+        .collect();
+    assert_eq!(
+        ids(&events),
+        expected,
+        "the first run must start at start_scn, so the rows before it stay out of the topic"
+    );
+
+    let runtime = harness
+        .server_mut()
+        .connectors_runtime_mut()
+        .expect("connectors runtime");
+    let state_file = runtime.state_path().join(STATE_FILE);
+    let acknowledged =
+        wait_for_checkpoint_past(&state_file, &event_position(&events[from_start_scn - 1])).await;
+    oracle.wait_until_processed(&acknowledged);
+    assert!(
+        !runtime_logs(runtime).contains(START_SCN_IGNORED),
+        "the first run has no saved state, so start_scn must not be ignored"
+    );
+    let coordinator = oracle.coordinator_identity();
+    stop_gracefully(runtime);
+    oracle.wait_for_coordinator_restart(&coordinator).await;
+    runtime.start().expect("start the runtime");
+
+    let first_new = ROW_COUNT + 1;
+    oracle.sql(&insert_script(&table, first_new..=first_new));
+    let resumed = poll_events(&client, 1).await;
+    assert_eq!(
+        ids(&resumed),
+        [first_new as u64],
+        "after the restart the saved position must win over start_scn, without a replay"
+    );
+    assert!(
+        runtime_logs(runtime).contains(START_SCN_IGNORED),
+        "the restarted source must log that start_scn is ignored"
+    );
+    stop_gracefully(runtime);
+}
+
+fn ids(events: &[Value]) -> Vec<u64> {
+    events
+        .iter()
+        .map(|event| event["after"]["ID"].as_u64().expect("numeric ID"))
+        .collect()
 }
 
 /// A forced stop (`SIGKILL` after the grace period) skips the shutdown and returns success from the harness, so the

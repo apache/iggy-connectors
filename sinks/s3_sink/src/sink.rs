@@ -41,6 +41,10 @@ const OBJECT_CONTENT_TYPE: &str = "application/octet-stream";
 /// credentials that ran out, which the next request refreshes when their source can.
 /// Only at-least-once delivery retries them, see `S3Sink::upload_with_retry`.
 const RETRIABLE_BAD_REQUEST_CODES: [&str; 2] = ["RequestTimeout", "ExpiredToken"];
+/// The S3 error codes of an HTTP 307, which S3 sends while the DNS record of a bucket is
+/// updated. The upload goes to the same URL again, never to the one that the answer names.
+/// Only at-least-once delivery retries them, see `S3Sink::upload_with_retry`.
+const RETRIABLE_REDIRECT_CODES: [&str; 2] = ["Redirect", "TemporaryRedirect"];
 
 struct FlushPayload {
     data: Vec<u8>,
@@ -582,17 +586,17 @@ impl S3Sink {
                     }
 
                     let code = response.body.as_deref().and_then(error_code);
-                    // At least once a refused upload stops the topic, so the two codes that a
-                    // resend gets past must not count as refused, and neither must a 400 whose
-                    // body could not be read to its end. At most once a 400 costs one file
-                    // and is not retried.
+                    // At least once a refused upload stops the topic, so the codes that a
+                    // resend gets past must not count as refused, and neither must a 400 or
+                    // a 307 whose body could not be read to its end. At most once either
+                    // status costs one file and is not retried.
                     let retriable = is_retriable_status(status)
                         || (self.at_least_once
-                            && status == 400
-                            && response
-                                .body
-                                .as_deref()
-                                .is_none_or(|_| is_retriable_bad_request(status, code)));
+                            && matches!(status, 307 | 400)
+                            && response.body.as_deref().is_none_or(|_| {
+                                is_retriable_bad_request(status, code)
+                                    || is_retriable_redirect(status, code)
+                            }));
                     let code = match (code, &response.body) {
                         (Some(code), _) => code,
                         (None, Some(_)) => "no error code",
@@ -686,6 +690,10 @@ fn error_code(body: &[u8]) -> Option<&str> {
 
 fn is_retriable_bad_request(status: u16, code: Option<&str>) -> bool {
     status == 400 && code.is_some_and(|code| RETRIABLE_BAD_REQUEST_CODES.contains(&code))
+}
+
+fn is_retriable_redirect(status: u16, code: Option<&str>) -> bool {
+    status == 307 && code.is_some_and(|code| RETRIABLE_REDIRECT_CODES.contains(&code))
 }
 
 #[cfg(test)]
@@ -2433,6 +2441,178 @@ mod tests {
         });
     }
 
+    /// Answers the next `times` uploads of partition 0 with `status`, the S3 error `code` and
+    /// a `Location` that answers every request with 200, so a followed redirect reads as
+    /// accepted. Mount it before `accept_uploads`.
+    async fn redirect_uploads(server: &MockServer, status: u16, code: &str, times: u64) {
+        Mock::given(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(PARTITION_0_KEY))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Location", format!("{}/elsewhere", server.uri()))
+                    .set_body_string(format!(
+                        "<Error><Code>{code}</Code><Message>Please re-send this request to the \
+                         specified temporary endpoint.</Message></Error>"
+                    )),
+            )
+            .up_to_n_times(times)
+            .mount(server)
+            .await;
+    }
+
+    async fn followed_redirects(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("record requests")
+            .iter()
+            .filter(|request| request.url.path() == "/elsewhere")
+            .count()
+    }
+
+    #[test]
+    fn given_at_least_once_when_s3_redirects_an_upload_temporarily_should_retry_it_without_following()
+     {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for code in ["Redirect", "TemporaryRedirect"] {
+                let server = MockServer::start().await;
+                redirect_uploads(&server, 307, code, 1).await;
+                accept_uploads(&server).await;
+                let sink = at_least_once_sink(
+                    &server,
+                    S3SinkConfig {
+                        max_attempts: Some(2),
+                        retry_delay: Some("1ms".to_string()),
+                        ..test_config()
+                    },
+                )
+                .await;
+                consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+                sink.flush(&events_topic(), &up_to_offset_1(&[0]))
+                    .await
+                    .expect("The second attempt uploads the file");
+
+                let uploads = data_uploads(&server).await;
+                let paths: Vec<&str> = uploads.iter().map(|upload| upload.url.path()).collect();
+                assert_eq!(paths, [PARTITION_0_KEY, PARTITION_0_KEY], "{code}");
+                assert_eq!(followed_redirects(&server).await, 0, "{code}");
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_s3_redirects_every_upload_temporarily_should_fail_transiently() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            redirect_uploads(&server, 307, "TemporaryRedirect", u64::MAX).await;
+            let sink = at_least_once_sink(
+                &server,
+                S3SinkConfig {
+                    max_attempts: Some(2),
+                    retry_delay: Some("1ms".to_string()),
+                    ..test_config()
+                },
+            )
+            .await;
+            consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+            let error = sink
+                .flush(&events_topic(), &up_to_offset_1(&[0]))
+                .await
+                .expect_err("An upload that is always redirected fails the flush");
+
+            assert!(!error.is_permanent(), "{error:?}");
+            assert!(error.to_string().contains("TemporaryRedirect"), "{error}");
+            assert_eq!(data_uploads(&server).await.len(), 2);
+            assert_eq!(followed_redirects(&server).await, 0);
+        });
+    }
+
+    #[test]
+    fn given_at_least_once_when_a_redirect_has_another_status_or_code_should_not_retry_it() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for (status, code) in [
+                (301, "PermanentRedirect"),
+                (302, "TemporaryRedirect"),
+                (307, "PermanentRedirect"),
+            ] {
+                let server = MockServer::start().await;
+                redirect_uploads(&server, status, code, u64::MAX).await;
+                let sink = at_least_once_sink(
+                    &server,
+                    S3SinkConfig {
+                        max_attempts: Some(2),
+                        retry_delay: Some("1ms".to_string()),
+                        ..test_config()
+                    },
+                )
+                .await;
+                consume_two(&sink, 0).await.expect("Partition 0 buffers");
+
+                let error = sink
+                    .flush(&events_topic(), &up_to_offset_1(&[0]))
+                    .await
+                    .expect_err("A redirected upload fails the flush");
+
+                assert!(error.is_permanent(), "{status} {code}: {error:?}");
+                assert!(error.to_string().contains(code), "{status} {code}: {error}");
+                assert_eq!(data_uploads(&server).await.len(), 1, "{status} {code}");
+                assert_eq!(followed_redirects(&server).await, 0, "{status} {code}");
+            }
+        });
+    }
+
+    #[test]
+    fn given_at_most_once_when_s3_redirects_an_upload_temporarily_should_not_retry_the_upload() {
+        let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
+        runtime.block_on(async {
+            for code in ["Redirect", "TemporaryRedirect"] {
+                let server = MockServer::start().await;
+                mock_write_probe(&server, "data/.iggy-sink-probe").await;
+                redirect_uploads(&server, 307, code, 1).await;
+                accept_uploads(&server).await;
+                let mut sink = S3Sink::new(
+                    1,
+                    S3SinkConfig {
+                        endpoint: Some(server.uri()),
+                        access_key_id: Some("test-access-key".into()),
+                        secret_access_key: Some("test-secret-key".into()),
+                        output_format: "raw".to_string(),
+                        file_rotation: FileRotation::Messages,
+                        max_messages_per_file: Some(2),
+                        max_attempts: Some(3),
+                        retry_delay: Some("1ms".to_string()),
+                        ..test_config()
+                    },
+                );
+                sink.open().await.expect("Sink should initialize");
+
+                let error = consume_two(&sink, 0)
+                    .await
+                    .expect_err("The redirected rotation upload fails");
+
+                assert!(error.is_permanent(), "{code}: {error:?}");
+                let uploads = data_uploads(&server).await;
+                let paths: Vec<&str> = uploads.iter().map(|upload| upload.url.path()).collect();
+                assert_eq!(
+                    paths,
+                    [PARTITION_0_KEY, &format!("{PARTITION_0_KEY}.lost")],
+                    "{code}: one request for the file, then its loss marker"
+                );
+                assert_eq!(followed_redirects(&server).await, 0, "{code}");
+                assert_eq!(sink.state.lock().await.lost, 2, "{code}");
+            }
+        });
+    }
+
     #[test]
     fn given_at_least_once_when_an_upload_is_not_answered_in_time_should_time_out_each_attempt() {
         let runtime = tokio::runtime::Runtime::new().expect("Start test runtime");
@@ -2605,6 +2785,14 @@ mod tests {
         assert!(!is_retriable_bad_request(400, None));
         assert!(!is_retriable_bad_request(403, Some("RequestTimeout")));
         assert!(!is_retriable_bad_request(403, Some("ExpiredToken")));
+    }
+
+    #[test]
+    fn given_a_redirect_when_its_status_or_code_is_another_should_not_be_retriable() {
+        assert!(!is_retriable_redirect(307, Some("PermanentRedirect")));
+        assert!(!is_retriable_redirect(307, None));
+        assert!(!is_retriable_redirect(301, Some("Redirect")));
+        assert!(!is_retriable_redirect(400, Some("TemporaryRedirect")));
     }
 
     #[test]
@@ -2819,6 +3007,8 @@ mod tests {
             // `max_attempts = 2`.
             for (status_line, permanent, uploads) in [
                 ("200 OK", None, 1),
+                ("301 Moved Permanently", Some(true), 1),
+                ("307 Temporary Redirect", Some(false), 2),
                 ("400 Bad Request", Some(false), 2),
                 ("403 Forbidden", Some(true), 1),
                 ("404 Not Found", Some(true), 1),
@@ -2863,6 +3053,7 @@ mod tests {
             // `max_attempts = 2`: one for the file, and one for the loss marker of a lost file.
             for (status_line, lost, expected_connections) in [
                 ("200 OK", false, 1),
+                ("307 Temporary Redirect", true, 2),
                 ("400 Bad Request", true, 2),
                 ("403 Forbidden", true, 2),
             ] {

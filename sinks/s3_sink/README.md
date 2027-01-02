@@ -201,9 +201,10 @@ The sink delivers at most once by default, and at least once when the connector 
 
 In both modes the sink retries HTTP 408, 429 and 5xx responses, plus rust-s3 request errors, using exponential backoff with jitter capped at 60 seconds.
 At least once it also retries the HTTP 400 that carries the code `RequestTimeout`, which S3 sends when a request body stalls, or `ExpiredToken`, which the next attempt gets past when the credentials come from a source that refreshes them. At least once a 400 whose response body does not arrive whole is retried in the same way. At most once neither 400 is retried.
+At least once it also retries the HTTP 307 that carries the code `Redirect` or `TemporaryRedirect`, which S3 sends while the DNS record of a bucket is updated. The sink sends the upload to the same address again and does not follow the redirect. At least once a 307 whose response body does not arrive whole is retried in the same way. At most once no 307 is retried.
 Other HTTP statuses stop that upload, and the error names the S3 error code, `no error code` when the response has none, or `incomplete response body` when its body did not arrive whole. `Retry-After` is not parsed.
 
-`max_attempts` limits the sink's upload attempts, each a `PutObject` with a 60-second timeout, and is not a total time budget. Within an attempt the HTTP client can send the request again when a reused connection closed before the request went out, or over HTTP/2 when the server refuses it. An upload follows no redirect: a 3xx answer stops that upload like any other status that a retry cannot fix.
+`max_attempts` limits the sink's upload attempts, each a `PutObject` with a 60-second timeout, and is not a total time budget. Within an attempt the HTTP client can send the request again when a reused connection closed before the request went out, or over HTTP/2 when the server refuses it. An upload follows no redirect: apart from the 307 that at-least-once delivery retries, a 3xx answer stops that upload like any other status that a retry cannot fix.
 
 ### At most once
 

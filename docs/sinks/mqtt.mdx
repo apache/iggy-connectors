@@ -7,7 +7,10 @@ The MQTT sink publishes messages from Iggy streams to an MQTT broker. It support
 
 ## Configuration
 
-Use the runtime configuration example in the [sink guide](/docs/connectors/sinks/sink#configuration). Build the runtime and MQTT sink plugin from the same revision. Run this command from the root of your [apache/iggy-connectors](https://github.com/apache/iggy-connectors) checkout.
+Use the [minimal runtime configuration](/docs/connectors/runtime#minimal-configuration) with your Iggy server's address and credentials.
+The runtime needs deferred polls (binary protocol 0.12.1). For local setup, run `./scripts/build-test-server.sh` from the connectors repository root to build `iggy-server` at the commit pinned in `Cargo.toml`.
+
+From the root of your [apache/iggy-connectors](https://github.com/apache/iggy-connectors) checkout, build the runtime and MQTT sink plugin together:
 
 ```bash
 cargo build --release -p iggy-connectors -p iggy_connector_mqtt_sink
@@ -99,7 +102,19 @@ The sink makes its first submission of each record in Iggy partition offset orde
 
 By default, the runtime uses at-most-once delivery and saves Iggy offsets when it polls. To save offsets after MQTT acknowledges publication, set `guarantee = "at_least_once"` in the connector's `[delivery]` table and use QoS 1 or 2. If a later group of publications fails with a retryable error before the runtime saves the offset, the runtime can retry the whole batch. This can republish records from earlier groups that the broker already accepted.
 
-In at-least-once mode, a permanent broker rejection, malformed or expired envelope, invalid topic resolved for one record in dynamic mode, or oversized packet fails the batch by default. If you want to skip these records, set `skip_undeliverable_records = true` in `[plugin_config]`. The sink logs each skipped offset so the runtime can advance past it without delivering that record.
+In at-most-once mode, the sink finishes publishing the remaining records if it drops an individual record. It then reports an error for that call. The runtime counts the error and continues processing later batches.
+
+In at-least-once mode, a permanent broker rejection of a single publication, malformed or expired envelope, invalid topic resolved for one record in dynamic mode, or oversized packet fails the batch by default. If you want to skip these records, set `skip_undeliverable_records = true` in `[plugin_config]`. The sink logs each skipped offset so the runtime can advance past it without delivering that record.
+
+With `schema = "json"`, the runtime decodes the payload before it calls the MQTT plugin. If decoding fails in at-least-once mode, the default `invalid_messages = "stop"` stops delivery before the plugin can apply `skip_undeliverable_records`. To skip the record and continue delivery, set `invalid_messages = "skip"` in the connector's `[delivery]` table. The runtime counts the decode error and logs the record's offset.
+
+```toml
+[delivery]
+guarantee = "at_least_once"
+invalid_messages = "skip"
+```
+
+If an MQTT 5 `DISCONNECT` reports `NotAuthorized` or `TopicNameInvalid` while publications are still pending, the sink fails the batch without retrying. This applies even if `skip_undeliverable_records` is enabled because `DISCONNECT` gives no packet ID that the sink can use to identify a record to skip.
 
 In template mode, the sink validates the rendered topic before it prepares any records. If the topic is invalid, for example because it exceeds 65,535 bytes after expansion, the sink rejects the whole batch. If you enable `skip_undeliverable_records` in at-least-once mode, the sink skips every record in the batch and logs each skipped offset.
 
@@ -107,7 +122,14 @@ The sink calculates the remaining lifetime when the MQTT client can send the pub
 
 The sink sends QoS 2 records with an expiry deadline one at a time. This lets a record retry its `PUBLISH` in a new session without interrupting another record that is waiting for `PUBCOMP`, the final QoS 2 acknowledgment.
 
-`max_retries` sets the retry limit for initial connection and publication recovery. The first retry uses `retry_delay` as its target wait. The target doubles for each later retry up to `max_retry_delay`. For every retry, including the first, the sink picks a random wait from 80% to 120% of the target and caps the upper end of that range at `max_retry_delay`. While the sink is idle, it retries transient connection failures with capped backoff. A permanent refusal, such as an authentication failure, stops idle reconnects. The sink returns that error when the next batch starts.
+`max_retries` sets the retry limit for initial connection and publication recovery. The first retry uses `retry_delay` as its target wait. The target doubles for each later retry up to `max_retry_delay`. For every retry, including the first, the sink picks a random wait from 80% to 120% of the target and caps the upper end of that range at `max_retry_delay`.
+
+While the sink is idle, it retries transient connection failures with capped backoff. If either `retry_delay` or `max_retry_delay` is zero, the sink waits one second between idle reconnect attempts. A permanent refusal, such as an authentication failure, stops idle reconnects. The sink returns that error when the next batch starts.
+
+If an MQTT 5 broker sends `ServerMoved` in a CONNACK or DISCONNECT packet, the sink treats the move as a configuration error. If the current batch finishes before it reads the disconnect error, the next batch returns that error. Update `broker_url` to the new broker address.
+
+If an MQTT 5 broker rejects a CONNECT packet with `PacketTooLarge`, the sink treats the refusal as a permanent configuration error and stops retrying the connection.
+
 If a batch starts during an idle reconnect wait, the sink tries to reconnect immediately. A successful CONNACK resets the backoff. After a session reset, the sink recreates its driver and requeues unconfirmed messages. It keeps broker confirmations from the previous session and applies the new connection's packet size limit to messages that still need to be sent. It also starts a fresh session if a lower MQTT 5 Receive Maximum prevents the client from reusing an outstanding packet ID. These retries can duplicate messages whose delivery result was uncertain.
 
 If an MQTT 3.1.1 reconnect fails during a batch because the broker rejects authentication or TLS validation fails, the sink fails the batch with a configuration error.
@@ -130,8 +152,9 @@ It also rejects a null character (U+0000) in `client_id` or `username`.
 | `topic_template` | `"{stream}/{topic}"` | Topic template for template mode and for dynamic mode when `fallback_topic` is omitted. Accepts only `{stream}` and `{topic}`. |
 | `fallback_topic` | Value of `topic_template` | Output topic when dynamic routing has no topic or a blank topic. |
 | `qos` | `1` | Publication quality of service. Use `0`, `1` or `2`. |
+| `skip_undeliverable_records` | `false` | Lets the MQTT plugin skip and log records it cannot publish in at-least-once mode. See [Delivery behavior](#delivery-behavior) for which failures it can skip. |
 | `retain` | `false` | Sets the MQTT retained-message flag. |
-| `keep_alive` | `"30s"` | MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or at least `"1s"`. MQTT 5 needs at least `"5s"`. Maximum: `"65535s"`. |
+| `keep_alive` | `"30s"` | MQTT ping interval. MQTT 3.1.1 accepts `"0s"` or values from `"1s"` through `"65535s"`. MQTT 5 accepts whole seconds from `"0s"` through `"65535s"`. An MQTT 5 broker can override the interval. |
 | `request_capacity` | `32` | Maximum number of queued MQTT client requests. The allowed range is 1 through Tokio's `tokio::sync::Semaphore::MAX_PERMITS`, inclusive. |
 | `publish_timeout` | `"30s"` | Time limit per broker connection attempt and per attempt to receive acknowledgments for a group of publications. Retries can extend the total wait for the group. If the wait for reconnect at batch start expires, the sink drops the connection and uses its connection retry policy. The maximum value is `"1h"`. |
 | `shutdown_timeout` | `"30s"` | Maximum time for MQTT disconnect cleanup. The timer starts after the active batch finishes and the sink begins closing. The sink rejects values outside the system clock's range for a shutdown deadline. The sink sends `DISCONNECT` only if the MQTT connection is open. |
@@ -139,7 +162,7 @@ It also rejects a null character (U+0000) in `client_id` or `username`.
 | `retry_delay` | `"1s"` | Base delay for the randomized retry wait. The sink rejects values outside the system clock's range for a retry deadline. |
 | `max_retry_delay` | `"30s"` | Maximum retry delay. If `retry_delay` exceeds `max_retry_delay`, the sink swaps the two values and uses the smaller value as the base delay and the larger value as the cap. The sink rejects values outside the system clock's range for a retry deadline. |
 | `max_in_flight` | `10` | Maximum number of publications waiting for acknowledgment. The allowed range is 1 through the smaller of `request_capacity` and 65,535. |
-| `max_packet_size` | `1048576` | Maximum encoded outgoing MQTT PUBLISH packet size in bytes. Incoming packets use the MQTT client's default receive limit. The broker can set a lower outgoing limit for MQTT 5. If the limit drops on reconnect, the sink rechecks pending PUBLISH packets before replaying them or sending the next group of records. |
+| `max_packet_size` | `1048576` | Maximum encoded outgoing MQTT PUBLISH packet size in bytes, capped at 268,435,460 bytes. Incoming packets use the MQTT client's default receive limit. The broker can set a lower outgoing limit for MQTT 5. If the limit drops on reconnect, the sink rechecks pending PUBLISH packets before replaying them or sending the next group of records. |
 | `verbose_logging` | `false` | Changes the log level for the number of messages published in each successful batch from `debug` to `info`. |
 | `tls.ca_file` | None | PEM file with custom CA certificates. The system trust store is used when omitted. |
 | `tls.client_cert_file` | None | PEM client certificate for mutual TLS. Set it with `tls.client_key_file`. |

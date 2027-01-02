@@ -459,14 +459,7 @@ fn prepare_publish_properties(
             "MQTT envelope correlation_data exceeds the MQTT binary data limit of {MAX_MQTT_STRING_BYTES} bytes"
         )));
     }
-    let property_length = mqtt_properties_length(&properties, correlation_data.as_deref());
-    if property_length > MAX_MQTT_PROPERTIES_BYTES {
-        return Err(Error::InvalidRecordValue(format!(
-            "MQTT envelope properties exceed the MQTT limit of {MAX_MQTT_PROPERTIES_BYTES} bytes"
-        )));
-    }
-
-    Ok(PublishProperties {
+    let properties = PublishProperties {
         payload_format_indicator: properties.payload_format_indicator,
         message_expiry_interval: properties.message_expiry_interval,
         // Topic aliases are scoped to the MQTT connection that created them.
@@ -484,33 +477,13 @@ fn prepare_publish_properties(
         // are not valid in a client-to-broker PUBLISH packet.
         subscription_identifiers: Vec::new(),
         content_type: properties.content_type,
-    })
-}
-
-fn mqtt_properties_length(
-    properties: &MqttEnvelopeProperties,
-    correlation_data: Option<&[u8]>,
-) -> usize {
-    let mut length = 0;
-    if properties.payload_format_indicator.is_some() {
-        length += 2;
+    };
+    if driver::mqtt5_properties_size(&properties) > MAX_MQTT_PROPERTIES_BYTES {
+        return Err(Error::InvalidRecordValue(format!(
+            "MQTT envelope properties exceed the MQTT limit of {MAX_MQTT_PROPERTIES_BYTES} bytes"
+        )));
     }
-    if properties.message_expiry_interval.is_some() {
-        length += 5;
-    }
-    if let Some(response_topic) = &properties.response_topic {
-        length += 3 + response_topic.len();
-    }
-    if let Some(correlation_data) = correlation_data {
-        length += 3 + correlation_data.len();
-    }
-    for property in &properties.user_properties {
-        length += 5 + property.key.len() + property.value.len();
-    }
-    if let Some(content_type) = &properties.content_type {
-        length += 3 + content_type.len();
-    }
-    length
+    Ok(properties)
 }
 
 fn render_template(template: &str, metadata: &TopicMetadata) -> String {

@@ -48,7 +48,7 @@ async fn mqtt5_fresh_sink_publishes_after_retained_session(
     fixture: MqttSinkRetainedSessionFixture,
 ) {
     let _: Value = wait_for_sink_status(harness, "running").await;
-    publish_json_message_and_assert_delivery(harness, &fixture, "retained-session").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "retained-session", 2).await;
 }
 
 #[iggy_harness(
@@ -81,12 +81,11 @@ async fn mqtt5_invalid_credentials_should_fail_sink_initialization(
     server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
     seed = seeds::connector_stream
 )]
-async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
+async fn mqtt5_broker_rejection_should_count_error_and_keep_sink_running(
     harness: &TestHarness,
     fixture: MqttSinkFixture,
 ) {
     let _: Value = wait_for_sink_status(harness, "running").await;
-    let messages_processed_before_rejection = sink_messages_processed(harness).await;
     let errors_before_rejection = sink_errors(harness).await;
     fixture
         .deny_sink_publications()
@@ -94,7 +93,13 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
         .expect("EMQX must deny the sink publication topic");
     send_json_messages(harness, vec![serde_json::json!({"rejected": true})]).await;
 
-    wait_for_sink_messages_processed(harness, messages_processed_before_rejection + 1).await;
+    timeout(SINK_STATUS_TIMEOUT, async {
+        while sink_errors(harness).await == errors_before_rejection {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the runtime must count the rejected MQTT call as an error");
 
     assert!(
         timeout(Duration::from_secs(1), fixture.receive_messages(1))
@@ -105,8 +110,8 @@ async fn mqtt5_broker_rejection_should_skip_record_without_failing_sink(
     let _: Value = wait_for_sink_status(harness, "running").await;
     assert_eq!(
         sink_errors(harness).await,
-        errors_before_rejection,
-        "a permanent broker rejection must not fail the sink"
+        errors_before_rejection + 1,
+        "the runtime must count one error for the rejected MQTT call"
     );
 }
 
@@ -183,12 +188,18 @@ async fn mqtt5_qos2_pipelined_messages_are_published_to_mqtt(
     send_json_messages(harness, payloads.clone()).await;
 
     let received = fixture
-        .receive_messages(payloads.len())
+        .receive_publications(payloads.len())
         .await
         .expect("messages must reach MQTT");
     let received = received
         .iter()
-        .map(|payload| serde_json::from_slice::<serde_json::Value>(payload))
+        .map(|publication| {
+            assert_eq!(
+                publication.qos, 2,
+                "MQTT 5 publication must arrive at QoS 2"
+            );
+            serde_json::from_slice::<serde_json::Value>(&publication.payload)
+        })
         .collect::<Result<Vec<_>, _>>()
         .expect("MQTT payloads must be valid JSON");
 
@@ -204,7 +215,7 @@ async fn mqtt5_qos0_messages_are_published_to_mqtt(
     fixture: MqttSinkQosZeroFixture,
 ) {
     let processed_before_publish = sink_messages_processed(harness).await;
-    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt5-qos0").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt5-qos0", 0).await;
     wait_for_sink_messages_processed(harness, processed_before_publish + 1).await;
 }
 
@@ -216,7 +227,7 @@ async fn mqtt311_qos0_messages_are_published_to_mqtt(
     harness: &TestHarness,
     fixture: Mqtt311SinkQosZeroFixture,
 ) {
-    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos0").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos0", 0).await;
 }
 
 #[iggy_harness(
@@ -227,7 +238,7 @@ async fn mqtt311_qos1_messages_are_published_to_mqtt(
     harness: &TestHarness,
     fixture: Mqtt311SinkQosOneFixture,
 ) {
-    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos1").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos1", 1).await;
 }
 
 #[iggy_harness(
@@ -238,7 +249,7 @@ async fn mqtt311_qos2_messages_are_published_to_mqtt(
     harness: &TestHarness,
     fixture: Mqtt311SinkQosTwoFixture,
 ) {
-    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos2").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos2", 2).await;
 }
 
 #[iggy_harness(
@@ -554,6 +565,13 @@ async fn mqtt_sink_skips_malformed_envelope_and_publishes_valid_records(
     assert_eq!(received[0].payload, b"first");
     assert_eq!(received[1].topic, "devices/valid/two");
     assert_eq!(received[1].payload, b"second");
+
+    assert!(
+        timeout(Duration::from_secs(1), fixture.receive_publications(1))
+            .await
+            .is_err(),
+        "no additional publication may arrive, including on fallback/test_stream/test_topic"
+    );
 }
 
 async fn send_json_messages(harness: &TestHarness, payloads: Vec<serde_json::Value>) {
@@ -598,18 +616,24 @@ async fn publish_json_message_and_assert_delivery(
     harness: &TestHarness,
     fixture: &MqttSinkFixture,
     protocol: &str,
+    expected_qos: u8,
 ) {
     let payload = serde_json::json!({"protocol": protocol});
     send_json_messages(harness, vec![payload.clone()]).await;
 
     let received = fixture
-        .receive_messages(1)
+        .receive_publications(1)
         .await
         .expect("message must reach MQTT");
-    let received: serde_json::Value =
-        serde_json::from_slice(&received[0]).expect("MQTT payload must be valid JSON");
+    let publication = &received[0];
+    assert_eq!(
+        publication.qos, expected_qos,
+        "MQTT publication must arrive at the expected QoS"
+    );
+    let received_payload: serde_json::Value =
+        serde_json::from_slice(&publication.payload).expect("MQTT payload must be valid JSON");
 
-    assert_eq!(received, payload);
+    assert_eq!(received_payload, payload);
 }
 
 async fn wait_for_sink_status(harness: &TestHarness, expected_status: &str) -> Value {

@@ -38,7 +38,7 @@ use rumqttc_v5::{
     StateError as Mqtt5StateError,
     mqttbytes::v5::{
         ConnectReturnCode as Mqtt5ConnectReturnCode, DisconnectReasonCode, PubAckReason,
-        PubCompReason, PubRecReason,
+        PubCompReason, PubRecReason, PublishProperties,
     },
 };
 use rustls_native_certs::load_native_certs;
@@ -86,6 +86,7 @@ pub struct PublishWindowError {
 
 pub enum PublishWindowProgress {
     Complete,
+    CompleteAfterDisconnect,
     Expired(usize),
     Reconnected {
         session_present: bool,
@@ -400,8 +401,11 @@ impl PublishWindowState {
         Ok(())
     }
 
-    pub(crate) fn confirmed_indexes(&self) -> Vec<usize> {
-        confirmed_indexes(&self.confirmed)
+    pub(crate) fn confirmed_indexes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.confirmed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, confirmed)| confirmed.then_some(index))
     }
 
     pub(crate) fn rejected_publications(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -723,6 +727,10 @@ impl MqttDriver {
                 let incoming_packet_limit = options.max_packet_size();
                 let mut network_options = Mqtt311NetworkOptions::new();
                 network_options.set_tcp_nodelay(true);
+                let connection_timeout_secs = publish_timeout
+                    .as_secs()
+                    .saturating_add(u64::from(publish_timeout.subsec_nanos() != 0));
+                let _: &mut _ = network_options.set_connection_timeout(connection_timeout_secs);
                 // The codec's outgoing limit also covers CONNECT. The sink checks PUBLISH sizes separately.
                 let _: &mut _ = options
                     .set_keep_alive(keep_alive)
@@ -1042,11 +1050,12 @@ impl MqttDriver {
             let event = match event {
                 DriverEvent::ConnectionError(error) => {
                     state.apply_ready_mqtt5_completions()?;
-                    if state.is_complete() {
-                        return Ok(PublishWindowProgress::Complete);
+                    let retryable = matches!(error, iggy_connector_sdk::Error::Connection(_));
+                    if retryable && state.is_complete() {
+                        return Ok(PublishWindowProgress::CompleteAfterDisconnect);
                     }
                     return Err(PublishWindowError {
-                        retryable: matches!(error, iggy_connector_sdk::Error::Connection(_)),
+                        retryable,
                         error,
                         requires_clean: false,
                         requires_requeue,
@@ -1334,7 +1343,7 @@ impl MqttEventLoopTask {
         let mut paused = false;
         let mut idle_connection_error_logged = false;
         let mut idle_connection_retries = 0_u32;
-        let mut idle_reconnect_failure = None;
+        let mut permanent_connection_error = None;
         let mut retry_at = None;
         let mut retry_result: Option<oneshot::Sender<()>> = None;
         loop {
@@ -1357,7 +1366,7 @@ impl MqttEventLoopTask {
                         retry_result = Some(result_sender);
                     }
                     Some(DriverCommand::BeginBatch { result_sender }) => {
-                        if let Some(error) = idle_reconnect_failure.take() {
+                        if let Some(error) = permanent_connection_error.take() {
                             drop(result_sender.send(Err(error)));
                             return;
                         }
@@ -1377,8 +1386,8 @@ impl MqttEventLoopTask {
                         batch_active = false;
                         pending_event = None;
                         publish_window = None;
-                        if paused && retry_at.is_none() {
-                            retry_at = Some(retry_deadline(self.retry_delay));
+                        if paused && retry_at.is_none() && permanent_connection_error.is_none() {
+                            retry_at = Some(idle_retry_deadline(self.retry_delay));
                         }
                         let _: Option<()> = result_sender.send(()).ok();
                     }
@@ -1427,7 +1436,7 @@ impl MqttEventLoopTask {
                         self.configured_max_packet_size,
                         &mut self.max_packet_size,
                     ).await
-                }, if pending_event.is_none() && !paused => match result {
+                }, if pending_event.is_none() && !paused && permanent_connection_error.is_none() => match result {
                     Ok(DriverEvent::Other) => {}
                     Ok(event @ DriverEvent::Reconnected {
                         max_packet_size,
@@ -1457,14 +1466,19 @@ impl MqttEventLoopTask {
                         if let Some(result_sender) = batch_start_result.take() {
                             drop(result_sender.send(Err(error)));
                             return;
+                        } else if !matches!(error, iggy_connector_sdk::Error::Connection(_)) {
+                            if batch_active {
+                                // The last acknowledgement can complete the batch before it reads this event.
+                                pending_event = Some(DriverEvent::ConnectionError(error.clone()));
+                            } else {
+                                warn!(
+                                    "MQTT sink connector ID {} stopped reconnecting while idle: {error}",
+                                    self.id
+                                );
+                            }
+                            permanent_connection_error = Some(error);
                         } else if batch_active {
                             pending_event = Some(DriverEvent::ConnectionError(error));
-                        } else if !matches!(error, iggy_connector_sdk::Error::Connection(_)) {
-                            warn!(
-                                "MQTT sink connector ID {} stopped reconnecting while idle: {error}",
-                                self.id
-                            );
-                            idle_reconnect_failure = Some(error);
                         } else {
                             if !idle_connection_error_logged {
                                 warn!(
@@ -1479,13 +1493,22 @@ impl MqttEventLoopTask {
                                 idle_connection_retries,
                                 self.max_retry_delay,
                             );
-                            retry_at = Some(retry_deadline(delay));
+                            retry_at = Some(idle_retry_deadline(delay));
                         }
                     }
                 },
             }
         }
     }
+}
+
+fn idle_retry_deadline(delay: Duration) -> tokio::time::Instant {
+    // Idle reconnects have no retry limit.
+    retry_deadline(if delay.is_zero() {
+        DEFAULT_RETRY_DELAY
+    } else {
+        delay
+    })
 }
 
 fn retry_deadline(delay: Duration) -> tokio::time::Instant {
@@ -1627,7 +1650,7 @@ pub fn publication_packet_size(
     1 + variable_integer_size(remaining_len) + remaining_len
 }
 
-fn mqtt5_properties_size(properties: &rumqttc::v5::mqttbytes::v5::PublishProperties) -> usize {
+pub fn mqtt5_properties_size(properties: &PublishProperties) -> usize {
     let mut len = 0;
     if properties.payload_format_indicator.is_some() {
         len += 2;
@@ -1819,14 +1842,6 @@ fn assemble_tls_client_config(
         })
 }
 
-fn confirmed_indexes(confirmed: &[bool]) -> Vec<usize> {
-    confirmed
-        .iter()
-        .enumerate()
-        .filter_map(|(index, confirmed)| confirmed.then_some(index))
-        .collect()
-}
-
 const fn mqtt5_qos(qos: rumqttc::QoS) -> rumqttc::v5::mqttbytes::QoS {
     match qos {
         rumqttc::QoS::AtMostOnce => rumqttc::v5::mqttbytes::QoS::AtMostOnce,
@@ -1999,11 +2014,18 @@ fn mqtt5_connection_error(error: Mqtt5ConnectionError, id: u32) -> iggy_connecto
         Mqtt5ConnectionError::ConnectionRefused(code) => mqtt5_connack_error(code, id),
         Mqtt5ConnectionError::Tls(error) => mqtt_tls_connection_error(&error, id),
         Mqtt5ConnectionError::MqttState(Mqtt5StateError::ServerDisconnect {
+            reason_code: DisconnectReasonCode::ServerMoved,
+            ..
+        }) => mqtt5_server_moved_error(id),
+        Mqtt5ConnectionError::MqttState(Mqtt5StateError::ServerDisconnect {
             reason_code:
-                DisconnectReasonCode::RetainNotSupported | DisconnectReasonCode::QoSNotSupported,
+                reason_code @ (DisconnectReasonCode::RetainNotSupported
+                | DisconnectReasonCode::QoSNotSupported
+                | DisconnectReasonCode::NotAuthorized
+                | DisconnectReasonCode::TopicNameInvalid),
             reason_string,
         }) => iggy_connector_sdk::Error::InvalidConfigValue(format!(
-            "MQTT 5 broker rejected the configured publication policy for connector ID {id}: {reason_string:?}"
+            "MQTT 5 broker disconnected connector ID {id} with {reason_code:?}: {reason_string:?}"
         )),
         error => iggy_connector_sdk::Error::Connection(format!(
             "MQTT 5 connection failed for connector ID {id}: {error}"
@@ -2083,8 +2105,9 @@ fn validate_mqtt5_broker_capabilities(
 fn mqtt5_connack_error(code: Mqtt5ConnectReturnCode, id: u32) -> iggy_connector_sdk::Error {
     use Mqtt5ConnectReturnCode::{
         BadAuthenticationMethod, BadUserNamePassword, Banned, ClientIdentifierNotValid,
-        ConnectionRateExceeded, NotAuthorized, QuotaExceeded, RefusedProtocolVersion, ServerBusy,
-        ServerMoved, ServerUnavailable, Success, UnsupportedProtocolVersion, UseAnotherServer,
+        ConnectionRateExceeded, NotAuthorized, PacketTooLarge, QuotaExceeded,
+        RefusedProtocolVersion, ServerBusy, ServerMoved, ServerUnavailable, Success,
+        UnsupportedProtocolVersion, UseAnotherServer,
     };
 
     match code {
@@ -2093,15 +2116,16 @@ fn mqtt5_connack_error(code: Mqtt5ConnectReturnCode, id: u32) -> iggy_connector_
                 "MQTT 5 broker rejected authentication for connector ID {id}: {code:?}"
             ))
         }
-        RefusedProtocolVersion | UnsupportedProtocolVersion | ClientIdentifierNotValid => {
-            iggy_connector_sdk::Error::InvalidConfigValue(format!(
-                "MQTT 5 broker rejected connection configuration for connector ID {id}: {code:?}"
-            ))
-        }
+        RefusedProtocolVersion
+        | UnsupportedProtocolVersion
+        | ClientIdentifierNotValid
+        | PacketTooLarge => iggy_connector_sdk::Error::InvalidConfigValue(format!(
+            "MQTT 5 broker rejected connection configuration for connector ID {id}: {code:?}"
+        )),
+        ServerMoved => mqtt5_server_moved_error(id),
         ServerUnavailable
         | ServerBusy
         | UseAnotherServer
-        | ServerMoved
         | ConnectionRateExceeded
         | QuotaExceeded => iggy_connector_sdk::Error::Connection(format!(
             "MQTT 5 broker temporarily rejected connection for connector ID {id}: {code:?}"
@@ -2111,6 +2135,12 @@ fn mqtt5_connack_error(code: Mqtt5ConnectReturnCode, id: u32) -> iggy_connector_
             "MQTT 5 broker rejected connection for connector ID {id}: {code:?}"
         )),
     }
+}
+
+fn mqtt5_server_moved_error(id: u32) -> iggy_connector_sdk::Error {
+    iggy_connector_sdk::Error::InvalidConfigValue(format!(
+        "MQTT 5 broker reported ServerMoved for connector ID {id}. Update broker_url to the new broker address."
+    ))
 }
 
 #[cfg(test)]
@@ -2331,7 +2361,7 @@ mod tests {
         state.apply(&DriverEvent::PubAck(41)).unwrap();
         state.apply(&DriverEvent::PubAck(43)).unwrap();
 
-        assert_eq!(state.confirmed_indexes(), vec![0, 1, 2]);
+        assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]
@@ -2345,7 +2375,7 @@ mod tests {
         state.apply(&DriverEvent::OutgoingPublish(52)).unwrap();
         state.apply(&DriverEvent::PubComp(52)).unwrap();
 
-        assert_eq!(state.confirmed_indexes(), vec![1]);
+        assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [1]);
         assert!(!state.is_complete());
 
         state.apply(&DriverEvent::PubComp(51)).unwrap();
@@ -2399,7 +2429,7 @@ mod tests {
                     driver.drive_window(&mut state, deadline).await
                 };
                 assert!(matches!(result, Ok(PublishWindowProgress::Complete)));
-                assert_eq!(state.confirmed_indexes(), [0]);
+                assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [0]);
             }
         });
     }
@@ -2466,7 +2496,7 @@ mod tests {
                     .drive_window(&mut state, Instant::now() + Duration::from_secs(1))
                     .await;
                 assert!(matches!(result, Err(error) if error.retryable && error.requires_requeue));
-                assert_eq!(state.confirmed_indexes(), [] as [usize; 0]);
+                assert!(state.confirmed_indexes().next().is_none());
             })
             .await
             .expect("MQTT 5 QoS 0 write test must finish");
@@ -2544,7 +2574,7 @@ mod tests {
                     .drive_window(&mut state, Instant::now() + Duration::from_secs(1))
                     .await;
                 assert!(matches!(result, Err(error) if error.retryable && error.requires_requeue));
-                assert_eq!(state.confirmed_indexes(), [0]);
+                assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [0]);
             })
             .await
             .expect("MQTT QoS 0 flush test must finish");
@@ -2645,7 +2675,7 @@ mod tests {
             let mut sink = MqttSink::new(1, config);
             sink.enable_at_least_once().unwrap();
             let publications = sink
-                .prepare_publications(&metadata, test_messages())
+                .prepare_publications(&metadata, 1, test_messages())
                 .unwrap();
             sink.in_flight_publications.store(2, Ordering::Relaxed);
             let mut accounting = PublicationAccounting {
@@ -2658,6 +2688,7 @@ mod tests {
             let result = sink.account_window_outcomes(
                 &mut WindowOutcomeAccounting {
                     topic_metadata: &metadata,
+                    partition_id: 1,
                     publications: &publications,
                     confirmed: &mut accounting.confirmed,
                     skipped: &mut skipped,
@@ -2673,7 +2704,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(Error::InvalidRecordValue(message)) if message.contains("offset: 11")
+                    Err(Error::InvalidRecordValue(message)) if message.contains("partition_id: 1, offset: 11")
                 ));
             }
             assert_eq!(accounting.confirmed, [true, skip_undeliverable_records]);
@@ -2712,7 +2743,7 @@ mod tests {
             .unwrap();
 
         assert!(state.is_complete());
-        assert_eq!(state.confirmed_indexes(), vec![1]);
+        assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [1]);
     }
 
     #[test]
@@ -2750,7 +2781,7 @@ mod tests {
             .unwrap_err();
 
         assert!(error.retryable());
-        assert_eq!(state.confirmed_indexes(), [] as [usize; 0]);
+        assert!(state.confirmed_indexes().next().is_none());
         assert!(state.rejected_publications().next().is_none());
     }
 
@@ -2791,7 +2822,7 @@ mod tests {
             .unwrap();
 
         assert!(state.is_complete());
-        assert_eq!(state.confirmed_indexes(), vec![1]);
+        assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [1]);
     }
 
     #[test]
@@ -2851,35 +2882,30 @@ mod tests {
 
         assert!(error.retryable());
         assert!(!state.is_complete());
-        assert_eq!(state.confirmed_indexes(), [] as [usize; 0]);
+        assert!(state.confirmed_indexes().next().is_none());
         assert!(state.rejected_publications().next().is_none());
     }
 
     #[test]
-    fn given_mqtt_five_policy_disconnect_should_return_configuration_error() {
-        let qos_error = mqtt5_connection_error(
-            rumqttc::v5::ConnectionError::MqttState(rumqttc::v5::StateError::ServerDisconnect {
-                reason_code: DisconnectReasonCode::QoSNotSupported,
-                reason_string: None,
-            }),
-            1,
-        );
-        let retain_error = mqtt5_connection_error(
-            rumqttc::v5::ConnectionError::MqttState(rumqttc::v5::StateError::ServerDisconnect {
-                reason_code: DisconnectReasonCode::RetainNotSupported,
-                reason_string: None,
-            }),
-            1,
-        );
+    fn given_mqtt_five_policy_disconnect_should_return_permanent_error() {
+        for reason_code in [
+            DisconnectReasonCode::QoSNotSupported,
+            DisconnectReasonCode::RetainNotSupported,
+            DisconnectReasonCode::NotAuthorized,
+            DisconnectReasonCode::TopicNameInvalid,
+        ] {
+            let error = mqtt5_connection_error(
+                rumqttc::v5::ConnectionError::MqttState(
+                    rumqttc::v5::StateError::ServerDisconnect {
+                        reason_code,
+                        reason_string: None,
+                    },
+                ),
+                1,
+            );
 
-        assert!(matches!(
-            qos_error,
-            iggy_connector_sdk::Error::InvalidConfigValue(_)
-        ));
-        assert!(matches!(
-            retain_error,
-            iggy_connector_sdk::Error::InvalidConfigValue(_)
-        ));
+            assert!(error.is_permanent(), "{reason_code:?}: {error}");
+        }
     }
 
     #[test]
@@ -2907,43 +2933,71 @@ mod tests {
     }
 
     #[test]
-    fn given_permanent_idle_refusal_when_starting_batch_should_return_saved_error() {
+    fn given_permanent_broker_error_when_starting_batch_should_return_saved_error() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
         runtime.block_on(async {
-            timeout(Duration::from_secs(5), async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let mut config = test_config();
-                config.broker_url = format!("mqtt://{}", listener.local_addr().unwrap());
-                config.max_retries = Some(0);
-                let mut sink = MqttSink::new(1, config);
-                sink.retry_delay = Duration::from_millis(1);
+            for (packet, reason, reconnect, batch_active) in [
+                (&[0x20, 3, 0, 0x87, 0][..], "NotAuthorized", true, false),
+                (&[0x20, 3, 0, 0x95, 0][..], "PacketTooLarge", true, false),
+                (&[0x20, 3, 0, 0x9D, 0][..], "ServerMoved", true, false),
+                (&[0xE0, 2, 0x9D, 0][..], "ServerMoved", false, false),
+                (&[0xE0, 2, 0x9D, 0][..], "ServerMoved", false, true),
+            ] {
+                timeout(Duration::from_secs(5), async {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let mut config = test_config();
+                    config.broker_url = format!("mqtt://{}", listener.local_addr().unwrap());
+                    config.max_retries = Some(0);
+                    let mut sink = MqttSink::new(1, config);
+                    sink.retry_delay = Duration::from_millis(1);
 
-                let (driver, first_socket) = tokio::join!(sink.connect_driver(), async {
-                    let mut socket = accept_mqtt_connect(&listener).await;
-                    send_mqtt5_connack(&mut socket, 4096, false).await;
-                    socket
-                });
-                let mut driver = driver.unwrap();
-                drop(first_socket);
+                    let (driver, first_socket) = tokio::join!(sink.connect_driver(), async {
+                        let mut socket = accept_mqtt_connect(&listener).await;
+                        send_mqtt5_connack(&mut socket, 4096, false).await;
+                        socket
+                    });
+                    let mut driver = driver.unwrap();
+                    let mut socket = if reconnect {
+                        drop(first_socket);
+                        accept_mqtt_connect(&listener).await
+                    } else {
+                        first_socket
+                    };
 
-                let mut socket = accept_mqtt_connect(&listener).await;
-                // MQTT 5 CONNACK with reason code Not Authorized and no properties.
-                socket.write_all(&[0x20, 3, 0, 0x87, 0]).await.unwrap();
-                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
-                assert!(
-                    timeout(Duration::from_millis(100), listener.accept())
-                        .await
-                        .is_err(),
-                    "the driver must stop reconnecting after the refusal"
-                );
+                    if batch_active {
+                        assert_eq!(driver.begin_batch().await.unwrap(), 4096);
+                    }
+                    socket.write_all(packet).await.unwrap();
+                    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                    if batch_active {
+                        // Model a completed window that no longer reads batch events.
+                        while driver.events.is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                        driver.end_batch().await.unwrap();
+                    }
+                    assert!(
+                        timeout(Duration::from_millis(100), listener.accept())
+                            .await
+                            .is_err(),
+                        "the driver must stop reconnecting after {reason}"
+                    );
 
-                assert!(matches!(
-                    driver.begin_batch().await,
-                    Err(Error::InvalidConfigValue(message)) if message.contains("NotAuthorized")
-                ));
-            })
-            .await
-            .expect("the next batch must receive the idle broker refusal");
+                    let error = driver.begin_batch().await.unwrap_err();
+                    assert!(error.is_permanent(), "{reason}: {error}");
+                    assert!(
+                        matches!(
+                            error,
+                            Error::InvalidConfigValue(ref message)
+                                if message.contains(reason)
+                                    && (reason != "ServerMoved" || message.contains("broker_url"))
+                        ),
+                        "unexpected error for {reason}: {error}"
+                    );
+                })
+                .await
+                .expect("the next batch must receive the saved broker error");
+            }
         });
     }
 
@@ -3062,7 +3116,7 @@ mod tests {
                 };
 
                 let (result, _socket) =
-                    tokio::join!(sink.publish_messages(&metadata, test_messages()), broker);
+                    tokio::join!(sink.publish_messages(&metadata, 1, test_messages()), broker);
                 assert_eq!(result.unwrap(), 2);
             })
             .await
@@ -3161,9 +3215,9 @@ mod tests {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             assert!(matches!(
                 driver.drive_window(&mut state, deadline.into_std()).await,
-                Ok(PublishWindowProgress::Complete)
+                Ok(PublishWindowProgress::CompleteAfterDisconnect)
             ));
-            assert_eq!(state.confirmed_indexes(), [0]);
+            assert_eq!(state.confirmed_indexes().collect::<Vec<_>>(), [0]);
         });
     }
 
@@ -3260,7 +3314,7 @@ mod tests {
                     };
 
                     let (result, _socket) =
-                        tokio::join!(sink.publish_messages(&metadata, messages), broker);
+                        tokio::join!(sink.publish_messages(&metadata, 1, messages), broker);
                     assert_eq!(result.unwrap(), 2);
                 })
                 .await
@@ -3314,7 +3368,7 @@ mod tests {
                 };
 
                 let (result, _socket) =
-                    tokio::join!(sink.publish_messages(&metadata, test_messages()), broker);
+                    tokio::join!(sink.publish_messages(&metadata, 1, test_messages()), broker);
                 assert_eq!(result.unwrap(), 2);
             })
             .await
@@ -3386,7 +3440,7 @@ mod tests {
                         };
 
                         let (result, _socket) =
-                            tokio::join!(sink.publish_messages(&metadata, messages), broker);
+                            tokio::join!(sink.publish_messages(&metadata, 1, messages), broker);
                         if skip {
                             assert_eq!(result.unwrap(), 1);
                         } else {
@@ -3481,7 +3535,7 @@ mod tests {
                 };
 
                 let (result, _socket) =
-                    tokio::try_join!(sink.publish_messages(&metadata, messages), async {
+                    tokio::try_join!(sink.publish_messages(&metadata, 1, messages), async {
                         Ok(broker.await)
                     })
                     .unwrap();

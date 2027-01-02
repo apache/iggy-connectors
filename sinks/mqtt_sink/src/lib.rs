@@ -113,6 +113,8 @@ const DEFAULT_REQUEST_CAPACITY: usize = 32;
 const DEFAULT_MAX_IN_FLIGHT: usize = 10;
 const DEFAULT_SESSION_EXPIRY_INTERVAL: u32 = 3600;
 const DEFAULT_MAX_PACKET_SIZE: usize = 1024 * 1024;
+// One control byte and four Remaining Length bytes precede the largest MQTT packet body.
+const MAX_MQTT_PACKET_SIZE: usize = 1 + 4 + 268_435_455;
 const MAX_PUBLISH_TIMEOUT: Duration = Duration::from_hours(1);
 
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(u16::MAX as u64);
@@ -179,7 +181,7 @@ pub struct MqttSinkConfig {
     pub max_retry_delay: Option<String>,
     /// Maximum number of messages in flight at the broker.
     pub max_in_flight: Option<usize>,
-    /// Maximum outgoing MQTT packet size in bytes.
+    /// Maximum outgoing MQTT PUBLISH packet size in bytes, capped at the protocol limit.
     pub max_packet_size: Option<usize>,
     /// When true, logs the number of messages published in each successful batch at `info`.
     /// Otherwise, logs the count at `debug`.
@@ -317,6 +319,7 @@ struct PublicationAccounting<'a> {
 
 struct WindowOutcomeAccounting<'a> {
     topic_metadata: &'a TopicMetadata,
+    partition_id: u32,
     publications: &'a [PreparedPublication],
     confirmed: &'a mut [bool],
     skipped: &'a mut u64,
@@ -327,6 +330,7 @@ impl PublicationAccounting<'_> {
     fn validate_packet_sizes(
         &mut self,
         topic_metadata: &TopicMetadata,
+        partition_id: u32,
         publications: &[PreparedPublication],
         skipped: &mut u64,
         max_packet_size: usize,
@@ -340,6 +344,7 @@ impl PublicationAccounting<'_> {
             }
             self.sink.handle_undeliverable_record(
                 topic_metadata,
+                partition_id,
                 publication.offset,
                 format_args!(
                     "oversized packet: packet_size: {}, max_packet_size: {max_packet_size}",
@@ -375,7 +380,10 @@ impl MqttSink {
         let max_retries = config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
         let max_in_flight =
             u16::try_from(config.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT)).ok();
-        let max_packet_size = config.max_packet_size.unwrap_or(DEFAULT_MAX_PACKET_SIZE);
+        let max_packet_size = config
+            .max_packet_size
+            .unwrap_or(DEFAULT_MAX_PACKET_SIZE)
+            .min(MAX_MQTT_PACKET_SIZE);
         let client_id = config.client_id.clone().unwrap_or_else(generated_client_id);
         let validated_qos = rumqttc_v4::mqttbytes::qos(config.qos).ok();
 
@@ -656,6 +664,7 @@ impl MqttSink {
 
             self.handle_undeliverable_record(
                 accounting.topic_metadata,
+                accounting.partition_id,
                 accounting.publications[index].offset,
                 format_args!("broker rejection: {rejection}"),
             )?;
@@ -669,18 +678,19 @@ impl MqttSink {
     fn handle_undeliverable_record(
         &self,
         topic_metadata: &TopicMetadata,
+        partition_id: u32,
         offset: u64,
         reason: std::fmt::Arguments<'_>,
     ) -> Result<(), Error> {
         if self.at_least_once && !self.config.skip_undeliverable_records {
             return Err(Error::InvalidRecordValue(format!(
-                "Cannot publish MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
+                "Cannot publish MQTT record for connector with ID {}: stream: {}, topic: {}, partition_id: {partition_id}, offset: {offset}: {reason}",
                 self.id, topic_metadata.stream, topic_metadata.topic
             )));
         }
         let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
         warn!(
-            "Skipping MQTT record for connector with ID {}: stream: {}, topic: {}, offset: {offset}: {reason}",
+            "Skipping MQTT record for connector with ID {}: stream: {}, topic: {}, partition_id: {partition_id}, offset: {offset}: {reason}",
             self.id, topic_metadata.stream, topic_metadata.topic
         );
         Ok(())
@@ -695,6 +705,7 @@ impl MqttSink {
     fn prepare_publications(
         &self,
         topic_metadata: &TopicMetadata,
+        partition_id: u32,
         messages: Vec<ConsumedMessage>,
     ) -> Result<Vec<PreparedPublication>, Error> {
         let batch_topic = match prepare_batch_topic(
@@ -709,6 +720,7 @@ impl MqttSink {
                 for message in messages {
                     self.handle_undeliverable_record(
                         topic_metadata,
+                        partition_id,
                         message.offset,
                         format_args!("invalid batch topic: {error}"),
                     )?;
@@ -717,7 +729,7 @@ impl MqttSink {
             }
             Err(error) => {
                 warn!(
-                    "Rejecting MQTT batch for connector with ID {} because batch topic is invalid, stream: {}, topic: {}: {error}",
+                    "Rejecting MQTT batch for connector with ID {} because batch topic is invalid, stream: {}, topic: {}, partition_id: {partition_id}: {error}",
                     self.id, topic_metadata.stream, topic_metadata.topic
                 );
                 let _: u64 = self.publish_errors.fetch_add(1, Ordering::Relaxed);
@@ -742,6 +754,7 @@ impl MqttSink {
                 }
                 Ok(publication) => self.handle_undeliverable_record(
                     topic_metadata,
+                    partition_id,
                     offset,
                     format_args!(
                         "oversized packet: packet_size: {}, max_packet_size: {}",
@@ -750,6 +763,7 @@ impl MqttSink {
                 ),
                 Err(error) => self.handle_undeliverable_record(
                     topic_metadata,
+                    partition_id,
                     offset,
                     format_args!("invalid record: {error}"),
                 ),
@@ -769,10 +783,11 @@ impl MqttSink {
     async fn publish_messages(
         &self,
         topic_metadata: &TopicMetadata,
+        partition_id: u32,
         messages: Vec<ConsumedMessage>,
     ) -> Result<u64, Error> {
         let qos = self.qos()?;
-        let publications = self.prepare_publications(topic_metadata, messages)?;
+        let publications = self.prepare_publications(topic_metadata, partition_id, messages)?;
         if publications.is_empty() {
             return Ok(0);
         }
@@ -831,13 +846,14 @@ impl MqttSink {
             connection_retries = 0;
             accounting.validate_packet_sizes(
                 topic_metadata,
+                partition_id,
                 &publications,
                 &mut skipped,
                 max_packet_size,
             )?;
             let mut pending_indices = unconfirmed_publication_indexes(&accounting.confirmed);
             let mut window_start = 0;
-            while window_start < pending_indices.len() {
+            'windows: while window_start < pending_indices.len() {
                 let window_end = (window_start + max_in_flight).min(pending_indices.len());
                 let mut window_indices = &pending_indices[window_start..window_end];
                 if qos == MqttQos::ExactlyOnce {
@@ -879,10 +895,14 @@ impl MqttSink {
                         cleaned_after_timeout = true;
                     }
                     match progress {
-                        Ok(PublishWindowProgress::Complete) => {
+                        Ok(
+                            completion @ (PublishWindowProgress::Complete
+                            | PublishWindowProgress::CompleteAfterDisconnect),
+                        ) => {
                             self.account_window_outcomes(
                                 &mut WindowOutcomeAccounting {
                                     topic_metadata,
+                                    partition_id,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
                                     skipped: &mut skipped,
@@ -890,12 +910,27 @@ impl MqttSink {
                                 },
                                 &window_state,
                             )?;
+                            if cleaned_after_timeout
+                                || matches!(
+                                    completion,
+                                    PublishWindowProgress::CompleteAfterDisconnect
+                                )
+                            {
+                                if accounting.confirmed.iter().all(|&confirmed| confirmed) {
+                                    if cleaned_after_timeout {
+                                        break 'publish;
+                                    }
+                                    break 'windows;
+                                }
+                                continue 'publish;
+                            }
                             break;
                         }
                         Ok(PublishWindowProgress::Expired(index)) => {
                             let publication_index = window_indices[index];
                             self.handle_undeliverable_record(
                                 topic_metadata,
+                                partition_id,
                                 publications[publication_index].offset,
                                 format_args!("expired envelope"),
                             )
@@ -906,7 +941,6 @@ impl MqttSink {
                                     window_indices,
                                     window_state
                                         .confirmed_indexes()
-                                        .into_iter()
                                         .filter(|&confirmed_index| confirmed_index != index),
                                 );
                             })?;
@@ -969,6 +1003,7 @@ impl MqttSink {
                             self.account_window_outcomes(
                                 &mut WindowOutcomeAccounting {
                                     topic_metadata,
+                                    partition_id,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
                                     skipped: &mut skipped,
@@ -1007,6 +1042,7 @@ impl MqttSink {
                             self.account_window_outcomes(
                                 &mut WindowOutcomeAccounting {
                                     topic_metadata,
+                                    partition_id,
                                     publications: &publications,
                                     confirmed: &mut accounting.confirmed,
                                     skipped: &mut skipped,
@@ -1074,18 +1110,11 @@ impl MqttSink {
                     }
                     window_deadline = self.publish_window_deadline()?;
                 }
-                if cleaned_after_timeout {
-                    // The completed window needs no replay. Start the next one on a connected driver.
-                    drop(active_driver);
-                    if accounting.confirmed.iter().all(|&confirmed| confirmed) {
-                        break 'publish;
-                    }
-                    continue 'publish;
-                }
                 window_start += window_indices.len();
                 if recheck_packet_limit && window_start < pending_indices.len() {
                     accounting.validate_packet_sizes(
                         topic_metadata,
+                        partition_id,
                         &publications,
                         &mut skipped,
                         max_packet_size,
@@ -1196,10 +1225,17 @@ impl Sink for MqttSink {
     async fn consume(
         &self,
         topic_metadata: &TopicMetadata,
-        _messages_metadata: MessagesMetadata,
+        messages_metadata: MessagesMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
-        let published = self.publish_messages(topic_metadata, messages).await?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+
+        let received = messages.len() as u64;
+        let published = self
+            .publish_messages(topic_metadata, messages_metadata.partition_id, messages)
+            .await?;
         if self.verbose {
             info!(
                 "Published {published} messages to MQTT for connector with ID {}",
@@ -1210,6 +1246,13 @@ impl Sink for MqttSink {
                 "Published {published} messages to MQTT for connector with ID {}",
                 self.id
             );
+        }
+        if !self.at_least_once && published < received {
+            let dropped = received - published;
+            return Err(Error::InvalidRecordValue(format!(
+                "Dropped {dropped} of {received} MQTT records for connector with ID {}",
+                self.id
+            )));
         }
         Ok(())
     }
@@ -1303,18 +1346,18 @@ fn validate_keep_alive(protocol: MqttProtocol, keep_alive: Duration) -> Result<u
             MAX_KEEP_ALIVE.as_secs()
         )));
     };
-    let minimum_keep_alive = match protocol {
-        MqttProtocol::Mqtt311 => Duration::from_secs(1),
-        MqttProtocol::Mqtt5 => Duration::from_secs(5),
-    };
-    let invalid = match protocol {
-        MqttProtocol::Mqtt311 => !keep_alive.is_zero() && keep_alive < minimum_keep_alive,
-        MqttProtocol::Mqtt5 => keep_alive < minimum_keep_alive,
-    };
-    if invalid {
-        return Err(Error::InvalidConfigValue(format!(
-            "keep_alive must be at least {minimum_keep_alive:?} for {protocol}"
-        )));
+    match protocol {
+        MqttProtocol::Mqtt311 if !keep_alive.is_zero() && keep_alive_secs == 0 => {
+            return Err(Error::InvalidConfigValue(format!(
+                "keep_alive must be at least 1s for {protocol}"
+            )));
+        }
+        MqttProtocol::Mqtt5 if keep_alive.subsec_nanos() != 0 => {
+            return Err(Error::InvalidConfigValue(format!(
+                "keep_alive must be a whole number of seconds for {protocol}"
+            )));
+        }
+        MqttProtocol::Mqtt311 | MqttProtocol::Mqtt5 => {}
     }
     Ok(keep_alive_secs)
 }
@@ -1388,15 +1431,31 @@ mod tests {
     }
 
     #[test]
-    fn given_mqtt5_zero_keep_alive_should_reject_configuration() {
-        let mut config = test_config();
-        config.keep_alive = Some("0s".to_string());
-        let sink = MqttSink::new(1, config);
+    fn given_valid_mqtt5_keep_alive_when_validating_should_preserve_seconds() {
+        for seconds in [0, 1, 4, u16::MAX] {
+            let mut config = test_config();
+            config.keep_alive = Some(format!("{seconds}s"));
+            let sink = MqttSink::new(1, config);
 
-        assert!(matches!(
-            sink.validate_config(),
-            Err(Error::InvalidConfigValue(message)) if message.contains("keep_alive")
-        ));
+            assert_eq!(sink.validate_config().unwrap().keep_alive, seconds);
+        }
+    }
+
+    #[test]
+    fn given_invalid_mqtt5_keep_alive_when_validating_should_reject_configuration() {
+        for value in ["5500ms", "65536s"] {
+            let mut config = test_config();
+            config.keep_alive = Some(value.to_string());
+            let sink = MqttSink::new(1, config);
+
+            assert!(
+                matches!(
+                    sink.validate_config(),
+                    Err(Error::InvalidConfigValue(message)) if message.contains("keep_alive")
+                ),
+                "expected keep_alive validation to reject {value}"
+            );
+        }
     }
 
     #[test]
@@ -1606,7 +1665,7 @@ mod tests {
         let error = runtime.block_on(async {
             timeout(
                 Duration::from_secs(1),
-                sink.publish_messages(&metadata, test_messages()),
+                sink.publish_messages(&metadata, 1, test_messages()),
             )
             .await
             .expect("reconnect attempts must finish")
@@ -1616,6 +1675,15 @@ mod tests {
         assert!(matches!(error, Error::Connection(_)));
         assert_eq!(sink.in_flight_publications.load(Ordering::Relaxed), 0);
         assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn given_packet_limit_above_mqtt_maximum_when_constructing_should_cap_limit() {
+        let mut config = test_config();
+        config.max_packet_size = Some(268_435_461);
+        let sink = MqttSink::new(1, config);
+
+        assert_eq!(sink.max_packet_size, 268_435_460);
     }
 
     #[test]
@@ -1649,7 +1717,7 @@ mod tests {
         ];
 
         let publications = sink
-            .prepare_publications(&metadata, messages)
+            .prepare_publications(&metadata, 2, messages)
             .expect("oversized record must not reject valid records");
 
         assert_eq!(publications.len(), 1);
@@ -1670,6 +1738,30 @@ mod tests {
     }
 
     #[test]
+    fn given_empty_batch_when_topic_template_resolves_to_wildcard_should_succeed() {
+        let mut config = test_config();
+        config.topic = None;
+        config.topic_mode = TopicMode::Template;
+        config.topic_template = Some("{topic}".to_string());
+        let mut sink = MqttSink::new(1, config);
+        sink.enable_at_least_once().unwrap();
+        let topic_metadata = TopicMetadata {
+            stream: "devices".to_string(),
+            topic: "events+raw".to_string(),
+        };
+        let messages_metadata = MessagesMetadata {
+            partition_id: 1,
+            current_offset: 10,
+            schema: iggy_connector_sdk::Schema::Raw,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime must start");
+
+        runtime
+            .block_on(sink.consume(&topic_metadata, messages_metadata, Vec::new()))
+            .expect("empty batches must succeed without routing");
+    }
+
+    #[test]
     fn given_at_least_once_when_preparing_oversized_record_should_require_skip_opt_in() {
         let metadata = TopicMetadata {
             stream: "devices".to_string(),
@@ -1685,7 +1777,7 @@ mod tests {
 
             let mut messages = test_messages();
             messages[1].payload = Payload::Raw(vec![b'x'; 64]);
-            let result = sink.prepare_publications(&metadata, messages);
+            let result = sink.prepare_publications(&metadata, 2, messages);
 
             if skip_undeliverable_records {
                 let publications = result.unwrap();
@@ -1694,7 +1786,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(Error::InvalidRecordValue(message)) if message.contains("offset: 11")
+                    Err(Error::InvalidRecordValue(message)) if message.contains("partition_id: 2, offset: 11")
                 ));
             }
             assert_eq!(sink.publish_errors.load(Ordering::Relaxed), 1);

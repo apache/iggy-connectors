@@ -28,7 +28,7 @@ use integration::harness::{TestBinaryError, TestFixture, TestHarness};
 use rumqttc_v4::{
     AsyncClient as Mqtt311Client, Broker as Mqtt311Broker, Event as Mqtt311Event,
     EventLoop as Mqtt311EventLoop, Incoming as Mqtt311Incoming, MqttOptions as Mqtt311Options,
-    mqttbytes::QoS as Mqtt311Qos,
+    SubscribeReasonCode as Mqtt311SubscribeReasonCode, mqttbytes::QoS as Mqtt311Qos,
 };
 use rumqttc_v5::{
     AsyncClient as Mqtt5Client, Broker as Mqtt5Broker, BrokerSessionResumePolicy,
@@ -36,7 +36,7 @@ use rumqttc_v5::{
     MqttOptions as Mqtt5Options, Outgoing as Mqtt5Outgoing,
     mqttbytes::{
         FixedHeader, QoS as Mqtt5Qos,
-        v5::{Publish, PublishProperties},
+        v5::{Publish, PublishProperties, SubscribeReasonCode as Mqtt5SubscribeReasonCode},
     },
 };
 use std::{
@@ -987,6 +987,7 @@ impl TestFixture for MqttSinkEnvelopeFixture {
                         "devices/roof/telemetry".to_string(),
                         "devices/valid/one".to_string(),
                         "devices/valid/two".to_string(),
+                        "fallback/test_stream/test_topic".to_string(),
                     ],
                 },
             )
@@ -1039,11 +1040,11 @@ impl MqttSubscriber {
         for filter in subscription_filters {
             match &subscriber {
                 Self::Mqtt311 { client, .. } => client
-                    .subscribe(filter, Mqtt311Qos::AtLeastOnce)
+                    .subscribe(filter, Mqtt311Qos::ExactlyOnce)
                     .await
                     .map_err(|error| error.to_string()),
                 Self::Mqtt5 { client, .. } => client
-                    .subscribe(filter, Mqtt5Qos::AtLeastOnce)
+                    .subscribe(filter, Mqtt5Qos::ExactlyOnce)
                     .await
                     .map_err(|error| error.to_string()),
             }
@@ -1060,17 +1061,45 @@ impl MqttSubscriber {
                     Self::Mqtt311 { event_loop, .. } => event_loop
                         .poll()
                         .await
-                        .map(|event| {
-                            matches!(event, Mqtt311Event::Incoming(Mqtt311Incoming::SubAck(_)))
-                        })
-                        .map_err(|error| error.to_string()),
+                        .map_err(|error| error.to_string())
+                        .and_then(|event| match event {
+                            Mqtt311Event::Incoming(Mqtt311Incoming::SubAck(ack)) => {
+                                if ack.return_codes
+                                    == [Mqtt311SubscribeReasonCode::Success(
+                                        Mqtt311Qos::ExactlyOnce,
+                                    )]
+                                {
+                                    Ok(true)
+                                } else {
+                                    Err(format!(
+                                        "Expected MQTT 3.1.1 QoS 2 grant, got {:?}",
+                                        ack.return_codes
+                                    ))
+                                }
+                            }
+                            Mqtt311Event::Incoming(_) | Mqtt311Event::Outgoing(_) => Ok(false),
+                        }),
                     Self::Mqtt5 { event_loop, .. } => event_loop
                         .poll()
                         .await
-                        .map(|event| {
-                            matches!(event, Mqtt5Event::Incoming(Mqtt5Incoming::SubAck(_)))
-                        })
-                        .map_err(|error| error.to_string()),
+                        .map_err(|error| error.to_string())
+                        .and_then(|event| match event {
+                            Mqtt5Event::Incoming(Mqtt5Incoming::SubAck(ack)) => {
+                                if ack.return_codes
+                                    == [Mqtt5SubscribeReasonCode::Success(Mqtt5Qos::ExactlyOnce)]
+                                {
+                                    Ok(true)
+                                } else {
+                                    Err(format!(
+                                        "Expected MQTT 5 QoS 2 grant, got {:?}",
+                                        ack.return_codes
+                                    ))
+                                }
+                            }
+                            Mqtt5Event::Incoming(_)
+                            | Mqtt5Event::Outgoing(_)
+                            | Mqtt5Event::Auth(_) => Ok(false),
+                        }),
                 }
                 .map_err(|error| TestBinaryError::FixtureSetup {
                     fixture_type: "MqttSubscriber".to_string(),

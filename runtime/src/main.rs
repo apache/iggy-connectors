@@ -44,12 +44,15 @@ use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
     PLUGIN_INTERFACE_VERSION, StreamDecoder, StreamEncoder,
     sink::ConsumeCallback,
-    source::{BatchResultCallback, HandleCallback, SendCallback, SourceStoppedCallback},
+    source::{
+        BatchResultCallback, HandleCallback, SendCallback, SourcePollErrorCallback,
+        SourceStoppedCallback,
+    },
     transforms::Transform,
 };
 use mimalloc::MiMalloc;
 use shutdown::ShutdownSignal;
-use source::RegisterStopCallback;
+use source::{RegisterPollErrorCallback, RegisterStopCallback};
 use state::StateStorage;
 use std::{
     collections::HashMap,
@@ -136,6 +139,9 @@ pub(crate) struct SourceApi {
     iggy_source_handle_v2: extern "C" fn(id: u32, callback: SendCallback) -> i32,
     iggy_source_register_stop_callback:
         Option<extern "C" fn(id: u32, callback: SourceStoppedCallback) -> i32>,
+    // Optional, so that plugins built before it still load.
+    iggy_source_register_poll_error_callback:
+        Option<extern "C" fn(id: u32, callback: SourcePollErrorCallback) -> i32>,
     iggy_source_batch_result: extern "C" fn(plugin_id: u32, batch_id: u64, result: u8) -> i32,
     iggy_source_close: extern "C" fn(id: u32) -> i32,
     iggy_source_version: extern "C" fn() -> *const std::ffi::c_char,
@@ -303,6 +309,7 @@ async fn run() -> Result<(), RuntimeError> {
         let container = source.container;
         let handle_callback = container.iggy_source_handle_v2;
         let register_stop_callback = container.iggy_source_register_stop_callback;
+        let register_poll_error_callback = container.iggy_source_register_poll_error_callback;
         let batch_result_callback = container.iggy_source_batch_result;
         for plugin in &source.plugins {
             let _: Option<_> =
@@ -311,6 +318,7 @@ async fn run() -> Result<(), RuntimeError> {
         source_wrappers.push(SourceConnectorWrapper {
             handle_callback,
             register_stop_callback,
+            register_poll_error_callback,
             batch_result_callback,
             plugins: source.plugins,
         });
@@ -693,6 +701,7 @@ struct SourceConnectorProducer {
 struct SourceConnectorWrapper {
     handle_callback: HandleCallback,
     register_stop_callback: Option<RegisterStopCallback>,
+    register_poll_error_callback: Option<RegisterPollErrorCallback>,
     batch_result_callback: BatchResultCallback,
     plugins: Vec<SourceConnectorPlugin>,
 }

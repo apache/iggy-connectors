@@ -307,7 +307,7 @@ impl RandomSource {
 
 Now implement `Source` for `RandomSource`. Each `poll()` waits for `interval`, builds a batch without exceeding `max_count`, and stages a candidate checkpoint. The runtime sends the batch, saves its optional checkpoint, and calls `on_batch_result()`. Only `Ack` commits the in-memory count. `Nack` discards the candidate. After restart, `new()` receives the last persisted checkpoint. Once the limit is reached, polls return empty messages and no new state.
 
-The SDK permits only one batch in flight. Returning an error from `on_batch_result()` stops polling. Returning an error from `poll()` logs the error and continues the polling loop. A source that tracks a cursor or performs destructive upstream work must implement the callback instead of relying on its default no-op.
+The SDK permits only one batch in flight. Returning an error from `on_batch_result()` stops polling. Returning an error from `poll()` logs the error, counts it in the runtime's `/stats` `errors` and continues the polling loop. A source that tracks a cursor or performs destructive upstream work must implement the callback instead of relying on its default no-op.
 
 ```rust
 #[async_trait]

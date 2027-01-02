@@ -76,6 +76,9 @@ pub const BATCH_RESULT_STOPS_SOURCE: i32 = 1;
 /// Notify the host that polling stopped and supply the reason.
 pub type SourceStoppedCallback = extern "C" fn(plugin_id: u32, reason: u8);
 
+/// Tell the host that one `poll()` call returned an error. The source keeps polling.
+pub type SourcePollErrorCallback = extern "C" fn(plugin_id: u32);
+
 /// Reason source polling stopped, reported by the SDK callback or the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -253,6 +256,7 @@ pub struct SourceContainer<T: Source + std::fmt::Debug> {
     consecutive_nacks: Arc<AtomicU32>,
     batch_policy: BatchPolicy,
     stop_callback: Option<SourceStoppedCallback>,
+    poll_error_callback: Option<SourcePollErrorCallback>,
     closing: Arc<AtomicBool>,
 }
 
@@ -269,6 +273,7 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             consecutive_nacks: Arc::new(AtomicU32::new(0)),
             batch_policy: BatchPolicy::default(),
             stop_callback: None,
+            poll_error_callback: None,
             closing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -417,6 +422,7 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         let pending_batch = Arc::clone(&self.pending_batch);
         let consecutive_nacks = Arc::clone(&self.consecutive_nacks);
         let batch_policy = self.batch_policy;
+        let poll_error_callback = self.poll_error_callback;
         let stop_notification = StopNotification {
             plugin_id,
             callback: self.stop_callback,
@@ -433,6 +439,7 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
                 pending_batch,
                 consecutive_nacks,
                 batch_policy,
+                poll_error_callback,
             )
             .await;
             stop_notification.report(reason);
@@ -449,6 +456,15 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             return -1;
         }
         self.stop_callback = Some(callback);
+        0
+    }
+
+    #[doc(hidden)]
+    pub fn register_poll_error_callback(&mut self, callback: SourcePollErrorCallback) -> i32 {
+        if self.source.is_none() || self.task.is_some() {
+            return -1;
+        }
+        self.poll_error_callback = Some(callback);
         0
     }
 
@@ -495,6 +511,10 @@ async fn reject_batch<T: Source>(
         .then_some(SourceStopReason::Shutdown)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The poll task takes the host callbacks and the batch state of its container"
+)]
 async fn handle_messages<T, F>(
     plugin_id: u32,
     source: Arc<T>,
@@ -503,6 +523,7 @@ async fn handle_messages<T, F>(
     pending_batch: Arc<Mutex<Option<PendingBatch>>>,
     consecutive_nacks: Arc<AtomicU32>,
     policy: BatchPolicy,
+    poll_error_callback: Option<SourcePollErrorCallback>,
 ) -> SourceStopReason
 where
     T: Source,
@@ -518,6 +539,7 @@ where
             consecutive_nacks,
         },
         policy,
+        poll_error_callback,
         postcard::to_allocvec,
     )
     .await
@@ -580,6 +602,10 @@ impl BatchTracking {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The poll task takes the host callbacks and the batch state of its container"
+)]
 async fn handle_messages_with_serializer<T, F, S>(
     plugin_id: u32,
     source: Arc<T>,
@@ -587,6 +613,7 @@ async fn handle_messages_with_serializer<T, F, S>(
     mut shutdown: watch::Receiver<()>,
     tracking: BatchTracking,
     policy: BatchPolicy,
+    poll_error_callback: Option<SourcePollErrorCallback>,
     serialize: S,
 ) -> SourceStopReason
 where
@@ -609,6 +636,9 @@ where
                     Ok(messages) => messages,
                     Err(err) => {
                         error!("Failed to poll messages for source connector with ID: {plugin_id}. {err}");
+                        if let Some(report_poll_error) = poll_error_callback {
+                            report_poll_error(plugin_id);
+                        }
                         continue;
                     }
                 };
@@ -976,6 +1006,22 @@ macro_rules! source_connector {
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
+        extern "C" fn iggy_source_register_poll_error_callback(
+            id: u32,
+            callback: $crate::source::SourcePollErrorCallback,
+        ) -> i32 {
+            $crate::connector_macro_support::catch_panic("iggy_source_register_poll_error_callback", id, || {
+                $crate::connector_macro_support::with_instance_mut(
+                    &INSTANCES,
+                    id,
+                    || -1,
+                    |instance| instance.register_poll_error_callback(callback),
+                )
+            })
+        }
+
+        #[cfg(not(test))]
+        #[unsafe(no_mangle)]
         extern "C" fn iggy_source_batch_result(id: u32, batch_id: u64, result: u8) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_batch_result", id, || {
                 $crate::connector_macro_support::with_instance(
@@ -1055,6 +1101,7 @@ mod tests {
     static PAYLOAD_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
     static PAYLOAD_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
     static SENT_BATCHES: AtomicUsize = AtomicUsize::new(0);
+    static POLL_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn record_stop(plugin_id: u32, reason: u8) {
         STOPPED_PLUGIN.store(plugin_id, Ordering::SeqCst);
@@ -1095,6 +1142,12 @@ mod tests {
     extern "C" fn record_payload_panic_stop(_: u32, reason: u8) {
         PAYLOAD_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
         PAYLOAD_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn count_poll_error(plugin_id: u32) {
+        if plugin_id == 44 {
+            POLL_ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     extern "C" fn count_sent_batch(_: u32, _: u64, _: *const u8, _: usize) -> i32 {
@@ -1247,6 +1300,59 @@ mod tests {
             1,
             "only one poll task may send batches"
         );
+        assert_eq!(unsafe { container.close() }, 0);
+    }
+
+    #[test]
+    fn given_failing_polls_when_callback_is_registered_should_report_each_once_and_keep_polling() {
+        POLL_ERROR_COUNT.store(0, Ordering::SeqCst);
+        let mut container = SourceContainer::<TestSource>::new(44);
+        assert_eq!(
+            container.register_poll_error_callback(count_poll_error),
+            -1,
+            "a source that is not open must refuse the callback"
+        );
+        open_test_source(
+            &mut container,
+            TestSource {
+                failing_polls: 3,
+                ..TestSource::default()
+            },
+        );
+        assert_eq!(container.register_poll_error_callback(count_poll_error), 0);
+        assert_eq!(unsafe { container.handle(accept_batch) }, 0);
+        assert_eq!(
+            container.register_poll_error_callback(count_poll_error),
+            -1,
+            "a running source must refuse the callback"
+        );
+
+        wait_for_pending_batch(&container, 1);
+
+        assert_eq!(POLL_ERROR_COUNT.load(Ordering::SeqCst), 3);
+        assert_eq!(unsafe { container.close() }, 0);
+        assert_eq!(POLL_ERROR_COUNT.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn given_failing_polls_when_no_callback_is_registered_should_keep_polling() {
+        let mut container = SourceContainer::<TestSource>::new(45);
+        open_test_source(
+            &mut container,
+            TestSource {
+                failing_polls: 3,
+                ..TestSource::default()
+            },
+        );
+        assert_eq!(unsafe { container.handle(accept_batch) }, 0);
+
+        wait_for_pending_batch(&container, 1);
+
+        let polls = container
+            .source
+            .as_ref()
+            .map(|source| source.polls.load(Ordering::SeqCst));
+        assert_eq!(polls, Some(4), "three polls fail before the first batch");
         assert_eq!(unsafe { container.close() }, 0);
     }
 
@@ -1496,6 +1602,8 @@ mod tests {
         polls: AtomicUsize,
         results: Mutex<Vec<SourceBatchResult>>,
         fail_batch_result: AtomicBool,
+        /// How many of the first polls return an error.
+        failing_polls: usize,
         panic_on_poll: AtomicBool,
         panic_on_batch_result: AtomicBool,
         panic_on_batch_result_with_payload_that_panics_on_drop: AtomicBool,
@@ -1517,8 +1625,11 @@ mod tests {
         }
 
         async fn poll(&self) -> Result<ProducedMessages, crate::Error> {
-            self.polls.fetch_add(1, Ordering::SeqCst);
+            let previous_polls = self.polls.fetch_add(1, Ordering::SeqCst);
             assert!(!self.panic_on_poll.load(Ordering::SeqCst));
+            if previous_polls < self.failing_polls {
+                return Err(crate::Error::Storage("the poll fails".to_owned()));
+            }
             let planned = self
                 .batches
                 .lock()
@@ -1701,6 +1812,7 @@ mod tests {
                 pending_for_task,
                 nacks_for_task,
                 test_policy(),
+                None,
             ));
 
             let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())
@@ -1774,6 +1886,7 @@ mod tests {
                 pending_for_task,
                 nacks_for_task,
                 test_policy(),
+                None,
             ));
 
             let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())
@@ -1928,6 +2041,7 @@ mod tests {
                 Arc::clone(&pending_batch),
                 Arc::clone(&consecutive_nacks),
                 policy,
+                None,
             ));
 
             assert_eq!(batch_receiver.recv().await, Some(1));
@@ -2002,6 +2116,7 @@ mod tests {
                 Arc::clone(&pending_batch),
                 Arc::clone(&consecutive_nacks),
                 policy,
+                None,
             ));
 
             let batch_id = batch_receiver
@@ -2060,6 +2175,7 @@ mod tests {
                 pending_for_task,
                 nacks_for_task,
                 test_policy(),
+                None,
             ));
 
             let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())
@@ -2211,6 +2327,7 @@ mod tests {
                 pending_batch,
                 Arc::clone(&consecutive_nacks),
                 policy,
+                None,
             ));
 
             for expected_batch_id in 1..=u64::from(MAX_CONSECUTIVE_NACKS + 1) {
@@ -2259,6 +2376,7 @@ mod tests {
                 pending_batch,
                 consecutive_nacks,
                 policy,
+                None,
             ));
 
             let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())
@@ -2303,6 +2421,7 @@ mod tests {
                 Arc::clone(&pending_batch),
                 Arc::clone(&consecutive_nacks),
                 policy,
+                None,
             ));
 
             assert_eq!(batch_receiver.recv().await, Some(1));
@@ -2384,6 +2503,7 @@ mod tests {
                     consecutive_nacks: nacks_for_task,
                 },
                 policy,
+                None,
                 |_| Err(postcard::Error::SerdeSerCustom),
             ));
 
@@ -2546,6 +2666,7 @@ mod tests {
                     Arc::clone(&pending_batch),
                     Arc::clone(&consecutive_nacks),
                     test_policy(),
+                    None,
                 ));
                 assert_eq!(batch_receiver.recv().await, Some(1));
 
@@ -2633,6 +2754,7 @@ mod tests {
             Arc::clone(&pending_batch),
             Arc::clone(&consecutive_nacks),
             test_policy(),
+            None,
         ));
         for (_, _, result) in plan {
             let batch_id = tokio::time::timeout(Duration::from_secs(1), batch_receiver.recv())

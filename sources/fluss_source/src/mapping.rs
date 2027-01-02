@@ -20,7 +20,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use fluss::metadata::{ArrayType, DataField, DataType, MapType, RowType};
 use fluss::row::{
-    ArrayView, DataGetters, InternalArray, InternalMap, InternalRow, MapView, RowView,
+    ArrayView, ColumnarRow, DataGetters, InternalArray, InternalMap, InternalRow, MapView, RowView,
 };
 use iggy_connector_sdk::Error;
 use serde::ser::{Error as _, SerializeMap};
@@ -57,6 +57,41 @@ impl<'a, R: InternalRow> JsonRow<'a, R> {
             metadata,
         }
     }
+}
+
+/// One change of a primary-key table, in the shape the MSSQL source writes. A side that the
+/// change does not have, or whose content is not known, is written as `null`.
+#[derive(Serialize)]
+pub struct ChangeEvent<'a> {
+    pub(crate) source: ChangeSource<'a>,
+    pub(crate) op: Operation,
+    pub(crate) before: Option<JsonRow<'a, ColumnarRow>>,
+    pub(crate) after: Option<JsonRow<'a, ColumnarRow>>,
+}
+
+/// Where a change comes from.
+#[derive(Serialize)]
+pub struct ChangeSource<'a> {
+    pub(crate) database: &'a str,
+    pub(crate) table: &'a str,
+    #[serde(flatten)]
+    pub(crate) position: Option<ChangePosition>,
+}
+
+/// The record a change was read from, written only while `include_metadata` is on.
+#[derive(Serialize)]
+pub struct ChangePosition {
+    pub(crate) bucket: i32,
+    pub(crate) offset: i64,
+    pub(crate) timestamp: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Operation {
+    Insert,
+    Update,
+    Delete,
 }
 
 /// A column written into the payload, with its position in the rows the scanner hands over.
@@ -115,6 +150,16 @@ pub fn ensure_supported_types<'a>(
         }
     }
     Ok(())
+}
+
+/// Why a primary key cannot hold a column of this type, if it cannot. Fluss keeps a row for each
+/// of `NaN`, `Infinity` and `-Infinity`, which all become `null`, and for each of `0.0` and
+/// `-0.0`, which compare as equal.
+pub fn unsupported_key_reason(data_type: &DataType) -> Option<&'static str> {
+    if matches!(data_type, DataType::Float(_) | DataType::Double(_)) {
+        return Some("some of whose values JSON cannot tell apart");
+    }
+    unsupported_part(data_type).map(|(_, reason)| reason)
 }
 
 /// The first part of a type that cannot be mapped, with the reason. Looks inside arrays, maps

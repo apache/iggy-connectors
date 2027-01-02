@@ -36,6 +36,7 @@ mod runtime;
 mod scenarios;
 mod smoke;
 mod sqlplus;
+mod start_scn;
 mod support;
 
 integration::install_log_capture!();

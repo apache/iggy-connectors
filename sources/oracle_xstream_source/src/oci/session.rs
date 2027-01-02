@@ -20,6 +20,7 @@
     reason = "The session owns OCI handles and copies borrowed data before the next receive"
 )]
 
+use std::fmt;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use tracing::warn;
 use super::checks;
 use super::connection::{
     CHECK_CALL_TIMEOUT_MS, Connection, Credentials, OCI_DEFAULT, OCI_NO_DATA, OCI_SUCCESS,
-    RECEIVE_CALL_TIMEOUT_MS, succeeded,
+    POSITION_CAPACITY, RECEIVE_CALL_TIMEOUT_MS, succeeded,
 };
 use super::loader::{Client, Handle, Sword, Text};
 use super::value::{
@@ -39,7 +40,8 @@ use super::value::{
 };
 use crate::config::OracleSourceConfig;
 use crate::stream::{
-    Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError, Value, forwards_ddl,
+    ATTACH_OPERATION, Column, DdlChange, LcrStream, Operation, Received, RowChange, StreamError,
+    Value, forwards_ddl,
 };
 
 const OCI_STILL_EXECUTING: Sword = -3123;
@@ -48,7 +50,6 @@ const COLUMN_VALUE_OLD: u16 = 0;
 const COLUMN_VALUE_NEW: u16 = 1;
 const MORE_ROW_DATA: u64 = 1;
 const COLUMN_AL16UTF16: u64 = 0x10;
-const POSITION_CAPACITY: u16 = 256;
 /// Oracle allows at most 1000 columns per table.
 const MAX_COLUMNS: u16 = 1000;
 const OCI_DATE_BUFFER: usize = 16;
@@ -59,8 +60,10 @@ const COMMAND_INSERT: &str = "INSERT";
 const COMMAND_UPDATE: &str = "UPDATE";
 const COMMAND_DELETE: &str = "DELETE";
 
-/// Why a session attaches. Only `Open` checks the outbound server and the tables, and a `Reattach` after a lost
-/// session does not repeat the checks. `saved_position` tells whether the state of the open holds a position. It stays
+/// Why a session attaches. Every attach reads the row of the outbound server, because a start at `start_scn` needs
+/// the position format of the server, and a server that is missing, `ABORTED` or has another connect user cannot be
+/// attached anyway. Only `Open` checks the tables, and a `Reattach` after a lost session does not repeat that
+/// check. `saved_position` tells whether the state of the open holds a position. It stays
 /// true when a position reset drops the position for the retry, and it is true for an undecodable state that
 /// `allow_position_reset` lets start, because the commits since the processed low position still lie before any
 /// change that made a named table unsupported. The checks then only warn, and a check that fails is skipped.
@@ -68,6 +71,58 @@ const COMMAND_DELETE: &str = "DELETE";
 pub enum Attach {
     Open { saved_position: bool },
     Reattach,
+}
+
+/// Where the attach begins. A saved position always wins. `start_scn` applies only to a source without a saved
+/// state, so an undecodable state that `allow_position_reset` lets start ignores it and starts at the server's own
+/// position, as the documentation of that reset promises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// The saved position of the last acknowledged commit.
+    Saved(Vec<u8>),
+    /// The configured `start_scn`.
+    Scn(u64),
+    /// The processed low position of the outbound server.
+    Server,
+}
+
+impl Start {
+    pub fn new(position: Option<Vec<u8>>, start_scn: Option<u64>, state_unreadable: bool) -> Self {
+        match (position, start_scn) {
+            (Some(position), _) => Self::Saved(position),
+            (None, Some(scn)) if !state_unreadable => Self::Scn(scn),
+            (None, _) => Self::Server,
+        }
+    }
+
+    /// The advice for a start that Oracle rejects because it lies below the processed low position of the server,
+    /// which the server's own position cannot. The advice for `start_scn` names no lower bound: on 19.3 Oracle also
+    /// rejected an SCN equal to `PROCESSED_LOW_SCN` of `ALL_XSTREAM_OUTBOUND_PROGRESS` and the one above it.
+    pub const fn low_position_advice(&self) -> Option<&'static str> {
+        match self {
+            Self::Saved(_) => Some(
+                "Set allow_position_reset = true to resume from the server's position and skip them",
+            ),
+            Self::Scn(_) => Some("Remove start_scn to start from the server's position"),
+            Self::Server => None,
+        }
+    }
+
+    /// Only a saved position may be reset to the server's position. A rejected `start_scn` is a configuration
+    /// mistake, and removing it gives the same start without a standing `allow_position_reset`.
+    pub const fn resettable(&self) -> bool {
+        matches!(self, Self::Saved(_))
+    }
+}
+
+impl fmt::Display for Start {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved(_) => f.write_str("saved position"),
+            Self::Scn(scn) => write!(f, "start_scn {scn}"),
+            Self::Server => f.write_str("outbound server's position"),
+        }
+    }
 }
 
 /// One attached `XStream` Out session. The raw handles belong to `Connection`, which releases them in `Drop`.
@@ -159,8 +214,7 @@ impl PendingDetails {
 }
 
 impl Session {
-    /// Connects and attaches to the outbound server. `position` is the saved position, or `None` to let the
-    /// server derive the start from its processed low position. `expected_database` is the database that the saved
+    /// Connects and attaches to the outbound server at `start`. `expected_database` is the database that the saved
     /// state belongs to, and without it the outbound server names it on `Attach::Open`: a change from any other
     /// database ends the stream with an error. With a saved position, a named table that the checks refuse is
     /// named in a warning instead. `connector` names the source in the warnings of the checks, because the SDK
@@ -168,7 +222,7 @@ impl Session {
     pub fn connect(
         client: Arc<Client>,
         config: &OracleSourceConfig,
-        position: Option<&[u8]>,
+        start: Start,
         expected_database: Option<&str>,
         attach: Attach,
         connector: &str,
@@ -185,19 +239,21 @@ impl Session {
             }
         };
         let connection = Connection::login(client, &config.connect_string, &credentials)?;
+        connection.set_call_timeout(CHECK_CALL_TIMEOUT_MS)?;
+        let server = checks::outbound_server(&connection, &config.outbound_server)?;
         let mut source_database = expected_database.unwrap_or_default().to_owned();
         if let Attach::Open { saved_position } = attach {
-            connection.set_call_timeout(CHECK_CALL_TIMEOUT_MS)?;
-            let server = checks::outbound_server(&connection, &config.outbound_server)?;
-            match server.source_database {
-                Some(reported) if source_database.is_empty() => source_database = reported,
-                Some(reported) if reported != source_database => warn!(
+            match &server.source_database {
+                Some(reported) if source_database.is_empty() => {
+                    source_database.clone_from(reported);
+                }
+                Some(reported) if *reported != source_database => warn!(
                     "the saved state holds database {source_database}, but outbound server {} reports {reported} now: open continues, and a change of {reported} stops the connector ({connector})",
                     config.outbound_server
                 ),
                 _ => {}
             }
-            if let Some(root) = server.remote_root {
+            if let Some(root) = &server.remote_root {
                 warn!(
                     "outbound server {} captures from another CDB ({root}), so the `tables` entries are not checked at open: the dictionary of the connected CDB does not describe its tables ({connector})",
                     config.outbound_server
@@ -218,12 +274,21 @@ impl Session {
             }
         }
         connection.set_call_timeout(RECEIVE_CALL_TIMEOUT_MS)?;
+        let position = match start {
+            Start::Saved(position) => Some(position),
+            Start::Scn(scn) => {
+                let format = checks::start_scn_format(&server, &config.outbound_server, scn)
+                    .map_err(StreamError::Setup)?;
+                Some(connection.position_for_scn(scn, format)?)
+            }
+            Start::Server => None,
+        };
         let session = Self {
             connection,
             buffers: ColumnBuffers::new(),
             source_database,
         };
-        session.attach(&config.outbound_server, position)?;
+        session.attach(&config.outbound_server, position.as_deref())?;
         Ok(session)
     }
 
@@ -249,7 +314,7 @@ impl Session {
                     position_len,
                     OCI_DEFAULT,
                 ),
-                "OCIXStreamOutAttach",
+                ATTACH_OPERATION,
             )
         }
     }
@@ -790,5 +855,36 @@ mod tests {
     fn given_null_pointer_when_reading_text_should_return_an_empty_string() {
         // SAFETY: a null pointer is allowed by the contract.
         assert_eq!(unsafe { text_long(null_mut(), 5) }, "");
+    }
+
+    #[test]
+    fn given_a_saved_position_when_choosing_the_start_should_ignore_start_scn() {
+        let start = Start::new(Some(vec![1, 2]), Some(500), false);
+        assert_eq!(start, Start::Saved(vec![1, 2]));
+        assert_eq!(start.to_string(), "saved position");
+        assert!(start.low_position_advice().is_some());
+        assert!(start.resettable());
+    }
+
+    #[test]
+    fn given_no_saved_state_when_choosing_the_start_should_use_start_scn() {
+        let start = Start::new(None, Some(500), false);
+        assert_eq!(start, Start::Scn(500));
+        assert_eq!(start.to_string(), "start_scn 500");
+        assert!(
+            start
+                .low_position_advice()
+                .is_some_and(|advice| advice.starts_with("Remove start_scn")
+                    && !advice.contains("allow_position_reset"))
+        );
+        assert!(!start.resettable());
+    }
+
+    #[test]
+    fn given_an_undecodable_state_when_choosing_the_start_should_ignore_start_scn() {
+        assert_eq!(Start::new(None, Some(500), true), Start::Server);
+        assert_eq!(Start::new(None, None, false), Start::Server);
+        assert_eq!(Start::Server.low_position_advice(), None);
+        assert!(!Start::Server.resettable());
     }
 }

@@ -18,11 +18,13 @@
 -- Removes one object that the Oracle source tests or the setup left behind. Run as SYSDBA in the CDB root, once for each
 -- object. A suite that finds leftovers prints the exact commands, servers first:
 --   sqlplus / as sysdba @xstream_teardown.sql server IGGYT_3
+--   sqlplus / as sysdba @xstream_teardown.sql user C##IGGYT_3
 --   sqlplus / as sysdba @xstream_teardown.sql schema IGGYT_3 ORCLPDB1
--- The script drops only the object that you name, and only when its name has the form IGGYT_<number>. It never matches
--- by pattern, so an object of another run, another PDB or another connector stays. A name that does not exist is
--- reported and skipped. Do not run it while a suite runs.
+-- The script drops only the object that you name, and only when its name has the form IGGYT_<number>, or
+-- C##IGGYT_<number> for a user. It never matches by pattern, so an object of another run, another PDB or another
+-- connector stays. A name that does not exist is reported and skipped. Do not run it while a suite runs.
 --   server <name>:        drops the outbound server, with its capture and apply processes.
+--   user <name>:          drops the common user of that name, the connect user of a test, with CASCADE.
 --   schema <name> <pdb>:  drops the user of that name in that PDB with CASCADE, and with it the tables of the test.
 -- The script never drops the XStream administrator, which a suite needs to log in and other connectors may use.
 -- It needs a CDB. On a non-CDB, drop the objects by hand.
@@ -42,6 +44,7 @@ DECLARE
   target CONSTANT VARCHAR2(128) := UPPER('&target');
   pdb CONSTANT VARCHAR2(128) := UPPER('&3');
   test_name CONSTANT VARCHAR2(30) := '^IGGYT_[0-9]+$';
+  test_user CONSTANT VARCHAR2(30) := '^C##IGGYT_[0-9]+$';
   valid NUMBER;
   found NUMBER;
 BEGIN
@@ -49,6 +52,11 @@ BEGIN
     SELECT COUNT(*) INTO valid FROM dual WHERE REGEXP_LIKE(target, test_name);
     IF valid = 0 THEN
       RAISE_APPLICATION_ERROR(-20001, target || ' is not a test object, its name must have the form IGGYT_<number>');
+    END IF;
+  ELSIF kind = 'user' THEN
+    SELECT COUNT(*) INTO valid FROM dual WHERE REGEXP_LIKE(target, test_user);
+    IF valid = 0 THEN
+      RAISE_APPLICATION_ERROR(-20001, target || ' is not a test user, its name must have the form C##IGGYT_<number>');
     END IF;
   END IF;
 
@@ -59,6 +67,15 @@ BEGIN
     ELSE
       DBMS_XSTREAM_ADM.DROP_OUTBOUND(target);
       DBMS_OUTPUT.PUT_LINE('Dropped the outbound server ' || target || '.');
+    END IF;
+
+  ELSIF kind = 'user' THEN
+    SELECT COUNT(*) INTO found FROM cdb_users WHERE con_id = 1 AND username = target;
+    IF found = 0 THEN
+      DBMS_OUTPUT.PUT_LINE('No common user ' || target || ' exists.');
+    ELSE
+      EXECUTE IMMEDIATE 'DROP USER ' || DBMS_ASSERT.SIMPLE_SQL_NAME(target) || ' CASCADE';
+      DBMS_OUTPUT.PUT_LINE('Dropped the user ' || target || '.');
     END IF;
 
   ELSIF kind = 'schema' THEN
@@ -75,7 +92,7 @@ BEGIN
     END IF;
 
   ELSE
-    RAISE_APPLICATION_ERROR(-20003, 'the first argument must be server or schema, got ' || kind);
+    RAISE_APPLICATION_ERROR(-20003, 'the first argument must be server, user or schema, got ' || kind);
   END IF;
 END;
 /

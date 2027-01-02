@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Attach, Client, Session};
+use oci::{Attach, Client, Session, Start};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -124,7 +124,7 @@ struct Staged {
 }
 
 impl OracleSource {
-    /// Restores the last acknowledged position, or starts at the outbound server position.
+    /// Restores the last acknowledged position, or starts at `start_scn` or at the outbound server position.
     #[must_use]
     pub fn new(id: u32, config: OracleSourceConfig, state: Option<ConnectorState>) -> Self {
         let state_given = state.is_some();
@@ -216,7 +216,9 @@ impl OracleSource {
     }
 
     /// A saved position below the server's processed low position stops the connector, because resuming from the
-    /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
+    /// server's own start skips the changes in between, and `allow_position_reset` accepts that skip. A `start_scn`
+    /// below it stops the connector too, with the advice to raise or remove it, because removing it gives the same
+    /// start without a standing reset.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login and a refused setup are not
     /// retried: neither can succeed, and a login can lock the account. The attached session is stored in
@@ -230,7 +232,7 @@ impl OracleSource {
         let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
         };
-        let (mut position, database) = {
+        let (position, database) = {
             let state = locked(&self.state);
             (
                 state.last_acked_position.clone(),
@@ -238,13 +240,14 @@ impl OracleSource {
             )
         };
         let connector = format!("{CONNECTOR_NAME} ID: {}", self.id);
+        let mut start = Start::new(position, self.config.start_scn, self.state_unreadable);
         let mut attempt = 0u32;
         loop {
             attempt += 1;
             let (client, config, from, database, connector) = (
                 Arc::clone(client),
                 Arc::clone(&self.config),
-                position.clone(),
+                start.clone(),
                 database.clone(),
                 connector.clone(),
             );
@@ -253,7 +256,7 @@ impl OracleSource {
                 let outcome = Session::connect(
                     client,
                     &config,
-                    from.as_deref(),
+                    from,
                     database.as_deref(),
                     attach,
                     &connector,
@@ -264,23 +267,27 @@ impl OracleSource {
             .await?;
             receiving = guard;
             let error = match outcome {
-                Ok(()) => return Ok(receiving),
+                Ok(()) => {
+                    info!("{CONNECTOR_NAME} ID: {} attached at the {start}", self.id);
+                    return Ok(receiving);
+                }
                 Err(error) => error,
             };
-            if error.is_position_below_low_position() && position.is_some() {
-                if !settings.allow_position_reset {
+            if error.is_position_below_low_position()
+                && let Some(advice) = start.low_position_advice()
+            {
+                if !(settings.allow_position_reset && start.resettable()) {
                     return Err(Error::Connection(format!(
-                        "the saved position is below the processed low position of the outbound server, so the \
-                         changes in between are no longer available. Set allow_position_reset = true to resume \
-                         from the server's position and skip them: {error}"
+                        "the {start} is below the processed low position of the outbound server, so the \
+                         changes in between are no longer available. {advice}: {error}"
                     )));
                 }
                 warn!(
-                    "Saved position is below the processed low position of {CONNECTOR_NAME} ID: {}, \
-                     resuming from the server's position: {error}",
+                    "The {start} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
+                     continuing from the server's position: {error}",
                     self.id
                 );
-                position = None;
+                start = Start::Server;
                 continue;
             }
             if !error.is_permanent() && attempt < settings.max_reattach_attempts {
@@ -462,6 +469,12 @@ impl OracleSource {
         // change that made a named table unsupported, so it counts as a saved position like the ORA-21560 reset does.
         let saved_position =
             locked(&self.state).last_acked_position.is_some() || self.state_unreadable;
+        if saved_position && self.config.start_scn.is_some() {
+            info!(
+                "{CONNECTOR_NAME} ID: {} has a saved state, so start_scn is ignored",
+                self.id
+            );
+        }
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -799,6 +812,7 @@ mod tests {
             max_batch_events: None,
             reattach_backoff: Some("1ms".to_owned()),
             max_reattach_attempts: Some(2),
+            start_scn: None,
             allow_position_reset: None,
             verbose_logging: None,
         }

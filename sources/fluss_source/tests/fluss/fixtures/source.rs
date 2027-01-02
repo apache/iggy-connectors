@@ -27,7 +27,8 @@ use super::container::{
     ENV_SOURCE_POLL_TIMEOUT, ENV_SOURCE_REQUEST_TIMEOUT, ENV_SOURCE_SASL_PASSWORD,
     ENV_SOURCE_SASL_USERNAME, ENV_SOURCE_STARTING_OFFSET, ENV_SOURCE_STREAMS_0_SCHEMA,
     ENV_SOURCE_STREAMS_0_STREAM, ENV_SOURCE_STREAMS_0_TOPIC, ENV_SOURCE_TABLE,
-    ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports, start_silent_server,
+    ENV_SOURCE_TABLE_TYPE, ENV_SOURCE_VERBOSE_LOGGING, FlussContainer, Relay, reserve_host_ports,
+    start_silent_server,
 };
 use super::nested_values::{
     deepest_map, deepest_map_type, fluss_map, int_array, student, student_type,
@@ -48,7 +49,7 @@ use integration::harness::seeds;
 use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -91,6 +92,10 @@ const TIERED_ROWS_PER_BATCH: usize = 5;
 const TIERING_ATTEMPTS: usize = 120;
 /// Keeps a single segment on local disk, so the older ones are left only in remote storage.
 const TIERED_LOCAL_SEGMENTS: (&str, &str) = ("table.log.tiered.local-segments", "1");
+const TIERED_KEY_COUNT: i32 = 5;
+const TIERED_ROUND_COUNT: usize = 6;
+/// Leaves the row before an update out of the changelog.
+const WAL_CHANGELOG: (&str, &str) = ("table.changelog.image", "WAL");
 const FIRST_SEGMENT_FILE: &str = "00000000000000000000.log";
 
 /// What a test table is created with besides its columns.
@@ -102,7 +107,14 @@ struct TableLayout {
     partition_key: Option<&'static str>,
 }
 
-/// Fluss log table read by the source connector under test.
+/// One write to a primary-key table.
+#[derive(Debug, Clone)]
+pub enum RowChange {
+    Upsert(i32, String),
+    Delete(i32),
+}
+
+/// Fluss table read by the source connector under test.
 pub struct FlussSourceFixture {
     container: FlussContainer,
     /// The SASL user the fixture's own client signs in as, on a cluster that asks for one.
@@ -161,6 +173,50 @@ impl FlussSourceFixture {
             })
             .collect();
         self.append(&rows).await
+    }
+
+    /// Writes the changes to a primary-key table in order and waits until each is acknowledged.
+    pub async fn change_rows(&self, changes: &[RowChange]) -> Result<(), TestBinaryError> {
+        self.when_ready("Finding the bucket leaders", || self.try_find_leaders())
+            .await?;
+        self.within_limit("Changing rows", self.try_change(changes))
+            .await?
+    }
+
+    async fn try_change(&self, changes: &[RowChange]) -> Result<(), TestBinaryError> {
+        let connection = self.connect().await?;
+        let table = connection
+            .get_table(&Self::table_path())
+            .await
+            .map_err(|error| self.error(error))?;
+        let writer = table
+            .new_upsert()
+            .and_then(|upsert| upsert.create_writer())
+            .map_err(|error| self.error(error))?;
+
+        let acknowledgments = changes
+            .iter()
+            .map(|change| {
+                let mut row = GenericRow::new(2);
+                match change {
+                    RowChange::Upsert(id, payload) => {
+                        row.set_field(0, *id);
+                        row.set_field(1, payload.as_str());
+                        writer.upsert(&row)
+                    }
+                    RowChange::Delete(id) => {
+                        row.set_field(0, *id);
+                        writer.delete(&row)
+                    }
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| self.error(error))?;
+        writer.flush().await.map_err(|error| self.error(error))?;
+        for acknowledgment in acknowledgments {
+            acknowledgment.await.map_err(|error| self.error(error))?;
+        }
+        Ok(())
     }
 
     /// Drops the table and creates it again under the same name, which gives it a new table id.
@@ -304,6 +360,35 @@ impl FlussSourceFixture {
         };
         fixture.create_table_when_ready(schema, layout).await?;
         Ok(fixture)
+    }
+
+    /// Starts a cluster that moves the segments of the table to remote storage, all but the last.
+    /// The storage lives as long as the directory returned with its resolved path.
+    async fn start_tiered(
+        schema: fn() -> fluss::error::Result<Schema>,
+    ) -> Result<(Self, TempDir, PathBuf), TestBinaryError> {
+        let setup_error = |message: String| TestBinaryError::FixtureSetup {
+            fixture_type: "FlussSourceFixture".to_string(),
+            message,
+        };
+        let storage = TempDir::new().map_err(|error| {
+            setup_error(format!("Failed to create a storage directory: {error}"))
+        })?;
+        // Docker Desktop reaches the temp directory through its resolved path, so the server
+        // reports that path and the client has to open the same one.
+        let storage_path = storage.path().canonicalize().map_err(|error| {
+            setup_error(format!("Failed to resolve the storage directory: {error}"))
+        })?;
+        let fixture = Self {
+            container: FlussContainer::start_with_tiered_storage(&storage_path).await?,
+            sasl_user: None,
+        };
+        let layout = TableLayout {
+            properties: &[TIERED_LOCAL_SEGMENTS],
+            ..TableLayout::default()
+        };
+        fixture.create_table_when_ready(schema, layout).await?;
+        Ok((fixture, storage, storage_path))
     }
 
     /// Appends once. A write without an answer within the limit can still land, so a second
@@ -1141,7 +1226,7 @@ impl TestFixture for FlussSourceMissingTableFixture {
     }
 }
 
-/// A primary-key table under the configured name, which the source does not read.
+/// A primary-key table that the source is set up to read as a log table.
 pub struct FlussSourcePrimaryKeyTableFixture {
     inner: FlussSourceFixture,
 }
@@ -1156,6 +1241,149 @@ impl TestFixture for FlussSourcePrimaryKeyTableFixture {
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         self.inner.connectors_runtime_envs()
+    }
+}
+
+fn changelog_envs(fixture: &FlussSourceFixture) -> HashMap<String, String> {
+    let mut envs = fixture.connectors_runtime_envs();
+    envs.insert(ENV_SOURCE_TABLE_TYPE.to_string(), "primary_key".to_string());
+    envs
+}
+
+/// A primary-key table read as a changelog, with the rows before and after each update.
+pub struct FlussSourceChangelogFixture {
+    inner: FlussSourceFixture,
+}
+
+impl Deref for FlussSourceChangelogFixture {
+    type Target = FlussSourceFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceChangelogFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            inner: FlussSourceFixture::start(keyed_events_schema).await?,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        changelog_envs(&self.inner)
+    }
+}
+
+/// A primary-key table whose changelog holds only the row after each update.
+pub struct FlussSourceWalChangelogFixture {
+    inner: FlussSourceFixture,
+}
+
+impl Deref for FlussSourceWalChangelogFixture {
+    type Target = FlussSourceFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceWalChangelogFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            inner: FlussSourceFixture::start_with(
+                keyed_events_schema,
+                TableLayout {
+                    properties: &[WAL_CHANGELOG],
+                    ..TableLayout::default()
+                },
+            )
+            .await?,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        changelog_envs(&self.inner)
+    }
+}
+
+/// A primary-key table of several buckets, read one record per poll, so every update would be
+/// split if a poll could end between its two rows.
+pub struct FlussSourceSplitChangelogFixture {
+    inner: FlussSourceFixture,
+}
+
+impl Deref for FlussSourceSplitChangelogFixture {
+    type Target = FlussSourceFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceSplitChangelogFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        Ok(Self {
+            inner: FlussSourceFixture::start_with(
+                keyed_events_schema,
+                TableLayout {
+                    bucket_count: Some(BUCKET_COUNT),
+                    ..TableLayout::default()
+                },
+            )
+            .await?,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = changelog_envs(&self.inner);
+        envs.insert(ENV_SOURCE_BATCH_SIZE.to_string(), "1".to_string());
+        envs
+    }
+}
+
+/// A primary-key table whose oldest changes the cluster has already moved to remote storage
+/// when the connector starts.
+pub struct FlussSourceTieredChangelogFixture {
+    inner: FlussSourceFixture,
+    changes: Vec<RowChange>,
+    _storage: TempDir,
+}
+
+impl FlussSourceTieredChangelogFixture {
+    /// The changes written before the connector started, in order.
+    pub fn changes(&self) -> &[RowChange] {
+        &self.changes
+    }
+}
+
+#[async_trait]
+impl TestFixture for FlussSourceTieredChangelogFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let (inner, storage, storage_path) =
+            FlussSourceFixture::start_tiered(keyed_events_schema).await?;
+        let mut changes = Vec::new();
+        // One write per round, so the changes span several segments.
+        for round in 0..TIERED_ROUND_COUNT {
+            let round_changes: Vec<RowChange> = (0..TIERED_KEY_COUNT)
+                .map(|id| RowChange::Upsert(id, format!("tiered-{round}-{id}")))
+                .collect();
+            inner.change_rows(&round_changes).await?;
+            changes.extend(round_changes);
+        }
+        wait_for_first_segment_in_remote_storage(&storage_path).await?;
+        Ok(Self {
+            inner,
+            changes,
+            _storage: storage,
+        })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        changelog_envs(&self.inner)
     }
 }
 
@@ -1478,57 +1706,13 @@ impl FlussSourceTieredProjectionFixture {
     pub fn payloads(&self) -> &[String] {
         &self.payloads
     }
-
-    /// The first segment is in remote storage and no longer on local disk, so reading it from
-    /// offset 0 goes to remote storage.
-    async fn wait_for_first_segment_in_remote_storage(
-        &self,
-        storage: &Path,
-    ) -> Result<(), TestBinaryError> {
-        for _ in 0..TIERING_ATTEMPTS {
-            if contains_file(&storage.join("remote"), FIRST_SEGMENT_FILE)
-                && !contains_file(&storage.join("data"), FIRST_SEGMENT_FILE)
-            {
-                return Ok(());
-            }
-            sleep(READY_RETRY_DELAY).await;
-        }
-        Err(TestBinaryError::FixtureSetup {
-            fixture_type: "FlussSourceTieredProjectionFixture".to_string(),
-            message: "The first log segment never moved to remote storage".to_string(),
-        })
-    }
 }
 
 #[async_trait]
 impl TestFixture for FlussSourceTieredProjectionFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let setup_error = |message: String| TestBinaryError::FixtureSetup {
-            fixture_type: "FlussSourceTieredProjectionFixture".to_string(),
-            message,
-        };
-        let storage = TempDir::new().map_err(|error| {
-            setup_error(format!("Failed to create a storage directory: {error}"))
-        })?;
-        // Docker Desktop reaches the temp directory through its resolved path, so the server
-        // reports that path and the client has to open the same one.
-        let storage_path = storage.path().canonicalize().map_err(|error| {
-            setup_error(format!("Failed to resolve the storage directory: {error}"))
-        })?;
-
-        let inner = FlussSourceFixture {
-            container: FlussContainer::start_with_tiered_storage(&storage_path).await?,
-            sasl_user: None,
-        };
-        inner
-            .create_table_when_ready(
-                events_schema,
-                TableLayout {
-                    properties: &[TIERED_LOCAL_SEGMENTS],
-                    ..TableLayout::default()
-                },
-            )
-            .await?;
+        let (inner, storage, storage_path) =
+            FlussSourceFixture::start_tiered(events_schema).await?;
         let payloads: Vec<String> = (0..TIERED_BATCH_COUNT * TIERED_ROWS_PER_BATCH)
             .map(|index| format!("tiered-{index}"))
             .collect();
@@ -1537,19 +1721,13 @@ impl TestFixture for FlussSourceTieredProjectionFixture {
             inner.append_rows(batch).await?;
         }
 
-        let fixture = Self {
+        wait_for_first_segment_in_remote_storage(&storage_path).await?;
+        inner.add_column("note", DataTypes::string()).await?;
+        Ok(Self {
             inner,
             payloads,
             _storage: storage,
-        };
-        fixture
-            .wait_for_first_segment_in_remote_storage(&storage_path)
-            .await?;
-        fixture
-            .inner
-            .add_column("note", DataTypes::string())
-            .await?;
-        Ok(fixture)
+        })
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
@@ -1557,6 +1735,23 @@ impl TestFixture for FlussSourceTieredProjectionFixture {
         envs.insert(ENV_SOURCE_COLUMNS.to_string(), "[payload,id]".to_string());
         envs
     }
+}
+
+/// The first segment is in remote storage and no longer on local disk, so reading it from
+/// offset 0 goes to remote storage.
+async fn wait_for_first_segment_in_remote_storage(storage: &Path) -> Result<(), TestBinaryError> {
+    for _ in 0..TIERING_ATTEMPTS {
+        if contains_file(&storage.join("remote"), FIRST_SEGMENT_FILE)
+            && !contains_file(&storage.join("data"), FIRST_SEGMENT_FILE)
+        {
+            return Ok(());
+        }
+        sleep(READY_RETRY_DELAY).await;
+    }
+    Err(TestBinaryError::FixtureSetup {
+        fixture_type: "FlussSourceFixture".to_string(),
+        message: "The first log segment never moved to remote storage".to_string(),
+    })
 }
 
 fn contains_file(dir: &Path, name: &str) -> bool {

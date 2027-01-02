@@ -55,6 +55,22 @@ pub(super) const RECEIVE_CALL_TIMEOUT_MS: u32 = 10_000;
 /// Longest time one round trip of a dictionary query at `open` waits. A large dictionary needs longer than a receive,
 /// and a query that fails here fails every attempt.
 pub(super) const CHECK_CALL_TIMEOUT_MS: u32 = 60_000;
+/// Oracle's `ocixstream.h` defines `OCI_LCR_MAX_POSITION_LEN`, the longest position, as 64 bytes. The buffers for a
+/// received position and for a position built from an SCN hold more.
+pub(super) const POSITION_CAPACITY: u16 = 256;
+/// `sizeof(OCINumber)`.
+const OCI_NUMBER_BYTES: usize = 22;
+/// `OCI_NUMBER_UNSIGNED`: the integer that `OCINumberFromInt` reads has no sign.
+const OCI_NUMBER_UNSIGNED: u32 = 0;
+const SCN_BYTES: u32 = u64::BITS / 8;
+/// `OCI_LCRID_V1` and `OCI_LCRID_V2`, the two position formats. A position for `start_scn` must use the format of
+/// the outbound server, `LCRID_VERSION` in `DBA_XSTREAM_OUTBOUND`: a 19c server with version 2 positions delivered
+/// nothing after a version 1 position (measured).
+pub(super) const OCI_LCRID_V1: u8 = 1;
+/// The largest SCN that a version 1 position holds. For a larger SCN the 19.33 client aborted the process inside
+/// `OCILCRSCNToPosition2` (OCI-21500, "kgepop: no error frame to pop to") instead of returning an error (measured).
+pub(super) const OCI_LCRID_V1_MAX_SCN: u64 = (1 << 47) - 1;
+pub(super) const OCI_LCRID_V2: u8 = 2;
 
 /// One logged-in OCI service context. All raw handles are owned here and released in `Drop`.
 ///
@@ -225,6 +241,49 @@ impl Connection {
             (self.client.attr_set)(self.service, HTYPE_SVCCTX, value, 0, kind, self.error)
         };
         self.check(rc, operation)
+    }
+
+    /// The position, in the format `version` of the outbound server, that makes it skip every change with a commit SCN
+    /// below `scn`. A transaction that committed at `scn` is still sent with all its rows (measured on 19c).
+    pub(super) fn position_for_scn(&self, scn: u64, version: u8) -> Result<Vec<u8>, StreamError> {
+        let mut number = [0u8; OCI_NUMBER_BYTES];
+        let mut position = [0u8; POSITION_CAPACITY as usize];
+        let mut length = 0u16;
+        // SAFETY: `scn`, `number` and `position` outlive both calls, and `number` and `position` have the size that
+        // Oracle documents for an `OCINumber` and a position.
+        unsafe {
+            self.check(
+                (self.client.number_from_int)(
+                    self.error,
+                    (&raw const scn).cast(),
+                    SCN_BYTES,
+                    OCI_NUMBER_UNSIGNED,
+                    number.as_mut_ptr().cast(),
+                ),
+                "OCINumberFromInt",
+            )?;
+            self.check(
+                (self.client.scn_to_position)(
+                    self.service,
+                    self.error,
+                    position.as_mut_ptr(),
+                    &raw mut length,
+                    number.as_ptr().cast(),
+                    version,
+                    OCI_DEFAULT,
+                ),
+                "OCILCRSCNToPosition2 for start_scn",
+            )?;
+        }
+        position
+            .get(..usize::from(length))
+            .filter(|position| !position.is_empty())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                StreamError::Protocol(
+                    "OCILCRSCNToPosition2 for start_scn returned a bad length".to_owned(),
+                )
+            })
     }
 
     pub(super) fn check(&self, rc: Sword, operation: &'static str) -> Result<(), StreamError> {

@@ -44,6 +44,8 @@ const STATUS_ATTACHED: &str = "ATTACHED";
 const REFUSAL_BACKOFF: &str = "1h";
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATUS_DEADLINE: Duration = Duration::from_secs(60);
+/// More SCNs than a test database advances while a test runs.
+const FAR_AHEAD_SCNS: u64 = 1_000_000;
 
 /// One transaction of 350 rows arrives in order across several batches, each row once. After the last acknowledgement
 /// a restarted source must not deliver any of it again.
@@ -83,7 +85,7 @@ async fn given_large_transaction_when_restarting_after_it_should_not_replay_any_
         rows.windows(2).all(|pair| pair[0] < pair[1]),
         "rows out of order"
     );
-    source.close().await.expect("close");
+    fixture.close(source).await;
 
     let mut restarted = OracleSource::new(1, config(), state);
     restarted.open().await.expect("reopen");
@@ -145,7 +147,7 @@ async fn given_restart_in_the_middle_of_a_transaction_when_replaying_should_keep
         acknowledge(&source).await;
     }
     assert!(!first.is_empty(), "no batch arrived");
-    source.close().await.expect("close");
+    fixture.close(source).await;
 
     let mut restarted = OracleSource::new(1, config(), state);
     restarted.open().await.expect("reopen");
@@ -353,7 +355,7 @@ async fn given_saved_position_below_the_low_position_when_opening_should_need_al
     fixture.sql(&format!("INSERT INTO {table} VALUES (2);\nCOMMIT;\n"));
     assert_eq!(collect(&source, &mut state, 1).await.len(), 1);
     settle(&source, &mut state).await;
-    source.close().await.expect("close");
+    fixture.close(source).await;
 
     fixture.wait_until_processed(&SavedState::acked_position(
         &state.take().expect("checkpoint of the second commit"),
@@ -443,7 +445,7 @@ async fn given_open_cancelled_during_attach_when_closing_should_detach_the_attac
         "open finished within one poll, so the test checks nothing"
     );
     wait_for_attached(&fixture, true);
-    source.close().await.expect("close");
+    fixture.close(source).await;
     wait_for_attached(&fixture, false);
 
     let mut restarted = OracleSource::new(1, fixture.config(None, None), None);
@@ -599,7 +601,7 @@ async fn given_a_columns_view_that_hides_the_pdb_when_opening_should_refuse_a_na
             .open()
             .await
             .expect("a wildcard entry only warns when the columns cannot be read");
-        source.close().await.expect("close");
+        fixture.close(source).await;
     }
 
     let mut source = OracleSource::new(1, fixture.config(None, Some(&[&table])), None);
@@ -692,7 +694,7 @@ async fn given_entries_that_only_warn_when_opening_should_still_open() {
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         let mut source = OracleSource::new(1, fixture.config(None, Some(&entries)), None);
         source.open().await.expect("open");
-        source.close().await.expect("close");
+        fixture.close(source).await;
     }
 }
 
@@ -720,7 +722,7 @@ async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still
     let mut state = None;
     collect(&first, &mut state, 1).await;
     settle(&first, &mut state).await;
-    first.close().await.expect("close");
+    fixture.close(first).await;
 
     let config = fixture.config(None, Some(&[&plain, &with_clob]));
     let mut restarted = OracleSource::new(1, config, state.take());
@@ -735,15 +737,26 @@ async fn given_saved_position_when_a_named_table_cannot_be_captured_should_still
         "the restart must resume after row 1 and deliver row 2: {delivered:?}"
     );
     settle(&restarted, &mut state).await;
-    restarted.close().await.expect("close");
+    fixture.close(restarted).await;
+    fixture.wait_until_processed(&SavedState::acked_position(state.as_ref().expect("state")));
 
+    // A start SCN far ahead would hold row 3 back, so its delivery proves that the undecodable state ignored it.
     let mut unreadable_config = fixture.config(None, Some(&[&plain, &with_clob]));
     unreadable_config.allow_position_reset = Some(true);
+    unreadable_config.start_scn = Some(fixture.current_scn() + FAR_AHEAD_SCNS);
     let unreadable = Some(ConnectorState(b"not a saved state".to_vec()));
     let mut reset = OracleSource::new(1, unreadable_config, unreadable);
     reset.open().await.expect(
         "an undecodable state with allow_position_reset must only warn about the named table",
     );
+    fixture.sql(&format!("INSERT INTO {plain} VALUES (3);\nCOMMIT;\n"));
+    let mut reset_state = None;
+    let delivered = collect(&reset, &mut reset_state, 1).await;
+    assert_eq!(
+        delivered[0].1["after"]["ID"], 3,
+        "the undecodable state must start at the server's position and ignore start_scn: {delivered:?}"
+    );
+    settle(&reset, &mut reset_state).await;
     reset.close().await.expect("close");
 }
 

@@ -1,0 +1,714 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::fixtures::{
+    INTERRUPTED_MESSAGE_EXPIRY_SECS, Mqtt311SinkQosOneFixture, Mqtt311SinkQosTwoFixture,
+    Mqtt311SinkQosZeroFixture, MqttSinkDynamicTopicFixture, MqttSinkEnvelopeFixture,
+    MqttSinkExpiredPublicationFixture, MqttSinkFixture, MqttSinkIdleFixture,
+    MqttSinkInvalidCredentialsFixture, MqttSinkNewSessionFixture, MqttSinkQosTwoFixture,
+    MqttSinkQosZeroFixture, MqttSinkRawSchemaFixture, MqttSinkRestartFixture,
+    MqttSinkResumedSessionFixture, MqttSinkRetainedSessionFixture, MqttSinkTemplateTopicFixture,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use iggy::prelude::{IggyMessage, Partitioning};
+use iggy_common::{HeaderKey, HeaderValue, Identifier, MessageClient};
+use iggy_connector_sdk::api::ConnectorRuntimeStats;
+use integration::harness::{TestHarness, seeds};
+use integration::iggy_harness;
+use reqwest::Client;
+use serde_json::Value;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::{sleep, timeout};
+
+const SINK_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+const MQTT_SINK_KEY: &str = "mqtt";
+const INTERRUPTED_BATCH_SIZE: u64 = 10;
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_fresh_sink_publishes_after_retained_session(
+    harness: &TestHarness,
+    fixture: MqttSinkRetainedSessionFixture,
+) {
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "retained-session", 2).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_invalid_credentials_should_fail_sink_initialization(
+    harness: &TestHarness,
+    fixture: MqttSinkInvalidCredentialsFixture,
+) {
+    let sink = wait_for_sink_status(harness, "error").await;
+    assert_eq!(
+        sink.get("last_error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str),
+        Some("Invalid configuration: Plugin initialization failed (ID: 1)")
+    );
+
+    send_json_messages(harness, vec![serde_json::json!({"message": "blocked"})]).await;
+    assert!(
+        timeout(Duration::from_secs(1), fixture.receive_messages(1))
+            .await
+            .is_err(),
+        "an unauthenticated sink must not publish records"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_broker_rejection_should_count_error_and_keep_sink_running(
+    harness: &TestHarness,
+    fixture: MqttSinkFixture,
+) {
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    let errors_before_rejection = sink_errors(harness).await;
+    fixture
+        .deny_sink_publications()
+        .await
+        .expect("EMQX must deny the sink publication topic");
+    send_json_messages(harness, vec![serde_json::json!({"rejected": true})]).await;
+
+    timeout(SINK_STATUS_TIMEOUT, async {
+        while sink_errors(harness).await == errors_before_rejection {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the runtime must count the rejected MQTT call as an error");
+
+    assert!(
+        timeout(Duration::from_secs(1), fixture.receive_messages(1))
+            .await
+            .is_err(),
+        "a broker-rejected publication must not reach MQTT subscribers"
+    );
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    assert_eq!(
+        sink_errors(harness).await,
+        errors_before_rejection + 1,
+        "the runtime must count one error for the rejected MQTT call"
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_sink_keeps_idle_connection_alive(
+    harness: &TestHarness,
+    fixture: MqttSinkIdleFixture,
+) {
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    fixture.wait_for_idle_ping().await;
+
+    let payload = serde_json::json!({"after_idle": true});
+    send_json_messages(harness, vec![payload.clone()]).await;
+
+    let received = fixture
+        .receive_messages(1)
+        .await
+        .expect("the original MQTT connection must deliver the record after the idle ping");
+    let received: Value =
+        serde_json::from_slice(&received[0]).expect("MQTT payload must be valid JSON");
+
+    assert_eq!(received, payload);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn raw_schema_messages_including_payload_larger_than_ten_kib_preserve_payload_bytes(
+    harness: &TestHarness,
+    fixture: MqttSinkRawSchemaFixture,
+) {
+    let payloads = vec![
+        b"plain text message".to_vec(),
+        vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0xFD],
+        vec![0xDE, 0xAD, 0xBE, 0xEF],
+        vec![0xA5; 16 * 1024],
+    ];
+    let messages = payloads
+        .iter()
+        .enumerate()
+        .map(|(index, payload)| {
+            IggyMessage::builder()
+                .id((index + 1) as u128)
+                .payload(Bytes::copy_from_slice(payload))
+                .build()
+                .expect("test message must build")
+        })
+        .collect();
+    send_messages(harness, messages).await;
+
+    let received = fixture
+        .receive_messages(payloads.len())
+        .await
+        .expect("messages must reach MQTT");
+
+    assert_eq!(received, payloads);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_qos2_pipelined_messages_are_published_to_mqtt(
+    harness: &TestHarness,
+    fixture: MqttSinkQosTwoFixture,
+) {
+    let payloads = (0..10)
+        .map(|sequence| serde_json::json!({"sequence": sequence}))
+        .collect::<Vec<_>>();
+    send_json_messages(harness, payloads.clone()).await;
+
+    let received = fixture
+        .receive_publications(payloads.len())
+        .await
+        .expect("messages must reach MQTT");
+    let received = received
+        .iter()
+        .map(|publication| {
+            assert_eq!(
+                publication.qos, 2,
+                "MQTT 5 publication must arrive at QoS 2"
+            );
+            serde_json::from_slice::<serde_json::Value>(&publication.payload)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .expect("MQTT payloads must be valid JSON");
+
+    assert_eq!(received, payloads);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_qos0_messages_are_published_to_mqtt(
+    harness: &TestHarness,
+    fixture: MqttSinkQosZeroFixture,
+) {
+    let processed_before_publish = sink_messages_processed(harness).await;
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt5-qos0", 0).await;
+    wait_for_sink_messages_processed(harness, processed_before_publish + 1).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt311_qos0_messages_are_published_to_mqtt(
+    harness: &TestHarness,
+    fixture: Mqtt311SinkQosZeroFixture,
+) {
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos0", 0).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt311_qos1_messages_are_published_to_mqtt(
+    harness: &TestHarness,
+    fixture: Mqtt311SinkQosOneFixture,
+) {
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos1", 1).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt311_qos2_messages_are_published_to_mqtt(
+    harness: &TestHarness,
+    fixture: Mqtt311SinkQosTwoFixture,
+) {
+    publish_json_message_and_assert_delivery(harness, &fixture, "mqtt311-qos2", 2).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_sink_restart_publishes_pipelined_messages(
+    harness: &TestHarness,
+    fixture: MqttSinkRestartFixture,
+) {
+    let baseline = br#"{"sequence":"before-restart"}"#;
+    let message = IggyMessage::builder()
+        .id(100)
+        .payload(Bytes::from_static(baseline))
+        .build()
+        .expect("baseline message must build");
+    send_messages(harness, vec![message]).await;
+    fixture.receive_baseline(baseline.to_vec()).await;
+    fixture.wait_for_stored_offset(harness, 0).await;
+
+    let mut payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
+
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connectors runtime must be configured");
+    let response = Client::new()
+        .post(format!("{}/sinks/mqtt/restart", runtime.http_url()))
+        .send()
+        .await
+        .expect("sink restart request must complete");
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    fixture
+        .wait_for_stored_offset(harness, INTERRUPTED_BATCH_SIZE)
+        .await;
+    payloads.push(send_recovery_marker(harness).await);
+    fixture.assert_recovery(&payloads, Some(baseline)).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_sink_replays_interrupted_batch_after_session_resume(
+    harness: &TestHarness,
+    fixture: MqttSinkResumedSessionFixture,
+) {
+    let payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
+    fixture
+        .assert_recovery_and_stored_offset(harness, &payloads, INTERRUPTED_BATCH_SIZE - 1)
+        .await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt5_sink_requeues_interrupted_batch_after_new_session(
+    harness: &TestHarness,
+    fixture: MqttSinkNewSessionFixture,
+) {
+    let payloads = send_interrupted_batch(harness).await;
+    fixture.wait_for_interruption().await;
+    fixture
+        .assert_recovery_and_stored_offset(harness, &payloads, INTERRUPTED_BATCH_SIZE - 1)
+        .await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_interrupted_mqtt5_batch_when_envelope_expires_should_skip_its_publication(
+    harness: &TestHarness,
+    fixture: MqttSinkExpiredPublicationFixture,
+) {
+    let _: Value = wait_for_sink_status(harness, "running").await;
+    let expired_payload = b"expired before reconnect";
+    let live = serde_json::json!({"message": "still deliverable"});
+    let expected = serde_json::to_vec(&live).expect("test payload must serialize");
+    send_json_messages(
+        harness,
+        vec![
+            serde_json::json!({
+                "version": 1,
+                "payload_base64": STANDARD.encode(expired_payload),
+                "properties": { "message_expiry_interval": INTERRUPTED_MESSAGE_EXPIRY_SECS }
+            }),
+            live,
+        ],
+    )
+    .await;
+
+    fixture.wait_for_interruption().await;
+    fixture.wait_for_stored_offset(harness, 1).await;
+    let marker = send_recovery_marker(harness).await;
+    fixture
+        .assert_recovery(&[expected, marker], Some(expired_payload))
+        .await;
+}
+
+async fn send_recovery_marker(harness: &TestHarness) -> Vec<u8> {
+    // Send after the recovery offset is stored so the subscriber reads past the recovered batch.
+    let payload = br#"{"sequence":"after-recovery"}"#;
+    let message = IggyMessage::builder()
+        .id(101)
+        .payload(Bytes::from_static(payload))
+        .build()
+        .expect("recovery marker must build");
+    send_messages(harness, vec![message]).await;
+    payload.to_vec()
+}
+
+async fn send_interrupted_batch(harness: &TestHarness) -> Vec<Vec<u8>> {
+    let payloads = (0..INTERRUPTED_BATCH_SIZE)
+        .map(|sequence| serde_json::json!({"sequence": sequence}))
+        .collect::<Vec<_>>();
+    let expected = payloads
+        .iter()
+        .map(|payload| serde_json::to_vec(payload).expect("test payload must serialize"))
+        .collect();
+    send_json_messages(harness, payloads).await;
+    expected
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt_sink_static_topic_routes_publications_to_configured_topic(
+    harness: &TestHarness,
+    fixture: MqttSinkFixture,
+) {
+    let payloads = vec![
+        serde_json::json!({"name": "Alice"}),
+        serde_json::json!({"name": "Bob"}),
+        serde_json::json!({"name": "Carol"}),
+    ];
+    send_json_messages(harness, payloads.clone()).await;
+
+    let received = fixture
+        .receive_publications(payloads.len())
+        .await
+        .expect("publications must reach MQTT");
+
+    assert_eq!(received.len(), payloads.len());
+    for (publication, payload) in received.iter().zip(payloads) {
+        assert_eq!(publication.topic, "iggy.messages");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&publication.payload)
+                .expect("MQTT payload must be valid JSON"),
+            payload
+        );
+    }
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt_sink_template_topic_renders_stream_and_topic(
+    harness: &TestHarness,
+    fixture: MqttSinkTemplateTopicFixture,
+) {
+    let payload = serde_json::json!({"route": "template"});
+    send_json_messages(harness, vec![payload.clone()]).await;
+
+    let received = fixture
+        .receive_publications(1)
+        .await
+        .expect("publication must reach MQTT");
+
+    assert_eq!(received[0].topic, "integration/test_stream/test_topic");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&received[0].payload)
+            .expect("MQTT payload must be valid JSON"),
+        payload
+    );
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt_sink_dynamic_topic_uses_header_and_fallback(
+    harness: &TestHarness,
+    fixture: MqttSinkDynamicTopicFixture,
+) {
+    let topic_header = HeaderKey::try_from("mqtt.topic").expect("MQTT topic header key must parse");
+    let topic_value =
+        HeaderValue::try_from("devices/living-room").expect("MQTT topic header value must parse");
+    let messages = vec![
+        IggyMessage::builder()
+            .id(1)
+            .payload(Bytes::from_static(b"header-routed"))
+            .user_headers(BTreeMap::from([(topic_header, topic_value)]))
+            .build()
+            .expect("test message must build"),
+        IggyMessage::builder()
+            .id(2)
+            .payload(Bytes::from_static(b"fallback-routed"))
+            .build()
+            .expect("test message must build"),
+    ];
+    send_messages(harness, messages).await;
+
+    let received = fixture
+        .receive_publications(2)
+        .await
+        .expect("publications must reach MQTT");
+
+    assert_eq!(received[0].topic, "devices/living-room");
+    assert_eq!(received[0].payload, b"header-routed");
+    assert_eq!(received[1].topic, "fallback/test_stream/test_topic");
+    assert_eq!(received[1].payload, b"fallback-routed");
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt_sink_mqtt5_envelope_preserves_supported_properties(
+    harness: &TestHarness,
+    fixture: MqttSinkEnvelopeFixture,
+) {
+    let payload = b"envelope payload";
+    let envelope = serde_json::json!({
+        "version": 1,
+        "topic": "devices/roof/telemetry",
+        "payload_base64": STANDARD.encode(payload),
+        "properties": {
+            "payload_format_indicator": 1,
+            "message_expiry_interval": 30,
+            "response_topic": "devices/roof/replies",
+            "correlation_data_base64": STANDARD.encode(b"correlation-id"),
+            "user_properties": [{"key": "source", "value": "integration-test"}],
+            "content_type": "application/json"
+        }
+    });
+    send_json_messages(harness, vec![envelope]).await;
+
+    let received = fixture
+        .receive_publications(1)
+        .await
+        .expect("publication must reach MQTT");
+    let properties = received[0]
+        .properties
+        .as_ref()
+        .expect("MQTT 5 publication must carry properties");
+
+    assert_eq!(received[0].topic, "devices/roof/telemetry");
+    assert_eq!(received[0].payload, payload);
+    assert_eq!(received[0].qos, 1);
+    assert!(!received[0].retain);
+    assert_eq!(properties.payload_format_indicator, Some(1));
+    assert!(
+        properties
+            .message_expiry_interval
+            .is_some_and(|expiry| (1..=30).contains(&expiry))
+    );
+    assert_eq!(
+        properties.response_topic.as_deref(),
+        Some("devices/roof/replies")
+    );
+    assert_eq!(
+        properties
+            .correlation_data
+            .as_ref()
+            .map(std::convert::AsRef::as_ref),
+        Some(b"correlation-id".as_slice())
+    );
+    assert_eq!(
+        properties.user_properties,
+        vec![("source".to_string(), "integration-test".to_string())]
+    );
+    assert_eq!(properties.content_type.as_deref(), Some("application/json"));
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/mqtt/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn mqtt_sink_skips_malformed_envelope_and_publishes_valid_records(
+    harness: &TestHarness,
+    fixture: MqttSinkEnvelopeFixture,
+) {
+    let messages = vec![
+        serde_json::json!({
+            "version": 1,
+            "topic": "devices/valid/one",
+            "payload_base64": STANDARD.encode(b"first")
+        }),
+        serde_json::json!({
+            "version": "bad",
+            "payload_base64": STANDARD.encode(b"discarded")
+        }),
+        serde_json::json!({
+            "version": 1,
+            "topic": "devices/valid/two",
+            "payload_base64": STANDARD.encode(b"second")
+        }),
+    ];
+    send_json_messages(harness, messages).await;
+
+    let received = fixture
+        .receive_publications(2)
+        .await
+        .expect("valid records must reach MQTT");
+
+    assert_eq!(received[0].topic, "devices/valid/one");
+    assert_eq!(received[0].payload, b"first");
+    assert_eq!(received[1].topic, "devices/valid/two");
+    assert_eq!(received[1].payload, b"second");
+
+    assert!(
+        timeout(Duration::from_secs(1), fixture.receive_publications(1))
+            .await
+            .is_err(),
+        "no additional publication may arrive, including on fallback/test_stream/test_topic"
+    );
+}
+
+async fn send_json_messages(harness: &TestHarness, payloads: Vec<serde_json::Value>) {
+    let messages = payloads
+        .into_iter()
+        .enumerate()
+        .map(|(index, payload)| {
+            IggyMessage::builder()
+                .id((index + 1) as u128)
+                .payload(Bytes::from(
+                    serde_json::to_vec(&payload).expect("test payload must serialize"),
+                ))
+                .build()
+                .expect("test message must build")
+        })
+        .collect();
+    send_messages(harness, messages).await;
+}
+
+async fn send_messages(harness: &TestHarness, mut messages: Vec<IggyMessage>) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("root client must connect");
+    let stream_id: Identifier = seeds::names::STREAM
+        .try_into()
+        .expect("stream ID must parse");
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().expect("topic ID must parse");
+
+    let _: iggy_common::SendMessagesResponse = client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("messages must send to Iggy");
+}
+
+async fn publish_json_message_and_assert_delivery(
+    harness: &TestHarness,
+    fixture: &MqttSinkFixture,
+    protocol: &str,
+    expected_qos: u8,
+) {
+    let payload = serde_json::json!({"protocol": protocol});
+    send_json_messages(harness, vec![payload.clone()]).await;
+
+    let received = fixture
+        .receive_publications(1)
+        .await
+        .expect("message must reach MQTT");
+    let publication = &received[0];
+    assert_eq!(
+        publication.qos, expected_qos,
+        "MQTT publication must arrive at the expected QoS"
+    );
+    let received_payload: serde_json::Value =
+        serde_json::from_slice(&publication.payload).expect("MQTT payload must be valid JSON");
+
+    assert_eq!(received_payload, payload);
+}
+
+async fn wait_for_sink_status(harness: &TestHarness, expected_status: &str) -> Value {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connectors runtime must be configured");
+    let http = Client::new();
+    let api_url = runtime.http_url();
+
+    timeout(SINK_STATUS_TIMEOUT, async {
+        loop {
+            if let Ok(response) = http.get(format!("{api_url}/sinks/mqtt")).send().await
+                && let Ok(sink) = response.json::<Value>().await
+                && sink.get("status").and_then(Value::as_str) == Some(expected_status)
+            {
+                return sink;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("MQTT sink connector must reach the expected status")
+}
+
+async fn sink_errors(harness: &TestHarness) -> u64 {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connectors runtime must be configured");
+    let stats = Client::new()
+        .get(format!("{}/stats", runtime.http_url()))
+        .send()
+        .await
+        .expect("runtime statistics request must complete")
+        .json::<ConnectorRuntimeStats>()
+        .await
+        .expect("runtime statistics must be valid JSON");
+
+    stats
+        .connectors
+        .iter()
+        .find(|connector| connector.key == MQTT_SINK_KEY)
+        .expect("MQTT sink statistics must be present")
+        .errors
+}
+
+async fn sink_messages_processed(harness: &TestHarness) -> u64 {
+    let runtime = harness
+        .connectors_runtime()
+        .expect("connectors runtime must be configured");
+    let stats = Client::new()
+        .get(format!("{}/stats", runtime.http_url()))
+        .send()
+        .await
+        .expect("runtime statistics request must complete")
+        .json::<ConnectorRuntimeStats>()
+        .await
+        .expect("runtime statistics must be valid JSON");
+
+    stats
+        .connectors
+        .iter()
+        .find(|connector| connector.key == MQTT_SINK_KEY)
+        .and_then(|connector| connector.messages_processed)
+        .expect("MQTT sink processed-message statistics must be present")
+}
+
+async fn wait_for_sink_messages_processed(harness: &TestHarness, minimum: u64) {
+    timeout(SINK_STATUS_TIMEOUT, async {
+        loop {
+            if sink_messages_processed(harness).await >= minimum {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("runtime must reach the expected number of processed MQTT messages");
+}

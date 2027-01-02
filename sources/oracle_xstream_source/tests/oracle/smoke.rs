@@ -83,7 +83,7 @@ async fn given_captured_changes_when_restarting_should_deliver_them_once() {
     assert_eq!(events[3]["after"]["V"], "\u{fc}\u{f1}\u{f6}\u{4e2d}");
     assert_eq!(events[4]["before"]["ID"], 2);
     settle(&source, &mut state).await;
-    source.close().await.expect("close detaches");
+    fixture.close(source).await;
 
     let mut restarted = OracleSource::new(1, fixture.config(None, None), state);
     restarted.open().await.expect("reopen with the saved state");

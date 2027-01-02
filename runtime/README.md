@@ -181,7 +181,8 @@ At least once, the runtime behaves as follows:
 
 The guarantee needs a plugin that supports it. A sink configured for it whose
 plugin does not support it refuses to start. Of the bundled sinks, `http`,
-`iceberg`, `opensearch` and `s3` support it. `postgres` supports it with
+`iceberg`, `opensearch` and `s3` support it. The `mqtt` sink requires
+`qos = 1` or `qos = 2` for at-least-once delivery. `postgres` supports it with
 `write_mode` set to `ignore`, `upsert` or `cdc`, and the `cdc` mode requires
 it. `questdb` supports it unless its `flush_timeout` is zero. The guarantee
 covers only messages the server still holds: use topic
@@ -734,7 +735,7 @@ The runtime exposes Prometheus-compatible metrics via the `/metrics` endpoint wh
 - `iggy_connector_messages_consumed_total`: Messages consumed from Iggy (sink)
 - `iggy_connector_messages_processed_total`: Messages processed and sent to sink plugin
 - `iggy_connector_messages_filtered_total`: Messages intentionally dropped by transforms returning `Ok(None)`
-- `iggy_connector_errors_total`: Errors encountered
+- `iggy_connector_errors_total`: Errors encountered, including each error that a source returns from `poll()`
 - `iggy_connector_sink_runs_total`: FFI `consume()` calls made for sink batches. A batch is split into one call per contiguous payload variant, so this counter over `iggy_connector_stage_duration_seconds_count{stage="total"}` is the average number of runs per batch, and it equals that count when no batch splits
 
 ### Stage Duration Histograms (labeled with `connector_key`, `connector_type`, `stage`)

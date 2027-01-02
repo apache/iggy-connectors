@@ -244,6 +244,7 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | [InfluxDB](sinks/influxdb_sink/README.md)           | InfluxDB V2 and V3, as line-protocol points                             |
 | [Meilisearch](sinks/meilisearch_sink/README.md)     | a Meilisearch index                                                     |
 | [MongoDB](sinks/mongodb_sink/README.md)             | a MongoDB collection                                                    |
+| [MQTT](sinks/mqtt_sink/README.md)                   | the topics of an MQTT 3.1.1 or MQTT 5 broker, with QoS 0, 1 or 2        |
 | [OpenSearch](sinks/opensearch_sink/README.md)       | an OpenSearch index                                                     |
 | [OTLP](sinks/otlp_sink/README.md)                   | OpenTelemetry backends, as OTLP log records over HTTP                   |
 | [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables, with batched inserts, upserts and CDC application    |
@@ -264,7 +265,7 @@ A source produces messages to an Iggy stream and topic. Configure one `[[streams
 | Source                                                  | Origin                                                                                       |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | [Elasticsearch](sources/elasticsearch_source/README.md) | documents of Elasticsearch indices, by polling with timestamp tracking                       |
-| [Apache Fluss](sources/fluss_source/README.md)          | Apache Fluss log tables, with per-bucket offsets and column selection                        |
+| [Apache Fluss](sources/fluss_source/README.md)          | Apache Fluss log tables and primary-key table changes, with per-bucket offsets               |
 | [HTTP](sources/http_source/README.md)                   | `POST` bodies on the paths of an embedded webhook server, with bearer or HMAC authentication |
 | [InfluxDB](sources/influxdb_source/README.md)           | InfluxDB V2 (Flux) and V3 (SQL), by polling                                                  |
 | [MQTT](sources/mqtt_source/README.md)                   | the topics of an MQTT 3.1.1 or MQTT 5 broker, with QoS 0, 1 or 2                             |

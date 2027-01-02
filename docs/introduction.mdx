@@ -28,7 +28,7 @@ The connector runtime operates in two directions - **source** (ingest) and **sin
 | Type   | Connectors                                                     |
 |--------|----------------------------------------------------------------|
 | Source | Elasticsearch, Apache Fluss, HTTP, InfluxDB, MQTT, MSSQL, [OpenSearch](https://github.com/apache/iggy-connectors/blob/master/sources/opensearch_source/README.md), Oracle XStream, PostgreSQL, RabbitMQ, Random |
-| Sink   | BigQuery, ClickHouse, Delta Lake, Apache Doris, Elasticsearch, HTTP, Apache Iceberg, InfluxDB, Meilisearch, MongoDB, OpenSearch, [OTLP](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md), PostgreSQL, QuestDB, Quickwit, RabbitMQ, Redshift, S3, ScopeDB, SQLite, Stdout, SurrealDB |
+| Sink   | BigQuery, ClickHouse, Delta Lake, Apache Doris, Elasticsearch, HTTP, Apache Iceberg, InfluxDB, Meilisearch, MongoDB, MQTT, OpenSearch, [OTLP](https://github.com/apache/iggy-connectors/blob/master/sinks/otlp_sink/README.md), PostgreSQL, QuestDB, Quickwit, RabbitMQ, Redshift, S3, ScopeDB, SQLite, Stdout, SurrealDB |
 
 ### Transforms
 
@@ -49,7 +49,7 @@ See the **[Transforms documentation](/docs/connectors/transforms)** for the conf
 
 Messages can be decoded and encoded using the following formats: **JSON**, **Raw bytes**, **Text**, **Protocol Buffers**, **FlatBuffers**, and **Avro**. For Avro, the schema can be provided per stream via the `avro_schema_json` or `avro_schema_path` keys in the `[[streams]]` section.
 
-The [BigQuery sink](/docs/connectors/sinks/bigquery) writes through the Storage Write API. The [MQTT source](/docs/connectors/sources/mqtt) supports deferred broker acknowledgements.
+The [BigQuery sink](/docs/connectors/sinks/bigquery) writes through the Storage Write API. The [MQTT source](/docs/connectors/sources/mqtt) supports deferred broker acknowledgements. The [MQTT sink](/docs/connectors/sinks/mqtt) publishes Iggy messages to MQTT brokers.
 
 ## Features
 

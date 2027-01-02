@@ -41,7 +41,7 @@ use tracing::{debug, error, info, warn};
 pub use config::OracleSourceConfig;
 use config::Settings;
 use event::{StagedMessage, build_message};
-use oci::{Client, Session};
+use oci::{Attach, Client, Session, Start};
 use state::{STATE_VERSION, State};
 use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
@@ -124,7 +124,7 @@ struct Staged {
 }
 
 impl OracleSource {
-    /// Restores the last acknowledged position, or starts at the outbound server position.
+    /// Restores the last acknowledged position, or starts at `start_scn` or at the outbound server position.
     #[must_use]
     pub fn new(id: u32, config: OracleSourceConfig, state: Option<ConnectorState>) -> Self {
         let state_given = state.is_some();
@@ -205,7 +205,7 @@ impl OracleSource {
             return Ok((receiving, session));
         }
         // The slot lock must be free here: the attach task stores its session in the slot.
-        let receiving = self.connect(receiving).await?;
+        let receiving = self.connect(receiving, Attach::Reattach).await?;
         let attached = self.session.lock().await.take();
         let session = attached.ok_or_else(|| {
             Error::Connection(
@@ -216,64 +216,81 @@ impl OracleSource {
     }
 
     /// A saved position below the server's processed low position stops the connector, because resuming from the
-    /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
+    /// server's own start skips the changes in between, and `allow_position_reset` accepts that skip. A `start_scn`
+    /// below it stops the connector too, with the advice to raise or remove it, because removing it gives the same
+    /// start without a standing reset.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
-    /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
-    /// account. The attached session is stored in `self.session`, and the `receiving` guard comes back with it.
+    /// outbound server all clear by themselves. A rejected login and a refused setup are not
+    /// retried: neither can succeed, and a login can lock the account. The attached session is stored in
+    /// `self.session`, and the `receiving` guard comes back with it.
     async fn connect(
         &self,
         mut receiving: OwnedMutexGuard<()>,
+        attach: Attach,
     ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
         };
-        let (mut position, database) = {
+        let (position, database) = {
             let state = locked(&self.state);
             (
                 state.last_acked_position.clone(),
                 state.source_database.clone(),
             )
         };
+        let connector = format!("{CONNECTOR_NAME} ID: {}", self.id);
+        let mut start = Start::new(position, self.config.start_scn, self.state_unreadable);
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let (client, config, from, database) = (
+            let (client, config, from, database, connector) = (
                 Arc::clone(client),
                 Arc::clone(&self.config),
-                position.clone(),
+                start.clone(),
                 database.clone(),
+                connector.clone(),
             );
             let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
             let (guard, outcome) = blocking("attach", move || {
-                let outcome =
-                    Session::connect(client, &config, from.as_deref(), database.as_deref())
-                        .map(|session| store_session(&slot, &closed, Box::new(session)));
+                let outcome = Session::connect(
+                    client,
+                    &config,
+                    from,
+                    database.as_deref(),
+                    attach,
+                    &connector,
+                )
+                .map(|session| store_session(&slot, &closed, Box::new(session)));
                 (receiving, outcome)
             })
             .await?;
             receiving = guard;
             let error = match outcome {
-                Ok(()) => return Ok(receiving),
+                Ok(()) => {
+                    info!("{CONNECTOR_NAME} ID: {} attached at the {start}", self.id);
+                    return Ok(receiving);
+                }
                 Err(error) => error,
             };
-            if error.is_position_below_low_position() && position.is_some() {
-                if !settings.allow_position_reset {
+            if error.is_position_below_low_position()
+                && let Some(advice) = start.low_position_advice()
+            {
+                if !(settings.allow_position_reset && start.resettable()) {
                     return Err(Error::Connection(format!(
-                        "the saved position is below the processed low position of the outbound server, so the \
-                         changes in between are no longer available. Set allow_position_reset = true to resume \
-                         from the server's position and skip them: {error}"
+                        "the {start} is below the processed low position of the outbound server, so the \
+                         changes in between are no longer available. {advice}: {error}"
                     )));
                 }
                 warn!(
-                    "Saved position is below the processed low position of {CONNECTOR_NAME} ID: {}, \
-                     resuming from the server's position: {error}",
+                    "The {start} is below the processed low position of {CONNECTOR_NAME} ID: {}, \
+                     continuing from the server's position: {error}",
                     self.id
                 );
-                position = None;
+                start = Start::Server;
                 continue;
             }
-            if !error.is_login_rejected() && attempt < settings.max_reattach_attempts {
+            if !error.is_permanent() && attempt < settings.max_reattach_attempts {
                 warn!(
                     "Attach attempt {attempt} of {CONNECTOR_NAME} ID: {} failed, retrying in {:?}: {error}",
                     self.id, settings.reattach_backoff
@@ -448,6 +465,16 @@ impl OracleSource {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
         self.reset_for_open();
+        // An undecodable state with `allow_position_reset` starts from the server's position, which lies before any
+        // change that made a named table unsupported, so it counts as a saved position like the ORA-21560 reset does.
+        let saved_position =
+            locked(&self.state).last_acked_position.is_some() || self.state_unreadable;
+        if saved_position && self.config.start_scn.is_some() {
+            info!(
+                "{CONNECTOR_NAME} ID: {} has a saved state, so start_scn is ignored",
+                self.id
+            );
+        }
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
@@ -456,15 +483,28 @@ impl OracleSource {
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
         drop(
-            self.connect(receiving)
+            self.connect(receiving, Attach::Open { saved_position })
                 .await
                 .map_err(|error| Error::InitError(error.to_string()))?,
         );
+        self.remember_source_database().await;
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
             self.id, self.config.outbound_server, self.config.tables
         );
         Ok(())
+    }
+
+    /// The attach binds the database of the outbound server when the state has none, so a reconnect before the first
+    /// acknowledgement still rejects a change from another database.
+    async fn remember_source_database(&self) {
+        let database = self
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|session| session.source_database().map(str::to_owned));
+        self.bind_database(database);
     }
 
     /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session
@@ -761,8 +801,9 @@ mod tests {
     fn test_config() -> OracleSourceConfig {
         OracleSourceConfig {
             connect_string: "localhost:1521/ORCLCDB".to_owned(),
-            username: "c##xstrmadmin".to_owned(),
-            password: SecretString::from("secret".to_owned()),
+            username: Some("c##xstrmadmin".to_owned()),
+            password: Some(SecretString::from("secret".to_owned())),
+            external_auth: None,
             outbound_server: "IGGY_XOUT".to_owned(),
             oci_library_path: None,
             tables: None,
@@ -771,6 +812,7 @@ mod tests {
             max_batch_events: None,
             reattach_backoff: Some("1ms".to_owned()),
             max_reattach_attempts: Some(2),
+            start_scn: None,
             allow_position_reset: None,
             verbose_logging: None,
         }
@@ -1566,6 +1608,35 @@ mod tests {
             serde_json::from_slice(&batch.messages[0].payload).expect("json payload");
         assert_eq!(event["table"], "APP.T");
         assert_eq!(event["after"]["ID"], 2);
+    }
+
+    #[tokio::test]
+    async fn given_a_session_that_knows_its_database_when_opened_should_save_it_before_any_change()
+    {
+        let source = OracleSource::new(1, test_config(), None);
+        let (stream, _) = ScriptedStream::new(Vec::new());
+        *source.session.lock().await = Some(Box::new(stream.with_source_database("PDB1")));
+        assert_eq!(locked(&source.state).source_database, None);
+        source.remember_source_database().await;
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB1"),
+            "a reconnect before the first acknowledgement must expect the database of the outbound server"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_saved_database_when_opened_should_keep_it_and_not_take_the_one_of_the_session()
+    {
+        let source = OracleSource::new(1, test_config(), None);
+        locked(&source.state).source_database = Some("PDB2".to_owned());
+        let (stream, _) = ScriptedStream::new(Vec::new());
+        *source.session.lock().await = Some(Box::new(stream.with_source_database("PDB1")));
+        source.remember_source_database().await;
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB2")
+        );
     }
 
     #[tokio::test]

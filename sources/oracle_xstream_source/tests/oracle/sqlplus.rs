@@ -24,7 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ARGUMENTS: [&str; 3] = ["-s", "-L", "/nolog"];
-const SETTINGS: &str = "SET ECHO OFF FEEDBACK OFF HEADING OFF PAGESIZE 0 LINESIZE 32767 TRIMSPOOL ON VERIFY OFF SERVEROUTPUT ON SIZE UNLIMITED";
+/// `NUMWIDTH 20` prints an SCN, up to 2^48, in digits. The default of 10 switches to scientific notation above it.
+const SETTINGS: &str = "SET ECHO OFF FEEDBACK OFF HEADING OFF PAGESIZE 0 LINESIZE 32767 TRIMSPOOL ON VERIFY OFF SERVEROUTPUT ON SIZE UNLIMITED NUMWIDTH 20";
 const CALL_TIMEOUT: Duration = Duration::from_mins(15);
 const WAIT_STEP: Duration = Duration::from_millis(50);
 const ERROR_PREFIXES: [&str; 3] = ["ORA-", "SP2-", "PLS-"];

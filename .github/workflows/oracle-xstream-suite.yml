@@ -167,7 +167,7 @@ jobs:
           # sqlplus runs inside the container, where the listener port is 1521 and not the published one.
           ORACLE_XSTREAM_SQLPLUS_CONNECT: localhost:1521/ORCLCDB
           LD_LIBRARY_PATH: ${{ env.ORACLE_CLIENT_LIBRARY_DIR }}
-        run: cargo test --locked -p iggy_connector_oracle_xstream_source --test oracle -- --ignored --test-threads=1 --show-output
+        run: cargo test --locked -p iggy_connector_oracle_xstream_source --lib --test oracle -- --ignored --test-threads=1 --show-output
 
       - name: Upload test logs
         if: failure()

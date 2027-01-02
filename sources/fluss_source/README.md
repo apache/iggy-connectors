@@ -115,7 +115,7 @@ With the default merge engine, a write of the same row again arrives as an `upda
 | `BOOLEAN` | boolean |
 | `TINYINT`, `SMALLINT`, `INT` | number |
 | `BIGINT` | number. A value beyond 2^53 loses precision in a consumer that reads JSON numbers as doubles, such as JavaScript |
-| `FLOAT`, `DOUBLE` | number, `null` when not finite |
+| `FLOAT`, `DOUBLE` | number, `null` when not finite. Rejected at startup in a primary key, see [Limitations](#limitations) |
 | `CHAR`, `STRING` | string |
 | `DECIMAL` | string without an exponent, to keep the full precision, `0.00000012` |
 | `DATE` | string, `2024-02-29` |
@@ -149,6 +149,9 @@ These are the limits of this connector. Some of them come from the `fluss-rs` 1.
 
 - **`payload_format = "arrow_ipc"` is not implemented yet.** The client does expose an Arrow `RecordBatch` scanner, but it uses a different offset-tracking path, so it is left for a follow-up.
 - **Partitioned tables are not supported.** They are detected and rejected at startup.
+- **A primary key with a `FLOAT`, `DOUBLE` or `TIME(4)` to `TIME(9)` column is rejected at startup.** Fluss keeps a separate row for each of `NaN`, `Infinity` and `-Infinity`, which JSON numbers cannot hold, and for each of `0.0` and `-0.0`, which most consumers read as equal. A consumer could not tell which of these rows a change is for. `TIME` is read in milliseconds only, and a key column cannot be left out of `columns`.
+- **Keys that differ only beyond their declared type arrive as one key.** Fluss can keep a row for each key value that is longer or finer than its column declares, but its changelog cuts such values. It drops the bytes after the first `n` in a `BINARY(n)` key, the digits below a second in a `TIME(0)`, `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)` key, and the digits below a microsecond in a `TIMESTAMP` or `TIMESTAMP_LTZ` key of precision 4 to 6.
+  The connector cannot tell such rows apart. Write only values that fit the declared type of the column.
 - **Only the `ARROW` log format is read.** `fluss-rs` 1.0 cannot scan a table with another `table.log.format`, such as `COMPACTED`, and the connector fails at startup.
 - **Do not set `exactly_once` for this source.** The runtime's [exactly-once mode](../../runtime/README.md#exactly-once-sources) needs the same messages from the same state, but after a restart the first poll from the saved offsets can return other rows than the batch in flight. A batch with another row count can land twice. On a table with several buckets, one with the same count passes as a duplicate, so its rows are dropped while the offsets move past them.
 - **Rows that cannot be converted are skipped.** A value the JSON mapping cannot hold, such as a date beyond what `chrono` represents, fails the same way on every read. Such a row is dropped and logged at error level with its bucket and offset, the offsets move past it, and the number of skipped rows is logged when the connector closes.

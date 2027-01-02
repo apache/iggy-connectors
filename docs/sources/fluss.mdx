@@ -63,6 +63,8 @@ Set `table_type = "primary_key"` to read the changelog of a primary-key table. T
 - Reading starts between the two records of an update, for example from such a `starting_offset`.
 - The previous row holds a value that cannot be converted.
 
+`delete_fields` and `filter_fields` do not reach the columns inside `before` and `after`, so use `columns` to leave a column out.
+
 Changes of one key are in order only within one partition. Set `partition_id = 0` on the stream, or use a topic with one partition.
 
 The source sends no snapshot of the table. `earliest` is the oldest change that Fluss still holds. Fluss deletes changes after `table.log.ttl`, 7 days by default, so a row that was written before that and did not change since can be missing. Fluss sends no `delete` for a row that it removes after `table.kv.ttl`, which is off by default, so the consumer has to expire such rows itself.
@@ -104,6 +106,9 @@ Array elements, map values and row fields follow the same mapping at every depth
 ## Limitations
 
 - A partitioned table is rejected at startup.
+- A primary-key table with a `FLOAT`, `DOUBLE` or `TIME(4)` to `TIME(9)` column in its key is rejected at startup. Fluss keeps a separate row for each of `NaN`, `Infinity` and `-Infinity`, which JSON numbers cannot hold, and for each of `0.0` and `-0.0`, which most consumers read as equal. `TIME` is read in milliseconds only.
+- Fluss can keep a row for each key value that is longer or finer than its column declares, but its changelog cuts such values. It drops the bytes after the first `n` in a `BINARY(n)` key, the digits below a second in a `TIME(0)`, `TIMESTAMP(0)` or `TIMESTAMP_LTZ(0)` key, and the digits below a microsecond in a `TIMESTAMP` or `TIMESTAMP_LTZ` key of precision 4 to 6. Rows whose keys differ only there arrive with one key. Write only values that fit the declared type of the column.
+- A table with a `table.log.format` other than `ARROW` fails at startup, since `fluss-rs` 1.0 cannot scan it.
 - Only JSON payloads are produced.
 - A column added after startup stays out of the output until the connector restarts.
 - `fluss-rs` 1.0 loads a column of up to 122 `ARRAY` or `MAP` levels, or 40 `ROW` levels, where one `ROW` level counts as three of the others. With a deeper column the connector fails at startup, even when `columns` leaves that column out. Such a column added after startup makes every reconnect fail, and the check that runs once per `request_timeout` warns that it could not read the table id and the end offsets. Polls can fail as soon as a row is written with the new column in the schema, and every poll fails after a bucket leader moves or a fetch request fails, while the status stays `running`.

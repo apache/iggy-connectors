@@ -152,6 +152,16 @@ pub fn ensure_supported_types<'a>(
     Ok(())
 }
 
+/// Why a primary key cannot hold a column of this type, if it cannot. Fluss keeps a row for each
+/// of `NaN`, `Infinity` and `-Infinity`, which all become `null`, and for each of `0.0` and
+/// `-0.0`, which compare as equal.
+pub fn unsupported_key_reason(data_type: &DataType) -> Option<&'static str> {
+    if matches!(data_type, DataType::Float(_) | DataType::Double(_)) {
+        return Some("some of whose values JSON cannot tell apart");
+    }
+    unsupported_part(data_type).map(|(_, reason)| reason)
+}
+
 /// The first part of a type that cannot be mapped, with the reason. Looks inside arrays, maps
 /// and rows too, since a nested `TIME` loses the same digits as a column.
 fn unsupported_part(data_type: &DataType) -> Option<(&DataType, &'static str)> {

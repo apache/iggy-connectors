@@ -792,14 +792,7 @@ impl FlussSource {
             .filter(|name| !name.is_empty())
     }
 
-    fn configured_table_type(&self) -> Result<TableType, Error> {
-        self.config
-            .table_type
-            .as_deref()
-            .map_or(Ok(TableType::Log), str::parse)
-    }
-
-    fn validate_config(&self) -> Result<StartingOffset, Error> {
+    fn validate_config(&self) -> Result<(StartingOffset, TableType), Error> {
         if self.bootstrap_names().next().is_none() {
             return Err(Error::InitError(format!(
                 "bootstrap_servers for {CONNECTOR_NAME} lists no server"
@@ -816,7 +809,11 @@ impl FlussSource {
             }
         }
 
-        let _: TableType = self.configured_table_type()?;
+        let table_type = self
+            .config
+            .table_type
+            .as_deref()
+            .map_or(Ok(TableType::Log), str::parse)?;
 
         let payload_format = self
             .config
@@ -882,10 +879,12 @@ impl FlussSource {
             }
         }
 
-        self.config
+        let start = self
+            .config
             .starting_offset
             .as_ref()
-            .map_or(Ok(StartingOffset::Earliest), StartingOffset::try_from)
+            .map_or(Ok(StartingOffset::Earliest), StartingOffset::try_from)?;
+        Ok((start, table_type))
     }
 
     /// Asks the cluster where each bucket the restored state does not hold starts, unless an
@@ -1621,8 +1620,8 @@ impl FlussSource {
     }
 
     async fn open_inner(&mut self) -> Result<(), Error> {
-        let start = self.validate_config()?;
-        self.table_type = self.configured_table_type()?;
+        let (start, table_type) = self.validate_config()?;
+        self.table_type = table_type;
         if self.unreadable_state {
             return Err(Error::InitError(
                 "the saved state cannot be decoded, does not name its table or holds no usable \
@@ -1756,6 +1755,11 @@ impl FlussSource {
                 field: table_row_type.fields()[position].clone(),
             })
             .collect();
+        ensure_key_types(
+            table_info.get_primary_keys(),
+            table_row_type.fields(),
+            &self.table_path,
+        )?;
         ensure_key_columns(table_info.get_primary_keys(), &columns, &self.table_path)?;
         mapping::ensure_supported_types(columns.iter().map(|column| &column.field))?;
         if self.include_metadata && self.table_type == TableType::Log {
@@ -2144,6 +2148,29 @@ fn ensure_same_columns(
                 "column '{}' of table '{table_path}' changed since the connector opened. Restart \
                  the connector to read the table as it is now",
                 column.field.name()
+            )))
+        })
+}
+
+/// A key column has to be read, so no value of `columns` opens a table whose key has a type that
+/// cannot be told apart or written in full.
+fn ensure_key_types(
+    primary_keys: &[String],
+    fields: &[DataField],
+    table_path: &TablePath,
+) -> Result<(), Error> {
+    fields
+        .iter()
+        .filter(|field| primary_keys.iter().any(|key| key == field.name()))
+        .find_map(|field| {
+            mapping::unsupported_key_reason(field.data_type()).map(|reason| (field, reason))
+        })
+        .map_or(Ok(()), |(field, reason)| {
+            Err(Error::InitError(format!(
+                "column '{}' in the primary key of table '{table_path}' has type {}, {reason}. A \
+                 table with such a key cannot be read",
+                field.name(),
+                field.data_type()
             )))
         })
 }
@@ -2611,7 +2638,7 @@ mod tests {
     fn given_default_config_should_accept_log_table_and_earliest_offset() {
         let source = FlussSource::new(1, test_config(), None);
 
-        let start = source
+        let (start, _) = source
             .validate_config()
             .expect("Default config should be valid");
 
@@ -2661,7 +2688,7 @@ mod tests {
         config.starting_offset = Some(StartingOffsetValue::Name("latest".to_owned()));
         let source = FlussSource::new(1, config, None);
 
-        let start = source.validate_config().expect("latest should be accepted");
+        let (start, _) = source.validate_config().expect("latest should be accepted");
 
         assert!(matches!(start, StartingOffset::Latest));
     }
@@ -2672,7 +2699,7 @@ mod tests {
         config.starting_offset = Some(StartingOffsetValue::Name("128".to_owned()));
         let source = FlussSource::new(1, config, None);
 
-        let start = source
+        let (start, _) = source
             .validate_config()
             .expect("Explicit offset should parse");
 
@@ -2704,7 +2731,7 @@ mod tests {
     fn given_numeric_starting_offset_should_be_parsed() {
         let source = FlussSource::new(1, config_with_starting_offset(&Value::from(128)), None);
 
-        let start = source
+        let (start, _) = source
             .validate_config()
             .expect("A numeric offset should be accepted");
 
@@ -2726,7 +2753,7 @@ mod tests {
     fn given_named_starting_offset_in_json_should_be_parsed() {
         let source = FlussSource::new(1, config_with_starting_offset(&Value::from("latest")), None);
 
-        let start = source.validate_config().expect("latest should be accepted");
+        let (start, _) = source.validate_config().expect("latest should be accepted");
 
         assert!(matches!(start, StartingOffset::Latest));
     }
@@ -2987,6 +3014,50 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// Such a key is refused even when `columns` leaves it out, rather than asked for first.
+    #[test]
+    fn given_unsupported_key_type_should_be_rejected_whatever_columns_selects() {
+        for data_type in [
+            DataTypes::float(),
+            DataTypes::double(),
+            DataTypes::time_with_precision(4),
+        ] {
+            let table = table_with_key(
+                &[("id", DataTypes::int()), ("part", data_type.clone())],
+                &["id", "part"],
+            );
+            for columns in [None, Some(vec!["id".to_owned()])] {
+                let mut config = test_config();
+                config.columns = columns.clone();
+                let mut source = FlussSource::new(1, config, None);
+                source.table_type = TableType::PrimaryKey;
+
+                let read = source.readable_columns(&table).map(|columns| columns.len());
+
+                assert!(
+                    matches!(
+                        &read,
+                        Err(Error::InitError(message)) if message.contains("'part'")
+                            && message.contains("A table with such a key cannot be read")
+                    ),
+                    "{data_type}, {columns:?}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_floating_point_column_outside_the_key_should_be_accepted() {
+        let table = table_with_key(
+            &[("id", DataTypes::int()), ("ratio", DataTypes::double())],
+            &["id"],
+        );
+        let mut source = FlussSource::new(1, test_config(), None);
+        source.table_type = TableType::PrimaryKey;
+
+        assert!(source.readable_columns(&table).is_ok());
     }
 
     #[test]
@@ -5475,10 +5546,9 @@ mod tests {
         );
         assert!(!source.include_metadata);
         assert!(!source.client_config(&[]).is_sasl_enabled());
-        assert!(matches!(source.configured_table_type(), Ok(TableType::Log)));
         assert!(matches!(
             source.validate_config(),
-            Ok(StartingOffset::Earliest)
+            Ok((StartingOffset::Earliest, TableType::Log))
         ));
     }
 

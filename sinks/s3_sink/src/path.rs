@@ -95,7 +95,7 @@ pub fn timestamp_to_datetime(micros: u64) -> Result<DateTime<Utc>, Error> {
         .ok()
         .and_then(DateTime::<Utc>::from_timestamp_micros)
         .ok_or_else(|| {
-            Error::CannotStoreData(format!(
+            Error::InvalidRecordValue(format!(
                 "Invalid message timestamp: {micros} micros is out of range"
             ))
         })

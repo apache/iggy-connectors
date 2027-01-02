@@ -30,6 +30,17 @@ schema = "json"
 batch_length = 1000
 consumer_group = "s3_sink"
 
+# Store offsets only after the file that holds a message is in S3, and deliver
+# a failed upload again. Without this table the runtime delivers at most once,
+# and a crash loses the buffered messages. Rotation uploads every full file,
+# also inside a batch, and a flush uploads only the remainder that each
+# partition holds. So set flush_interval: without it the sink writes at least
+# one object for every batch that delivers a message.
+# [delivery]
+# guarantee = "at_least_once"
+# flush_interval = "1m"
+# flush_max_messages = 100000
+
 [plugin_config]
 bucket = "my-data-lake"
 prefix = "iggy/raw"

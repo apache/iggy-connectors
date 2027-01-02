@@ -18,5 +18,8 @@
 mod fixture;
 
 pub use fixture::{
-    S3SinkFixture, S3SinkGzipFixture, S3SinkOps, S3SinkRotationFixture, S3SinkZstdFixture,
+    DEFAULT_MAX_MESSAGES_PER_FILE, DEFERRED_FLUSH_MAX_MESSAGES, S3SinkAtLeastOnceFixture,
+    S3SinkAtLeastOnceRotationFixture, S3SinkDeferredFlushFixture, S3SinkFixture, S3SinkGzipFixture,
+    S3SinkMockDeferredFlushFixture, S3SinkMockFixture, S3SinkMockRotationFixture, S3SinkOps,
+    S3SinkRotationFixture, S3SinkZstdFixture, Upload,
 };

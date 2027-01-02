@@ -7194,6 +7194,7 @@ dependencies = [
  "iggy_connector_sdk",
  "iggy_connector_testing",
  "integration",
+ "reqwest 0.12.28",
  "reqwest 0.13.6",
  "rust-s3",
  "secrecy",

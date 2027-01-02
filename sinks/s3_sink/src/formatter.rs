@@ -104,7 +104,7 @@ fn format_json_message(
     };
 
     serde_json::to_vec(&msg).map_err(|e| {
-        Error::CannotStoreData(format!(
+        Error::InvalidRecordValue(format!(
             "Failed to serialize message at offset {}: {e}",
             message.offset
         ))
@@ -113,7 +113,7 @@ fn format_json_message(
 
 fn format_raw_message(message: ConsumedMessage) -> Result<Vec<u8>, Error> {
     message.payload.try_into_vec().map_err(|e| {
-        Error::CannotStoreData(format!(
+        Error::InvalidRecordValue(format!(
             "Failed to extract raw bytes at offset {}: {e}",
             message.offset
         ))

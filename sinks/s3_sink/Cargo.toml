@@ -42,12 +42,14 @@ crate-type = ["cdylib", "lib"]
 async-trait = { workspace = true }
 base64 = { workspace = true }
 byte-unit = { workspace = true }
+bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 flate2 = { workspace = true }
 humantime = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
+reqwest-v0-12 = { workspace = true }
 rust-s3 = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -57,7 +59,6 @@ tracing = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 iggy = { workspace = true }

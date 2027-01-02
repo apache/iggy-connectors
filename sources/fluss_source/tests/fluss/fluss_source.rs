@@ -18,16 +18,18 @@
 use super::{API_KEY, POLL_ATTEMPTS, POLL_INTERVAL_MS, SOURCE_KEY, STATE_FILE, TEST_ROW_COUNT};
 use crate::fixtures::{
     DEEPEST_MAP_LEVELS, FlussSourceAllTypesFixture, FlussSourceBucketOutOfRangeFixture,
-    FlussSourceBucketsFixture, FlussSourceExplicitOffsetFixture, FlussSourceFixture,
-    FlussSourceHealthyFirstBucketFixture, FlussSourceHealthySecondBucketFixture,
-    FlussSourceLatestFixture, FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture,
-    FlussSourceOutageFixture, FlussSourcePartitionedTableFixture,
-    FlussSourcePrimaryKeyTableFixture, FlussSourceProjectedFixture, FlussSourceQuickPollFixture,
-    FlussSourceRawStreamFixture, FlussSourceReservedColumnFixture, FlussSourceSaslFixture,
-    FlussSourceSilentBootstrapFixture, FlussSourceSilentConnectionFixture,
-    FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture, FlussSourceTieredProjectionFixture,
-    FlussSourceUnconvertibleRowFixture, FlussSourceUnreachableFixture, FlussSourceWideRowsFixture,
-    FlussSourceWrongPasswordFixture,
+    FlussSourceBucketsFixture, FlussSourceChangelogFixture, FlussSourceExplicitOffsetFixture,
+    FlussSourceFixture, FlussSourceHealthyFirstBucketFixture,
+    FlussSourceHealthySecondBucketFixture, FlussSourceLatestFixture,
+    FlussSourceMissingTableFixture, FlussSourceOffsetPastTheEndFixture, FlussSourceOutageFixture,
+    FlussSourcePartitionedTableFixture, FlussSourcePrimaryKeyTableFixture,
+    FlussSourceProjectedFixture, FlussSourceQuickPollFixture, FlussSourceRawStreamFixture,
+    FlussSourceReservedColumnFixture, FlussSourceSaslFixture, FlussSourceSilentBootstrapFixture,
+    FlussSourceSilentConnectionFixture, FlussSourceSlowPollFixture, FlussSourceSmallBatchFixture,
+    FlussSourceSplitChangelogFixture, FlussSourceTieredChangelogFixture,
+    FlussSourceTieredProjectionFixture, FlussSourceUnconvertibleRowFixture,
+    FlussSourceUnreachableFixture, FlussSourceWalChangelogFixture, FlussSourceWideRowsFixture,
+    FlussSourceWrongPasswordFixture, RowChange,
 };
 use iggy::prelude::IggyClient;
 use iggy_common::MessageClient;
@@ -40,7 +42,7 @@ use iggy_connector_sdk::api::{
 use integration::harness::{TestHarness, seeds};
 use integration::iggy_harness;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -70,6 +72,8 @@ const BUCKETED_ROW_COUNT: usize = 90;
 const MANY_ROW_COUNT: usize = 500;
 const CRASH_ROW_COUNT: usize = 3000;
 const RESTART_ROUNDS: usize = 5;
+const CHANGE_ROUNDS: i32 = 20;
+const CHANGED_KEYS: i32 = 20;
 const FAILED_POLL_WINDOW: Duration = Duration::from_secs(5);
 /// The poll that finds the bucket, and one more in case its ranges could not be read at once.
 const BUCKET_SET_ASIDE_FAILURES: usize = 2;
@@ -105,19 +109,43 @@ struct FlussRecord {
 
 /// The persisted part of the source state. `MessagePack` stores the struct as an array, so the
 /// fields keep the order of the connector's own `State`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct SavedState {
     bucket_offsets: HashMap<i32, i64>,
     messages_produced: u64,
     table: Option<SavedTable>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct SavedTable {
     database: String,
     table: String,
     table_id: i64,
     created_time: i64,
+}
+
+/// One change of a primary-key table, as the source writes it with `include_metadata` on.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct FlussChange {
+    source: ChangeOrigin,
+    op: String,
+    before: Option<KeyedRow>,
+    after: Option<KeyedRow>,
+    /// The Apache Iggy message id, read from the message header rather than the payload.
+    #[serde(skip)]
+    message_id: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct ChangeOrigin {
+    bucket: i32,
+    offset: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct KeyedRow {
+    id: i32,
+    payload: String,
 }
 
 /// An Apache Iggy message reduced to what the tests check.
@@ -1028,7 +1056,232 @@ async fn given_primary_key_table_should_fail_to_start_and_log_why(
     harness: &TestHarness,
     _fixture: FlussSourcePrimaryKeyTableFixture,
 ) {
-    assert_fails_to_start(harness, "is a primary-key table", SOURCE_STATUS_TIMEOUT).await;
+    assert_fails_to_start(
+        harness,
+        "is a primary-key table. Set table_type to 'primary_key'",
+        SOURCE_STATUS_TIMEOUT,
+    )
+    .await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_changes_to_a_primary_key_table_should_send_one_event_for_each(
+    harness: &TestHarness,
+    fixture: FlussSourceChangelogFixture,
+) {
+    fixture
+        .change_rows(&[
+            upsert(1, "first"),
+            upsert(1, "second"),
+            upsert(1, "second"),
+            RowChange::Delete(1),
+        ])
+        .await
+        .expect("Failed to change rows");
+
+    let client = harness.root_client().await.unwrap();
+    let received = drain_rows(&client, 4, DELIVERY_TIMEOUT).await;
+
+    let first = json!({"id": 1, "payload": "first"});
+    let second = json!({"id": 1, "payload": "second"});
+    let expected = [
+        ("insert", 0, Value::Null, first.clone()),
+        ("update", 2, first, second.clone()),
+        ("update", 4, second.clone(), second.clone()),
+        ("delete", 5, second, Value::Null),
+    ];
+    assert_eq!(received.len(), expected.len());
+    for (message, (op, offset, before, after)) in received.iter().zip(expected) {
+        assert_eq!(
+            message.payload,
+            json!({
+                "source": {
+                    "database": "iggy_test",
+                    "table": "events",
+                    "bucket": 0,
+                    "offset": offset,
+                    "timestamp": message.payload["source"]["timestamp"],
+                },
+                "op": op,
+                "before": before,
+                "after": after,
+            })
+        );
+        assert!(
+            message.payload["source"]["timestamp"]
+                .as_i64()
+                .is_some_and(|timestamp| timestamp > 0),
+            "The timestamp of the change at offset {offset} should be populated"
+        );
+        assert_eq!(message.id, expected_message_id(0, offset));
+    }
+    let saved = wait_for_saved_offset(&state_path(harness), 0, 6).await;
+    assert_eq!(saved.messages_produced, 4);
+}
+
+/// This table does not look up the key of a full row that it writes, so even a new key arrives
+/// as an update.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_wal_changelog_should_send_upserts_as_updates_without_a_row_before(
+    harness: &TestHarness,
+    fixture: FlussSourceWalChangelogFixture,
+) {
+    fixture
+        .change_rows(&[
+            upsert(1, "first"),
+            upsert(1, "second"),
+            RowChange::Delete(1),
+        ])
+        .await
+        .expect("Failed to change rows");
+
+    let client = harness.root_client().await.unwrap();
+    let received = drain_changes(&client, 3).await;
+
+    let changes: Vec<_> = received
+        .into_iter()
+        .map(|change| (change.op, change.before, change.after))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("update".to_owned(), None, Some(keyed_row(1, "first"))),
+            ("update".to_owned(), None, Some(keyed_row(1, "second"))),
+            ("delete".to_owned(), Some(keyed_row(1, "second")), None),
+        ]
+    );
+}
+
+/// The source sends both rows of an update in one message and saves the offset after them, so
+/// it does not stop between the two by itself. The test moves the saved offset there.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_restart_between_the_two_rows_of_an_update_should_lose_no_change(
+    harness: &mut TestHarness,
+    fixture: FlussSourceChangelogFixture,
+) {
+    fixture
+        .change_rows(&[upsert(1, "first"), upsert(1, "second")])
+        .await
+        .expect("Failed to change rows");
+    let client = harness.root_client().await.unwrap();
+    let received = drain_changes(&client, 2).await;
+    let update = received.last().expect("The update should arrive").clone();
+    assert_eq!(update.before, Some(keyed_row(1, "first")));
+
+    let state_path = state_path(harness);
+    let mut state = wait_for_saved_offset(&state_path, 0, 3).await;
+    harness
+        .server_mut()
+        .stop_dependents()
+        .expect("Failed to stop connectors runtime");
+    let row_after_the_update = 2;
+    state.bucket_offsets.insert(0, row_after_the_update);
+    let state = ConnectorState::serialize(&state, "Apache Fluss test", 1)
+        .expect("The state should serialize");
+    std::fs::write(&state_path, state.0).expect("Failed to write the state");
+    fixture
+        .change_rows(&[upsert(1, "third")])
+        .await
+        .expect("Failed to change rows");
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("Failed to restart connectors runtime");
+
+    let received = drain_changes(&client, 2).await;
+
+    assert_eq!(
+        received[0],
+        FlussChange {
+            before: None,
+            ..update
+        },
+        "The update should arrive again with the same id and row, but without the one before it"
+    );
+    assert_eq!(received[1].op, "update");
+    assert_eq!(received[1].before, Some(keyed_row(1, "second")));
+    assert_eq!(received[1].after, Some(keyed_row(1, "third")));
+    assert_eq!(received.len(), 2);
+}
+
+/// Each poll asks for one record, and the runtime is killed on the way. If a poll or a saved
+/// offset ever split an update, it would arrive without the row before it.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_runtime_killed_while_reading_one_record_per_poll_should_keep_every_update_whole(
+    harness: &mut TestHarness,
+    fixture: FlussSourceSplitChangelogFixture,
+) {
+    let mut changes = Vec::new();
+    for round in 0..CHANGE_ROUNDS {
+        for id in 0..CHANGED_KEYS {
+            // Every key is deleted and inserted again at times, and some end up deleted.
+            if (id + round) % 5 == 4 {
+                changes.push(RowChange::Delete(id));
+            } else {
+                changes.push(upsert(id, &format!("round-{round}-{id}")));
+            }
+        }
+    }
+    let expected = sent_changes(&changes);
+    fixture
+        .change_rows(&changes)
+        .await
+        .expect("Failed to change rows");
+
+    let client = harness.root_client().await.unwrap();
+    let mut received = drain_rows(&client, CHANGED_KEYS as usize, DELIVERY_TIMEOUT).await;
+    harness
+        .server_mut()
+        .connectors_runtime_mut()
+        .expect("connectors runtime")
+        .kill()
+        .expect("Failed to kill connectors runtime");
+    received.extend(drain_rows(&client, usize::MAX, SETTLE_TIME).await);
+    assert!(
+        distinct_rows(&received) < expected.len(),
+        "The runtime should be killed before it read the whole table"
+    );
+    harness
+        .server_mut()
+        .start_dependents()
+        .await
+        .expect("Failed to restart connectors runtime");
+    let deadline = Instant::now() + CRASH_RECOVERY_TIMEOUT;
+    while distinct_rows(&received) < expected.len() && Instant::now() < deadline {
+        received.extend(drain_rows(&client, 1, DRAIN_IDLE_PAUSE).await);
+    }
+
+    assert_changes_delivered(into_changes(received), &expected);
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/fluss/source.toml")),
+    seed = seeds::connector_stream
+)]
+async fn given_changelog_in_remote_storage_should_keep_every_update_whole(
+    harness: &TestHarness,
+    fixture: FlussSourceTieredChangelogFixture,
+) {
+    let expected = sent_changes(fixture.changes());
+
+    let client = harness.root_client().await.unwrap();
+    let received = drain_changes(&client, expected.len()).await;
+
+    assert_eq!(received.len(), expected.len(), "No change should repeat");
+    assert_changes_delivered(received, &expected);
 }
 
 #[iggy_harness(
@@ -1748,6 +2001,76 @@ fn numbered_payloads(name: &str, count: usize) -> Vec<String> {
     (0..count).map(|index| format!("{name}-{index}")).collect()
 }
 
+fn upsert(id: i32, payload: &str) -> RowChange {
+    RowChange::Upsert(id, payload.to_owned())
+}
+
+fn keyed_row(id: i32, payload: &str) -> KeyedRow {
+    KeyedRow {
+        id,
+        payload: payload.to_owned(),
+    }
+}
+
+/// The rows before and after each change that the writes cause, in the order of the writes. A
+/// delete of a key that the table does not hold changes nothing.
+fn sent_changes(writes: &[RowChange]) -> Vec<(Option<KeyedRow>, Option<KeyedRow>)> {
+    let mut table: HashMap<i32, KeyedRow> = HashMap::new();
+    writes
+        .iter()
+        .filter_map(|write| match write {
+            RowChange::Upsert(id, payload) => {
+                let row = keyed_row(*id, payload);
+                Some((table.insert(*id, row.clone()), Some(row)))
+            }
+            RowChange::Delete(id) => table.remove(id).map(|row| (Some(row), None)),
+        })
+        .collect()
+}
+
+/// Every change arrives with both of its rows, and those of one key first arrive in the order of
+/// the writes. A change sent again after a kill has to be the same as the first time.
+fn assert_changes_delivered(
+    received: Vec<FlussChange>,
+    expected: &[(Option<KeyedRow>, Option<KeyedRow>)],
+) {
+    let key = |before: &Option<KeyedRow>, after: &Option<KeyedRow>| {
+        before.as_ref().or(after.as_ref()).map(|row| row.id)
+    };
+    let mut first_arrivals: HashMap<(i32, i64), FlussChange> = HashMap::new();
+    let mut delivered_by_key: HashMap<_, Vec<_>> = HashMap::new();
+    for change in received {
+        let position = (change.source.bucket, change.source.offset);
+        assert_eq!(
+            change.message_id,
+            expected_message_id(position.0, position.1)
+        );
+        if let Some(first) = first_arrivals.get(&position) {
+            assert_eq!(*first, change, "A change sent again should stay the same");
+            continue;
+        }
+        first_arrivals.insert(position, change.clone());
+        let op = match (&change.before, &change.after) {
+            (None, Some(_)) => "insert",
+            (Some(_), Some(_)) => "update",
+            _ => "delete",
+        };
+        assert_eq!(change.op, op, "{change:?}");
+        delivered_by_key
+            .entry(key(&change.before, &change.after))
+            .or_default()
+            .push((change.before, change.after));
+    }
+    let mut expected_by_key: HashMap<_, Vec<_>> = HashMap::new();
+    for (before, after) in expected {
+        expected_by_key
+            .entry(key(before, after))
+            .or_default()
+            .push((before.clone(), after.clone()));
+    }
+    assert_eq!(delivered_by_key, expected_by_key);
+}
+
 /// With no failure in the way nothing is sent twice, so each row arrives once and no other
 /// row does.
 fn assert_each_row_once(received: &[FlussRecord], payloads: &[String]) {
@@ -1884,6 +2207,26 @@ fn into_records(received: Vec<PolledMessage>) -> Vec<FlussRecord> {
         .collect()
 }
 
+fn into_changes(received: Vec<PolledMessage>) -> Vec<FlussChange> {
+    received
+        .into_iter()
+        .map(|message| {
+            let mut change = FlussChange::deserialize(&message.payload).unwrap_or_else(|error| {
+                panic!("Unexpected Fluss change {}: {error}", message.payload)
+            });
+            change.message_id = message.id;
+            change
+        })
+        .collect()
+}
+
+/// Reads until `expected_changes` changes have arrived, then listens for [`SETTLE_TIME`] more.
+async fn drain_changes(client: &IggyClient, expected_changes: usize) -> Vec<FlussChange> {
+    let mut received = drain_rows(client, expected_changes, DELIVERY_TIMEOUT).await;
+    received.extend(drain_rows(client, usize::MAX, SETTLE_TIME).await);
+    into_changes(received)
+}
+
 async fn poll_payloads(client: &IggyClient, expected_rows: usize, attempts: usize) -> Vec<Value> {
     poll_until_rows(client, expected_rows, attempts)
         .await
@@ -1941,14 +2284,21 @@ async fn drain_records_and_settle(
     into_records(received)
 }
 
-/// A row is told apart by its bucket and offset, which every fixture adds to the payload.
+/// A row is told apart by its bucket and offset, which every fixture adds to the payload. The
+/// change of a primary-key table holds them in its `source`.
 fn distinct_rows(received: &[PolledMessage]) -> usize {
     received
         .iter()
         .filter_map(|message| {
+            let payload = &message.payload;
+            let source = &payload["source"];
             Some((
-                message.payload["_fluss_bucket"].as_i64()?,
-                message.payload["_fluss_offset"].as_i64()?,
+                payload["_fluss_bucket"]
+                    .as_i64()
+                    .or_else(|| source["bucket"].as_i64())?,
+                payload["_fluss_offset"]
+                    .as_i64()
+                    .or_else(|| source["offset"].as_i64())?,
             ))
         })
         .collect::<HashSet<_>>()

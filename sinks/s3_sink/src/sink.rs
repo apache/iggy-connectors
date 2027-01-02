@@ -20,6 +20,7 @@ use crate::formatter;
 use crate::path::{PathContext, render_s3_key};
 use crate::{BufferKey, OutputFormat, S3Sink};
 use async_trait::async_trait;
+use bytes::Bytes;
 use iggy_connector_sdk::retry::{RetryPolicy, retry_async, retry_backoff};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, FlushPartition, MessagesMetadata, Sink, TopicMetadata,
@@ -641,7 +642,7 @@ impl S3Sink {
 struct UploadResponse {
     status: u16,
     /// `None` when the body ended early or could not be read.
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
 }
 
 /// Sends the request that `Bucket::put_object` builds, through a client that follows no
@@ -672,7 +673,7 @@ async fn put_object(
     let status = response.status().as_u16();
     // The status is the answer of S3. A body that fails to arrive must not turn a refused
     // upload into a request error, which is retried.
-    let body = response.bytes().await.ok().map(|body| body.to_vec());
+    let body = response.bytes().await.ok();
     Ok(UploadResponse { status, body })
 }
 
